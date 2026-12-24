@@ -13,7 +13,7 @@ static const char *const names[] = {
 
 Type type_name(const char *name) {
     switch (*name) {
-    case 'a': return !strcmp(name, "ascii") ? ASCII : UNKNOWN;
+    case 'a': return !strcmp(name, "ascii") ? ASCII : !strcmp(name, "ascii_view") ? ASCII_VIEW : UNKNOWN;
     case 'b': return !strcmp(name, "bool") ? BOOL : UNKNOWN;
     case 'c': return !strcmp(name, "char") ? U8 : UNKNOWN;
     case 'd': return !strcmp(name, "double") ? F64 : vector_name(name);
@@ -23,12 +23,15 @@ Type type_name(const char *name) {
     case 'v': return !strcmp(name, "void") ? VOID : UNKNOWN;
     case 's':
         if (!strcmp(name, "str")) return STR;
+        if (!strcmp(name, "str_view")) return STR_VIEW;
         if (!strcmp(name, "short")) return I16;
         if (!strcmp(name, "size_t")) return U64;
         break;
     case 'u':
         if (!strcmp(name, "utf8")) return UTF8;
         if (!strcmp(name, "utf16")) return UTF16;
+        if (!strcmp(name, "utf8_view")) return UTF8_VIEW;
+        if (!strcmp(name, "utf16_view")) return UTF16_VIEW;
         if (!strcmp(name, "uint8")) return U8;
         if (!strcmp(name, "uint16")) return U16;
         if (!strcmp(name, "uint32")) return U32;
@@ -76,7 +79,8 @@ const char *type_string(Type t) {
                       t & CONST_POINTER ? "const " : "", type_string(pointee(t)), t & OPTIONAL_POINTER ? "?" : "");
     if (t & SIZE_ARGUMENT) return format("%u", t & ~SIZE_ARGUMENT);
     if ((t & TYPE_VARIABLE) || open_table(t)) return pattern_name(NULL, t);
-    if (t & TAINT) return format("tainted %s", type_string(unqualified(t)));
+    if (t & TAINT) return format("tainted %s", type_string(t & ~TAINT));
+    if (text_view_type(t)) return format("%s_view", type_string(whole_text_type(t)));
     if (table_type(t)) {
         const char *key = type_string(table_key(t));
         if (table_item(t)) return format("%s(%s, %s)", t & FLAT_TABLE ? "FlatDict" : "dict", key,
@@ -118,7 +122,7 @@ Ref text_value(Check *s, Token *t, Type type, char *data, size_t size) {
     int dst = slots(s, t, 1);
     Instruction *op = emit(s, t, wide_string(type) ? TEXT16 : TEXT, dst, 0, 0, size);
     op->text = data;
-    return (Ref){dst, type, true, .text = op};
+    return (Ref){dst, type, true, .text_persistent = true, .text = op};
 }
 
 static char *numeric_text(Token *t) {
@@ -147,7 +151,7 @@ static Type integer_literal_type(Type adjacent, uint64_t x, bool minus) {
     return UNKNOWN;
 }
 
-static Literal number(Token *t, bool minus, Type expected, Type adjacent) {
+static Literal number(Token *t, bool minus, Type expected, Type adjacent, bool seed) {
     char *text = numeric_text(t);
     if (t->kind == REAL) {
         Type ty = expected == F32 || adjacent == F32 ? F32 : F64;
@@ -182,12 +186,13 @@ static Literal number(Token *t, bool minus, Type expected, Type adjacent) {
             error(t, "literal cannot be represented exactly as %s", type_string(expected));
     }
     Type ty = expected ? expected : integer_literal_type(adjacent, x, minus);
-    if (!integer(ty)) ty = fits(I32, x, minus) ? I32 : I64;
+    if (!integer(ty)) ty = fits(I32, x, minus) ? I32 :
+        seed && !minus && !expected && !adjacent && x > INT64_MAX ? U64 : I64;
     if (!fits(ty, x, minus)) error(t, "literal does not fit %s", type_string(ty));
     return (Literal){ty, minus ? -x : x};
 }
 
-Literal parse_literal(Node *n, Type expected, Type adjacent) {
+static Literal parse_literal_mode(Node *n, Type expected, Type adjacent, bool seed) {
     expected = unqualified(expected);
     adjacent = expected ? UNKNOWN : unqualified(adjacent);
     bool minus = n->kind == UNARY;
@@ -197,7 +202,7 @@ Literal parse_literal(Node *n, Type expected, Type adjacent) {
         Quantity *unit = value->name ? quantity(value->type) : NULL;
         Quantity *target = quantity(expected), *peer = quantity(adjacent);
         Type scalar = target ? target->scalar : unit ? UNKNOWN : expected;
-        Literal result = number(t, minus, scalar, peer ? peer->scalar : adjacent);
+        Literal result = number(t, minus, scalar, peer ? peer->scalar : adjacent, seed && !unit);
         if (unit) result.type = unit_type(t, unit->unit, result.type);
         else if (target && t->kind == NUMBER && !result.bits) result.type = expected;
         else if (target) error(t, "expected a quantity with unit %s", unit_name(target->unit));
@@ -226,6 +231,18 @@ Literal parse_literal(Node *n, Type expected, Type adjacent) {
     return (Literal){ty, t->length};
 }
 
+Literal parse_literal(Node *n, Type expected, Type adjacent) {
+    return parse_literal_mode(n, expected, adjacent, false);
+}
+
+/* The algebraic literal term retains the original source and can use the
+   full magnitude as a provisional representation while context propagates.
+   This is not a new default: a positive literal beyond I64 still requires
+   an actual contextual type before the term can be materialized. */
+Literal parse_literal_seed(Node *n) {
+    return parse_literal_mode(n, UNKNOWN, UNKNOWN, true);
+}
+
 Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
     if (cast && (pointer_type(target) || pointer_type(v.type))) error(t, "pointer casts require unsafe");
     if (!target || v.type == target || v.type == NEVER) return v;
@@ -250,7 +267,11 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
         (string(v.type) && string(target) && type_concrete_subtype(v.type, target))) {
         if (record(target) && !record(target)->count && !record(target)->view_of &&
             unqualified(v.type) != unqualified(target)) return constant(s, t, target, 0);
-        if (string(target) && unqualified(v.type) != unqualified(target)) v.access = TEXT_READ;
+        if (string(target)) {
+            if (unqualified(v.type) != unqualified(target)) v.access = TEXT_READ;
+            if (v.text_view || text_view_type(v.type)) target = immutable_text_type(target);
+            if (text_view_type(target) && !v.text_view) return immutable_text_view(s, reference(v.slot, target), v);
+        }
         v.type = target;
         return v;
     }

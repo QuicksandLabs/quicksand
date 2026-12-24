@@ -6,10 +6,10 @@ class NotebookDisplay(NotebookCase):
         self.source(cell("definitions", """#import <notebook>
 list(list(int)) xs = [[1, 2], [], [3]]
 list(list(utf16)) text = [["🍀", "漢字"], ["<x>"]]
-""") + cell("display", """notebook.show(xs[::-1])
+""") + cell("display", """notebook.show(xs[:])
 notebook.show(text)
 """))
-        expected = "[[3], [], [1, 2]]\n[[🍀, 漢字], [&lt;x&gt;]]\n".encode()
+        expected = "[[1, 2], [], [3]]\n[[🍀, 漢字], [&lt;x&gt;]]\n".encode()
         self.assertEqual(self.notebook("run", "--fresh").stdout, expected)
         self.assertEqual(self.notebook("run", "--cell", "display", "--allow", "io.write").stdout, expected)
         self.assertEqual(self.query("select distinct type from refs where name='text'"),
@@ -21,13 +21,13 @@ struct Point { int x; int y }
 numbers = [1, 2, 3]
 text = "hello"
 """) + cell("show", """notebook.show(Point(1, 2))
-notebook.show(numbers[::-1])
-notebook.show(text[::-1])
+notebook.show(numbers[:])
+notebook.show(text[:])
 notebook.show(false)
 notebook.show(-3.5)
 notebook.show(utf16("你好 👋"))
 notebook.show([utf16("a"), utf16("b")])"""))
-        expected = "Point(x=1, y=2)\n[3, 2, 1]\nolleh\nfalse\n-3.5\n你好 👋\n[a, b]\n".encode()
+        expected = "Point(x=1, y=2)\n[1, 2, 3]\nhello\nfalse\n-3.5\n你好 👋\n[a, b]\n".encode()
         for flags in [(), ("--target=v1",), ("--no-cache",)]:
             with self.subTest(flags=flags):
                 self.assertEqual(self.notebook("run", *flags).stdout, expected)

@@ -94,6 +94,11 @@ def workloads(scale):
         "annotated scalar storage": "pick(bool flag, int a, int b) { mut int x = a; if flag { x = b }; return x }\n"
         "flag = int.parse(read_line(stdin)) != 0\n" +
         "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(400 * scale)),
+        "large flat constraint graph": "grow(bool skip, wrap int x) { if !skip {\n" +
+        "\n".join(f"x += {n}" for n in range(721 * scale)) + "\n}; return x }\nprint(grow(true,3),grow(false,7))",
+        "many instantiated call constraints": "\n".join(
+            [f"noinline step{n}(int x) {{ return x+{n} }}" for n in range(min(1024 * scale, 2048))] +
+            ["main() {", "x=0"] + [f"x += step{n}(0)" for n in range(min(1024 * scale, 2048))] + ["print(x)", "}"]),
         "many distinct functions": "\n".join(f"choose{n}(flag, a, b) {{ return a if flag else b }}\n"
                                                f"print(choose{n}(true, {n}, {n + 1}))"
                                                for n in range(180 * scale)),
@@ -246,6 +251,22 @@ def table_contract_workloads(scale):
             "shared key and nested item": ("read", nested)}
 
 
+def membership_contract_workloads(scale):
+    ranges = ("inside(x,lo,hi) { return x in lo..hi }\n"
+              "outside(int n) { return n not in 1..4 }\n" +
+              "\n".join(f"print(inside({n},1,4),inside({n}.5,1.0,4.0),outside({n}))"
+                        for n in range(180*scale)))
+    nominal = ("dataclass Grid { int w; int h\n"
+               "contains((int,int) p) { return p.0 in 0..w-1 && p.1 in 0..h-1 } }\n"
+               "has(c,x) { return x in c }\n" +
+               "\n".join(f"print(has(Grid(4,3),({n},1)),has([1,2,3],{n}))" for n in range(180*scale)))
+    generators = ("invoice(int n) { let rows=(\"line \"+str(x) for x in 1..n); "
+                  "for row in rows { print(row) } }\n" +
+                  "\n".join(f"invoice({n%4+1})" for n in range(180*scale)))
+    return {"interval membership": ("inside", ranges), "nominal membership": ("has", nominal),
+            "stored string generators": ("invoice", generators)}
+
+
 def compare_callable_contracts(qs, reference, work, repeats, scale, contract_workloads=callable_contract_workloads):
     rng = random.Random(891277)
     source = work / "main.q"
@@ -327,6 +348,7 @@ def main():
     modes.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
     modes.add_argument("--callable-contracts", action="store_true", help="Compare ordinary compilation and checked open generic callable contracts")
     modes.add_argument("--table-contracts", action="store_true", help="Compare ordinary compilation and checked open generic table contracts")
+    modes.add_argument("--membership-contracts", action="store_true", help="Compare membership and stored string generator inference")
     modes.add_argument("--composite-recursion", action="store_true",
                        help="Compare composite recursive inference with explicit result annotations")
     cli.add_argument("--repeats", type=int, default=11)
@@ -340,9 +362,9 @@ def main():
         reference = args.reference_qs.resolve() if args.reference_qs else None
         if args.examples:
             compare_examples(args.qs.resolve(), reference, Path(name))
-        elif args.callable_contracts or args.table_contracts:
-            compare_callable_contracts(args.qs.resolve(), reference, Path(name), args.repeats, args.scale,
-                                       table_contract_workloads if args.table_contracts else callable_contract_workloads)
+        elif args.callable_contracts or args.table_contracts or args.membership_contracts:
+            selected = membership_contract_workloads if args.membership_contracts else table_contract_workloads if args.table_contracts else callable_contract_workloads
+            compare_callable_contracts(args.qs.resolve(), reference, Path(name), args.repeats, args.scale, selected)
         else:
             compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale, args.composite_recursion, args.allow_code_change)
 

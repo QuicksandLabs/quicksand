@@ -1,0 +1,14 @@
+#ifndef QS_NATIVE_TEXT_ITEM_NAMES_H
+#define QS_NATIVE_TEXT_ITEM_NAMES_H
+#define rt_new_unique_table rt_new_static_item_table
+#define rt_put_unique_table rt_put_static_item_table
+#define rt_get_unique_table rt_get_static_item_table
+#define rt_remove_unique_table rt_remove_static_item_table
+#define rt_step_unique_table rt_step_static_item_table
+#define rt_read_unique_table rt_read_static_item_table
+#define rt_replace_unique_table rt_replace_static_item_table
+#define rt_update_unique_table rt_update_static_item_table
+#define rt_combine_unique_table rt_combine_static_item_table
+#define rt_equal_unique_table rt_equal_static_item_table
+#define rt_clone_unique_table rt_clone_static_item_table
+#endif

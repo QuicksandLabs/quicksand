@@ -65,6 +65,9 @@ void finish_results(Check *s, Token *site, Ref result) {
         Record *r = record(result.type);
         for (int j = 0; j < r->count; ++j) {
             Token *name = result_name(s->instance->function, r, j);
+            Variable *field = lookup(s, name, false);
+            if (field && field->ref.text_local_borrow)
+                error(site, "a string view cannot escape its local owner; return copy(view) or borrow from a caller parameter");
             emit(s, name, READ_BINDING, 0, result.slot + r->fields[j].offset, 0, 0);
         }
         if (r->borrows) {

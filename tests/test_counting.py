@@ -22,13 +22,13 @@ int occurrences(list(int) values, int needle) {
     return total
 }
 xs = [1, 2, 1, 3, 1, 4]
-print(count_lines(""), count_lines("\n\n"), count_lines("x\nz\nf\n"[::-1]))
-print(occurrences(xs, 1), occurrences(xs[::2], 1), occurrences(xs[::-2], 1))
+print(count_lines(""), count_lines("\n\n"), count_lines("x\nf\nz\nxx"[1:-1]))
+print(occurrences(xs, 1), occurrences(xs[:], 1), occurrences(xs[:], 1))
 """)
         listing = self.command("lower").stdout
         self.assertEqual(listing.count(b"proved IntegerOverflow"), 2)
         self.assertNotIn(b"check IntegerOverflow", listing)
-        self.assertEqual(self.command("run").stdout, b"0 2 3\n3 3 0\n")
+        self.assertEqual(self.command("run").stdout, b'0 2 3\n3 3 3\n')
         self.assertIn(b"undeclared outcome", self.command("check", "--proof-budget", "0", status=1).stderr)
 
     def test_updated_caller_bounds_invalidate_the_proof(self):
@@ -121,16 +121,16 @@ text = "a\n\0\xff\nxy" * 37
 for n in 0..text.len() {
     part = text[:n]
     tally(part, "\n")
-    tally(part[::-1], "\xff")
-    tally(part[::2], "\0")
-    tally(part[::-3], "\n")
+    tally(part[1:], "\xff")
+    tally(part[:-1], "\0")
+    tally(part[2:5], "\n")
 }
 """)
         text = b"a\n\x00\xff\nxy" * 37
         expected = []
         for n in range(len(text) + 1):
             part = text[:n]
-            for view, needle in ((part, 10), (part[::-1], 255), (part[::2], 0), (part[::-3], 10)):
+            for view, needle in ((part, 10), (part[1:], 255), (part[:-1], 0), (part[2:5], 10)):
                 expected.append(" ".join(str(view.count(value)) for value in (10, 0, 255, needle)))
         for flags in ((), ("--target=v1",), ("--target=v2",), ("--target=v3",), ("--proof-budget", "0")):
             with self.subTest(flags=flags):

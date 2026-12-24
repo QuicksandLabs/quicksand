@@ -13,6 +13,6 @@ work(int n) {
 }
 print(work(7))
 xs = [2,3,4,5,6,7,8]
-print(span(xs[::-2]),span(xs[:3]))
+print(span(xs[4:]),span(xs[:3]))
 match span(xs[:0]) { panic(e) => print(e) ok(v) => print(v) }
-print(span(xs[::-1]))
+print(span(xs[-2:]))

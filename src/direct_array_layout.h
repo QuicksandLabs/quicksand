@@ -18,4 +18,25 @@ static inline bool direct_array_bytes(size_t count, size_t width, size_t *bytes)
     *bytes = (count * width + 15) & ~(size_t)15;
     return true;
 }
+/* Native word-aligned stack frames may use the smaller eight-byte
+ * rounding without reserving any array descriptor. */
+static inline bool direct_array_words(size_t count, size_t width, size_t *words) {
+    size_t bytes;
+    if (!direct_array_bytes(count, width, &bytes)) return false;
+    *words = (count * width + 7) / 8;
+    return true;
+}
+
+/* Compile-time packing plan for a little-endian by-value argument word.
+ * Only payload bytes are read, never the rounded stack padding. */
+static inline unsigned direct_array_argument_bytes(size_t bytes, unsigned part) {
+    if (bytes > 16 || part > 1 || bytes <= 8u * part) return 0;
+    unsigned left = (unsigned)(bytes - 8u * part);
+    return left > 8 ? 8 : left;
+}
+
+static inline unsigned direct_array_argument_piece(unsigned left) {
+    return left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : left;
+}
+
 #endif

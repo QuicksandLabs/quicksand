@@ -64,7 +64,7 @@ static void panic_arms(Buffer *list, Instance *i, Buffer *scratch) {
             if (!(mask & PANIC_MASK)) continue;
             Diagnostic d = {op->token, PANIC_ARM, (pending & mask) != 0};
             append(list, &d, sizeof(d));
-            pending &= ~mask;
+            if (!typed_outcome_payload(op)) pending &= ~mask;
         } else if (op->target) {
             unsigned reasons = op->op == PROPAGATE ? pending : op->reasons;
             arrivals[op->target->position] |= reasons & PANIC_MASK;

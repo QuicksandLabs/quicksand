@@ -3,16 +3,14 @@ import random
 from support import CompilerCase
 
 
-def encoded(value, step):
-    if step < 0:
-        value = value[::-1]
-    raw = ("." * (abs(step) - 1)).join(value)
-    text = '"' + raw.replace("\0", "\\0") + '"'
-    return text if step == 1 else f"{text}[::{step}]"
+def encoded(value, padding):
+    prefix = "." * abs(padding)
+    raw = prefix + value + "."
+    return '"' + raw.replace("\0", "\\0") + '"' + f"[{len(prefix)}:-1]"
 
 
 class SearchTests(CompilerCase):
-    def test_substrings_in_strided_views(self):
+    def test_substrings_in_contiguous_views(self):
         rng = random.Random(96257)
         for trial in range(48):
             alphabet = "abc\0"[:1 + trial % 4]
@@ -79,7 +77,7 @@ scan()
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            self.assertIn(b"<rt_input_whole>", asm)
+            self.assertTextHelper(b"<rt_input_whole>", asm)
             self.assertNotIn(b"<rt_input>", asm)
             if level < 4:
                 self.assertEqual(self.command("run", target, stdin=stdin).stdout, output)

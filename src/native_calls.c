@@ -4,7 +4,7 @@
 #include "native_ops.h"
 #include "native_target.h"
 
-static Intrinsic intrinsic_kind(Token *name) {
+Intrinsic math_intrinsic_kind(Token *name) {
     if (is(name, "popcount")) return BIT_COUNT;
     if (is(name, "lzcnt")) return LEADING_ZEROS;
     if (is(name, "tzcnt")) return TRAILING_ZEROS;
@@ -30,7 +30,40 @@ static Intrinsic intrinsic_kind(Token *name) {
 }
 
 bool math_member(Token *name) {
-    return intrinsic_kind(name) != NOT_INTRINSIC;
+    return math_intrinsic_kind(name) != NOT_INTRINSIC;
+}
+
+unsigned math_intrinsic_arity(Intrinsic kind) {
+    return kind == SELECT_VALUE || kind == FUSED_MULTIPLY_ADD || kind == MODULAR_POWER ? 3 :
+           kind == MULTIPLY_HIGH || kind == GREATEST_DIVISOR || kind >= CHECKED_ADD ? 2 : 1;
+}
+
+Type math_scalar_type(Token *name, Intrinsic kind, Type type, Type condition) {
+    bool real = kind == SQUARE_ROOT || kind == FUSED_MULTIPLY_ADD;
+    bool counter = kind == BIT_COUNT || kind == LEADING_ZEROS || kind == TRAILING_ZEROS;
+    bool accepts_real = kind == ABSOLUTE_VALUE || kind == INTEGER_SQRT;
+    if (kind >= ABSOLUTE_VALUE && !integer(type) && !(accepts_real && floating(type)))
+        error(name, "%s needs %s operands", name->text, accepts_real ? "numeric" : "integer");
+    if (real && !floating(type)) error(name, "%s needs floating-point operands", name->text);
+    if ((counter || kind == MULTIPLY_HIGH) && !integer(type)) error(name, "%s needs integer operands", name->text);
+    if (kind == SELECT_VALUE) {
+        if (unqualified(condition) != BOOL) error(name, "condition requires bool");
+        if (!integer(type) && !floating(type) && unqualified(type) != BOOL)
+            error(name, "select requires two scalar alternatives");
+    }
+    return counter ? I32 | (type & TAINT) :
+           kind == INTEGER_SQRT && floating(type) ? U64 | (type & TAINT) :
+           type | (kind == SELECT_VALUE ? condition & TAINT : 0);
+}
+
+unsigned math_scalar_reasons(Intrinsic kind, Type type) {
+    bool sign = integer(type) && !unsigned_type(type);
+    if (kind == MODULAR_POWER) return (1u << P_ZERO) | (sign ? ABSENT_MASK : 0);
+    if (kind == ABSOLUTE_VALUE || kind == GREATEST_DIVISOR)
+        return sign && !(type & WRAP) ? 1u << P_OVERFLOW : 0;
+    if (kind == INTEGER_LOG2 || (kind == INTEGER_SQRT && (sign || floating(type))) ||
+        (kind >= CHECKED_ADD && kind <= CHECKED_MUL)) return ABSENT_MASK;
+    return 0;
 }
 
 static uint64_t square_root(Type type, uint64_t bits) {
@@ -145,24 +178,20 @@ static Ref integer_call(Check *s, Token *name, Intrinsic kind, Type type, Ref *a
     Opcode code = kind == MODULAR_POWER ? POWER_MOD : INTRINSIC;
     Instruction *op = emit(s, name, code, dst, args[0].slot, args[1].slot, type | (kind << 8));
     op->c = args[2].slot;
-    bool sign = integer(type) && !unsigned_type(type);
+    op->reasons = math_scalar_reasons(kind, type);
     if (kind == MODULAR_POWER) {
-        if (!args[2].known || !args[2].bits) op->reasons |= 1u << P_ZERO;
-        if (sign && (!args[1].known || negative(type, args[1].bits))) op->reasons |= ABSENT_MASK;
-    } else if (kind == ABSOLUTE_VALUE || kind == GREATEST_DIVISOR) {
-        if (sign && !(type & WRAP)) op->reasons |= 1u << P_OVERFLOW;
-    } else if (kind == INTEGER_LOG2 || real_root || (kind == INTEGER_SQRT && sign) ||
-               (kind >= CHECKED_ADD && kind <= CHECKED_MUL)) op->reasons = ABSENT_MASK;
+        if (args[2].known && args[2].bits) op->reasons &= ~(1u << P_ZERO);
+        if (args[1].known && !negative(type, args[1].bits)) op->reasons &= ~ABSENT_MASK;
+    }
     if (op->reasons) fallible(s, op, families(op->reasons));
     return reference(dst, output);
 }
 
 Ref native_call(Check *s, Node *n, Type expected) {
     Token *name = n->kind == METHOD ? n->name : n->a->token;
-    Intrinsic kind = intrinsic_kind(name);
+    Intrinsic kind = math_intrinsic_kind(name);
     if (kind == NOT_INTRINSIC) error(name, "unknown math member '%s'", name->text);
-    unsigned arity = kind == SELECT_VALUE || kind == FUSED_MULTIPLY_ADD || kind == MODULAR_POWER ? 3 :
-                     kind == MULTIPLY_HIGH || kind == GREATEST_DIVISOR || kind >= CHECKED_ADD ? 2 : 1;
+    unsigned arity = math_intrinsic_arity(kind);
     unsigned count = 0;
     Node *nodes[3] = {0};
     for (Node *arg = n->b; arg; arg = arg->next) {
@@ -203,10 +232,7 @@ Ref native_call(Check *s, Node *n, Type expected) {
     if (whole && !integer(type) && !(accepts_real && floating(type)))
         error(name, "%s needs %s operands", name->text, accepts_real ? "numeric" : "integer");
     if (vector_type(type) || mask_type(args[0].type)) return vector_intrinsic(s, name, args);
-    if (real && !floating(type)) error(name, "%s needs floating-point operands", name->text);
-    if ((counter || kind == MULTIPLY_HIGH) && !integer(type)) error(name, "%s needs integer operands", name->text);
-    if (kind == SELECT_VALUE && !integer(type) && !floating(type) && unqualified(type) != BOOL)
-        error(name, "select requires two scalar alternatives");
+    Type result = math_scalar_type(name, kind, type, args[0].type);
     if (s->program->library && floating(type)) unsupported(name, "floating operations in a C export");
     bool known = true;
     for (unsigned i = 0; i < arity; ++i) {
@@ -214,7 +240,6 @@ Ref native_call(Check *s, Node *n, Type expected) {
         known &= args[i].known;
     }
     if (whole) return integer_call(s, name, kind, type, args, known);
-    Type result = counter ? I32 | (type & TAINT) : type | (args[0].type & TAINT);
     if (known) return constant(s, name, result, evaluate_intrinsic(kind, type, args[0].bits, args[1].bits, args[2].bits));
     Intrinsic implementation = lowering(kind, profile_features(lowering_profile(s)));
     if (evex_only(s->encoding) && kind == FUSED_MULTIPLY_ADD) implementation = kind;

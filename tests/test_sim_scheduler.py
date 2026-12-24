@@ -396,7 +396,7 @@ print(nested(5))
 
     def test_virtual_output_compared_without_exposing_payloads(self):
         self.source("""say(str text, int n) {
-    print(text, n, [n,n+1], text[::-1], sep="|")
+    print(text, n, [n,n+1], text[:], sep="|")
 }
 sim "output" (runs=7) {
     property int n where 1 <= n <= 20

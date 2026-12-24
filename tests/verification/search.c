@@ -49,5 +49,7 @@ int main(void) {
     }
     assert(find_span(&pattern, span, 0, wide) == first);
     assert(span_occurrences(span, &pattern) == (int64_t)count);
+    if (wide && m == 1)
+        assert(count_unit16(text, n, read_unit16(needle)) == count);
     return 0;
 }

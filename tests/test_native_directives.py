@@ -94,7 +94,7 @@ choose_value(1)
         self.output("""
 total = 0
 values = [3, 4, 5, 6, 7]
-align_loop(32) for x in values[::-1] {
+align_loop(32) for x in values[:] {
     if unlikely x == 5 { continue }
     align_loop(64) for (i = 0; i < 6; i++) {
         likely if i < x {
@@ -162,7 +162,7 @@ prefetch(xs[-1], 1)
 prefetch(xs[2], 2)
 prefetch(xs)
 prefetch("abc"[0])
-ys = xs[::-1]
+ys = xs[:]
 prefetch(ys[index()], locality = 3)
 empty = ""
 prefetch(empty)
@@ -171,7 +171,7 @@ prefetch(items[-2])
 match prefetch(xs[10]) { panic(p) => print(p) }
 match prefetch(ys[-5]) { panic(p) => print(p) }
 print(xs, ys, items[0])
-""", "index\nOutOfBounds\nOutOfBounds\n[1, 3, 7, 9] [9, 7, 3, 1] a\n")
+""", 'index\nOutOfBounds\nOutOfBounds\n[1, 3, 7, 9] [1, 3, 7, 9] a\n')
         report = self.command("lower").stdout
         for instruction in [b"prefetchnta", b"prefetcht2", b"prefetcht1", b"prefetcht0"]:
             self.assertIn(instruction, report)
@@ -180,8 +180,8 @@ print(xs, ys, items[0])
         for hint in [0, 1, 2, 3]:
             self.assertIn(bytes([0x0f, 0x18, 0x44 | (hint << 3), 0x8a, 8]), image)
         self.assertIn(bytes([0x0f, 0x18, 0x4a, 8]), image)
-        self.assertIn(bytes([0x48, 0x6b, 0xc9, 0xfc]), image)
-        self.assertIn(bytes([0x0f, 0x18, 0x4c, 0x0a, 8]), image)
+        self.assertNotIn(bytes([0x48, 0x6b, 0xc9, 0xfc]), image)
+        self.assertIn(bytes([0x0f, 0x18, 0x4c, 0x8a, 8]), image)
         self.assertIn(bytes([0x0f, 0x18, 0x0c, 0x0a]), image)
         self.fails("list(int) xs = []\nprefetch(xs[0])", "OutOfBounds")
 

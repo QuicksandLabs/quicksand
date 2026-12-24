@@ -5,6 +5,8 @@
 #include "native_target.h"
 #include "numeric.h"
 #include "rows.h"
+#include "rest_pack_layout.h"
+#include "text_view_list_layout.h"
 
 static Cold *slow_path(Encoder *e, Instruction *op, Reason reason) {
     if (reason && e->cold && e->cold->reason == reason && e->cold->upper_dirty == e->upper_dirty &&
@@ -842,7 +844,7 @@ static unsigned direct_array_offset(Encoder *e, int slot) {
 
 static bool compact_sequence(Encoder *e, int slot) {
     Storage *v = &e->function->storage[slot];
-    return v->list_home || v->slice_home;
+    return v->list_home || v->slice_home || v->view_list_home || v->header_list_home;
 }
 
 static unsigned sequence_header(Encoder *e, int slot) {
@@ -855,12 +857,19 @@ static unsigned sequence_length_offset(Encoder *e, int slot) {
 
 static bool short_sequence_length(Encoder *e, int slot) {
     Storage source = e->function->storage[slot];
-    return source.slice_home || (source.borrowed_list && source.dynamic_slice);
+    return source.slice_home;
 }
 
 static void sequence_length(Encoder *e, unsigned reg, int slot) {
     if (e->function->storage[slot].fixed_array) {
         load_constant(e, reg, direct_array_count(e, slot));
+        return;
+    }
+    if (indirect_table_home(e->function, slot)) {
+        memory(e, 0x8b, reg, displacement(e, slot));
+        rex(e, true, reg, reg);
+        byte(e, 0x8b);
+        address_bytes(e, reg & 7, reg, 8);
         return;
     }
     uint32_t count = borrowed_fixed_count(e->function->storage[slot]);
@@ -876,14 +885,25 @@ static void slice_offset(Encoder *e, unsigned pointer, int slot) {
     encode(e, 0x01, operands(temporary, pointer));
 }
 
+static void text_position(Encoder *e, Instruction *op) {
+    text_span_words(e, op->a, DX, AX);
+    load_scalar(e, CX, op->b);
+    if (op->imm & RELATIVE) encode(e, 0x48, 0x01, 0xc1);
+    if (op->reasons & (1u << P_INDEX)) {
+        encode(e, 0x48, 0x39, 0xc1);
+        branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
+    }
+}
+
 static void position(Encoder *e, Instruction *op, unsigned base) {
     int slot = op->op == SET || op->op == ROW_SET || op->op == PAR_STORE ? op->dst : op->a;
+    bool relative = op->op == POINTER_VIEW ? (op->imm >> 31) != 0 : (op->imm & RELATIVE) != 0;
     unsigned length = base + (compact_sequence(e, slot) ? 8 : 16);
     load_scalar(e, CX, op->b);
     uint32_t count = e->function->storage[slot].fixed_array ? direct_array_count(e, slot) :
                      borrowed_fixed_count(e->function->storage[slot]);
     if (count) {
-        if (op->imm & RELATIVE) binary_immediate(e, CX, 0, count, true);
+        if (relative) binary_immediate(e, CX, 0, count, true);
         if (op->reasons & (1u << P_INDEX)) {
             binary_immediate(e, CX, 7, count, true);
             branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
@@ -891,68 +911,41 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
         return;
     }
     if (short_sequence_length(e, slot)) {
-        if ((op->imm & RELATIVE) || (op->reasons & (1u << P_INDEX)))
+        if (relative || (op->reasons & (1u << P_INDEX)))
             sequence_length(e, AX, slot);
-        if (op->imm & RELATIVE) encode(e, 0x48, 0x01, 0xc1);
+        if (relative) encode(e, 0x48, 0x01, 0xc1);
         if (op->reasons & (1u << P_INDEX)) {
             encode(e, 0x48, 0x39, 0xc1);
             branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
         }
         return;
     }
-    if (op->imm & RELATIVE) memory(e, 0x03, CX, length);
+    if (relative) memory(e, 0x03, CX, length);
     if (op->reasons & (1u << P_INDEX)) {
         memory(e, 0x3b, CX, length);
         branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
     }
 }
 
-static void multiply_stride(Encoder *e, unsigned reg, int32_t stride) {
-    if (stride == 1) return;
-    if (stride == -1) {
-        rex(e, true, 3, reg);
-        encode(e, 0xf7, operands(3, reg));
-        return;
-    }
-    rex(e, true, reg, reg);
-    if (stride >= -128 && stride <= 127) encode(e, 0x6b, operands(reg, reg), (unsigned char)stride);
-    else {
-        encode(e, 0x69, operands(reg, reg));
-        word(e, (uint32_t)stride);
-    }
-}
-
-static void dynamic_stride(Encoder *e, unsigned reg, int slot, bool multiply) {
-    unsigned temporary = reg == AX ? DX : AX;
-    stack_operand(e, 0x63, temporary, displacement(e, slot) +
-                  (e->function->storage[slot].borrowed_list ? 12 : 16), true);
-    if (multiply) {
-        rex(e, true, reg, temporary);
-        encode(e, 0x0f, 0xaf, operands(reg, temporary));
-    } else {
-        rex(e, true, temporary, reg);
-        encode(e, 0x01, operands(temporary, reg));
-    }
-}
-
 static int indexed_address(Encoder *e, Instruction *op) {
+    Type sequence = op->op == POINTER_VIEW ? (Type)(op->imm & 65535u) : instruction_type(op->imm);
     Storage source = e->function->storage[op->a];
+    if (source.text_home) {
+        text_position(e, op);
+        return __builtin_ctz((unsigned)text_width(instruction_type(op->imm)));
+    }
     if (source.fixed_array) {
         position(e, op, 0);
         frame_access(e, 0x8d, DX, direct_array_offset(e, op->a));
-        return __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
+        return __builtin_ctz(element_bytes(element(sequence)));
     }
     unsigned base = displacement(e, op->a);
     position(e, op, base);
     int scale = 0;
     if (source.packed)
-        scale = __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
-    else if (source.dynamic_slice) dynamic_stride(e, CX, op->a, true);
-    else if (source.slice_home || source.borrowed_list) {
-        int32_t stride = source.slice_stride;
-        if (stride > 0 && stride <= 8 && !(stride & (stride - 1))) scale = __builtin_ctz((unsigned)stride);
-        else multiply_stride(e, CX, stride);
-    } else {
+        scale = __builtin_ctz(element_bytes(element(sequence)));
+    else {
+        if (source.slice_home || source.borrowed_list) fatal("noncontiguous compact read");
         encode(e, 0x48, 0x0f, 0xaf);
         frame_bytes(e, CX, base + 24);
     }
@@ -992,6 +985,21 @@ static void prefetch_data(Encoder *e, Instruction *op) {
     if (done) mark(e, done);
 }
 
+static void get_view_span(Encoder *e, Instruction *op) {
+    unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+    position(e, op, source);
+    memory(e, 0x8b, DX, source);
+    _Static_assert(VIEW_LIST_CELL == 16, "packed text view cell");
+    encode(e, 0x48, 0xc1, 0xe1, 4);
+    encode(e, 0x48, 0x8b);
+    unsigned offset = e->function->storage[op->a].view_list_borrowed_source ? ALLOCATION_HEADER : (unsigned)view_list_address_offset(0);
+    element_address(e, AX, DX, 0, offset);
+    frame_access(e, 0x89, AX, destination);
+    encode(e, 0x48, 0x8b);
+    element_address(e, AX, DX, 0, offset + sizeof(uintptr_t));
+    frame_access(e, 0x89, AX, destination + sizeof(uintptr_t));
+}
+
 static unsigned get(Encoder *e, Instruction *op) {
     Type type = unqualified(op->op == ROW_GET ? row_operand(op) :
                             op->op == NODE_LOAD ? (op->imm & 255) : element(instruction_type(op->imm))) & ~WRAP;
@@ -1000,7 +1008,7 @@ static unsigned get(Encoder *e, Instruction *op) {
     unsigned offset = op->op == ITER_LOAD ? op->cursor_bytes : 0;
     if (op->op == GET) {
         scale = indexed_address(e, op);
-        offset = sequence_header(e, op->a);
+        offset = e->function->storage[op->a].text_home ? 0 : sequence_header(e, op->a);
     }
     else if (op->op == NODE_LOAD) {
         pointer = operand(e, CX, op->a, true);
@@ -1009,7 +1017,11 @@ static unsigned get(Encoder *e, Instruction *op) {
     else if (op->op == ROW_GET) {
         unsigned base = displacement(e, op->a);
         position(e, op, base);
-        memory(e, 0x8b, DX, base);
+        Storage source = e->function->storage[op->a];
+        if (row_anchor_home(source)) {
+            memory(e, 0x03, CX, base); // add logical first row
+            memory(e, 0x8b, DX, displacement(e, source.row_borrow->owner));
+        } else memory(e, 0x8b, DX, base);
         scale = row_address(e, op, NULL, &offset);
     } else pointer = operand(e, CX, op->b, true);
     Storage out = e->function->storage[op->dst];
@@ -1039,6 +1051,22 @@ static unsigned get(Encoder *e, Instruction *op) {
 static unsigned cursor(Encoder *e, Instruction *op) {
     unsigned reg = e->function->storage[op->dst].reg;
     unsigned stride = element_bytes(element(instruction_type(op->imm)));
+    if (e->function->storage[op->a].text_home) {
+        unsigned width = (unsigned)text_width(instruction_type(op->imm));
+        if (op->op == ITER_NEXT) {
+            load_scalar(e, reg, op->b);
+            binary_immediate(e, reg, 0, op->cursor_bytes ? op->cursor_bytes : width, true);
+        } else {
+            text_cursor_words(e, op->a);
+            if (op->op == ITER_BEGIN) copy_register(e, reg, DX, true);
+            else {
+                rex(e, true, reg, DX);
+                byte(e, 0x8d);
+                element_address(e, reg, DX, __builtin_ctz(width), 0);
+            }
+        }
+        return reg;
+    }
     if (e->function->storage[op->a].fixed_array) {
         unsigned offset = direct_array_offset(e, op->a);
         if (op->op == ITER_BEGIN || op->op == ITER_END) {
@@ -1051,7 +1079,9 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         return reg;
     }
     unsigned base = displacement(e, op->a);
-    bool packed = e->function->storage[op->a].packed;
+    Storage source = e->function->storage[op->a];
+    bool packed = source.packed;
+    if (!packed && (source.slice_home || source.borrowed_list)) fatal("noncontiguous compact cursor");
     if (op->op == ITER_BEGIN) {
         memory(e, 0x8b, reg, base);
         slice_offset(e, reg, op->a);
@@ -1061,11 +1091,7 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         if (packed) {
             rex(e, true, reg, reg);
             encode(e, 0x6b, operands(reg, reg), stride);
-        } else if (e->function->storage[op->a].dynamic_slice)
-            dynamic_stride(e, reg, op->a, true);
-        else if (e->function->storage[op->a].slice_home || e->function->storage[op->a].borrowed_list)
-            multiply_stride(e, reg, e->function->storage[op->a].slice_stride);
-        else {
+        } else {
             rex(e, true, reg, e->frame_base);
             encode(e, 0x0f, 0xaf);
             frame_bytes(e, reg, base + 24);
@@ -1077,10 +1103,6 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         load_scalar(e, reg, op->b);
         if (op->cursor_bytes) binary_immediate(e, reg, 0, op->cursor_bytes, true);
         else if (packed) binary_immediate(e, reg, 0, stride, true);
-        else if (e->function->storage[op->a].dynamic_slice)
-            dynamic_stride(e, reg, op->a, false);
-        else if (e->function->storage[op->a].slice_home || e->function->storage[op->a].borrowed_list)
-            binary_immediate(e, reg, 0, (uint64_t)(int64_t)e->function->storage[op->a].slice_stride, true);
         else memory(e, 0x03, reg, base + 24);
     }
     return reg;
@@ -1116,20 +1138,93 @@ static void write_numeric(Encoder *e, int source, Type type, int scale, unsigned
     }
 }
 
+// Mixed scalar rest packs copy contiguous typed spans into the
+// caller's own bounded stack storage. The output is a native pointer/count
+// span, and the scalar element width is fixed by the callee's type.
+static void mixed_stack_arguments(Encoder *e, Instruction *op, Type type, unsigned base) {
+    unsigned stride = element_bytes(type), count = stack_count(op->imm);
+    unsigned capacity = (unsigned)(op->imm >> 32), scale = __builtin_ctz(stride);
+    size_t saved_offset, bytes;
+    if (!mixed_rest_pack_bytes(capacity, stride, &saved_offset, &bytes))
+        fatal("invalid native mixed rest stack layout");
+    unsigned saved = op->scratch + (unsigned)saved_offset;
+    memory(e, 0xc7, 0, base + 8);
+    word(e, 0);
+    Label *overflow = op->reasons & (1u << P_STACK) ? &slow_path(e, op, P_STACK)->start : NULL;
+    for (unsigned j = 0; j < count; ++j) {
+        int slot = op->a + (int)j;
+        if (!(op->spreads & (UINT64_C(1) << j))) {
+            memory(e, 0x8b, CX, base + 8);
+            if (overflow) {
+                binary_immediate(e, CX, 7, capacity, true);
+                branch(e, 0x83, overflow);
+            }
+            memory(e, 0x8b, DX, base);
+            write_numeric(e, slot, type, (int)scale, 0, false);
+            binary_immediate(e, CX, 0, 1, true);
+            memory(e, 0x89, CX, base + 8);
+            continue;
+        }
+        sequence_length(e, CX, slot);
+        if (overflow) {
+            load_constant(e, AX, capacity);
+            memory(e, 0x2b, AX, base + 8);
+            encode(e, 0x48, 0x39, 0xc1); // count <= remaining capacity
+            branch(e, 0x87, overflow);
+        }
+        memory(e, 0x89, DI, saved);
+        memory(e, 0x89, SI, saved + 8);
+        memory(e, 0x8b, DX, base);
+        memory(e, 0x8b, AX, base + 8);
+        if (scale) encode(e, 0x48, 0xc1, 0xe0, scale);
+        encode(e, 0x48, 0x01, 0xd0); // scratch base + used bytes
+        copy_register(e, DI, AX, true);
+        memory(e, 0x01, CX, base + 8);
+        if (e->function->storage[slot].fixed_array)
+            frame_access(e, 0x8d, SI, direct_array_offset(e, slot));
+        else {
+            memory(e, 0x8b, SI, displacement(e, slot));
+            slice_offset(e, SI, slot);
+            if (sequence_header(e, slot)) binary_immediate(e, SI, 0, ALLOCATION_HEADER, true);
+        }
+        if (stride == 2) byte(e, 0x66);
+        byte(e, 0xf3);
+        if (stride == 8) byte(e, 0x48);
+        byte(e, stride == 1 ? 0xa4 : 0xa5);
+        memory(e, 0x8b, DI, saved);
+        memory(e, 0x8b, SI, saved + 8);
+    }
+    unsigned length_reg = e->function->storage[op->dst].length_reg;
+    if (length_reg) memory(e, 0x8b, length_reg, base + 8);
+}
+
 static void stack_arguments(Encoder *e, Instruction *op) {
     Type type = element(instruction_type(op->imm));
     unsigned stride = element_bytes(type), count = stack_count(op->imm);
     unsigned base = displacement(e, op->dst);
     frame_access(e, 0x8d, DX, op->scratch);
     memory(e, 0x89, DX, base);
-    memory(e, 0xc7, 0, base + 8);
-    word(e, 0);
-    memory(e, 0xc7, 0, base + 16);
-    word(e, count);
-    memory(e, 0xc7, 0, base + 24);
-    word(e, stride);
+    Storage destination = e->function->storage[op->dst];
+    if (op->spreads) {
+        if (!destination.borrowed_list) fatal("native mixed rest requires a borrowed stack span");
+        mixed_stack_arguments(e, op, type, base);
+        return;
+    }
+    if (destination.borrowed_list) {
+        memory(e, 0xc7, 0, base + 8);
+        word(e, count);
+    } else {
+        memory(e, 0xc7, 0, base + 8);
+        word(e, 0);
+        memory(e, 0xc7, 0, base + 16);
+        word(e, count);
+        memory(e, 0xc7, 0, base + 24);
+        word(e, stride);
+    }
     for (unsigned j = 0; j < count; ++j)
         write_numeric(e, op->a + (int)j, type, -1, j * stride, false);
+    if (destination.borrowed_list && destination.length_reg)
+        load_constant(e, destination.length_reg, count);
 }
 
 static void cut_link(Encoder *e, unsigned source, unsigned field, unsigned inverse) {
@@ -1236,6 +1331,22 @@ static void write_element(Encoder *e, Instruction *op) {
         write_numeric(e, op->a, type, __builtin_ctz(element_bytes(type)), 0, false);
         return;
     }
+    if (op->op == SET && e->function->storage[op->dst].unique_owner) {
+        Type type = element(instruction_type(op->imm));
+        position(e, op, base);
+        memory(e, 0x8b, DX, base);
+        write_numeric(e, op->a, type, (int)__builtin_ctz(element_bytes(type)), ALLOCATION_HEADER,
+                      (op->imm & STREAM_STORE) != 0);
+        return;
+    }
+    if (op->op == ROW_SET && unique_row_home(e->function->storage[op->dst])) {
+        position(e, op, base);
+        memory(e, 0x8b, DX, base);
+        unsigned offset;
+        int scale = row_address(e, op, NULL, &offset);
+        write_numeric(e, op->a, row_operand(op), scale, offset, false);
+        return;
+    }
     Cold *c = slow_path(e, op, R_OK);
     if (op->op == ROW_SET) {
         position(e, op, base);
@@ -1254,18 +1365,16 @@ static void write_element(Encoder *e, Instruction *op) {
     memory(e, 0x8b, DX, base + (list.list_home || list.slice_home ? 0 : 8));
     encode(e, 0x48, 0x85, 0xd2);
     branch(e, 0x84, &c->start);
-    encode(e, 0x83, 0x3a, 1);
-    branch(e, 0x85, &c->start);
+    if (!list.unique_owner) {
+        encode(e, 0x83, 0x3a, 1);
+        branch(e, 0x85, &c->start);
+    }
     if (list.slice_home) {
         stack_operand(e, 0x83, 7, base + 12, false);
         byte(e, 0);
         branch(e, 0x85, &c->start);
     }
-    if (list.dynamic_slice) {
-        stack_operand(e, 0x83, 7, base + 16, false);
-        byte(e, (unsigned char)size);
-        branch(e, 0x85, &c->start);
-    } else if (!list.packed) {
+    if (!list.packed) {
         if (list.slice_home) fatal("mutable static noncontiguous slice");
         frame_access(e, 0x83, 7, base + 24);
         byte(e, (unsigned char)size);
@@ -1684,13 +1793,78 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
     case NODE_LINK:
         pair_links(e, op);
         return;
+    case POINTER_VIEW: {
+        if (!op->native_cell) fatal("non-native projected address in machine emitter");
+        int scale;
+        unsigned offset;
+        if (projected_width(op->imm)) {
+            const RowLayout *layout = (const RowLayout *)op->text;
+            unsigned slot = (unsigned)op->imm & 65535;
+            if (!layout || slot >= layout->slots) fatal("invalid native row cell address");
+            RowLeaf leaf = row_leaves(layout)[slot];
+            unsigned base = displacement(e, op->a);
+            position(e, op, base);
+            memory(e, 0x8b, DX, base);
+            scale = native_row_home(e->function->storage[op->a]) ?
+                unique_row_address(e, layout, leaf.column, base, &offset) :
+                row_layout_address(e, layout, leaf.column, NULL, &offset);
+            if (op->contract) offset -= layout->columns[leaf.column].offset;
+            else offset += op->scratch;
+        } else {
+            scale = indexed_address(e, op);
+            offset = sequence_header(e, op->a);
+        }
+        encode(e, 0x48, 0x8d);
+        element_address(e, AX, DX, scale, offset);
+        break;
+    }
+    case POINTER_GET: {
+        if (!op->native_cell || !op->cell_type) fatal("non-native projected read in machine emitter");
+        Instruction load = *op;
+        load.op = NODE_LOAD;
+        load.imm = op->cell_type | ((uint64_t)op->scratch << 8);
+        store_scalar(e, op->dst, get(e, &load));
+        return;
+    }
+    case POINTER_SET:
+        if (!op->native_cell || !op->cell_type) fatal("non-native projected write in machine emitter");
+        load_scalar(e, DX, op->dst);
+        write_numeric(e, op->a, op->cell_type, -1, op->scratch, false);
+        return;
+    case POINTER_EQUAL:
+        if (!op->native_cell) fatal("non-native projected comparison in machine emitter");
+        load_scalar(e, AX, op->a);
+        load_scalar(e, CX, op->b);
+        if (op->imm >> 31) {
+            unsigned left_slots = (op->imm >> 15) & 32767, right_slots = op->imm & 32767;
+            bool indexed = (op->imm & (1u << 30)) != 0;
+            unsigned left = indexed ? op->divisor >> 32 : left_slots * SLOT_SIZE;
+            unsigned right = indexed ? (uint32_t)op->divisor : right_slots * SLOT_SIZE;
+            if (left_slots == 1 && right_slots == 1)
+                encode(e, 0x48, 0x39, 0xc8, 0x0f, 0x95, 0xc0);
+            else {
+                Label *after = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
+                encode(e, 0x48, 0x39, 0xc8); // compare a, b
+                branch(e, 0x87, after);
+                encode(e, 0x48, 0x29, 0xc1); // b-a
+                binary_immediate(e, CX, 7, left, true);
+                branch(e, 0, done);
+                mark(e, after);
+                encode(e, 0x48, 0x29, 0xc8); // a-b
+                binary_immediate(e, AX, 7, right, true);
+                mark(e, done);
+                encode(e, 0x0f, 0x93, 0xc0); // setae
+            }
+        } else encode(e, 0x48, 0x39, 0xc8, 0x0f, op->imm ? 0x95 : 0x94, 0xc0);
+        encode(e, 0x0f, 0xb6, 0xc0);
+        break;
     case POINTER_ADDRESS:
         frame_access(e, 0x8d, AX, displacement(e, op->a));
         break;
     case POINTER_LOAD: case POINTER_OFFSET:
         load_scalar(e, AX, op->a);
         encode(e, 0x48, op->op == POINTER_LOAD ? 0x8b : 0x8d);
-        element_address(e, AX, AX, -1, (unsigned)op->imm * SLOT_SIZE);
+        element_address(e, AX, AX, -1, op->native_cell ? op->scratch : (unsigned)op->imm * SLOT_SIZE);
         break;
     case POINTER_STORE:
         load_scalar(e, AX, op->a);
@@ -1781,11 +1955,17 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         encode(e, 0x48, 0x8b, 0x40, op->imm * 8);
         break;
     case GET: case ROW_GET: case ITER_LOAD: case NODE_LOAD:
+        if (op->op == GET && out.text_home == TEXT_HOME_SPAN && e->function->storage[op->a].view_list_home) {
+            get_view_span(e, op);
+            return;
+        }
         if (!out.memory_operand) store_scalar(e, op->dst, get(e, op));
         return;
     case CHECK_INDEX:
-        if (op->reasons & (1u << P_INDEX))
-            position(e, op, e->function->storage[op->a].fixed_array ? 0 : displacement(e, op->a));
+        if (op->reasons & (1u << P_INDEX)) {
+            if (e->function->storage[op->a].text_home) text_position(e, op);
+            else position(e, op, e->function->storage[op->a].fixed_array ? 0 : displacement(e, op->a));
+        }
         return;
     case PREFETCH: prefetch_data(e, op); return;
     case ITER_BEGIN: case ITER_END: case ITER_NEXT: store_scalar(e, op->dst, cursor(e, op)); return;

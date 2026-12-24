@@ -217,10 +217,8 @@ void library_machine(Machine *machine, MachineSnapshot *snapshot, void (*detect)
     machine->cpu = UINT32_MAX;
 }
 
-void rt_cpu_here(State *s, Value *dst, Value *unused, Value *other, unsigned field) {
-    (void)unused;
-    (void)other;
+uint64_t rt_cpu_here_native(State *s, unsigned field) {
     unsigned cpu = current_cpu();
     if (cpu != s->machine->cpu || cpu == UINT32_MAX) refresh(s->machine, cpu);
-    replace(dst, number(s->machine->current.values[field]));
+    return s->machine->current.values[field];
 }

@@ -8,6 +8,8 @@
 #include "native_target.h"
 #include "rows.h"
 #include "risc_float.h"
+#include "risc_frame.h"
+#include "generic.h"
 
 void native_forms(Program *p) {
     if (p->arch != ARCH_AMD64) {
@@ -154,7 +156,7 @@ static const char *instruction(Program *p, Instruction *op) {
     case TABLE_READ: return "read table entry";
     case TABLE_REPLACE: return "replace table value";
     case TABLE_COLLECT: return "collect table column";
-    case POWER_MOD: return "rt_pow_mod";
+    case POWER_MOD: return "native scalar modular power";
     case CPU_VALUE: return "load startup CPU data";
     case CPU_HERE: return "query current core";
     case THREAD_AVAILABLE: return "processor affinity and CPU quota";
@@ -185,10 +187,10 @@ static const char *instruction(Program *p, Instruction *op) {
     case POINTER_OFFSET: return "borrow field";
     case POINTER_LOAD: return "read through pointer";
     case POINTER_STORE: return "write through pointer";
-    case POINTER_VIEW: return "borrow indexed storage";
-    case POINTER_GET: return "read borrowed element";
-    case POINTER_SET: return "write borrowed element";
-    case POINTER_EQUAL: return "compare borrowed elements";
+    case POINTER_VIEW: return op->native_cell ? "form native cell address" : "borrow indexed storage";
+    case POINTER_GET: return op->native_cell ? "load native cell" : "read borrowed element";
+    case POINTER_SET: return op->native_cell ? "store native cell" : "write borrowed element";
+    case POINTER_EQUAL: return op->native_cell ? "compare native addresses" : "compare borrowed elements";
     case SCHED_OPEN: return "open scheduler";
     case SCHED_CLOSE: return "finish scheduler";
     case TASK_SPAWN:
@@ -213,27 +215,23 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
         if (op->callee->typed_arguments) {
-            bool dynamic = false, strided = false;
-            for (int j = 0; j < op->callee->arguments; ++j) {
-                if (!typed_list_argument(op->callee, j)) continue;
-                int32_t stride = op->callee->typed_list_strides[j];
-                dynamic |= stride == DYNAMIC_BYTE_STRIDE;
-                strided |= stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)typed_list_width(op->callee, j);
-            }
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
+                          op->callee->typed_table_arguments ? ", borrowed native table arguments (one pointer)" : "",
                           op->callee->typed_fixed_arguments ? ", pointer-only fixed array arguments" : "",
                           op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
                           op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",
                           op->callee->typed_list_result ? ", packed list result" : "",
-                          strided ? ", static borrowed byte stride" : "",
-                          dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "",
+                          op->callee->typed_table_result == TABLE_RESULT_OWNED_TEXT ? ", unique native table result (owned text)" :
+                          op->callee->typed_table_result == TABLE_RESULT_STATIC_TEXT ? ", unique native table result (static text)" :
+                          op->callee->typed_table_result ? ", unique native table result" : "",
                           op->callee->typed_text_spans ? ", 16-byte borrowed text span" : "",
                           op->callee->typed_register_result ? ", register scalar result" : "",
                           op->callee->typed_register_arguments == 1 ? ", 1-word register arguments" :
-                          op->callee->typed_register_arguments == 2 ? ", 2-word register arguments" : "");
+                          op->callee->typed_register_arguments == 2 ? ", 2-word register arguments" : "",
+                          (op->callee->typed_text_unique_result || op->callee->typed_list_unique_result) ? ", statically unique result owner" : "");
         }
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
@@ -250,7 +248,7 @@ static const char *instruction(Program *p, Instruction *op) {
         case SELECT_VALUE: return "cmovne";
         case SQUARE_ROOT: return unqualified(type) == F32 ? "sqrtss" : "sqrtsd";
         case FUSED_MULTIPLY_ADD: return unqualified(type) == F32 ? "vfmadd213ss" : "vfmadd213sd";
-        case SOFTWARE_MULTIPLY_ADD: return "software fma";
+        case SOFTWARE_MULTIPLY_ADD: return "native scalar software fma";
         case ABSOLUTE_VALUE: return floating(type) ? "btr sign" : "cqo, xor, sub";
         case GREATEST_DIVISOR: return "gcd by unsigned div";
         case INTEGER_LOG2: return "bsr";
@@ -395,12 +393,39 @@ static const char *risc_real_operation(Program *p, Instruction *op) {
 const char *native_decision(Program *p, Instruction *op) {
     if (p->arch != ARCH_AMD64) {
         switch (op->op) {
-        case INVOKE: return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
+        case INVOKE:
+            if (op->callee && !inline_call(op))
+                for (int j = 0; j < op->callee->function->count; ++j) {
+                    Type type = op->callee->args[j];
+                    if (r_fixed_array_type(type) && !op->callee->function->params[j].copy) {
+                        uint64_t bytes = (uint64_t)parameter_shape(op->callee, j) * element_bytes(element(type));
+                        if (bytes > 16) return "one-word fixed-array argument, static extent";
+                        if (bytes) return bytes <= 8 ? "one-word by-value fixed-array argument" :
+                                                       "two-word by-value fixed-array argument";
+                    }
+                }
+            return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
         case MATH: case INTRINSIC: return risc_real_operation(p, op);
+        case ARRAY_STORAGE:
+            if (!op->contract && (stack_type(op) & LIST) && list_depth(stack_type(op)) == 1 &&
+                element_bytes(element(stack_type(op))) <= 8 && !(op->imm & PACK_OWNED))
+                return format("%zu-byte direct fixed-array stack payload, no descriptor",
+                              (size_t)(op->imm >> 32) * element_bytes(element(stack_type(op))));
+            return NULL;
+        case REDUCE:
+            return (instruction_type(op->imm) & LIST) ? "direct fixed-array integer reduction" : NULL;
+        case POINTER_VIEW:
+            if (!op->contract && op->cell_extent && op->cell_extent <= 8)
+                return "one-word native cell address, no projection descriptor";
+            return NULL;
+        case POINTER_GET: case POINTER_SET:
+            return op->cell_type ? "direct native cell access" : NULL;
+        case POINTER_EQUAL: return "compare native addresses";
         case VIEW:
+            if (r_fixed_array_type(instruction_type(op->imm))) return "16-byte borrowed contiguous scalar slice";
             if (wide_string(instruction_type(op->imm))) return "UTF-16 view, check surrogate boundaries";
             if (unqualified(instruction_type(op->imm)) == UTF8) return "UTF-8 view, check code point boundaries";
-            return byte_string(instruction_type(op->imm)) ? "strided byte view" : NULL;
+            return byte_string(instruction_type(op->imm)) ? "contiguous byte view" : NULL;
         case SUBSTRING: return op->imm & WIDE_TEXT ? "rt_search16" : "rt_search8";
         case FIND: case COUNT:
             if (!string(instruction_type(op->imm))) return NULL;
@@ -438,6 +463,73 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
+        if (op->op == STACK_ARGS && i->storage && i->storage[op->dst].borrowed_list)
+            name = format("native pointer/count pack %s arguments on stack, at most %u elements",
+                          type_string(element(stack_type(op))), (unsigned)(op->imm >> 32));
+        if (op->op == COPY && i->storage && native_table_home(i->storage[op->dst]) &&
+            i->storage[op->dst].borrowed_list)
+            name = "static table alias to owner slot, no runtime copy";
+        if (op->op == COPY && i->storage && static_header_list_alias(i->storage[op->dst]))
+            name = "static header list alias to owner slot, no runtime copy";
+        if (op->op == COPY && i->whole_text_borrows && i->whole_text_borrows[op->dst])
+            name = "borrow whole-text header, statically bounded lifetime";
+        if (i->storage && native_table_operation(i->storage, op)) {
+            bool owns_keys = native_table_owned_keys(i->storage[native_table_slot(op)]);
+            bool text_items = native_text_item_table_type(native_table_operation(i->storage, op));
+            bool owns_items = native_table_owned_items(i->storage[native_table_slot(op)]);
+            if (op->op == TABLE_NEW || op->op == TABLE_CLEAR)
+                name = owns_keys ? "16-byte statically owned Swiss table with unique text keys" :
+                                   owns_items ? "16-byte statically owned Swiss table with unique text items" :
+                                   "16-byte statically owned Swiss table, no managed prefix";
+            else if (op->op == CLONE) name = owns_keys ? "explicit independent native owning text key table copy" :
+                owns_items ? "explicit independent native owning text item table copy" :
+                native_text_key_table_type(native_table_operation(i->storage, op)) ?
+                "explicit independent native static text key table copy" : text_items ?
+                "explicit independent native static text item table copy" : "explicit independent native scalar table copy";
+            else if (op->op == PRINT) name = owns_keys ? "print native owning text key table without retain" :
+                owns_items ? "print native owning text item table without retain" :
+                native_text_key_table_type(native_table_operation(i->storage, op)) ?
+                "print native static text key table without retain" : text_items ?
+                "print native static text item table without retain" : "print native scalar table without retain";
+            else if ((op->op == TABLE_READ || op->op == TABLE_GET) &&
+                     i->storage[op->dst].text_home == TEXT_HOME_BORROWED_HEADER)
+                name = owns_items ? "borrow native table item header, statically bounded lifetime" :
+                                    "borrow native table key header, statically bounded lifetime";
+            else if (op->op == TABLE_REMOVE && owns_items)
+                name = "move uniquely owned table item header to result slot";
+            else if (name) name = format("%s, %s", name,
+                                        indirect_table_home(i, native_table_slot(op)) && owns_keys ? "borrowed nullable text key cells" :
+                                        indirect_table_home(i, native_table_slot(op)) && owns_items ? "borrowed nullable text item cells" :
+                                        owns_keys ? "native uniquely owned text key cells" :
+                                        owns_items ? "native uniquely owned text item cells" :
+                                        native_text_key_table_type(native_table_operation(i->storage, op)) ?
+                                        "native static text key cells" : text_items ? "native static text item cells" : "native scalar cells");
+        }
+        if (i->storage && unique_row_home(i->storage[op->dst])) {
+            if (op->op == ROW_NEW) name = "16-byte statically owned row list, no managed prefix";
+            else if (op->op == ROW_APPEND) name = "append from native scalar row packet";
+            else if (op->op == ROW_SET) name = op->native ? "native indexed field store, statically unique row owner" :
+                "write plain aggregate through native scalar row packet";
+            else if (op->op == ROW_REVERSE) name = "reverse plain row list, statically unique owner";
+            else if (op->op == ROW_INSERT) name = "insert from native scalar row packet";
+            else if (op->op == ROW_CLONE) name = "explicit independent native row copy";
+            else if (op->op == ROW_EXTEND) name = "extend native unique rows";
+        }
+
+        if (op->row_slice_plan == SLICE_COPY) name = "16-byte independent native row snapshot, source layout preserved";
+        else if (op->row_slice_plan == SLICE_BORROW) name = row_anchor_home(i->storage[op->dst]) ?
+            "16-byte source-anchored split-row slice, logical first and count" : "native AoS row slice pointer and length";
+        if (op->native_owner_move) name = "move private row sort buffer without retain";
+        if (op->op == ROW_ORDER && i->storage && unique_row_home(i->storage[op->a]) &&
+            i->storage[op->dst].unique_owner) name = "native unique row ordering buffer";
+        if (op->op == ROW_SORT && i->storage && unique_row_home(i->storage[op->dst]))
+            name = "stable native row permutation, statically unique owner";
+        if (op->op == COPY && i->storage && i->storage[op->dst].borrowed_list &&
+            native_row_home(i->storage[op->dst])) name = "16-byte compile-time read-only row loan";
+        if (i->storage && native_row_home(i->storage[op->a])) {
+            if (op->op == ROW_GET && !op->native) name = "read plain aggregate through native scalar row packet";
+            else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
+        }
         if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
             (i->storage[op->a].text_home == TEXT_HOME_STATIC || i->storage[op->a].text_home == TEXT_HOME_LITERAL))
             name = "static failure reason header";
@@ -461,6 +553,12 @@ void native_report(Program *p, Instance *i) {
                 "trim into 16-byte borrowed text span" : "trim into 16-byte retained text slice";
         else if (text_kernel(op) == TEXT_VALIDATE && i->storage && i->storage[op->dst].text_home)
             name = "validate native text span without allocation";
+        else if (op->op == CLONE && string((Type)op->imm) && i->storage &&
+                 i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "explicit copy into native whole-text header";
+        else if (op->op == STRING_OP && (op->imm & 255) == TEXT_REVERSED && i->storage &&
+                 i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "reverse into native whole-text header";
         else if (op->op == STRING_OP && (op->imm & 255) <= LOWER && i->storage &&
                  i->storage[op->dst].text_home == TEXT_HOME_OWNED)
             name = "case conversion into native whole-text header";
@@ -474,27 +572,30 @@ void native_report(Program *p, Instance *i) {
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
             name = i->storage[op->dst].text_wide ? "16-byte borrowed UTF-16 subview" : "16-byte borrowed text subview";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SLICE)
-            name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte stride" :
-                   "16-byte owned text slice, static byte stride";
-        else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
-            name = i->storage[op->dst].dynamic_slice ? "16-byte borrowed subview, packed dynamic length/stride" :
-                   format("16-byte borrowed subview, static byte stride %d", i->storage[op->dst].slice_stride);
-        else if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
-            name = i->storage[op->dst].dynamic_slice ? "24-byte scalar slice, dynamic byte stride" :
-                   i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
-                   format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);
+            name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte code-unit width" :
+                   "16-byte owned text slice, static element width";
+        else if (op->op == VIEW && op->slice_plan == SLICE_COPY && i->storage && i->storage[op->dst].unique_owner)
+            name = "16-byte statically selected independent scalar snapshot";
+        else if (op->op == VIEW && op->slice_plan == SLICE_BORROW && i->storage && i->storage[op->dst].borrowed_list)
+            name = "16-byte statically selected borrowed scalar snapshot";
+        else if (op->op == VIEW && !op->row_slice_plan && i->storage && i->storage[op->dst].borrowed_list)
+            name = format("16-byte borrowed subview, static element width %u", i->storage[op->dst].slice_width);
+        else if (op->op == VIEW && !op->row_slice_plan && i->storage && i->storage[op->dst].slice_home)
+            name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static element width" :
+                   format("16-byte scalar slice, static element width %u", i->storage[op->dst].slice_width);
         if (p->arch == ARCH_AMD64 && i->storage) {
             if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)
                 name = i->storage[op->dst].fixed_origin == op ? format("%s, descriptor-free frame", name) :
                        "read-only fixed-array alias, no payload copy";
             else if (op->op == SET && i->storage[op->dst].fixed_array)
                 name = "direct fixed-array store, no copy on write";
+            else if (op->op == SET && i->storage[op->dst].list_home && i->storage[op->dst].unique_owner)
+                name = "native indexed store, statically unique owner";
             int searched = packed_search_list(op);
             if (searched && i->storage[searched].fixed_array)
                 name = format("direct fixed-array %s", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             else if (searched && (i->storage[searched].list_home || i->storage[searched].slice_home))
-                name = format("typed %s scalar list %s", i->storage[searched].packed || (i->storage[searched].list_home && !i->storage[searched].borrowed_list) ?
-                              "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
+                name = format("typed contiguous scalar list %s", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             if (op->op == REDUCE && i->storage[op->a].fixed_array)
                 name = format("%s, direct fixed-array span", name);
             if (inline_fixed_search_supported(i, op) || inline_fixed_sum_supported(i, op))
@@ -507,10 +608,12 @@ void native_report(Program *p, Instance *i) {
                        "typed borrowed scalar span comparison" : "typed scalar list comparison";
             if (packed_extension(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
                 (i->storage[op->dst].list_home || i->storage[op->dst].slice_home))
-                name = "typed scalar list extension, copy on write";
+                name = i->storage[op->dst].unique_owner ? "typed scalar list extension, statically unique owner" :
+                       "typed scalar list extension, copy on write";
             int mutated = packed_mutation_list(op);
             if (mutated && (i->storage[mutated].list_home || i->storage[mutated].slice_home) && name)
-                name = format("%s, typed scalar list", name);
+                name = format("%s, %s", name, i->storage[mutated].unique_owner ?
+                              "statically unique scalar list" : "typed scalar list");
             TextKernel kernel = text_kernel(op);
             if (name && (kernel == TEXT_FIND || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
                 i->storage[op->a].text_home && (!op->b || i->storage[op->b].text_home))

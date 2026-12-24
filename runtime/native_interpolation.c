@@ -42,35 +42,46 @@ static bool render_native_parts(unsigned char *out, size_t *length, size_t limit
     return true;
 }
 
-static int native_format_parts(State *s, unsigned char **dst, const uint64_t *parts,
-                               unsigned count, const unsigned char *types, NativeRealText real) {
+static inline __attribute__((always_inline)) int native_format_parts(State *s, unsigned char **dst,
+                               const uint64_t *parts, unsigned count, const unsigned char *types,
+                               NativeRealText real, bool unique) {
     size_t length;
     if (!render_native_parts(NULL, &length, MAX_LENGTH, parts, count, types, real)) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, TEXT_PREFIX + length + 1);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + length + 1) : acquire(s, TEXT_PREFIX + length + 1);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *header = fresh->data;
     size_t written;
     if (!render_native_parts(header + TEXT_PREFIX, &written, length, parts, count, types, real) || written != length) {
-        release_whole_text(header);
+        release_whole_text_selected(header, unique);
         return failure(s, E_MEMORY);
     }
     __builtin_memcpy(header, &length, TEXT_PREFIX);
     header[TEXT_PREFIX + length] = 0;
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = header;
     return OK;
 }
 
 int rt_format_native_parts_plain(State *s, unsigned char **dst, const uint64_t *parts,
                                  unsigned count, const unsigned char *types) {
-    return native_format_parts(s, dst, parts, count, types, NULL);
+    return native_format_parts(s, dst, parts, count, types, NULL, false);
 }
 
 int rt_format_native_parts(State *s, unsigned char **dst, const uint64_t *parts,
                            unsigned count, const unsigned char *types) {
-    return native_format_parts(s, dst, parts, count, types, native_real_text);
+    return native_format_parts(s, dst, parts, count, types, native_real_text, false);
 }
 
+
+int rt_unique_format_native_parts_plain(State *s, unsigned char **dst, const uint64_t *parts,
+                                        unsigned count, const unsigned char *types) {
+    return native_format_parts(s, dst, parts, count, types, NULL, true);
+}
+
+int rt_unique_format_native_parts(State *s, unsigned char **dst, const uint64_t *parts,
+                                  unsigned count, const unsigned char *types) {
+    return native_format_parts(s, dst, parts, count, types, native_real_text, true);
+}
 
 static int native_fixed_parts(State *s, unsigned char **dst, const uint64_t *parts, unsigned char *scratch,
                               unsigned info, const unsigned char *types, NativeRealText real) {

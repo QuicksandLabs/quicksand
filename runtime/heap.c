@@ -179,7 +179,7 @@ static Allocation *direct(State *s, unsigned char *base, size_t size) {
     return p;
 }
 
-Allocation *acquire(State *s, size_t bytes) {
+Allocation *acquire_unique(State *s, size_t bytes) {
     if (bytes > MAX_HEAP) return NULL;
     if (s->region) return s->region->take(s, bytes);
     size_t size = block_bytes(bytes);
@@ -219,13 +219,20 @@ Allocation *acquire(State *s, size_t bytes) {
         if (!p) return NULL;
         p->extent = (uint32_t)(size - sizeof(Allocation));
     }
-    p->references = 1;
     s->heap += size;
     return p;
 }
 
-Allocation *grow_direct(State *s, Allocation *p, size_t bytes) {
-    if (s->region || !direct_block(p) || !exclusive_owner(p) || direct_header(p)->owner != s) return NULL;
+/* Only the legacy shared-allocation boundary initializes reference state.
+ * Native statically owned callers neither read nor write that word. */
+Allocation *acquire(State *s, size_t bytes) {
+    Allocation *p = acquire_unique(s, bytes);
+    if (p) p->references = 1;
+    return p;
+}
+
+Allocation *grow_unique_direct(State *s, Allocation *p, size_t bytes) {
+    if (s->region || !direct_block(p) || direct_header(p)->owner != s) return NULL;
     size_t old = allocated_bytes(p);
     size_t size = block_bytes(bytes);
     if (size <= old) return p;
@@ -253,6 +260,11 @@ Allocation *grow_direct(State *s, Allocation *p, size_t bytes) {
 #endif
     p->extent |= managed;
     return p;
+}
+
+Allocation *grow_direct(State *s, Allocation *p, size_t bytes) {
+    if (s->region || !direct_block(p) || !exclusive_owner(p)) return NULL;
+    return grow_unique_direct(s, p, bytes);
 }
 
 void reclaim(Allocation *p) {

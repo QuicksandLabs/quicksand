@@ -35,7 +35,7 @@ void release(Value v) {
 
 __attribute__((noinline)) void rt_release_reason_payload(const ReasonPayload *reason) {
     if (reason->view_owner) release((Value){.owner = reason->view_owner});
-    else if (!reason->stride && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
+    else if (!reason->span && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
 }
 
 // Linked only when the final image cannot produce a custom outcome.
@@ -351,6 +351,11 @@ int rt_leave_empty(State *s) {
     return leave_frame(s);
 }
 
+int rt_leave_unique_owned(State *s, const void *owned, size_t whole) {
+    rt_release_unique_whole_frame(owned, whole);
+    return leave_frame(s);
+}
+
 int rt_leave_owned(State *s, unsigned char **owned, size_t whole) {
     for (size_t i = 0; i < whole; ++i) release_whole_text(owned[i]);
     return leave_frame(s);
@@ -391,23 +396,6 @@ int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t p
     return leave_frame(s);
 }
 
-int rt_leave_dynamic_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic) {
-    const void *views = (const void *)(uintptr_t)((uintptr_t)frame + dynamic_slice_slot_offset(slots, whole, packed, 0));
-    release_dynamic_frame(views, dynamic);
-    return rt_leave_packed_plain(s, frame, slots, whole, packed);
-}
-
-int rt_leave_dynamic(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic) {
-    if (s->tag && s->frame->duties) cleanup(s, 0);
-    return rt_leave_dynamic_plain(s, frame, slots, whole, packed, dynamic);
-}
-
-int rt_leave_dynamic_only(State *s, unsigned char **frame, size_t whole, size_t packed, size_t dynamic) {
-    const void *views = (const void *)(uintptr_t)((uintptr_t)frame + dynamic_slice_slot_offset(0, whole, packed, 0));
-    release_dynamic_frame(views, dynamic);
-    return rt_leave_packed_only(s, frame, whole, packed);
-}
-
 int rt_fail_static_header(State *s, const unsigned char *header, Reason problem) {
     if (!custom_reason(problem)) return failure(s, problem);
     s->problem = problem;
@@ -420,6 +408,17 @@ int rt_fail_owned_header(State *s, const unsigned char *header, Reason problem) 
     if (!custom_reason(problem)) return failure(s, problem);
     ReasonPayload reason = reason_header_payload(header, true);
     retain_reference(whole_text_owner(header));
+    s->problem = problem;
+    s->tag = problem == P_CUSTOM ? PANIC : ERROR;
+    replace_reason_payload(&s->reason, reason);
+    return (int)s->tag;
+}
+
+/* A terminating local source can transfer its whole-string reference directly.
+ * The frame slot is cleared before replacing a previous diagnostic. */
+int rt_fail_move_header(State *s, unsigned char **slot, Reason problem) {
+    if (!custom_reason(problem)) return failure(s, problem);
+    ReasonPayload reason = move_reason_header(slot);
     s->problem = problem;
     s->tag = problem == P_CUSTOM ? PANIC : ERROR;
     replace_reason_payload(&s->reason, reason);
@@ -648,7 +647,7 @@ int rt_machine_launch(Entry entry, const char *test, unsigned mode, Launch layou
 static uint64_t export_result(Entry entry, const int32_t *input, unsigned count,
                               const unsigned char *order, unsigned outcomes, Machine *machine,
                               uintptr_t *targets) {
-    State state = {.limit = MAX_HEAP, .work = INT64_MAX, .machine = machine,
+    State state = {.limit = MAX_HEAP, .machine = machine,
                    .facilities = machine ? machine->facilities : 0, .targets = targets};
     Value args[6] = {0}, result = {0};
     for (unsigned i = 0; i < count; ++i) args[i] = number((uint64_t)(int64_t)input[i]);

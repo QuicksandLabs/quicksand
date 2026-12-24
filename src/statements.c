@@ -43,6 +43,9 @@ static void protect_iteration(Check *s, Token *site, int base, unsigned depth, L
 static void write_element(Check *s, Token *t, Ref base, Ref item, int index, unsigned flags, unsigned outcomes) {
     if ((item.type & LIST) || row_record(base.type)) protect_iteration(s, t, base.slot, 1, NULL);
     if (string(base.type)) require_text_access(s, t, base, TEXT_WRITE);
+    else if ((base.type & LIST) && string(element(base.type)) &&
+             !text_view_type(element(base.type)) && item.text_view)
+        error(t, "string view cannot be stored in a whole string list; use copy(view)");
     emit(s, t, MUTATE_BINDING, base.slot, 0, 0, 0);
     Instruction *store = row_record(base.type) ? row_update(s, t, base, SET, item.slot, index, flags) :
                          emit(s, t, SET, base.slot, item.slot, index, list_info(base.type) | flags);
@@ -83,6 +86,7 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
     }
     Ref item = row && n->kind == ASSIGN ? row_value(s, n->b, old.type) : assign_operand(s, n, old);
     var->borrowed = previous;
+    if ((base.type & LIST) && item.text_view) inherit_text_view_origins(&var->ref, item);
     ParallelLoop *parallel = s->instance->function->parallel;
     if (parallel && parallel->output && var->name == parallel->output) {
         if (relative || stream || place->b->kind != IDENT || !is(place->b->token, parallel->index->text) ||
@@ -97,6 +101,31 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
 }
 
 void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
+    if (string(v.type)) {
+        if (var->ref.text_view && !v.text_view && !text_view_type(v.type)) error(name, "reassignment changes a string view binding; use a separate whole string");
+        if (v.text_view && var->ref.access != TEXT_READ)
+            error(name, "string views are immutable; use copy(view)");
+        if (v.text_view && !text_view_type(var->ref.type))
+            error(name, "string view cannot replace a whole string binding; use copy(view)");
+        if (!v.text_view) {
+            var->ref.text_owner = v.text_owner;
+            var->ref.text_persistent &= v.text_persistent;
+        }
+        if (v.text_view) {
+            var->ref.text_view = true;
+            var->ref.text_local_borrow |= v.text_local_borrow;
+            var->ref.text_owner = v.text_owner;
+            var->ref.text_epoch = v.text_epoch;
+            var->ref.text_origins = v.text_origins;
+        }
+    }
+    if (v.contains_views || var->ref.contains_views) {
+        var->ref.contains_views = v.contains_views;
+        var->ref.text_local_borrow |= v.text_local_borrow;
+        var->ref.text_owner = v.text_owner;
+        var->ref.text_epoch = v.text_epoch;
+        var->ref.text_origins = v.text_origins;
+    }
     if (pointer_type(v.type)) pointer_binding(s, name, var, v);
     if (source && s->loans && !var->owner && !var->path && !var->collection)
         track_view(s, var, captured_views(s, source, v));
@@ -300,6 +329,7 @@ static void set_nested(Check *s, Node *n, bool stream) {
         fallible(s, emit(s, t, access, old.slot, place.target.slot, index.slot, list_info(place.target.type) | flags), PANIC);
     }
     Ref item = assign_operand(s, n, old);
+    inherit_text_view_origins(&place.root->ref, item);
     mutate_list(s, t, &place, SET, item.slot, index.slot, flags | (stream ? STREAM_STORE : 0), ERROR | PANIC);
 }
 
@@ -416,6 +446,10 @@ static void assignment(Check *s, Node *n) {
     if (!var) {
         if (!n->mode && s->instance->function->explicit_locals)
             error(name, "implicit declaration of '%s', use let or mut throughout this function", name->text);
+        if (!update && reverse_iterator_expression(n->b)) {
+            bind_reverse_iterator(s, n);
+            return;
+        }
         if (!update && n->b->kind == GENERATOR) {
             bind_range_generator(s, n);
             return;
@@ -436,9 +470,13 @@ static void assignment(Check *s, Node *n) {
         var->explicit_mut = n->mode == 2;
         var->row_layout = v.shape ? 0 : n->row_layout;
         if (string(binding.type)) {
+            if (v.text_view && n->text_access) error(name, "string views are immutable; use copy(view)");
+            if (v.text_view && declared && !text_view_type(declared))
+                error(name, "string view cannot initialize a whole string binding; use a view type or copy(view)");
             if ((n->mode == 3 || (var->immutable && n->mode != 1)) && n->text_access)
                 error(name, "constant string cannot be mutable or growable");
-            var->ref.access = declared || var->immutable || v.shape ? n->text_access : TEXT_GROW;
+            var->ref.access = v.text_view ? TEXT_READ :
+                              declared || var->immutable || v.shape ? n->text_access : TEXT_GROW;
             if (var->ref.access != TEXT_READ) var->ref.known = false;
         }
         store_value(s, var, name, v.shape ? NULL : n->b, v);
@@ -449,6 +487,7 @@ static void assignment(Check *s, Node *n) {
     if (declared && (declared != var->ref.type || shape != var->ref.shape ||
                      (string(declared) && n->text_access != var->ref.access)))
         error(name, "reassignment changes the binding type");
+    unsigned write_before_operands = var->written_at;
     writable(s, var, name, true);
     Ref old = var->ref;
     if (old.shape) {
@@ -456,7 +495,13 @@ static void assignment(Check *s, Node *n) {
         store_value(s, var, name, NULL, input);
         return;
     }
-    if (string(old.type) && !var->collection && !var->owner && text_update(s, n, var)) return;
+    if (string(old.type) && !var->collection && !var->owner) {
+        unsigned write = var->written_at;
+        var->written_at = write_before_operands;
+        bool grew = text_update(s, n, var);
+        var->written_at = grew ? ++s->write_clock : write;
+        if (grew) return;
+    }
     if (update && var->collection) old = value(s, place, UNKNOWN);
     Instruction *before = s->instance->last;
     Ref v;
@@ -525,6 +570,8 @@ static bool return_statement(Check *s, Node *n) {
         tail_transfer(s, n, result);
     }
     if (result.type == NEVER) return true;
+    if (result.text_local_borrow)
+        error(n->token, "a string view cannot escape its local owner; return copy(view) or borrow from a caller parameter");
     if (pointer_type(result.type) || borrowed_record(result.type)) pointer_return(s, n->token, result);
     if (record(result.type) && record(result.type)->scoped_worker)
         error(n->token, "a thread borrowing a stack atomic cannot escape its owner");
@@ -548,8 +595,21 @@ static bool return_statement(Check *s, Node *n) {
     } else {
         if (f->test) error(n->token, "test cannot return a value");
         if (f->result_access) require_text_access(s, n->token, result, f->result_access);
+        if (string(result.type) || result.contains_views) {
+            s->instance->result_text_view |= result.text_view;
+            int slot = 1;
+            for (int j = 0; j < f->count && j < 64; ++j) {
+                if (slot == result.text_owner) s->instance->text_result_aliases |= UINT64_C(1) << j;
+                for (TextViewOrigin *at = result.text_origins; at; at = at->next)
+                    if (slot == at->owner) s->instance->text_result_aliases |= UINT64_C(1) << j;
+                slot += value_slots(s->instance->args[j]);
+            }
+        }
         s->returned = true;
-        type_add_lower_bound(&s->return_bounds, result.type, n->token);
+        if (s->instance->seed_result) {
+            s->return_bounds.representation = type_validate_principal_return(s->instance->seed_result,
+                result.type, s->return_bounds.representation, n->token);
+        } else type_add_lower_bound(&s->return_bounds, result.type, n->token);
         if (!s->instance->result) s->instance->result = s->return_bounds.representation;
     }
     if (s->returned && s->bare_return) error(n->token, "missing value on a return path");
@@ -628,6 +688,7 @@ static bool loop(Check *s, Node *n) {
     start->past_slot = (uint16_t)s->instance->slots;
     if (loop.motion) check_motion(s, &loop);
     bind_label(s, loop.end);
+    finish_text_view_loop(&loop);
     s->loop = loop.outer;
     leave(s, scope);
     return unconditional && !loop.breaks;

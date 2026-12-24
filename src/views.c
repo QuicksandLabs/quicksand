@@ -73,7 +73,7 @@ Function *callable_slot(Record *base) {
 static bool same_signature(Function *a, Function *b) {
     if (a->count != b->count || a->result != b->result || a->result_access != b->result_access ||
         a->outcomes != b->outcomes || a->reason_mask != b->reason_mask ||
-        memcmp(a->reason_order, b->reason_order, sizeof(a->reason_order)))
+        !outcome_row_same(a->outcome_row, b->outcome_row))
         return false;
     for (int j = 0; j < a->count; ++j)
         if (a->params[j].type != b->params[j].type || a->params[j].text_access != b->params[j].text_access)

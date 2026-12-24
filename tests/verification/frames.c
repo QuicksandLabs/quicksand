@@ -53,24 +53,6 @@ static void packed_bound(void) {
     }
 }
 
-static void dynamic_slice_bound(void) {
-    size_t g = nondet_size_t(), w = nondet_size_t(), p = nondet_size_t(), d = nondet_size_t();
-    size_t limit = MAX_STACK / SLOT_SIZE;
-    if (g <= limit && w <= limit - g && p <= limit - g - w && d <= limit - g - w - p) {
-        size_t first = dynamic_slice_slot_offset(g, w, p, 0);
-        size_t end = dynamic_slice_slot_offset(g, w, p, d);
-        assert(first == packed_slot_offset(g, w, p));
-        assert(end == first + 24 * d && end <= MAX_STACK);
-        assert(frame_zero_words(g, w + 2 * p + 3 * d) * sizeof(uint64_t) == end);
-        size_t i = nondet_size_t(), j = nondet_size_t();
-        if (i < d) {
-            size_t at = dynamic_slice_slot_offset(g, w, p, i);
-            assert(at >= first && at + 24 <= end && at % 8 == 0);
-            if (i < j && j < d) assert(at + 24 <= dynamic_slice_slot_offset(g, w, p, j));
-        }
-    }
-}
-
 static void scalar_argument_layout(void) {
     size_t gp = nondet_size_t(), fp = nondet_size_t(), stack = nondet_size_t();
     if (gp <= SYSV_GPRS && fp <= SYSV_SSE && stack <= 62) {
@@ -225,7 +207,6 @@ int main(void) {
     typed_argument_packet();
     compact_call_bound();
     packed_bound();
-    dynamic_slice_bound();
     text_bound();
     affix_bound();
     print_buffer_bound();

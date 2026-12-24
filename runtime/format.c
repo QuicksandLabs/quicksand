@@ -1,21 +1,14 @@
 #include "swiss.h"
+#include "native_swiss.h"
+#include "native_print_buffer.h"
 
-typedef size_t (*RealText)(char *, double, bool);
-
-typedef struct {
-    unsigned char *out;
-    size_t length, capacity;
-    bool print;
-    RealText real;
-} Writer;
+NATIVE_PRINT_WRITER
 
 typedef bool (*Render)(Writer *, Value, Type);
 
 enum { PRINT_BYTES = 1024 };
 
-static size_t format_real(char *dest, double value, bool single) {
-    return real_text(dest, value, single);
-}
+NATIVE_PRINT_REAL
 
 int rt_print_integer(uint64_t bits, unsigned is_signed) {
     bool sign = is_signed && bits >> 63;
@@ -35,11 +28,7 @@ int rt_print_bool(uint64_t value) {
     return rt_output_zf(1, (const unsigned char *)text, value ? 4 : 5);
 }
 
-static bool flush(Writer *w) {
-    bool ok = !w->length || rt_output_zf(1, w->out, w->length) > 0;
-    w->length = 0;
-    return ok;
-}
+NATIVE_PRINT_FLUSH
 
 static bool add(Writer *w, Value text) {
     if (w->print && (size_t)text.length > w->capacity - w->length) {
@@ -255,21 +244,30 @@ int rt_print_reals(State *s, Value *dst, Value *v, Value *unused, Type type) {
     return print_list(s, *v, type, format_real);
 }
 
-static bool add_print_bytes(Writer *w, const char *p, size_t length) {
-    if (!span_fits(w->capacity, w->length, length) && !flush(w)) return false;
-    if (length > w->capacity) return rt_output_zf(1, (const unsigned char *)p, length) > 0;
-    move_bytes(w->out + w->length, p, length);
-    w->length += length;
-    return true;
+NATIVE_PRINT_APPEND
+
+int rt_print_header_list(State *s, const PackedList *list) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
+    start_output(s);
+    bool ok = add_print_bytes(&output, "[", 1);
+    for (size_t i = 0; ok && i < list->length; ++i) {
+        if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
+        unsigned char *header;
+        __builtin_memcpy(&header, list->allocation->data + i * sizeof(header), sizeof(header));
+        size_t n = whole_text_length(header);
+        if (n) ok = add_print_bytes(&output, (const char *)whole_text_chars(header), n);
+    }
+    return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
 }
 
-static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, int32_t stride, Type item, RealText real) {
+static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, Type item, RealText real) {
     unsigned char buffer[PRINT_BYTES];
     Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
     start_output(s);
     bool ok = add_print_bytes(&output, "[", 1);
     for (size_t i = 0; ok && i < count; ++i) {
-        uint64_t bits = scalar_cell_bits(cursor + (int64_t)i * stride, item);
+        uint64_t bits = scalar_cell_bits(cursor + i * element_bytes(item), item);
         if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
         if (item == BOOL) ok = add_print_bytes(&output, bits ? "true" : "false", bits ? 4 : 5);
         else {
@@ -288,7 +286,7 @@ static inline __attribute__((always_inline)) int print_packed(State *s, const un
 
 #define PACKED_PRINTER(name, type, real) \
     int rt_print_packed_##name(State *s, const unsigned char *cursor, size_t count) { \
-        return print_packed(s, cursor, count, (int32_t)element_bytes(type), type, real); \
+        return print_packed(s, cursor, count, type, real); \
     }
 PACKED_PRINTER(bool, BOOL, NULL)
 PACKED_PRINTER(i8, I8, NULL)
@@ -302,22 +300,78 @@ PACKED_PRINTER(u64, U64, NULL)
 PACKED_PRINTER(f32, F32, format_real)
 PACKED_PRINTER(f64, F64, format_real)
 #undef PACKED_PRINTER
-#define STRIDED_PRINTER(name, type, real) \
-    int rt_print_strided_##name(State *s, const unsigned char *cursor, size_t count, int32_t stride) { \
-        return print_packed(s, cursor, count, stride, type, real); \
+NATIVE_PRINT_CELL
+
+static int print_native_table(State *s, const PackedList *v, Type type, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true, .real = real};
+    start_output(s);
+    Type key = table_key(type), item = table_item(type);
+    if (!v->length) return print_result(s, add_print_bytes(&output, item ? "{}" : "set()", item ? 2 : 5)
+                                             && flush(&output));
+    Swiss *t = native_swiss(v);
+    bool ok = add_print_bytes(&output, "{", 1), first = true;
+    for (uint32_t i = native_table_next(t, type, 0); ok && i < t->used; i = native_table_next(t, type, i + 1)) {
+        if (!first) ok = add_print_bytes(&output, ", ", 2);
+        first = false;
+        ok = ok && print_native_cell(&output, key, native_table_read(t, type, i, false));
+        if (item) ok = ok && add_print_bytes(&output, ": ", 2) &&
+                            print_native_cell(&output, item, native_table_read(t, type, i, true));
     }
-STRIDED_PRINTER(bool, BOOL, NULL)
-STRIDED_PRINTER(i8, I8, NULL)
-STRIDED_PRINTER(u8, U8, NULL)
-STRIDED_PRINTER(i16, I16, NULL)
-STRIDED_PRINTER(u16, U16, NULL)
-STRIDED_PRINTER(i32, I32, NULL)
-STRIDED_PRINTER(u32, U32, NULL)
-STRIDED_PRINTER(i64, I64, NULL)
-STRIDED_PRINTER(u64, U64, NULL)
-STRIDED_PRINTER(f32, F32, format_real)
-STRIDED_PRINTER(f64, F64, format_real)
-#undef STRIDED_PRINTER
+    return print_result(s, ok && add_print_bytes(&output, "}", 1) && flush(&output));
+}
+
+int rt_print_native_table(State *s, const PackedList *v, Type type) {
+    return print_native_table(s, v, type, NULL);
+}
+
+int rt_print_native_real_table(State *s, const PackedList *v, Type type) {
+    return print_native_table(s, v, type, format_real);
+}
+
+/* All keys are immutable headers; printing traverses native cells directly.
+ * Wide and real variants are selected by the compiler so byte-only tables
+ * do not link Unicode transcoding or floating formatting. */
+static inline __attribute__((always_inline)) int print_static_text_table(State *s, const PackedList *v,
+                                                                         Type type, bool wide, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true, .real = real};
+    start_output(s);
+    Type item = table_item(type);
+    if (!v->length) return print_result(s, add_print_bytes(&output, item ? "{}" : "set()", item ? 2 : 5)
+                                             && flush(&output));
+    Swiss *t = native_swiss(v);
+    bool ok = add_print_bytes(&output, "{", 1), first = true;
+    for (uint32_t i = native_table_next(t, type, 0); ok && i < t->used; i = native_table_next(t, type, i + 1)) {
+        if (!first) ok = add_print_bytes(&output, ", ", 2);
+        first = false;
+        unsigned char *header;
+        __builtin_memcpy(&header, (unsigned char *)t + t->keys + (size_t)i * sizeof(header), sizeof(header));
+        size_t n = whole_text_length(header);
+        if (ok && n) {
+            if (wide) {
+                if (!flush(&output)) return print_result(s, false);
+                if (rt_print_native16(s, whole_text_chars(header), n) != OK) return ERROR;
+            } else ok = add_print_bytes(&output, (const char *)whole_text_chars(header), n);
+        }
+        if (item) ok = ok && add_print_bytes(&output, ": ", 2) &&
+                            print_native_cell(&output, item, native_table_read(t, type, i, true));
+    }
+    return print_result(s, ok && add_print_bytes(&output, "}", 1) && flush(&output));
+}
+
+int rt_print_static_text_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, false, NULL);
+}
+int rt_print_static_text_real_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, false, format_real);
+}
+int rt_print_static_wide_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, true, NULL);
+}
+int rt_print_static_wide_real_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, true, format_real);
+}
 
 static bool render_cell(Writer *w, Value cell, Type type) {
     if (!wide_string(list_leaf(type))) return render(w, cell, type);

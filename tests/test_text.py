@@ -47,7 +47,7 @@ print(a.label, b, c, d)
              "item 123 (left 123, right 123) forwarded 123 [id 1, id 2, id 3, id 4, id 5]\n")
 
     def test_escaping_formatted_text_does_not_become_a_stack_view(self):
-        for close in ["return label", "return label[:]", "return label.strip()",
+        for close in ["return label", "return copy(label[:])", "return copy(label.strip())",
                       "return label * 1", "return id(label)", "return (label, n)"]:
             with self.subTest(operation=close):
                 self.output(f"""
@@ -171,11 +171,17 @@ main() {{ print(chain("{text}", "tail")) }}
             self.assertEqual((self.work / "direct").read_bytes(), (self.work / "main").read_bytes())
             self.assertEqual(self.command("run").stdout.decode(), f"{text}|tail|{text}|tail\n")
 
+    def test_owned_string_mutation_requires_independent_copy(self):
+        for mutation in ('text += "!"', 'text *= 2', 'text[0] = 65', 'text = text + "b"'):
+            self.reject('text = read_line(stdin)\nsaved = text\n' + mutation +
+                        '\nprint(saved,text)', "use of moved value")
+        self.output('text = "abc"\nsaved = copy(text)\ntext += "!"\nprint(saved,text)', "abc abc!\n")
+
     def test_repetition_and_growth(self):
         self.output("""
 print(3 * "ab", "ab" * 3, "ab" * 0, -1 * "no", sep=":")
 repeat(str x, int n) {
-    text = x
+    text = copy(x)
     text *= n
     print(text, x * n, n * x, sep=":")
     text += text
@@ -210,7 +216,8 @@ print(wide_repeat(text))
         lower=self.command("lower").stdout
         self.assertGreaterEqual(lower.count(b"repeat into native whole-text header"),2)
         asm=self.command("build","--asm","--no-cache").stdout
-        self.assertIn(b"<rt_repeat_native>",asm)
+        self.assertIn(b"<rt_unique_repeat_native>",asm)
+        self.assertNotIn(b"<rt_repeat_owned_native>",asm)
 
     def test_runtime_repetition_of_owned_source_and_mixed_origins(self):
         self.source("""
@@ -247,12 +254,34 @@ repeat_mixed("xy",1,true)
         self.assertIn(b"<rt_repeat_native>",asm)
         self.assertIn(b"<rt_text_repeat>",asm)
 
+    def test_native_repeat_consumes_last_used_owner(self):
+        self.source("""
+noinline last(str text, int n) {
+    let src = text+"?"
+    return src*n
+}
+noinline last_wide(utf16 text, int n) {
+    let src = text+"!"
+    return src*n
+}
+utf16 wide = "é𐐨"
+print(last("ab",2),last("ab",1),last("ab",0),last("ab",-1),sep="|")
+print(last_wide(wide,2),last_wide(wide,1),last_wide(wide,0),sep="|")
+""")
+        expected = "ab?ab?|ab?||\né𐐨!é𐐨!|é𐐨!|\n".encode()
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertEqual(self.command("run", "--no-cache").stdout, expected)
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_repeat_native>", asm)
+        self.assertNotIn(b"<rt_repeat_owned_native>", asm)
+        self.assertNotIn(b"<rt_copy_whole_text>", asm)
+
     def test_aliases_and_views(self):
         self.output(r"""
 s = "a\0b"
 s *= 3
-other = s
-backwards = s[::-1]
+other = copy(s)
+backwards = copy(s[:])
 s += backwards
 print(s, backwards, other, sep="|")
 s = s + s[:3]
@@ -262,8 +291,8 @@ print(s.len(), other, backwards, sep=":")
 t = backwards
 t += t
 print(t)
-""", "a\0b" * 3 + "b\0a" * 3 + "|" + "b\0a" * 3 + "|" + "a\0b" * 3 +
-             "\n21 9\n0:" + "a\0b" * 3 + ":" + "b\0a" * 3 + "\n" + "b\0a" * 6 + "\n")
+""", "a\0b" * 3 + "a\0b" * 3 + "|" + "a\0b" * 3 + "|" + "a\0b" * 3 +
+             "\n21 9\n0:" + "a\0b" * 3 + ":" + "a\0b" * 3 + "\n" + "a\0b" * 6 + "\n")
 
     def test_growth_in_tight_allocations(self):
         self.output("""
@@ -288,19 +317,19 @@ match x * n { err(e) => print(e, x) }
 match n * "a" { err(e) => print(e) }
 """, "0\nOutOfMemory xyz\nOutOfMemory\n")
 
-    def test_raw_unit_updates_detach_views(self):
+    def test_raw_unit_updates_explicit_independent_copy(self):
         self.output(r"""
 s = "abc\0"
-t = s
+t = copy(s)
 s[-1] = 'q'
 s[1]++
-u = s[::-1]
+u = copy(s[:])
 u[0] -= 1
 print(s, u, t, t[3])
 a = "abc"
 a[0] = a[-1]
 print(a)
-""", "accq pcca abc\0 0\ncbc\n")
+""", 'accq `ccq abc\x00 0\ncbc\n')
         self.fails('s = "a"\ns[1] = 2', "OutOfBounds")
         self.fails('s = ""\ns[-1] = 2', "OutOfBounds")
         self.fails(r's = "\xff"; s[0]++', "IntegerOverflow")
@@ -314,18 +343,35 @@ next_word(word) {
     return word
 }
 s = "abcd"
-r = s[::-1]
-print(next_word(r), s, r)
+r = s[:]
+print(next_word(copy(r)), s, r)
 for byte in s {
     byte++
     byte += 1
 }
 print(s)
-""", "edcb abcd dcba\ncdef\n")
+""", 'bcde abcd abcd\ncdef\n')
         self.reject('str a = "abc"\nfor c in a { c++ }', "immutable")
         self.reject('change(s) { for c in s { c++ } }\nchange("abc")', "requires a mutable string")
         self.reject('s = "abc"\nfor c in s { s += "!" }', "borrowed")
         self.fails('mutable(ascii) a = "a"\nfor c in a { c = 255 }', "InvalidEncoding", "err")
+
+    def test_view_cannot_replace_whole_string_storage(self):
+        source = """
+noinline demo(str a, str b) {
+    let source = a + b
+    let view = source[1:]
+    mut str other = a
+    other = view
+    print(other)
+}
+demo("a","bc")
+"""
+        self.reject(source, "string view cannot replace a whole string binding")
+        self.reject(source.replace("mut str other = a\n    other = view", "let str other = view"),
+                    "string view cannot initialize a whole string binding")
+        self.output(source.replace("other = view", "other = copy(view)"), "bc\n")
+        self.output(source.replace("mut str other = a\n    other = view", "let str_view other = view"), "bc\n")
 
     def test_access_qualifiers(self):
         self.output("""
@@ -425,10 +471,10 @@ print(a, b, a.len(), b.len())
         self.reject('growable(ascii) a = "x"\na += "λ"', "not valid ascii")
         self.reject('s = "a"\ns *= read_line(stdin).len()', "tainted count")
 
-    def test_input_growth_and_detachment(self):
+    def test_input_growth_and_explicit_copy(self):
         self.source("""
 word = read_line(stdin)
-saved = word
+saved = copy(word)
 word += word
 word *= 2
 print(saved.len(), word.len(), word[0], word[-1])
@@ -528,9 +574,9 @@ print(text)
         self.output("""
 trim(str text, str chars) heap(0) { return text.strip(chars) }
 print(trim("abxyba", "ab"), trim("xy", ""), trim("ab", "ab").len())
-print("abxyba"[::-1].lstrip("ab"), "abxyba"[::-1].rstrip("ab"))
+print("xabyxbax"[1:-1].lstrip("ab"), "xabyxbax"[1:-1].rstrip("ab"))
 mut growable(str) text = "....hi...."
-let part = text.strip(".")
+let part = copy(text.strip("."))
 text[4] = 'X'
 text += "!"
 print(part, text)

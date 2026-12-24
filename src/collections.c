@@ -95,6 +95,7 @@ Ref literal_list(Check *s, Node *n, Type expected, uint32_t shape, uint8_t polic
     }
     for (int i = 0; i < count; ++i) {
         Ref item = convert(s, n->token, items[i], ty, false);
+        inherit_text_view_origins(&result, item);
         if (row) row_instruction(s, n->token, row, ROW_APPEND, result.slot, item.slot, 0, 0);
         else {
             Instruction *add = emit(s, n->token, APPEND, result.slot, item.slot, 0, list_info(list));
@@ -136,32 +137,36 @@ Ref collection(Check *s, Node *n, Type expected) {
         int dst = slots(s, n->token, 1);
         unsigned flags = list_info(base.type) | (relative ? RELATIVE : 0);
         fallible(s, emit(s, n->token, GET, dst, base.slot, index.slot, flags), PANIC);
-        return reference(dst, element(base.type));
+        Ref result = reference(dst, element(base.type));
+        if (result.text_view || result.contains_views) inherit_text_view_origins(&result, base);
+        return result;
     }
     int dst = slots(s, n->token, 1);
-    int args = slots(s, n->token, 3);
-    Node *bounds[] = {n->b, n->c, n->d};
+    int args = slots(s, n->token, 2);
+    Node *bounds[] = {n->b, n->c};
     unsigned flags = row_record(base.type) ? LIST : list_info(base.type);
-    unsigned negative[] = {RELATIVE, REL_END, REL_STEP};
-    for (int i = 0; i < 3; ++i) {
+    unsigned negative[] = {RELATIVE, REL_END};
+    for (int i = 0; i < 2; ++i) {
         if (!bounds[i]) {
-            if (i == 0) flags |= OMIT_START;
-            if (i == 1) flags |= OMIT_END;
-            emit(s, n->token, CONSTANT, args + i, 0, 0, i == 2);
+            flags |= i ? OMIT_END : OMIT_START;
+            emit(s, n->token, CONSTANT, args + i, 0, 0, 0);
             continue;
         }
         Ref bound = index_value(s, bounds[i], &relative);
         if (relative) flags |= negative[i];
-        if (i == 2) {
-            if (bound.known && !bound.bits) error(bounds[i]->token, "slice step cannot be zero");
-            if ((unqualified(base.type) == UTF8 || wide_string(base.type)) && (!bound.known || bound.bits != 1))
-                error(bounds[i]->token, "%s slices require a step of one", type_string(base.type));
-        }
         emit(s, bounds[i]->token, COPY, args + i, bound.slot, 0, bound.type);
     }
     bool encoded = unqualified(base.type) == UTF8 || wide_string(base.type);
+    if (row_record(base.type)) s->instance->has_row_slices = true;
+    if ((base.type & LIST) && list_depth(base.type) == 1 && !row_record(base.type)) {
+        Type item = element(base.type);
+        s->instance->has_scalar_slices |= integer(item) || floating(item) || unqualified(item) == BOOL;
+    }
     fallible(s, emit(s, n->token, VIEW, dst, base.slot, args, flags), PANIC | (encoded ? ERROR : 0));
-    return reference(dst, base.type);
+    Ref result = reference(dst, base.type);
+    if (string(base.type)) return immutable_text_view(s, result, base);
+    inherit_text_view_origins(&result, base);
+    return result;
 }
 
 static void branch_if(Check *s, Token *t, Operator op, Ref a, Ref b, Label *target) {
@@ -202,7 +207,9 @@ Ref iteration_item(Check *s, Token *t, Variable *v) {
     int dst = slots(s, t, 1);
     Instruction *op = emit(s, t, GET, dst, base, v->index, list_info(v->collection_type));
     if (path && path->count) fallible(s, op, PANIC);
-    return reference(dst, v->ref.type);
+    Ref result = reference(dst, v->ref.type);
+    inherit_text_view_origins(&result, v->ref);
+    return result;
 }
 
 static ListPlace *iteration_path(Check *s, Node *receiver) {
@@ -314,6 +321,8 @@ static Ref copy_yield(Check *s, Token *name, Ref value, Type taint) {
     if (is(name, "_")) return (Ref){0};
     Ref binding = reference(slots(s, name, value_slots(value.type)), value.type | taint);
     emit(s, name, COPY, binding.slot, value.slot, 0, binding.type);
+    inherit_text_view_origins(&binding, value);
+    if (binding.text_view) binding.access = TEXT_READ;
     return binding;
 }
 
@@ -394,6 +403,13 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     bool table = false;
     Node *second = collect || sum || consumer || (quantify && output != n) ? n->d : n->kind == EACH ? n->a : NULL;
     Node *receiver = n->b;
+    bool reverse = reverse_iterator_expression(receiver);
+    if (reverse) {
+        if (receiver->b) error(receiver->name, "reverse_iter expects no arguments");
+        if (n->alignment || n->unroll || n->peel || n->interleave || (s->switching && s->switching->b == n))
+            unsupported(receiver->name, "optimization directives on reverse iteration");
+        receiver = receiver->a;
+    }
     if (receiver->kind == METHOD && !receiver->b &&
         (is(receiver->name, "items") || is(receiver->name, "keys") || is(receiver->name, "values")) &&
         (table_type(stored_type(s, receiver->a)) || (second && is(receiver->name, "items"))))
@@ -424,6 +440,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         if (!views) path = iteration_path(s, receiver);
         base = path ? path->target : views ? views->ref : value(s, receiver, UNKNOWN);
         table = table_type(base.type);
+        if (reverse && (!sequence(base.type) || view_list(base.type)))
+            error(t, "reverse_iter requires a list or string");
         if (!table && !sequence(base.type)) error(t, "expected a range, list or string, dictionary or set");
         if (table && (n->unroll || (n->kind == EACH && (n->peel || n->interleave))))
             error(t, "loop directives require a counted range or a sequential collection");
@@ -442,6 +460,12 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         begin = emit(s, t, CONSTANT, index.slot, 0, 0, 0);
         limit = reference(slots(s, t, 1), table ? BOOL : I64);
         if (!table) end = emit(s, t, LENGTH, limit.slot, base.slot, 0, 0);
+        if (reverse) {
+            begin->op = LENGTH;
+            begin->a = base.slot;
+            end->op = CONSTANT;
+            end->a = 0;
+        }
     }
     Instruction *make = NULL;
     if (collect && s->clause_result) {
@@ -470,13 +494,14 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     s->clause_loop = false;
     Label *source_step = consumer && consumer->invariants ? label() : loop.step;
     s->loop = &loop;
+    if (source) observe_text_view(s, source, t);
     Label *start = label();
     start->alignment = n->alignment;
     invariants(s, consumer ? consumer : n);
     if (table) {
         emit(s, t, TABLE_STEP, limit.slot, base.slot, index.slot, 0);
         jump(s, t, IF_FALSE, limit.slot, loop.end);
-    } else branch_if(s, t, range ? GT : GE, index, limit, loop.end);
+    } else branch_if(s, t, reverse ? LE : range ? GT : GE, index, limit, loop.end);
     Instruction *entry = s->instance->last;
     unsigned previous_index = s->instance->reason_mask & (1u << P_INDEX);
     loop_header(s, &loop, start);
@@ -490,13 +515,43 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     start->first_slot = (uint16_t)s->instance->slots;
     if (loop_directive(start)) s->instance->last->token = t;
     charge_iteration(s, consumer ? NULL : n->bound, remaining, true);
+    if (reverse) {
+        Ref one = constant(s, t, I64, 1);
+        emit(s, t, MATH, index.slot, index.slot, one.slot, I64 | (SUB << 8));
+    }
     if (table) table_bindings(s, &loop, n, receiver, second, base, index, source);
+    else if (reverse) {
+        if (linear(item)) error(t, "a reverse iterator cannot yield linear values");
+        if (second || !is(n->name, "_")) {
+            Variable projection = {.path = path, .collection = (uint16_t)base.slot, .index = (uint16_t)index.slot,
+                                   .collection_type = base.type, .ref = reference(0, item)};
+            Ref yielded = iteration_item(s, t, &projection);
+            if (!second) {
+                Ref binding = copy_yield(s, n->name, yielded, item & TAINT);
+                declare(s, n->name, binding, false)->parameter = true;
+            } else {
+                Record *tuple = record(yielded.type);
+                int count = 1;
+                for (Node *extra = second; extra; extra = extra->next) ++count;
+                if (!tuple || !tuple->tuple || tuple->count != count)
+                    error(second->token, "reverse iterator destructuring requires a matching tuple");
+                for (int j = 0; j < count; ++j) {
+                    Token *name = j ? second->token : n->name;
+                    if (j) second = second->next;
+                    Ref binding = copy_yield(s, name, field_ref(yielded, tuple->fields[j]), item & TAINT);
+                    if (binding.slot) declare(s, name, binding, false)->parameter = true;
+                }
+            }
+        }
+    }
     else if (second) tuple_bindings(s, n, second, base, index.slot, source);
     else if (!is(n->name, "_")) {
         int dst = slots(s, t, 1);
         bool readonly = string(base.type) ? base.access == TEXT_READ : source && source->immutable;
         readonly = s->instance->function->parallel || (!range && readonly);
-        Variable *var = declare(s, n->name, reference(dst, item), readonly);
+        Ref binding = reference(dst, item);
+        if (binding.text_view || binding.contains_views || record(binding.type)) inherit_text_view_origins(&binding, base);
+        Variable *var = declare(s, n->name, binding, readonly || binding.text_view);
         var->parameter = true;
         if (range) emit(s, t, COPY, dst, index.slot, 0, item);
         else if (view_list(base.type)) {
@@ -563,6 +618,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             Ref v = row_record(expected) ? row_value(s, output->a, element(expected)) :
                     value(s, output->a, expected & LIST ? element(expected) : UNKNOWN);
             result.type = list_type(output->token, v.type) | taint;
+            inherit_text_view_origins(&result, v);
             Record *row = row_record(result.type);
             if (row) {
                 row_creation(s, make, row, output == s->row_source ? s->row_layout : 0, 0);
@@ -592,9 +648,12 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     if (table) {
         emit(s, t, TABLE_STEP, limit.slot, base.slot, index.slot, 0);
         jump(s, t, IF_TRUE, limit.slot, start);
+    } else if (reverse) {
+        branch_if(s, t, GT, index, limit, start);
     } else if (!range && stable && read_only_iteration(end->next, entry, base, index)) {
         begin->op = ITER_BEGIN;
         begin->a = base.slot;
+        if (string(base.type)) begin->imm = base.type;
         end->op = ITER_END;
         end->imm = base.type;
         entry->imm = I64 | (EQ << 8);
@@ -613,6 +672,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     start->past_slot = (uint16_t)s->instance->slots;
     if (loop.motion) check_motion(s, &loop);
     bind_label(s, loop.end);
+    finish_text_view_loop(&loop);
     s->loop = loop.outer;
     if (source) source->borrowed = was_borrowed;
     if (path && path->row) leave_row_list(path);

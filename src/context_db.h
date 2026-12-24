@@ -12,5 +12,8 @@ void validate_database(Program *p);
 Token *database_origin(Type type, const char **table);
 Token *database_row(Type type);
 bool database_transaction(Type type);
+bool database_principal_layout(Type type, unsigned *rights, Type *row, bool *protected_source);
+Type database_principal_transaction(Type type);
+void database_principal_row(Token *site, Type type);
 
 #endif

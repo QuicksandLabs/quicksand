@@ -57,7 +57,7 @@ class NativeSplit(CompilerCase):
                 with self.subTest(ty=ty):
                     self.output("\n".join(source), "\n".join(expected) + "\n")
 
-    def test_wrapping_large_steps_and_empty_slices(self):
+    def test_wrapping_contiguous_and_empty_slices(self):
         rng = random.Random(448301)
         for width in [8, 16, 32, 64]:
             for unsigned in [False, True]:
@@ -68,8 +68,8 @@ class NativeSplit(CompilerCase):
                 source = [f"list({ty}) xs = {xs}"]
                 expected = []
                 for count in [1, 2, 3, 4, 5, 7, 8, 15, 16]:
-                    for suffix, items in [("", xs), ("[::-1]", xs[::-1]), ("[::3]", xs[::3]),
-                                          ("[::-7]", xs[::-7]), ("[1:1]", []), ("[::200]", xs[:1])]:
+                    for suffix, items in [("", xs), ("[-3:]", xs[-3:]), ("[3:21]", xs[3:21]),
+                                          ("[:-7]", xs[:-7]), ("[1:1]", []), ("[:1]", xs[:1])]:
                         source.append(f"print(xs{suffix}.sum(split({count})))")
                         expected.append(str((sum(items) - lo) % (1 << width) + lo))
                 with self.subTest(ty=ty):
@@ -84,7 +84,7 @@ class NativeSplit(CompilerCase):
             total = 0
             for count in range(1, 17):
                 for suffix, items in [("", xs), ("[:4]", xs[:4]), ("[:8]", xs[:8]),
-                                      ("[::-1]", xs[::-1]), ("[::-3]", xs[::-3]),
+                                      ("[-5:]", xs[-5:]), ("[3:]", xs[3:]),
                                       ("[2:2]", []), ("[2:3]", xs[2:3])]:
                     expected = split_sum(items, count, ty)
                     if count % 2:
@@ -153,6 +153,28 @@ print(sum(6, 7), make().sum(split 4))
         ]:
             with self.subTest(source=source):
                 self.reject(source, error)
+
+    def test_split_reductions_from_aggregate_list_fields(self):
+        self.source("""
+struct Bag { list(int8) xs; list(wrap int8) ys; list(double) zs }
+noinline amount(Bag b) { return sum(b.xs, split 4) }
+noinline wrapsum(Bag b) { return sum(b.ys, split 7) }
+noinline real(Bag b) { return sum(b.zs, split 4, reassociate) }
+noinline work(int8 n) {
+    b=Bag([n,10],[(wrap int8)n,(wrap int8)10],[1.25,-2.5])
+    match amount(b) { ok(v)=>print(v) panic(e)=>print(e) }
+    print(wrapsum(b),real(b))
+}
+work(4)
+work(120)
+""")
+        expected=b"14\n14 -1.25\nIntegerOverflow\n-126 -1.25\n"
+        for target in ("v1","v2","v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run","--target="+target).stdout,expected)
+                listing=self.command("build","--target="+target,"--asm","--no-cache").stdout
+                for helper in (b"rt_split4_i8",b"rt_split4_f64",b"rt_split_wrap8"):
+                    self.assertIn(b"<"+helper+b">",listing)
 
     def test_split_does_not_require_an_isa_probe(self):
         self.source("""

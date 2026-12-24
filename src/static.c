@@ -45,7 +45,7 @@ static bool evaluate(Instruction *op, StaticValue *slots, size_t *budget) {
         break;
     case PARSE_INT:
         if (op->b || a.kind != TEXT_VALUE || a.value > *budget ||
-            !parse_decimal_integer(a.text, a.value, 1, type, &bits)) return false;
+            !parse_decimal_integer(a.text, a.value, type, &bits)) return false;
         *budget -= a.value;
         break;
     case MATH:
@@ -142,6 +142,7 @@ static bool interpolate(Instruction *op, StaticValue *slots, size_t *budget) {
 bool static_output(Program *p, Output **head, unsigned *status) {
     if (p->testing || !p->main) return false;
     Instance *i = p->main;
+    if (typed_outcome_body(i)) return false;
     Function *f = i->function;
     if (f->stack || f->recursion || i->needs_cleanup || frame_size(i) > MAX_STACK) return false;
     for (Instance *other = p->instances; other; other = other->next)

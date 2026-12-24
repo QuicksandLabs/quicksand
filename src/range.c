@@ -99,19 +99,10 @@ static RangeFact formatted_length(RangeFact value, Type type) {
 
 static RangeFact view_length(RangeFact *values, Instruction *op) {
     int64_t maximum = length_of(values[op->a]).hi;
-    RangeFact start = values[op->b], end = values[op->b + 1], step = values[op->b + 2];
-    int64_t stride = 1;
-    if (op->imm & REL_STEP) {
-        if (!(op->imm & (RELATIVE | OMIT_START)) && start.hi >= 0 && start.hi < maximum)
-            maximum = start.hi + 1;
-        if ((op->imm & REL_END) && end.lo < 0 && end.lo > -maximum) maximum = -end.lo;
-        if (step.hi < -1 && step.hi > INT64_MIN) stride = -step.hi;
-    } else {
-        if (!(op->imm & (REL_END | OMIT_END)) && end.hi >= 0 && end.hi < maximum) maximum = end.hi;
-        if ((op->imm & RELATIVE) && start.lo < 0 && start.lo > -maximum) maximum = -start.lo;
-        if (step.lo > 1) stride = step.lo;
-    }
-    return interval(0, maximum ? (maximum - 1) / stride + 1 : 0);
+    RangeFact start = values[op->b], end = values[op->b + 1];
+    if (!(op->imm & (REL_END | OMIT_END)) && end.hi >= 0 && end.hi < maximum) maximum = end.hi;
+    if ((op->imm & RELATIVE) && start.lo < 0 && start.lo > -maximum) maximum = -start.lo;
+    return interval(0, maximum);
 }
 
 static void forget(Analysis *a, RangeFact *fact, int slot, bool grows) {
@@ -370,7 +361,7 @@ static unsigned transfer(Analysis *a, Instruction *op) {
     }
     case STRING_OP: {
         unsigned method = op->imm & 255;
-        if (method == VALIDATE) dst = length_of(values[op->a]);
+        if (method == VALIDATE || method == TEXT_REVERSED) dst = length_of(values[op->a]);
         else if ((method == UPPER || method == LOWER) && unqualified((Type)(op->imm >> 8)) == UTF8) {
             RangeFact input = length_of(values[op->a]);
             dst = length_of(interval((input.lo + 3) / 4,
@@ -512,6 +503,11 @@ static unsigned transfer(Analysis *a, Instruction *op) {
         dst = limits_of(element(instruction_type(op->imm)));
         break;
     }
+    case CATCH:
+        if (typed_outcome_payload(op) && op->dst)
+            for (int j = 1; j < value_slots(typed_outcome_payload(op)); ++j)
+                assign(a, op->dst + j, unconstrained());
+        break;
     case TASK_AWAIT: case THREAD_JOIN: case INVOKE:
         if (a->replay && !a->packs_only && direct(op)) capture(a, op);
         for (int j = 1; j < op->callee->results; ++j) assign(a, op->dst + j, unconstrained());

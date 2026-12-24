@@ -2,6 +2,7 @@
 #define QS_COMPILER_H
 
 #include "types.h"
+#include "outcome_layout.h"
 #include "digest.h"
 #include <stdio.h>
 #include <string.h>
@@ -229,10 +230,11 @@ struct Function {
     int count, captures;
     Type result;
     unsigned outcomes, reason_mask;
-    uint8_t reason_order[R_COUNT];
+    OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses, captures_resolved, moves_captures;
+    bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;
     Token *example;
     Token *heap, *stack, *recursion;
@@ -245,6 +247,7 @@ struct Function {
     Node *body, *contracts, *targets;
     Function *owner;
     Record *value_type;
+    struct PrincipalSummary *principal_summary;
     Function *next;
 };
 
@@ -378,6 +381,7 @@ static inline bool loop_directive(const Label *label) {
 }
 
 enum { TAIL_NONE, TAIL_LOOP, TAIL_CALL, TAIL_RESULT };
+enum { SLICE_LEGACY, SLICE_BORROW, SLICE_COPY };
 
 struct Instruction {
     Opcode op;
@@ -416,14 +420,16 @@ struct Instruction {
     unsigned handled, reasons, required, discharged;
     bool native : 1, discarded : 1, loaded_branch : 1, guard : 1, writes_receiver : 1;
     uint8_t encoding : 3;
-    bool narrow;
+    bool narrow : 1, owned_text_elements : 1, native_cell : 1, cell_read_alias : 1;
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
-    uint8_t form;
+    uint8_t form, cell_type, slice_plan, row_slice_plan;
+    bool native_owner_move;
     union {
         int region_boundary;
         unsigned scratch;
         unsigned cursor_bytes;
     };
+    uint32_t cell_extent;
     Instruction *next;
 };
 
@@ -447,6 +453,19 @@ static inline bool list_update(Opcode code) {
 
 static inline unsigned path_indices(const Instruction *op) {
     return op->c && list_update(op->op) ? (unsigned)(op->imm >> 32) & 255 : 0;
+}
+
+static inline Type typed_outcome_payload(const Instruction *op) {
+    return (op->op == FAIL || op->op == CATCH || op->op == IF_REASON) ? (Type)(op->imm >> 32) : UNKNOWN;
+}
+
+static inline unsigned typed_outcome_family(const Instruction *op) {
+    if (op->op == FAIL) return (uint32_t)op->imm == P_CUSTOM ? PANIC : ERROR;
+    return (uint32_t)op->imm;
+}
+
+static inline unsigned typed_outcome_marker(unsigned family) {
+    return 1u << (family == PANIC ? P_CUSTOM : E_CUSTOM);
 }
 
 static inline bool valid_failure_output(const Instruction *op, int arguments) {
@@ -542,25 +561,73 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
     return NO_TEXT_KERNEL;
 }
 
-enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE };
-enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
+enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE, TEXT_HOME_BORROWED_HEADER };
+#include "table_result_mode.h"
 
 typedef struct {
-    unsigned offset;
+    unsigned offset : 28, unique_owner : 1, header_list_home : 1, header_list_static : 1, header_list_alias : 1;
     uint8_t reg;
-    uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, dynamic_slice : 1;
+    uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, view_list_home : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
     union {
         uint64_t immediate;
-        struct { int32_t slice_stride; uint32_t fixed_count; };
+        struct { bool view_list_borrowed_source, view_list_unique, view_list_alias; };
+        struct { uint32_t slice_width; uint32_t fixed_count; };
+        struct { Type table_kind; uint32_t table_anchor; };
         Instruction *literal, *fixed_origin;
+        const char *row_layout;
+        const struct RowBorrow *row_borrow;
         struct {
             int base;
             unsigned displacement;
         } address;
     };
 } Storage;
+
+/* Tables and packed scalar sequences share the two-word statically unique
+ * home, but their payload layouts and operations are distinct. The type
+ * exists only in compiler storage metadata. */
+static inline bool static_header_list_alias(Storage slot) {
+    return slot.header_list_home && slot.header_list_static && slot.header_list_alias && slot.table_anchor;
+}
+
+/* A compile-time home bit in a position unused by a normalized table
+ * type. It selects the unique text destructor for owners and nullable
+ * text read kernels for borrowed homes. It is never stored at runtime. */
+enum { NATIVE_TABLE_OWNED_TEXT = TABLE_FIXED };
+
+static inline Type native_table_home(Storage slot) {
+    return slot.list_home && (slot.unique_owner || slot.borrowed_list) && slot.packed && table_type(slot.table_kind) ?
+        (slot.table_kind & ~NATIVE_TABLE_OWNED_TEXT) : UNKNOWN;
+}
+
+static inline bool native_table_owns_text(Storage slot) {
+    return native_table_home(slot) && (slot.table_kind & NATIVE_TABLE_OWNED_TEXT);
+}
+
+static inline bool native_table_owned_keys(Storage slot) {
+    return native_table_owns_text(slot) && native_text_key_table_type(native_table_home(slot));
+}
+
+static inline bool native_table_owned_items(Storage slot) {
+    return native_table_owns_text(slot) && native_text_item_table_type(native_table_home(slot));
+}
+
+static inline int native_table_slot(const Instruction *op) {
+    switch (op->op) {
+    case TABLE_NEW: case TABLE_PUT: case TABLE_CLEAR: case TABLE_REPLACE:
+    case TABLE_UPDATE: case TABLE_COMBINE: case CLONE: return op->dst;
+    case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ:
+    case TABLE_EQUAL: case TABLE_COLLECT: case PRINT: return op->a;
+    default: return 0;
+    }
+}
+
+static inline Type native_table_operation(const Storage *storage, const Instruction *op) {
+    int slot = native_table_slot(op);
+    return slot ? native_table_home(storage[slot]) : UNKNOWN;
+}
 
 enum { IMMEDIATE = 16 };
 
@@ -631,24 +698,33 @@ struct Instance {
     const uint32_t *sizes;
     const Type *callable_types;
     uint8_t *text_access;
+    uint64_t text_result_aliases;
+    uint64_t table_key_result_loans, table_value_result_loans;
+    bool result_text_view;
     Type result, receiver_result, seed_result;
+    const char *principal_gap;
     unsigned outcomes, reason_mask;
+    OutcomeRow outcome_result, outcome_active;
+    unsigned typed_return_mask, legacy_custom_mask;
+    unsigned outcome_tag_offset, outcome_payload_offset;
+    bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
-    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_list_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
+    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_text_unique_result, typed_list_result, typed_list_unique_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
     uint16_t tail_slots;
-    uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_register_arguments;
-    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments;
-    int32_t *typed_list_strides;
+    uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
+    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     Dispatch *entry_dispatch;
     Resource *resources;
-    Storage *storage;
+    Storage *storage, *row_plan;
+    int *whole_text_borrows;
+    struct WholeTextLoanPlan *whole_text_plan;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;
@@ -661,6 +737,27 @@ struct Instance {
     Instance *next;
     struct Lowering *lowered;
 };
+
+static inline bool typed_outcome_row(OutcomeRow row) {
+    for (size_t j = 0; j < row.count; ++j) if (row.items[j].payload) return true;
+    return false;
+}
+
+static inline bool typed_outcome_return(const Instance *i) {
+    return typed_outcome_row(i->outcome_result) || typed_outcome_row(i->function->outcome_row);
+}
+
+static inline bool typed_outcome_body(const Instance *i) {
+    return i->outcome_active.count || typed_outcome_return(i);
+}
+
+static inline bool typed_outcome_indirect(const Instance *i) {
+    return typed_outcome_return(i) && !i->outcome_register;
+}
+
+static inline bool typed_outcome_frame(const Instance *i) {
+    return !i->outcome_leaf && (i->outcome_active.count || i->outcome_register);
+}
 
 static inline bool typed_text_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 && (i->typed_text_arguments & (UINT64_C(1) << index));
@@ -679,12 +776,33 @@ static inline bool typed_list_argument(Instance *i, int index) {
            (i->typed_list_arguments & (UINT64_C(1) << index));
 }
 
+static inline bool table_result_matches(const Instance *i, Storage slot) {
+    if (!slot.unique_owner || slot.borrowed_list || native_table_home(slot) != i->result) return false;
+    bool text = native_text_key_table_type(i->result) || native_text_item_table_type(i->result);
+    if (!text && !plain_scalar_table_type(i->result)) return false;
+    return table_result_mode_accepts(i->typed_table_result, text, native_table_owns_text(slot));
+}
+
+static inline bool typed_table_argument(const Instance *i, int index) {
+    return i->typed_arguments && (unsigned)index < 64 &&
+           (i->typed_table_arguments & (UINT64_C(1) << index));
+}
+
+/* A table argument borrows the caller's existing home. Local aliases of
+ * the argument share its pointer slot, not a new table or owner. */
+static inline bool indirect_table_home(const Instance *i, int index) {
+    Storage slot = i->storage[index];
+    return native_table_home(slot) && slot.borrowed_list &&
+        (!slot.table_anchor || (slot.table_anchor <= (unsigned)i->arguments &&
+                               typed_table_argument(i, (int)slot.table_anchor - 1)));
+}
+
 static inline bool typed_fixed_argument(Instance *i, int index) {
     return typed_list_argument(i, index) && (i->typed_fixed_arguments & (UINT64_C(1) << index));
 }
 
 static inline uint32_t borrowed_fixed_count(Storage slot) {
-    return slot.borrowed_list ? slot.fixed_count : 0;
+    return slot.borrowed_list && slot.packed && !native_table_home(slot) ? slot.fixed_count : 0;
 }
 
 unsigned typed_list_width(Instance *i, int index);
@@ -716,7 +834,8 @@ static inline bool inline_call(Instruction *op) {
 static inline unsigned frame_size(Instance *i) {
     Instance *body = native_body(i);
     if (body->compact_frame) return body->compact_frame;
-    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0);
+    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0) +
+           (typed_outcome_indirect(i) ? 16 : 0);
 }
 
 typedef struct {
@@ -761,13 +880,13 @@ typedef struct {
     struct TrialSuite *trials;
     Instance *instances, *main, *lemmas;
     Function *principal_function;
-    bool skip_type_seed;
+    bool skip_type_seed, explain_type_seed, require_algebraic_result;
     struct InstanceChunk *instance_chunk;
     Dispatch *dispatches, *cpu_dispatches;
     struct CodeSections *sections;
     struct ForeignExport *exports;
     unsigned cpu_tables;
-    bool cpu_regions, place_functions;
+    bool cpu_regions, place_functions, plain_typed_catches;
     Contexts *contexts;
     struct Catalog *catalogs;
     struct TypeCheck *type_checks;
@@ -913,6 +1032,8 @@ Type pool_type(Program *program, Token *site, Record *node);
 Type tuple_type(Token *t, Field *fields, int count);
 int value_slots(Type type);
 size_t layout_size(Type type, bool alignment);
+bool plain_outcome_payload(Type type);
+OutcomePayload native_outcome_payload_layout(Type type);
 size_t field_bytes(Field field, bool alignment);
 size_t field_order(const Record *r, int *order);
 Record *const *record_types(unsigned *count);
@@ -930,6 +1051,7 @@ void analyze(Program *program);
 void prepare_atomics(Program *program);
 void layout_atomics(Program *program);
 void explore_atomics(Program *program, unsigned schedules);
+void infer_table_result_loans(Program *program);
 void check_flow(Instance *instance);
 void project_lifetimes(Instance *fn);
 void restore_paths(Instance *instance);
@@ -944,6 +1066,14 @@ void assign_storage(Instance *instance, Program *program);
 bool compact_calls_allowed(Program *program);
 void select_compact_calls(Program *program);
 void select_typed_arguments(Program *program);
+bool projected_cell_candidates(Program *program);
+bool native_table_call_candidates(Program *program);
+void select_native_table_calls(Program *program);
+bool native_unique_text_result_candidates(Program *program);
+void select_native_unique_text_results(Program *program);
+bool native_unique_list_result_candidates(Program *program);
+void select_native_unique_list_results(Program *program);
+void select_native_cells(Program *program);
 void select_accounted_frames(Program *program);
 void select_static_stack_guards(Program *program);
 void select_typed_register_results(Program *program);
@@ -964,8 +1094,31 @@ static inline unsigned export_outcomes(const Function *f) {
     return f->outcomes | (f->single_thread ? PANIC : 0);
 }
 
+static inline unsigned function_reason_tag(const Function *f, Reason reason) {
+    uint16_t tag;
+    OutcomeAlternative item = {.builtin = reason, .family = reason < P_COUNT ? PANIC : ERROR};
+    if (!outcome_row_tag(f->outcome_row, item, &tag)) fatal("builtin outcome absent from declared row");
+    return tag;
+}
+
+/* Only the current builtin-only foreign adapters need this compact lookup
+ * table. It is derived from the declaration row rather than separately
+ * tracked by the parser. */
+static inline void function_reason_order(const Function *f, uint8_t order[R_COUNT]) {
+    memset(order, 0, R_COUNT);
+    unsigned errors = 0, panics = 0;
+    for (size_t j = 0; j < f->outcome_row.count; ++j) {
+        OutcomeAlternative item = f->outcome_row.items[j];
+        unsigned ordinal = item.family == PANIC ? panics++ : errors++;
+        if (item.builtin != R_OK) {
+            if (ordinal > UINT8_MAX) fatal("builtin adapter cannot encode typed outcome rows");
+            order[item.builtin] = (uint8_t)ordinal;
+        }
+    }
+}
+
 static inline unsigned wrong_thread_tag(const Function *f) {
-    return 0xc000u + (unsigned)__builtin_popcount(f->reason_mask & PANIC_MASK);
+    return outcome_tag_index(PANIC, (unsigned)outcome_row_family_count(f->outcome_row, PANIC));
 }
 
 Buffer library_file(Program *program, bool shared);

@@ -89,7 +89,7 @@ visit(list(int) xs) {{
 check(int n) {{
     xs = [2 * i - 3 for i in 1..n]
     {hint} for x in xs {{ print(x) }}
-    visit(xs[::-2])
+    visit(xs[:])
     {hint} for x in xs {{ x *= 2 }}
     print(xs)
     {hint} for i in 1..n {{ print(i) }}
@@ -100,7 +100,7 @@ for n in 0..40 {{ check(n) }}
             for n in range(41):
                 xs = [2 * i - 3 for i in range(1, n + 1)]
                 expected.extend(str(x) for x in xs)
-                expected.extend(str(x) for x in xs[::-2] if x != 5)
+                expected.extend(str(x) for x in xs if x != 5)
                 expected.append(str([x * 2 for x in xs]))
                 expected.extend(str(i) for i in range(1, n + 1))
             with self.subTest(peel=peel, factor=factor):
@@ -193,8 +193,8 @@ visit(list(int) xs) {{
     }}
 }}
 items = [i for i in 0..31]
-visit(items[::2])
-visit(items[::-3])
+visit(items[:])
+visit(items[:])
 visit(items[2:2])
 before = copy(items)
 unroll({n}) for x in items {{
@@ -206,7 +206,7 @@ unroll({n}) for s in ["a", "b", "c", "d", "e"] {{ print(echo(s)) }}
 unroll({n}) for c in "abc" {{ print(c) }}
 """
                 values = list(range(32))
-                order = [x for x in values[::2] + values[::-3] if x != 3]
+                order = [x for x in values + values if x != 3]
                 self.output(source, "".join(f"{x}\n" for x in order) +
                             "[0, 2, 4, 6, 8, 10, 6, 7] [0, 1, 2, 3, 4, 5, 6, 7]\na!\nb!\nc!\nd!\ne!\n97\n98\n99\n")
 

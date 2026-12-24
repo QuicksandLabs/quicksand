@@ -26,7 +26,7 @@ static void cancel(Job *job) {
     job->failed = true;
 }
 
-static void start(Program *program, const char *root, const char *command, unsigned workers, char *listing,
+static void start(Program *program, const char *root, const char *command, unsigned workers, const WorkOptions *options,
                   Job *job, struct pollfd *streams) {
     WorkMember *member = job->member;
     if (member->kind == MEMBER_DUNE) {
@@ -34,7 +34,7 @@ static void start(Program *program, const char *root, const char *command, unsig
         return;
     }
     if (member->kind == MEMBER_LIBRARY && !strcmp(command, "build")) command = "check";
-    char *args[24] = {"qs", (char *)command, "--root", (char *)root, member->entry->source.path,
+    char *args[28] = {"qs", (char *)command, "--root", (char *)root, member->entry->source.path,
                       format("-j%u", workers)};
     int n = 6;
     if (program->written_budget != DEFAULT_WRITTEN_BUDGET) {
@@ -44,7 +44,10 @@ static void start(Program *program, const char *root, const char *command, unsig
     if (program->explicit_target) args[n++] = format("--target=%s", target_label(program));
     if (program->model) args[n++] = format("--cpu=%s", machine_name(program->model));
     if (program->numa_target) args[n++] = "--numa";
-    if (listing && !strcmp(command, "build")) args[n++] = listing;
+    if (options->listing && !strcmp(command, "build")) args[n++] = options->listing;
+    if (options->inference) args[n++] = (char *)options->inference;
+    if (program->require_algebraic_result) args[n++] = "--require-algebraic-result";
+    if (program->skip_type_seed) args[n++] = "--no-type-seed";
     if (program->examples) args[n++] = "--examples";
     if (program->no_cache) args[n++] = "--no-cache";
     if (program->warnings_as_errors) args[n++] = "-Werror";
@@ -129,14 +132,14 @@ static bool finish(Job *job) {
 }
 
 static bool wave(Program *program, const char *root, const char *command, WorkMember **members,
-                 size_t count, char *listing) {
+                 size_t count, const WorkOptions *options) {
     Job jobs[MEMBER_JOBS] = {0};
     struct pollfd streams[MEMBER_JOBS * 2];
     size_t active = 0;
     for (size_t i = 0; i < count * 2; ++i) streams[i] = (struct pollfd){.fd = -1, .events = POLLIN};
     for (size_t i = 0; i < count; ++i) {
         jobs[i].member = members[i];
-        start(program, root, command, program->jobs / (unsigned)count, listing, jobs + i, streams + 2 * i);
+        start(program, root, command, program->jobs / (unsigned)count, options, jobs + i, streams + 2 * i);
         if (jobs[i].pid > 0) active += 2;
     }
     while (active) {
@@ -177,7 +180,7 @@ int work_batch(Program *program, const char *root, const char *command, WorkOpti
     bool success = true;
     for (size_t i = 0; i < count; i += width) {
         size_t n = count - i < width ? count - i : width;
-        if (!wave(program, root, command, selected + i, n, options->listing)) success = false;
+        if (!wave(program, root, command, selected + i, n, options)) success = false;
     }
     return success ? 0 : 1;
 }

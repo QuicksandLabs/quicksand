@@ -7,8 +7,15 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
+typedef struct TypeOutcomeTerm {
+    TypeTermId payload;
+    unsigned family;
+    Token *site;
+    struct TypeOutcomeTerm *next;
+} TypeOutcomeTerm;
+
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, THREAD_SHAPE, POINTER_PATTERN_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, POOL_ANCHOR_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE } TypeTermKind;
 
 typedef struct {
     Token *name, *site;
@@ -26,7 +33,7 @@ typedef struct {
     union { Node *literal; Token *const *tuple_names; };
     Module *scope;
     const struct TypeRule *rule;
-    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index, exact_result, view_contract;
+    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index, exact_result, view_contract, literal_context;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -37,10 +44,13 @@ typedef struct {
     TypeTermId lower, upper;
 } TypeEdge;
 
+typedef enum { STORE_CONVERTIBLE, STORE_ASSIGN, STORE_INITIALIZE, STORE_ELEMENT, STORE_REASON } TypeStoreKind;
+
 typedef struct TypeStore {
     TypeEdge edge;
     Token *site;
     struct TypeStore *next;
+    TypeStoreKind kind;
 } TypeStore;
 
 typedef struct TypeEquality {
@@ -64,8 +74,10 @@ typedef struct TypeOperation {
     Token *method;
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
-    unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method;
+    unsigned count, label_count;
+    TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
+    TypeTermId join_predicate; /* term ID plus one, zero means unconditional */
+    bool nullable_choice, link_presence, binary, formatting, dependent_cast, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, stream_store, iteration_write, disjoint, list_sum, reassociate, reverse_option;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -92,7 +104,9 @@ typedef struct TypeSolver TypeSolver;
 typedef TypeTermId (*TypeOverloadInference)(void *context, Function *function,
                                             const Type *arguments, unsigned count, Token *site);
 typedef bool (*TypeCallableInference)(void *context, TypeTermId callable, TypeTermId application, Token *site);
+typedef TypeTermId (*TypeProjectionInference)(void *context, Type type, Module *scope, Token *site);
 typedef void (*TypeKeywordFallbackInference)(void *context, TypeTermId requirement, Token *site);
+typedef void (*TypeDatabaseInference)(void *context, Type receiver, TypeTermId requirement, Token *site);
 
 /* Streaming checked lower bounds at a concrete ABI boundary. */
 typedef struct {
@@ -103,9 +117,12 @@ bool type_concrete_subtype(Type from, Type to);
 Type type_concrete_join(Type a, Type b, Token *site);
 Type type_scalar_result(Operator op, Type operands);
 void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site);
+Type type_validate_principal_return(Type principal, Type actual, Type previous, Token *site);
 
 TypeSolver *type_solver(void);
 TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);
+typedef Type (*TypeSolverLocalAction)(TypeSolver *, void *);
+Type type_solver_with_local(TypeSolverLocalAction action, void *context);
 TypeTermId type_variable(TypeSolver *s, Token *site);
 TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
@@ -117,7 +134,13 @@ TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, cons
                                      unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_keyword_field(TypeSolver *s, Token *name, TypeTermId result, EffectRowId effects);
 TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
+TypeTermId type_pointer_pattern(TypeSolver *s, Type pattern, TypeTermId pointee, Token *site);
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
+TypeTermId type_pointer_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
+void type_require_link_pointer(TypeSolver *s, TypeTermId pointer, bool write, Token *site);
+void type_require_pool_anchor(TypeSolver *s, TypeTermId owner, Type node, Token *field, bool indirect, Module *scope, Token *site);
+TypeTermId type_database_operation(TypeSolver *s, TypeTermId receiver, TypeTermId result, Token *site);
+void type_require_database_row(TypeSolver *s, TypeTermId row, Token *site);
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
                                  TypeTermId result, bool write, bool membership, EffectRowId effects,
                                  Module *module, Token *site);
@@ -132,6 +155,7 @@ TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool
 void type_check_indexes(TypeSolver *s, bool concrete);
 void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site);
 void type_require_copy(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site);
+TypeTermId type_copy_result(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site);
 void type_require_printable(TypeSolver *s, TypeTermId operand, Module *scope, Token *site);
 void type_require_capture_write(TypeSolver *s, TypeTermId operand, Token *site);
 bool type_plain_list(Type type);
@@ -142,12 +166,26 @@ const ComputedSize *type_computed_sizes(const TypeSolver *s);
 TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site);
 TypeTermId type_fixed_record_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site);
 TypeTermId type_fixed_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site);
+TypeTermId type_refinement_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site);
 TypeTermId type_fixed_initializer(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site);
 TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token *site);
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
+TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, Token *site);
+TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
+TypeTermId type_conditional_join(TypeSolver *s, TypeTermId predicate, TypeTermId left,
+                                TypeTermId right, Module *module, Token *site);
+TypeTermId type_nullable_choice(TypeSolver *s, TypeTermId success, TypeTermId expected, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_link_presence(TypeSolver *s, TypeTermId pointer, TypeTermId expected, Module *module, Token *site);
+TypeTermId type_match_join(TypeSolver *s, const TypeTermId *arms, unsigned count, Module *module, Token *site);
+void type_expect_join(TypeSolver *s, TypeTermId result, TypeTermId expected);
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_list_sum_operation(TypeSolver *s, TypeTermId list, TypeTermId split, bool has_split, bool reassociate, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_prefetch_operation(TypeSolver *s, TypeTermId base, TypeTermId index, bool indexed, TypeTermId locality, bool has_locality, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_stream_operation(TypeSolver *s, TypeTermId base, Module *module, Token *site);
+TypeTermId type_iteration_write_operation(TypeSolver *s, TypeTermId base, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_disjoint_operation(TypeSolver *s, TypeTermId first, TypeTermId second, Module *module, Token *site);
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 bool type_tuple_lower(TypeSolver *s, TypeTermId id, TypeTermId *tuple);
 TypeTermId type_rest_tuple(TypeSolver *s, bool keywords, Token *site);
@@ -175,6 +213,14 @@ void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsi
 void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
                           unsigned replaced, unsigned replacement, Token *site);
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons);
+void type_payload_add(TypeSolver *s, EffectRowId row, unsigned family, TypeTermId payload, Token *site);
+void type_payload_limit(TypeSolver *s, EffectRowId row, OutcomeRow allowed);
+void type_payload_family_binding(TypeSolver *s, EffectRowId row, unsigned family, Token *site);
+void type_handle_payloads(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
+                          OutcomeRow payloads, Token *site);
+const TypeOutcomeTerm *type_payloads(const TypeSolver *s, EffectRowId row);
+unsigned type_payload_families(const TypeSolver *s, EffectRowId row);
+
 void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
 unsigned type_reasons(const TypeSolver *s, EffectRowId row);
 void type_reason_defer(TypeSolver *s, EffectRowId row, unsigned reasons);
@@ -183,16 +229,25 @@ void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open);
 void type_solve(TypeSolver *s);
 void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site);
+void type_require_storage(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site, TypeStoreKind kind);
 void type_require_type_list(TypeSolver *s, TypeTermId value, const struct TypeRule *rule, Token *site);
 void type_check_lists(TypeSolver *s, bool concrete);
 void type_check_stores(TypeSolver *s, bool concrete);
+void type_check_literals(TypeSolver *s, bool concrete);
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Module *module, Token *site);
+void type_goto_selector(TypeSolver *s, TypeTermId selector, unsigned labels, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                    unsigned count, Module *module, const Function *signature, Token *site);
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                  unsigned count, Module *module, Token *method, Token *site);
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
-TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site);
+TypeTermId type_dependent_cast_operation(TypeSolver *s, TypeTermId value, TypeTermId target, Module *module, Token *site);
+TypeTermId type_intrinsic_operation(TypeSolver *s, unsigned kind, const TypeTermId *args, unsigned count,
+                                    Module *module, Token *site);
+TypeTermId type_vector_operation(TypeSolver *s, Type vector, const TypeTermId *args, unsigned count,
+                                 Module *module, Token *site);
+TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
+TypeTermId type_text_conversion(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
 TypeTermId type_project_address(TypeSolver *s, TypeTermId value, TypeTermId pointer, bool indexed,
                                 bool read_only, Module *module, Token *site);
@@ -202,12 +257,17 @@ const TypeOperation *type_operations(const TypeSolver *s);
 TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, struct Unit *unit, unsigned mode, Module *module, Token *site);
 void type_operator_effect_row(TypeSolver *s, EffectRowId row);
 void type_method_read_only(TypeSolver *s, bool read_only);
+void type_method_reverse_option(TypeSolver *s);
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context);
+void type_infer_projections(TypeSolver *s, TypeProjectionInference inference, void *context);
 void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference inference, void *context);
-void type_check_operators(TypeSolver *s);
+void type_infer_database(TypeSolver *s, TypeDatabaseInference inference, void *context);
+void type_check_operators(TypeSolver *s, bool latent, EffectRowId row);
+bool type_unique_function_lower(const TypeSolver *s, TypeTermId id, TypeTermId *arrow);
 const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);
+Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site);
 Type type_single_atom(const TypeSolver *s, TypeTermId id);
 TypeAtomSet type_atom_set(Type atom);
 Type type_atom_singleton(TypeAtomSet atoms);

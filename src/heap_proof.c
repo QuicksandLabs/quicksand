@@ -16,7 +16,8 @@ typedef struct HeapBound {
 
 typedef struct {
     uint32_t extent, charge, spare, lower, table;
-    bool stack;
+    uint32_t children, child_bound; // accounted key storage and its independent-copy upper bound
+    bool stack, plain_row;
     const RowLayout *layout;
 } Slot;
 
@@ -41,6 +42,7 @@ typedef struct {
 
 typedef struct {
     HeapBound *bounds, *result;
+    Instance *instance;
     Collection *collections;
     Point *points;
     uint32_t *ready;
@@ -118,6 +120,14 @@ static bool merge(Proof *p, Label *label, size_t extra) {
                 a->charge = b.charge;
                 changed = true;
             }
+            if (a->children > b.children) {
+                a->children = b.children;
+                changed = true;
+            }
+            if (a->child_bound < b.child_bound) {
+                a->child_bound = point->updates < 4 ? b.child_bound : UINT32_MAX;
+                changed = true;
+            }
             if (a->spare > b.spare) {
                 a->spare = b.spare;
                 changed = true;
@@ -130,8 +140,9 @@ static bool merge(Proof *p, Label *label, size_t extra) {
                 a->lower = b.lower;
                 changed = true;
             }
-            if (a->layout && a->layout != b.layout) {
+            if (a->layout && (a->layout != b.layout || a->plain_row != b.plain_row)) {
                 a->layout = NULL;
+                a->plain_row = false;
                 changed = true;
             }
         }
@@ -174,20 +185,23 @@ static bool reservation(Proof *p, size_t payload, uint32_t *charge, size_t *usab
 
 static void forget(Slot *slot) {
     slot->charge = 0;
+    slot->children = 0;
     slot->spare = 0;
     slot->stack = false;
 }
 
 static bool discard(Proof *p, Slot *slot) {
-    if (slot->charge > p->live) return false;
-    p->live -= slot->charge;
+    size_t charge = (size_t)slot->charge + slot->children;
+    if (charge > p->live) return false;
+    p->live -= charge;
     *slot = (Slot){0};
     return true;
 }
 
 static bool replace_block(Proof *p, Slot *dst, Slot next) {
-    if (!peak(p, next.charge) || !discard(p, dst)) return false;
-    p->live += next.charge;
+    size_t charge = (size_t)next.charge + next.children;
+    if (!peak(p, charge) || !discard(p, dst)) return false;
+    p->live += charge;
     *dst = next;
     return true;
 }
@@ -204,13 +218,19 @@ static bool make_list(Proof *p, Slot *dst, size_t count, size_t stride, bool fil
     return replace_block(p, dst, result);
 }
 
-static bool make_rows(Proof *p, Slot *dst, const RowLayout *layout, size_t count, bool filled) {
+static bool plain_row_slot(Proof *p, int slot) {
+    return p->instance->storage && slot > 0 && unique_row_home(p->instance->storage[slot]);
+}
+
+static bool make_rows(Proof *p, Slot *dst, const RowLayout *layout, size_t count, bool filled, bool plain) {
     if (!layout) return false;
-    Slot result = {.extent = extent(filled ? count : 0), .layout = layout};
+    Slot result = {.extent = extent(filled ? count : 0), .layout = layout, .plain_row = plain};
     if (count) {
         size_t usable;
-        if (!reservation(p, row_payload(layout, count), &result.charge, &usable)) return false;
-        result.spare = (uint32_t)row_capacity(layout, usable) - (filled ? (uint32_t)count : 0);
+        size_t payload = plain ? plain_row_payload(layout, count) : row_payload(layout, count);
+        if (!reservation(p, payload, &result.charge, &usable)) return false;
+        size_t capacity = plain ? plain_row_capacity(layout, usable) : row_capacity(layout, usable);
+        result.spare = (uint32_t)capacity - (filled ? (uint32_t)count : 0);
     }
     return replace_block(p, dst, result);
 }
@@ -269,11 +289,23 @@ static bool capacity_charge(Proof *p, Instruction *make, size_t count, uint32_t 
         return true;
     }
     size_t capacity = count == 1 ? count : 2 * (count - 1);
-    if (make->op == ROW_NEW)
-        return reservation(p, row_payload((const RowLayout *)make->text, capacity), charge, NULL);
+    if (make->op == ROW_NEW) {
+        const RowLayout *layout = (const RowLayout *)make->text;
+        return reservation(p, plain_row_slot(p, make->dst) ?
+                           plain_row_payload(layout, capacity) : row_payload(layout, capacity), charge, NULL);
+    }
     size_t stride = element_bytes(element(make->imm));
     size_t prefix = stride == SLOT_SIZE ? MANAGED_PREFIX : 0;
     return reservation(p, capacity * stride + prefix, charge, NULL);
+}
+
+static TableStorage proven_table_layout(Proof *p, const Slot *dst, Type type, uint32_t capacity) {
+    if (p->instance->storage) {
+        Type native = native_table_home(p->instance->storage[dst - p->slots]);
+        if (native_text_key_table_type(native)) return native_text_table_storage(type, capacity);
+        if (native_text_item_table_type(native)) return native_text_item_table_storage(type, capacity);
+    }
+    return table_storage(type, capacity);
 }
 
 static bool collect(Proof *p, Slot *dst, Collection *loop) {
@@ -284,16 +316,20 @@ static bool collect(Proof *p, Slot *dst, Collection *loop) {
     if (count > MAX_LENGTH) return false;
     uint32_t current, previous;
     if (loop->make->op == TABLE_CLEAR) {
+        // Child header allocations are not accounted for by the
+        // scalar collection summary. Do not certify an incomplete bound.
+        if (p->instance->storage && native_table_owns_text(p->instance->storage[loop->make->dst]))
+            return false;
         Type type = (Type)loop->make->imm;
         Slot next = {.extent = extent(count), .table = 1};
         if (count) {
             uint32_t capacity = table_capacity(count);
             if (!capacity) return false;
-            size_t bytes = table_storage(type, capacity).bytes;
+            size_t bytes = proven_table_layout(p, dst, type, capacity).bytes;
             if (bytes > MAX_HEAP || !reservation(p, bytes, &current, NULL)) return false;
             previous = 0;
             if (capacity > TABLE_MINIMUM &&
-                !reservation(p, table_storage(type, capacity / 2).bytes, &previous, NULL)) return false;
+                !reservation(p, proven_table_layout(p, dst, type, capacity / 2).bytes, &previous, NULL)) return false;
             next.charge = current + previous;
             next.table = (uint32_t)bytes + 1;
         }
@@ -302,7 +338,8 @@ static bool collect(Proof *p, Slot *dst, Collection *loop) {
     if (!capacity_charge(p, loop->make, count, &current) ||
         !capacity_charge(p, loop->make, count ? count - 1 : 0, &previous)) return false;
     const RowLayout *layout = loop->make->op == ROW_NEW ? (const RowLayout *)loop->make->text : NULL;
-    return replace_block(p, dst, (Slot){.extent = extent(count), .charge = current + previous, .layout = layout});
+    return replace_block(p, dst, (Slot){.extent = extent(count), .charge = current + previous, .layout = layout,
+        .plain_row = layout && plain_row_slot(p, loop->make->dst)});
 }
 
 static bool grow(Proof *p, Slot *dst, size_t payload, uint32_t length) {
@@ -319,15 +356,15 @@ static bool grow(Proof *p, Slot *dst, size_t payload, uint32_t length) {
     return true;
 }
 
-static size_t table_bytes(Type type, size_t count) {
+static size_t table_bytes(Proof *p, Slot *dst, Type type, size_t count) {
     uint32_t capacity = table_capacity(count);
-    return capacity ? table_storage(type, capacity).bytes : SIZE_MAX;
+    return capacity ? proven_table_layout(p, dst, type, capacity).bytes : SIZE_MAX;
 }
 
 static bool new_table(Proof *p, Slot *dst, Type type, size_t reserve) {
     Slot next = {.extent = extent(reserve != 0), .table = 1};
     if (reserve) {
-        size_t payload = table_bytes(type, reserve);
+        size_t payload = table_bytes(p, dst, type, reserve);
         if (payload > MAX_HEAP || !reservation(p, payload, &next.charge, NULL)) return false;
         next.table = (uint32_t)payload + 1;
         next.spare = table_limit(table_capacity(reserve)) - 1;
@@ -345,7 +382,7 @@ static bool change_table(Proof *p, Slot *dst, Type type, bool insert) {
         return true;
     }
     if (dst->table == 1) return insert && new_table(p, dst, type, 1);
-    size_t bytes = insert ? table_bytes(type, count) : 0;
+    size_t bytes = insert ? table_bytes(p, dst, type, count) : 0;
     if (bytes < dst->table - 1) bytes = dst->table - 1;
     if (bytes > MAX_HEAP || !grow(p, dst, bytes, extent(count))) return false;
     dst->table = (uint32_t)bytes + 1;
@@ -356,13 +393,13 @@ static bool table_batch(Proof *p, Slot *dst, Type type, size_t count, size_t pre
     if (!count) return new_table(p, dst, type, 0);
     uint32_t capacity = table_capacity(count);
     if (!capacity) return false;
-    size_t bytes = table_storage(type, capacity).bytes;
+    size_t bytes = proven_table_layout(p, dst, type, capacity).bytes;
     if (bytes < previous) bytes = previous;
     Slot result = {.extent = extent(count)};
     if (bytes > MAX_HEAP || !reservation(p, bytes, &result.charge, NULL)) return false;
     result.table = (uint32_t)bytes + 1;
     if (capacity > TABLE_MINIMUM) {
-        size_t prior = table_storage(type, capacity / 2).bytes;
+        size_t prior = proven_table_layout(p, dst, type, capacity / 2).bytes;
         uint32_t charge;
         if (!reservation(p, prior, &charge, NULL) || !peak(p, (size_t)result.charge + charge)) return false;
     }
@@ -393,7 +430,8 @@ static bool resize_list(Proof *p, Slot *dst, Type type, size_t extra) {
         return true;
     }
     size_t capacity = extra && 2 * old > needed ? 2 * old : needed;
-    if (dst->layout) return grow(p, dst, row_payload(dst->layout, capacity), extent(needed));
+    if (dst->layout) return grow(p, dst, dst->plain_row ? plain_row_payload(dst->layout, capacity) :
+                                row_payload(dst->layout, capacity), extent(needed));
     size_t stride = element_bytes(element(type));
     size_t prefix = stride == SLOT_SIZE ? MANAGED_PREFIX : 0;
     return grow(p, dst, capacity * stride + prefix, extent(needed));
@@ -512,6 +550,8 @@ static bool transfer(Proof *p, Instruction *op) {
         else if (op->dst) *dst = (Slot){0};
         return true;
     }
+    bool owning_table = p->instance->storage && native_table_owns_text(p->instance->storage[op->dst]);
+    bool owning_items = owning_table && native_table_owned_items(p->instance->storage[op->dst]);
     switch (op->op) {
     case CONSTANT:
         *dst = (Slot){.extent = extent(op->imm), .lower = (uint32_t)op->imm};
@@ -523,6 +563,15 @@ static bool transfer(Proof *p, Instruction *op) {
         if (dst == a) return true;
         if (!discard(p, dst)) return false;
         *dst = *a;
+        if (p->instance->storage && (p->instance->storage[op->dst].header_list_alias ||
+            (p->instance->whole_text_borrows && p->instance->whole_text_borrows[op->dst]) ||
+            (p->instance->storage[op->dst].borrowed_list &&
+             (native_table_home(p->instance->storage[op->dst]) || op->cell_read_alias)))) {
+            // The owner remains live in its own slot; the borrow carries
+            // its extent but never its allocation charge.
+            forget(dst);
+            return true;
+        }
         if (!op->next || op->next->op != DROP || op->next->dst != op->a) forget(dst);
         forget(a);
         return true;
@@ -540,22 +589,68 @@ static bool transfer(Proof *p, Instruction *op) {
     case OPEN_VIEW:
         memset(dst, 0, sizeof(Slot) * (size_t)value_slots(op->imm));
         return true;
-    case TABLE_NEW:
+    case TABLE_NEW: {
+        Slot *header = owning_items ? b : a;
+        uint32_t moved = header->charge, bound = 0;
+        if (owning_table && (!header->extent ||
+            !reservation(p, TEXT_PREFIX + (size_t)header->extent *
+                         text_width(owning_items ? table_item(op->imm) : table_key(op->imm)), &bound, NULL)))
+            return false;
         forget(a);
         if (op->b) forget(b);
-        return new_table(p, dst, (Type)op->imm, op->imm >> 32);
+        if (!new_table(p, dst, (Type)op->imm, op->imm >> 32)) return false;
+        if (owning_table) {
+            // The header was already accounted for when it was allocated.
+            // On successful first insertion its charge follows the owner.
+            dst->children = moved;
+            dst->child_bound = bound;
+        }
+        return true;
+    }
     case TABLE_CLEAR:
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return new_table(p, dst, (Type)op->imm, 0);
-    case TABLE_PUT:
+    case TABLE_PUT: {
+        Slot *header = owning_items ? b : a;
+        uint32_t moved = header->charge, bound = 0;
+        bool was_empty = dst->extent == 1;
+        if (owning_table && (!header->extent ||
+            !reservation(p, TEXT_PREFIX + (size_t)header->extent *
+                         text_width(owning_items ? table_item(op->imm) : table_key(op->imm)), &bound, NULL)))
+            return false;
         forget(a);
         if (op->b) forget(b);
-        if (p->collections[op->dst].append == op) return true;
-        return change_table(p, dst, (Type)op->imm, true);
+        if (p->collections[op->dst].append == op) return !owning_table;
+        if (!change_table(p, dst, (Type)op->imm, true)) return false;
+        if (owning_table) {
+            if (bound > MAX_HEAP || dst->child_bound > MAX_HEAP - bound) return false;
+            dst->child_bound += bound;
+            // If the key was a duplicate, the incoming charge was
+            // released rather than stored. Never subtract it without
+            // proving insertion; retaining an upper bound is safe.
+            if (was_empty) dst->children = moved;
+            else if (owning_items) dst->children = 0;
+        }
+        return true;
+    }
     case TABLE_REPLACE:
+        if (owning_items) {
+            uint32_t bound;
+            if (!a->extent || !reservation(p, TEXT_PREFIX + (size_t)a->extent * text_width(table_item(op->imm)), &bound, NULL) ||
+                bound > MAX_HEAP || dst->child_bound > MAX_HEAP - bound) return false;
+            dst->child_bound += bound;
+            // The old charge is unknown after a replacement. Do not
+            // subtract a child charge unless the stored extent is proven.
+            dst->children = 0;
+        }
         forget(a);
         return change_table(p, dst, (Type)op->imm, false);
     case TABLE_REMOVE:
+        // A popped owning item transfers an unknown allocation to the
+        // caller slot; no exact finite heap certificate until tracked.
+        if (p->instance->storage && native_table_owned_items(p->instance->storage[op->a])) return false;
+        if (p->instance->storage && native_table_owned_keys(p->instance->storage[op->a]))
+            a->children = 0; // which accounted key was removed is unknown
         if (!change_table(p, a, UNKNOWN, false)) return false;
         if (!(uint32_t)op->imm && a->extent > 1) --a->extent;
         break;
@@ -570,15 +665,18 @@ static bool transfer(Proof *p, Instruction *op) {
         if ((unsigned)op->imm == TABLE_INTERSECTION && b->extent - 1 < count) count = b->extent - 1;
         return table_batch(p, dst, (Type)(op->imm >> 32), count, 0);
     }
-    case TABLE_COLLECT:
-        return a->extent && make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
+    case TABLE_COLLECT: {
+        size_t width = p->instance->storage && p->instance->storage[op->dst].header_list_home ?
+                       sizeof(uint64_t) : element_bytes(element(type));
+        return a->extent && make_list(p, dst, a->extent - 1, width, true);
+    }
     case ROW_NEW:
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
-        return make_rows(p, dst, (const RowLayout *)op->text, op->imm, false);
+        return make_rows(p, dst, (const RowLayout *)op->text, op->imm, false, plain_row_slot(p, op->dst));
     case ROW_CLEAR:
-        return replace_block(p, dst, (Slot){.layout = dst->layout, .extent = 1});
+        return replace_block(p, dst, (Slot){.layout = dst->layout, .extent = 1, .plain_row = dst->plain_row});
     case ROW_CLONE:
-        return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true);
+        return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true, plain_row_slot(p, op->dst));
     case ROW_ORDER:
         return a->extent && make_list(p, dst, a->extent - 1, sizeof(uint32_t), true);
     case ROW_GET: {
@@ -600,7 +698,7 @@ static bool transfer(Proof *p, Instruction *op) {
     case ROW_APPEND: case ROW_SET: case ROW_INSERT:
         for (int j = row_slots(op, 1); j; --j) forget(a + j - 1);
         if (p->collections[op->dst].append == op) return true;
-        return resize_list(p, dst, op->contract->type | LIST, op->op != ROW_SET);
+        return (op->op == ROW_SET && dst->plain_row) || resize_list(p, dst, op->contract->type | LIST, op->op != ROW_SET);
     case ROW_EXTEND:
         return a->extent && resize_list(p, dst, op->contract->type | LIST, a->extent - 1);
     case ROW_REMOVE:
@@ -614,7 +712,7 @@ static bool transfer(Proof *p, Instruction *op) {
         memset(dst, 0, sizeof(Slot) * (size_t)row_slots(op, 0));
         return true;
     case ROW_REVERSE: case ROW_SORT:
-        return resize_list(p, dst, op->contract->type | LIST, 0);
+        return dst->plain_row || resize_list(p, dst, op->contract->type | LIST, 0);
     case NEW_LIST:
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return make_list(p, dst, list_reserve(op->imm), element_bytes(element(type)), false);
@@ -632,7 +730,7 @@ static bool transfer(Proof *p, Instruction *op) {
                           .spare = filled ? 0 : (uint32_t)count};
             return replace_block(p, dst, value);
         }
-        if (layout) return make_rows(p, dst, layout, count, filled);
+        if (layout) return make_rows(p, dst, layout, count, filled, false);
         if (string(type)) return make_text(p, dst, count, text_width(type), false);
         return make_list(p, dst, count, element_bytes(element(type)), filled);
     }
@@ -666,12 +764,40 @@ static bool transfer(Proof *p, Instruction *op) {
         return reservation(p, n * element_bytes(element(type)), &work, NULL) && peak(p, work);
     }
     case VIEW:
+        // A compiler-selected owning snapshot allocates at formation.
+        // The old generic retained view did not; do not undercount the
+        // live source and independent payload in static heap ceilings.
+        if (op->row_slice_plan == SLICE_COPY)
+            return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true, plain_row_slot(p, op->dst));
+        if (op->slice_plan == SLICE_COPY)
+            return a->extent && make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
+        if (op->row_slice_plan == SLICE_BORROW || op->slice_plan == SLICE_BORROW)
+            return replace_block(p, dst, (Slot){.extent = a->extent, .layout = a->layout, .plain_row = a->plain_row});
         forget(a);
-        *dst = (Slot){.extent = a->extent, .layout = a->layout};
+        *dst = (Slot){.extent = a->extent, .layout = a->layout, .plain_row = a->plain_row};
         return true;
     case CLONE:
         if (!a->extent) return false;
-        if (type & LIST) return make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
+        if (table_type((Type)op->imm)) {
+            if (!a->table) return false;
+            if (a->extent == 1) return replace_block(p, dst, (Slot){.extent = 1, .table = 1});
+            // The legacy managed copy recursively allocates children.
+            // Do not certify a static ceiling from only the table's bytes.
+            if (!plain_scalar_table_type((Type)op->imm) &&
+                !(p->instance->storage && (native_text_key_table_type(native_table_home(p->instance->storage[op->dst])) ||
+                    native_text_item_table_type(native_table_home(p->instance->storage[op->dst])))))
+                return false;
+            Slot copy = *a;
+            if (!reservation(p, a->table - 1, &copy.charge, NULL)) return false;
+            if (owning_table) {
+                if (copy.child_bound > MAX_HEAP) return false;
+                copy.children = copy.child_bound;
+            }
+            return replace_block(p, dst, copy);
+        }
+        if (type & LIST) return make_list(p, dst, a->extent - 1,
+            p->instance->storage && p->instance->storage[op->dst].header_list_static ?
+                sizeof(uint64_t) : element_bytes(element(type)), true);
         return make_text(p, dst, a->extent - 1, text_width(type), false);
     case INPUT: {
         Slot line = {.extent = extent(op->imm)};
@@ -698,6 +824,10 @@ static bool transfer(Proof *p, Instruction *op) {
         return make_text(p, dst, (size_t)(a->extent - 1) * (wide_string(type) ? 1 : 3),
                          text_width(type), false);
     case STRING_OP:
+        if (type == TEXT_REVERSED) {
+            Type encoding = (Type)(op->imm >> 8);
+            return a->extent && make_text(p, dst, a->extent - 1, text_width(encoding), false);
+        }
         if (type == UPPER || type == LOWER) {
             size_t count = a->extent ? a->extent - 1 : 0;
             Type encoding = (Type)(op->imm >> 8);
@@ -784,7 +914,7 @@ static Token *measure(Instance *i, HeapBound *bounds, Workspace *space) {
     Point *points = (Point *)(void *)space->data;
     Collection *loops = (Collection *)(void *)(points + positions);
     Slot *slots = (Slot *)(void *)(loops + i->slots);
-    Proof proof = {.bounds = bounds, .result = bounds + i->ordinal, .points = points,
+    Proof proof = {.bounds = bounds, .result = bounds + i->ordinal, .instance = i, .points = points,
                    .ready = (uint32_t *)(void *)(slots + (labels + 1) * i->slots),
                    .collections = loops, .remaining = PROOF_BYTES,
                    .slots = slots, .count = (unsigned)i->slots, .bytes = bytes, .positions = positions};

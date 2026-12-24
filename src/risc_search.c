@@ -2,13 +2,9 @@
 #include "listing.h"
 
 static void unit(Risc *e, unsigned width, RRegister value, RRegister index, bool needle) {
-    RRegister stride = needle ? RR_A5 : RR_A4;
     RRegister start = needle ? RR_A2 : RR_A0;
     if (width == 2) {
         r_shift(e, LEFT, value, index, 1);
-        index = value;
-    } else if (e->strided) {
-        r_binary(e, MUL, value, index, stride);
         index = value;
     }
     r_binary(e, ADD, value, start, index);
@@ -175,10 +171,6 @@ void r_search(Risc *e, RFunction *f, Instruction *op) {
     r_move(e, RR_A1, r_length(e, f, haystack, RR_T1));
     r_move(e, RR_A2, r_read(e, f, needle, 0, RR_T0));
     r_move(e, RR_A3, r_length(e, f, needle, RR_T1));
-    if (width == 1 && e->strided) {
-        r_stride(e, f, haystack, RR_A4);
-        r_stride(e, f, needle, RR_A5);
-    }
     r_load(e, RR_A6, op->op == COUNT);
     r_call(e, e->search + width - 1);
     if (op->op == FIND) r_branch(e, RC_LT, RR_A0, RR_ZERO, r_failure(e, op->token, R_ABSENT));

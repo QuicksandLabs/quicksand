@@ -30,6 +30,512 @@ class ScalarCallingConvention(CompilerCase):
         self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
         return code
 
+    def test_typed_outcome_payloads_return_in_registers_and_native_storage(self):
+        source = """
+struct BadOffset { int offset }
+struct RetryLater { int delay }
+struct EmptyError {}
+struct Info { int8 low; uint16 high; float f }
+struct WideError { int64 offset; Info info; double real; bool flag }
+int? err(BadOffset | RetryLater) produce(int n) {
+    if n < 0 { return err(BadOffset(n)) }
+    if n == 0 { return err(RetryLater(12)) }
+    if n == 2 { return none }
+    return n
+}
+noinline int? err(RetryLater | BadOffset) relay(int n) { return produce(n) }
+int err(WideError | EmptyError) wide(int n) {
+    if n < 0 { return err(WideError((int64)n, Info((int8)-8,(uint16)4321,1.25),2.5,true)) }
+    if n == 0 { return err(EmptyError()) }
+    return n
+}
+int panic(BadOffset) broken(int n) {
+    if n < 0 { return panic(BadOffset(n)) }
+    return n
+}
+n=read_int(stdin)
+print(match relay(n) {
+    ok(v) => v
+    none => -1
+    err(BadOffset e) => e.offset
+    err(RetryLater e) => e.delay
+})
+match wide(n) {
+    ok(v) => { print(v) }
+    err(WideError e) => { print(e.offset,e.info.low,e.info.high,e.info.f,e.real,e.flag) }
+    err(EmptyError _) => { print("empty") }
+}
+print(match broken(n) { ok(v) => v; panic(BadOffset e) => e.offset })
+"""
+        self.source(source)
+        samples = ((b"-14\n", b"-14\n-14 -8 4321 1.25 2.5 true\n-14\n"),
+                   (b"0\n", b"12\nempty\n0\n"),
+                   (b"2\n", b"-1\n2\n2\n"),
+                   (b"8\n", b"8\n8\n8\n"))
+        for target in ("v1", "v3"):
+            for stdin, expected in samples:
+                self.assertEqual(self.command("run", "--target="+target, stdin=stdin).stdout, expected)
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            for old in (b"<rt_fail_owned_header>", b"<rt_fail_move_header>", b"<rt_fail_static_header>", b"<rt_reason_view>", b"<rt_format>"):
+                self.assertNotIn(old, asm)
+            report = self.command("layout", "--target="+target).stdout
+            self.assertIn(b"native register tag and payload", report)
+            self.assertIn(b"native tag and caller-owned failure payload", report)
+            self.assertIn(b"err(BadOffset)   tag 0x8001   4 payload bytes", report)
+            original = (self.work / "main").read_bytes()
+            self.command("build", "--target="+target)
+            self.assertEqual((self.work / "main").read_bytes(), original)
+        (self.work / "main").unlink()
+        self.reject(source.replace("err(RetryLater | BadOffset) relay", "err(RetryLater) relay"),
+                    "undeclared error type BadOffset")
+
+    def test_unhandled_typed_outcomes_report_native_payload_fields(self):
+        self.source("""struct BadOffset { int offset; uint8 code }
+int err(BadOffset) fail(int n) {
+    if n<0 {return err(BadOffset(n,(uint8)7))}
+    return n
+}
+n=read_int(stdin)
+print(fail(n))
+""")
+        for target in ("v1", "v3"):
+            failure = self.command("run", "--target="+target, stdin=b"-12\n", status=1)
+            self.assertEqual(failure.stderr, b"err at line 3: BadOffset {offset=-12, code=7}\n")
+            self.assertEqual(failure.stdout, b"")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"9\n").stdout, b"9\n")
+        self.source("""struct Inner { int8 low; double real }
+struct Wide { int64 offset; Inner inner; bool flag }
+int panic(Wide) fail(int n) {
+    if n<0 {return panic(Wide((int64)n,Inner((int8)-3,2.5),true))}
+    return n
+}
+n=read_int(stdin)
+print(fail(n))
+""")
+        for target in ("v1", "v3"):
+            failure = self.command("run", "--target="+target, stdin=b"-42\n", status=1)
+            self.assertEqual(failure.stderr, b"panic at line 4: Wide {offset=-42, inner.low=-3, inner.real=2.5, flag=true}\n")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"9\n").stdout, b"9\n")
+
+        self.source("""struct Secret { int public; int _hidden }
+int err(Secret) fail(int n) { return err(Secret(n,1234)) }
+n=read_int(stdin)
+print(fail(n))
+""")
+        failure = self.command("run", stdin=b"5\n", status=1)
+        self.assertEqual(failure.stderr, b"err at line 2: Secret {public=5}\n")
+
+    def test_pure_small_outcome_leaf_has_no_runtime_frame(self):
+        self.source("""struct BadOffset { int offset }
+struct RetryLater { int delay }
+noinline int err(BadOffset | RetryLater) choose(int n) {
+    if (n & 3)==0 {return err(BadOffset(n))}
+    if (n & 3)==1 {return err(RetryLater(n))}
+    return n
+}
+n=read_int(stdin)
+print(match choose(n) { ok(x) => x; err(BadOffset e) => e.offset*2; err(RetryLater e) => e.delay*3 })
+""")
+        for target in ("v1", "v3"):
+            for n, expected in ((4, 8), (5, 15), (6, 6)):
+                self.assertEqual(self.command("run", "--target="+target, stdin=f"{n}\n".encode()).stdout,
+                                 f"{expected}\n".encode())
+            asm = body(self.command("build", "--asm", "--no-cache", "--target="+target).stdout.decode(), "choose")
+            self.assertNotRegex(asm, r"\b(call|push|pop)\b")
+            self.assertNotIn("rt_reserve", asm)
+            self.assertNotIn("rt_leave", asm)
+            caller = body(self.command("build", "--asm", "--no-cache", "--target="+target).stdout.decode(), "main")
+            self.assertNotIn("rt_catch_discard", caller)
+
+    def test_typed_leaf_preserves_scalar_bits_and_builtin_failures(self):
+        self.source("""struct BadFloat { float f }
+struct BadPair { int8 low; uint16 high }
+noinline float err(BadFloat) one(float x, int n) {
+    if n<0 {return err(BadFloat(x))}
+    return x
+}
+noinline int err(BadPair) pair(int a, int8 b, uint16 c) {
+    if a<0 {return err(BadPair(b,c))}
+    return a
+}
+n=read_int(stdin)
+print(match one(-1.25,n) { ok(v) => v; err(BadFloat e) => e.f })
+match pair(n,(int8)-7,(uint16)4321) { ok(v) => {print(v)}; err(BadPair e) => {print(e.low,e.high)} }
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"-8\n").stdout,
+                             b"-1.25\n-7 4321\n")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"8\n").stdout,
+                             b"-1.25\n8\n")
+        self.source("""struct BadOffset { int offset }
+int err(BadOffset) panic(IntegerOverflow) fail(int n) {
+    if n<0 {return err(BadOffset(n))}
+    return n+1
+}
+n=read_int(stdin)
+print(fail(n))
+""")
+        failure = self.command("run", stdin=b"2147483647\n", status=1)
+        self.assertIn(b"IntegerOverflow", failure.stderr)
+        self.assertEqual(self.command("run", stdin=b"8\n").stdout, b"9\n")
+
+    def test_typed_catches_do_not_discard_legacy_diagnostics(self):
+        self.source("""struct BadOffset { int offset }
+noinline int err(BadOffset) typed(int n) {
+    if n<0 {return err(BadOffset(n))}
+    return n
+}
+legacy(int n) {
+    if n<0 {return err("legacy "+str(n))}
+    return n
+}
+n=read_int(stdin)
+match legacy(n) { ok(v) => { print(v) }; err(e) => { print(e); print(-1) } }
+print(match typed(n) { ok(v) => v; err(BadOffset e) => e.offset })
+""")
+        self.assertEqual(self.command("run", stdin=b"-12\n").stdout, b"legacy -12\n-1\n-12\n")
+        self.assertEqual(self.command("run", stdin=b"8\n").stdout, b"8\n8\n")
+        code = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_catch_discard>", code)
+
+    def test_unique_whole_strings_use_no_reference_count_helpers(self):
+        self.source("""
+n=read_int(stdin)
+text=read_line(stdin)
+number=str(n)
+joined=text+":"+number
+joined+=joined
+print(joined,joined.len())
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"7\nhi\n").stdout,
+                             b"hi:7hi:7 8\n")
+            asm=self.command("build","--no-cache","--asm","--target="+target).stdout
+            for helper in (b"<rt_unique_input_whole>", b"<rt_unique_format_whole_integer>",
+                           b"<rt_unique_join_whole>", b"<rt_unique_extend_whole>",
+                           b"<rt_move_unique_whole_text>", b"<rt_drop_unique_whole_text>",
+                           b"<rt_leave_unique_owned>", b"<acquire_unique>"):
+                self.assertIn(helper, asm)
+            for helper in (b"<rt_input_whole>", b"<rt_copy_whole_text>", b"<rt_move_whole_text>",
+                           b"<rt_drop_whole_text>", b"<rt_leave_owned>", b"<acquire>"):
+                self.assertNotIn(helper, asm)
+
+    def test_homogeneous_owned_text_lists_have_native_header_cells(self):
+        fixtures = [
+            ("""n=read_int(stdin)
+list(str) xs=[]
+for i in 1..n { xs.append(str(i)) }
+print(xs)
+print(xs.len())
+print(xs.join(","))
+""", b"3\n", b"[1, 2, 3]\n3\n1,2,3\n", b"<rt_new_header_list>", b"<rt_push_header_list>"),
+            ("""xs=["alpha","beta",""]
+print(xs)
+print(xs.len())
+print(xs.join("|"))
+""", b"", b"[alpha, beta, ]\n3\nalpha|beta|\n", b"<rt_new_static_header_list>", b"<rt_push_static_header_list>"),
+        ]
+        for source, stdin, output, make, push in fixtures:
+            self.source(source)
+            for target in ("v1", "v3"):
+                self.assertEqual(self.command("run", "--target="+target, stdin=stdin).stdout, output)
+                asm = self.command("build", "--no-cache", "--asm", "--target="+target).stdout
+                for helper in (make, push, b"<rt_print_header_list>", b"<rt_join_unique_header_list>", b"<acquire_unique>"):
+                    self.assertIn(helper, asm)
+                for helper in (b"<rt_append>", b"<rt_copy>", b"<rt_print_list>", b"<acquire>"):
+                    self.assertNotIn(helper, asm)
+                cold = (self.work / "main").read_bytes()
+                self.command("build", "--target="+target)
+                self.assertEqual((self.work / "main").read_bytes(), cold)
+                self.command("build", "--target="+target)
+                self.assertEqual((self.work / "main").read_bytes(), cold)
+                report = self.command("layout", "--target="+target).stdout
+                self.assertIn(b"native owner 16 bytes   alignment 8   stride 8", report)
+        self.source("""n=read_int(stdin)
+xs=["alpha",str(n)]
+print(xs,xs.len(),xs.join(","))
+""")
+        self.assertEqual(self.command("run", stdin=b"3\n").stdout, b"[alpha, 3] 2 alpha,3\n")
+
+    def test_unique_scalar_list_aliases_keep_one_owner(self):
+        self.source("""
+n=read_int(stdin)
+xs=[n,2,3]
+ys=xs
+zs=ys
+print(xs.len(),ys[1],zs.sum(),zs)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"4\n").stdout,
+                             b"3 2 9 [4, 2, 3]\n")
+            asm=self.command("build","--no-cache","--asm","--target="+target).stdout
+            for helper in (b"<rt_new_unique_packed>", b"<rt_move_unique_packed>",
+                           b"<rt_drop_unique_packed>", b"<rt_release_unique_packed_frame>"):
+                self.assertIn(helper, asm)
+            for helper in (b"<rt_copy_packed>", b"<rt_drop_packed>", b"<rt_move_packed>"):
+                self.assertNotIn(helper, asm)
+        (self.work / "main").unlink()
+        self.reject("""
+n=read_int(stdin)
+xs=[n,2,3]
+ys=xs
+xs.append(4)
+print(ys,xs)
+""", "use of moved value")
+        self.output("""
+xs=[1,2,3]
+ys=copy(xs)
+xs.append(4)
+print(ys,xs)
+""", "[1, 2, 3] [1, 2, 3, 4]\n")
+
+    def test_compact_split_view_lists(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+alias=parts
+print(parts.len(),alias[0],parts[-1],alias[1].len())
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target=" + target, stdin=b"a,,b,\n").stdout, b"4 a  0\n")
+            asm = self.command("build", "--no-cache", "--asm", "--target=" + target).stdout.decode()
+            self.assertIn("<rt_split_unique_view_list_header", asm)
+            self.assertNotIn("<rt_get_view_list>", asm)
+            self.assertNotIn("<rt_copy_packed>", asm)
+            self.assertIn("<rt_release_unique_packed_frame>", asm)
+        self.assertIn(b"OutOfBounds", self.command("run", stdin=b"single\n", status=1).stderr)
+
+    def test_native_header_and_generic_view_sources(self):
+        self.source("""
+parts="a,b,c".split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertTextHelper(b"<rt_input_whole>",asm)
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
+        self.source("""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"xa,b,cy\n").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_view_list",asm)
+        self.assertNotIn(b"<rt_split_view_list_header",asm)
+
+    def test_native_split_separator_and_limit_packets(self):
+        self.source("""
+text=read_line(stdin)
+separator=read_line(stdin)
+for limit in [0,1,2,-1] {
+    parts=text.split(separator,limit)
+    print(parts.len(),parts[-1])
+}
+""")
+        self.assertEqual(self.command("run",stdin=b"a::b::c\n::\n").stdout,b"1 a::b::c\n2 b::c\n3 c\n3 c\n")
+        self.source("""
+text=utf16(read_line(stdin))
+separator=utf16(read_line(stdin))
+parts=text.split(separator,1)
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""")
+        self.assertEqual(self.command("run",stdin=b"a::b::c\n::\n").stdout,b"2 a b::c\n")
+        self.assertIn(b"<rt_split_view_list_header16_owned>",self.command("build","--no-cache","--asm").stdout)
+
+    def test_compact_unicode_line_view_lists(self):
+        self.source("""
+text=utf8(read_line(stdin))
+parts=text.lines()
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run", stdin="abc\u2028def\n".encode()).stdout, b"2 abc def\n")
+        self.assertIn(b"<rt_lines_view_list_header8_owned>", self.command("build", "--no-cache", "--asm").stdout)
+        self.source("""
+text=utf16(read_line(stdin))
+parts=text.lines()
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""")
+        self.assertEqual(self.command("run", stdin="abc\u0085def\n".encode()).stdout, b"2 abc def\n")
+        self.assertIn(b"<rt_lines_view_list_header16_owned>", self.command("build", "--no-cache", "--asm").stdout)
+
+    def test_compact_view_list_loop_and_failure_cleanup(self):
+        self.source("""
+noinline measure(tainted str text, int n) {
+    parts=text.split(",")
+    tainted int total=0
+    for part in parts { total+=part.len() }
+    return total+parts[n].len()
+}
+text=read_line(stdin)
+match measure(text,3) { ok(n)=>print(n) panic(e)=>print(e) }
+match measure(text,0) { ok(n)=>print(n) panic(e)=>print(e) }
+""")
+        result = self.command("run", stdin=b"abc,d\n")
+        self.assertEqual(result.stdout, b"OutOfBounds\n7\n")
+        asm = self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertIn(b"<rt_leave_view_lists", asm)
+
+    def test_borrowed_view_list_iteration_has_no_value_element(self):
+        self.source("""
+source=read_line(stdin)
+parts=source.split(",")
+int total=0
+for part in parts { total+=int.parse(part) }
+print(total)
+""")
+        self.assertEqual(self.command("run", stdin=b"12,34,56\n").stdout, b"102\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.assertNotIn(b"<rt_get_view_list>", asm)
+
+    def test_reverse_iterator_borrows_native_text_view_cells(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+for part in parts.reverse_iter() { print(part) }
+""")
+        self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"c\nb\na\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_view_list_header_owned",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_get_view_span>",asm)
+
+    def test_direct_view_span_bounds_preserve_recovery(self):
+        self.source("""
+noinline lookup(tainted str text, int i) {
+    parts=text.split(",")
+    print(parts[i])
+    return parts.len()
+}
+text=read_line(stdin)
+match lookup(text,4) {ok(n)=>print(n) panic(e)=>print(e)}
+match lookup(text,1) {ok(n)=>print(n) panic(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"OutOfBounds\nb\n3\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.assertNotIn(b"<rt_get_view_list>", asm)
+
+    def test_view_list_escape_and_replacement_preserve_sources(self):
+        self.source("""
+noinline piece(int n) {
+    source=str(n)+",x"
+    parts=source.split(",")
+    return copy(parts[0])
+}
+first=piece(123)
+second=piece(456)
+print(first,second)
+""")
+        self.assertEqual(self.command("run").stdout, b"123 456\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.source("""
+source=str(read_int(stdin))+",x"
+other=str(read_int(stdin))+",y"
+parts=source.split(",")
+old=parts[0]
+parts=other.split(",")
+print(old,parts[0])
+""")
+        self.assertEqual(self.command("run", stdin=b"123\n456\n").stdout, b"123 456\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.source("""
+first=str(read_int(stdin))+",old"
+other=str(read_int(stdin))+"new"
+parts=first.split(",")
+parts[0]=other[0:2]
+print(parts[0],parts[1])
+""")
+        self.assertEqual(self.command("run", stdin=b"12\n34\n").stdout, b"34 old\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertNotIn(b"<rt_split_view_list", asm)
+
+    def test_unique_scalar_array_has_no_reference_check(self):
+        self.source("""
+n=read_int(stdin)
+list(int) values=[]
+for i in 1..n { values.append(i) }
+values[0]=9
+values.reverse()
+values.insert(0,7)
+print(values.pop(),values)
+""")
+        self.assertEqual(self.command("run", stdin=b"4\n").stdout, b"9 [7, 4, 3, 2]\n")
+        self.assertIn(b"OutOfBounds", self.command("run", stdin=b"0\n",status=1).stderr)
+        listing = self.command("build", "--no-cache", "--asm").stdout
+        for helper in (b"rt_new_unique_packed", b"rt_push_unique_packed", b"rt_reverse_unique_packed",
+                       b"rt_insert_unique_packed", b"rt_pop_unique_packed", b"rt_drop_unique_packed",
+                       b"rt_release_unique_packed_frame"):
+            self.assertIn(b"<" + helper + b">", listing)
+        self.assertNotIn(b"<rt_set_packed>", listing)
+        self.assertNotIn(b"<rt_copy_packed>", listing)
+        main = re.split(rb"\n[A-Za-z_][A-Za-z_0-9]*:\n", listing.split(b"main:\n",1)[1],maxsplit=1)[0]
+        self.assertNotIn(b"833a01", main)
+
+    def test_empty_input_split_view(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+part=parts[0]
+print(part)
+""")
+        self.assertEqual(self.command("run",stdin=b"\n").stdout,b"\n")
+        self.assertEqual(self.command("run",stdin=b"aaa\n").stdout,b"aaa\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertIn(b"<rt_drop_unique_packed>", asm)
+        self.assertIn(b"<rt_release_unique_packed_frame>", asm)
+        self.assertNotIn(b"<rt_copy_packed>", asm)
+        self.assertNotIn(b"<rt_drop_packed>", asm)
+        self.assertNotIn(b"<rt_leave_view_lists",asm)
+        self.assertLess(asm.index(b"<rt_print_text_span>"), min(asm.index(name) for name in self.native_text_symbols(b"<rt_drop_whole_text>") if name in asm))
+
+    def test_compact_join_view_lists_and_general_fallback(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+print(parts.join("/"))
+""")
+        self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"a/b/c\n")
+        asm = self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_header", asm)
+        self.assertIn(b"<rt_join_borrowed_view_list_header>", asm)
+        self.source("""
+text=utf16(read_line(stdin))
+parts=text.split(utf16(","))
+joined=parts.join(utf16("/"))
+print(utf8(joined),joined.len())
+""")
+        self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"a/b/c 5\n")
+        self.assertIn(b"<rt_join_borrowed_view_list_header16>",self.command("build","--no-cache","--asm").stdout)
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+print(parts)
+""")
+        self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"[a, b, c]\n")
+        self.assertNotIn(b"<rt_split_view_list", self.command("build", "--no-cache", "--asm").stdout)
+
     def test_link_specializes_diagnostics_only_without_a_custom_producer(self):
         self.source("""
 noinline int panic divide(int n) { return floordiv(10,n) }
@@ -91,14 +597,15 @@ match dynamic(-2) { panic(e)=>print(e) }
         self.assertEqual(report.count(b"static failure reason header"),2)
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertIn(b"<rt_fail_static_header>",asm)
-        self.assertIn(b"<rt_fail_owned_header>",asm)
+        self.assertIn(b"<rt_fail_move_header>",asm)
+        self.assertNotIn(b"<rt_fail_owned_header>",asm)
         self.assertNotIn(b"<rt_fail>",asm)
         stack=self.command("stack","--no-cache").stdout.decode()
         for name in ("literal:","choose:"):
             frame=int(next(line.split()[2] for line in stack.splitlines() if line.startswith(name+" frame ")))
             self.assertLessEqual(frame,224)
 
-    def test_owned_failure_reasons_retain_header_and_fallback_for_views(self):
+    def test_owned_failure_reasons_move_header_and_explicit_copy(self):
         self.output("""
 noinline make(int n) { return "value "+str(n) }
 noinline fail(int n) { msg=make(n); err(msg) }
@@ -109,10 +616,11 @@ match fail(-7) { err(e)=>print(e) }
         self.assertIn(b"whole-text result",report)
         self.assertIn(b"owned failure reason header",report)
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_fail_owned_header>",asm)
+        self.assertIn(b"<rt_fail_move_header>",asm)
+        self.assertNotIn(b"<rt_fail_owned_header>",asm)
         self.assertNotIn(b"<rt_fail>",asm)
         self.output("""
-noinline sliced(int n) { msg="value "+str(n); panic(msg[6:]) }
+noinline sliced(int n) { msg="value "+str(n); panic(copy(msg[6:])) }
 noinline borrowed(str msg) { panic(msg) }
 match sliced(42) { panic(e)=>print(e) }
 match borrowed("literal") { panic(e)=>print(e) }
@@ -121,6 +629,7 @@ match borrowed("literal") { panic(e)=>print(e) }
         self.assertIn(b"<rt_fail>",asm)
         self.assertIn(b"<rt_report_reason>",asm)
         self.assertNotIn(b"<rt_report_header>",asm)
+        self.assertIn(b"<rt_fail_move_header>",asm)
         self.assertNotIn(b"<rt_fail_owned_header>",asm)
 
     def test_mixed_gpr_sse_overflow_and_full_arity(self):

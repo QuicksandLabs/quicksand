@@ -1,6 +1,12 @@
 #include "check.h"
 #include "context.h"
 
+typedef struct GeneratorCapture {
+    Token *name;
+    Ref value;
+    struct GeneratorCapture *next;
+} GeneratorCapture;
+
 enum { MAX_CLAUSES = 8 };
 
 typedef struct {
@@ -14,10 +20,9 @@ typedef struct StoredGenerator {
     Node *expression;
     Ref index, end, active, source;
     Token *source_name;
+    GeneratorCapture *captures, *last_capture;
     Variable *upstream;
     uint8_t table;
-    Token *names[MAX_ARGS];
-    Ref captures[MAX_ARGS];
     unsigned count;
     ClauseState *clauses;
     unsigned clause_count;
@@ -31,8 +36,8 @@ static Ref local_slot(Check *s, Token *site, Ref value) {
 }
 
 static void capture(Check *s, StoredGenerator *state, Token *name) {
-    for (unsigned j = 0; j < state->count; ++j)
-        if (is(name, state->names[j]->text)) return;
+    for (GeneratorCapture *at = state->captures; at; at = at->next)
+        if (is(name, at->name->text)) return;
     Variable *v = lookup(s, name, false);
     if (!v || v->generator || v->owner || v->collection || v->payload ||
         (!integer(v->ref.type) && !floating(v->ref.type) && unqualified(v->ref.type) != BOOL &&
@@ -40,8 +45,12 @@ static void capture(Check *s, StoredGenerator *state, Token *name) {
         unsupported(name, "capturing a name other than a number, bool or string variable in a stored generator");
     v->generator_capture = true;
     if (state->count == MAX_ARGS) error(name, "too many captures in a stored generator");
-    state->names[state->count] = v->name;
-    state->captures[state->count++] = local_slot(s, name, lookup(s, name, true)->ref);
+    GeneratorCapture *entry = allocate(sizeof(*entry));
+    *entry = (GeneratorCapture){.name = v->name, .value = local_slot(s, name, lookup(s, name, true)->ref)};
+    if (state->last_capture) state->last_capture->next = entry;
+    else state->captures = entry;
+    state->last_capture = entry;
+    ++state->count;
 }
 
 static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index, unsigned depth);
@@ -109,8 +118,8 @@ static Check generator_scope(Check *s, StoredGenerator *state, Token *index, Ref
     scope.vars = NULL;
     scope.loans = NULL;
     scope.receivers = (ReceiverRange){0};
-    for (unsigned j = 0; j < state->count; ++j)
-        declare(&scope, state->names[j], state->captures[j], true)->parameter = true;
+    for (GeneratorCapture *at = state->captures; at; at = at->next)
+        declare(&scope, at->name, at->value, true)->parameter = true;
     Node *extra = state->expression ? state->expression->d : NULL;
     if (!extra) {
         declare(&scope, index, value, true)->parameter = true;
@@ -161,8 +170,8 @@ static Check clause_scope(Check *s, StoredGenerator *state, unsigned upto, const
     scope.vars = NULL;
     scope.loans = NULL;
     scope.receivers = (ReceiverRange){0};
-    for (unsigned j = 0; j < state->count; ++j)
-        declare(&scope, state->names[j], state->captures[j], true)->parameter = true;
+    for (GeneratorCapture *at = state->captures; at; at = at->next)
+        declare(&scope, at->name, at->value, true)->parameter = true;
     for (unsigned j = 0; j < upto; ++j)
         if (!is(state->clauses[j].clause->name, "_"))
             declare(&scope, state->clauses[j].clause->name, currents[j], true)->parameter = true;
@@ -452,10 +461,54 @@ void bind_range_generator(Check *s, Node *assignment) {
     emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
 }
 
+bool reverse_iterator_expression(Node *n) {
+    return n && n->kind == METHOD && is(n->name, "reverse_iter") && is(n->token, ".");
+}
+
+void bind_reverse_iterator(Check *s, Node *assignment) {
+    Node *iterator = assignment->b;
+    Token *name = assignment->a->token;
+    if (iterator->b) error(iterator->name, "reverse_iter expects no arguments");
+    if (s->comptime_budget || pure_clause(s))
+        unsupported(name, "a stored reverse iterator outside an executable body");
+    if (assignment->type || assignment->bound || assignment->name || assignment->row_layout ||
+        (assignment->mode && assignment->mode != 1))
+        unsupported(name, "an annotated or reassignable stored reverse iterator binding");
+    Ref base = value(s, iterator->a, UNKNOWN);
+    if (!sequence(base.type) || view_list(base.type))
+        error(iterator->name, "reverse_iter requires a list or string");
+    if (linear(element(base.type))) error(iterator->name, "a reverse iterator cannot yield linear values");
+    StoredGenerator *state = allocate(sizeof(*state));
+    state->source = snapshot(s, name, base, false);
+    state->item = state->result = element(base.type);
+    state->index = reference(slots(s, name, 1), I64);
+    emit(s, name, LENGTH, state->index.slot, state->source.slot, 0, 0);
+    Ref binding = reference(state->source.slot, UNKNOWN);
+    inherit_text_view_origins(&binding, state->source);
+    Variable *variable = declare(s, name, binding, true);
+    variable->generator = state;
+    emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
+}
+
+static Ref pull_reverse(Check *s, Token *site, StoredGenerator *state, Label *empty) {
+    jump(s, site, IF_FALSE, state->index.slot, empty);
+    charge_work(s, site);
+    Ref one = constant(s, site, I64, 1);
+    emit(s, site, MATH, state->index.slot, state->index.slot, one.slot, I64 | (SUB << 8));
+    Variable element = {.collection = (uint16_t)state->source.slot,
+                        .index = (uint16_t)state->index.slot,
+                        .collection_type = state->source.type,
+                        .ref = reference(0, state->item)};
+    inherit_text_view_origins(&element.ref, state->source);
+    return iteration_item(s, site, &element);
+}
+
 static Ref pull_generator(Check *s, Token *site, Variable *variable, Label *empty) {
     StoredGenerator *state = variable->generator;
     variable->used = true;
+    observe_text_view(s, variable, site);
     emit(s, site, READ_BINDING, 0, variable->ref.slot, 0, 0);
+    if (!state->expression) return pull_reverse(s, site, state, empty);
     if (state->clauses) return pull_clauses(s, site, state, empty);
     Node *generator = state->expression;
     Label *pull = label(), *evaluate = label(), *done = label();
@@ -584,6 +637,7 @@ bool iterate_stored_generator(Check *s, Node *n) {
     jump(s, site, JUMP, 0, start);
     if (loop.motion) unsupported(site, "hoisting out of a stored generator loop");
     bind_label(s, loop.end);
+    finish_text_view_loop(&loop);
     s->loop = loop.outer;
     variable->borrowed = false;
     return true;

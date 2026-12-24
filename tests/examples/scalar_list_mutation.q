@@ -1,10 +1,11 @@
 // TARGETS: x86-64
-// CHECK: rt_insert_dynamic_slice
-// CHECK: rt_remove_dynamic_slice
-// CHECK: rt_reverse_dynamic_slice
-scan(int n, int step) {
+// CHECK: rt_snapshot_unique_span
+// CHECK: rt_insert_unique_packed
+// CHECK: rt_remove_unique_packed
+// CHECK: rt_reverse_unique_packed
+scan(int n, int start) {
     samples = [i for i in 1..n]
-    selected = samples[::step]
+    selected = samples[start:]
     selected.insert(1, 99)
     removed = selected.remove(-1)
     selected.reverse()

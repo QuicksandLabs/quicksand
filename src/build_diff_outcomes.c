@@ -391,7 +391,7 @@ static void instructions(BuildWriter *writer, const char *subject, Instance *ins
             build_fact(writer, subject, format("%s #%u", name, ++*count), op->native ? "native" : "runtime helper",
                        op->token, false);
         } else if (op->op == VIEW || op->op == CLONE) {
-            build_fact(writer, subject, format("sequence #%u", ++views), op->op == VIEW ? "view" : "copy",
+            build_fact(writer, subject, format("sequence #%u", ++views), op->op == VIEW && op->slice_plan != SLICE_COPY && op->row_slice_plan != SLICE_COPY ? "view" : "copy",
                        op->token, false);
         }
         if (!target_count(op)) continue;

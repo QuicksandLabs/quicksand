@@ -9,6 +9,7 @@
 #include "context_db.h"
 #include "usage.h"
 #include "copy_snapshot.h"
+#include "text_reverse.h"
 #include <string.h>
 
 static Type aggregate_context(Check *s, Function *f, Node *arg, int first, int at, int position) {
@@ -377,6 +378,10 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             args[i] = snapshot(s, n->token, args[i], true);
         if (param.text_access && view && view->view_of)
             require_text_access(s, n->token, args[i], param.text_access);
+        if (string(param.type) && !text_view_type(param.type) && text_view_type(args[i].type)) {
+            if (param.text_access && !param.copy) error(n->token, "string views are immutable; use copy(view)");
+            args[i].type = types[i] = param.type;
+        }
         if (!param.captured) {
             Variable *argument = declare_argument(s, param.name, args[i]);
             argument->atomic = param.atomic;
@@ -439,6 +444,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     if (pointer_args || pointer_type(instance->result) || borrowed_record(instance->result))
         returned = pointer_call(s, n, instance, args, origins, thread || virtual_call || s->becoming == n);
     if (thread) {
+        if (typed_outcome_return(instance)) unsupported(n->token, "typed outcome across task entry");
         if (virtual_call || borrowed) error(n->token, "worker requires a concrete entry without borrowed views");
         if (thread->kind == SPAWN) return begin_task(s, n->token, instance, base, args);
         return begin_thread(s, n->token, instance, base, thread->next, args);
@@ -470,6 +476,29 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     if (pointer_type(result.type)) result.pointer = returned;
     else if (borrowed_record(result.type)) returned_fields(s, n->token, result, returned);
     result.access = f->result_access;
+    if (string(result.type) || type_contains_text_views(result.type)) {
+        bool result_view = instance->result_text_view || result.text_view;
+        bool aggregate_views = !string(result.type) && type_contains_text_views(result.type);
+        for (int j = 0; j < f->count && j < 64; ++j) {
+            if (!(instance->text_result_aliases & (UINT64_C(1) << j))) continue;
+            result_view |= args[j].text_view;
+        }
+        if (result_view) {
+            result.type = immutable_text_type(result.type);
+            result.text_view = true;
+            result.access = TEXT_READ;
+        }
+        if (aggregate_views) result.contains_views = true;
+        for (int j = 0; j < f->count && j < 64; ++j) {
+            if (!(instance->text_result_aliases & (UINT64_C(1) << j))) continue;
+            Ref origin = args[j];
+            if (result_view || aggregate_views) {
+                if (string(origin.type) && !origin.text_view)
+                    origin = immutable_text_view(s, reference(origin.slot, origin.type), origin);
+                inherit_text_view_origins(&result, origin);
+            } else if (!result.text_owner) result.text_owner = origin.text_owner;
+        }
+    }
     return result;
 }
 
@@ -993,23 +1022,27 @@ static void resolve_captures(Check *s, Function *f) {
     f->captures = count;
 }
 
-static Record *capture_record(Check *s, Function *f, const Ref *values) {
+/* A closure has one nominal layout for its lexical function, capture
+ * types and override context. The principal solver and concrete
+ * construction both use this factory. A seed can precede installation
+ * of the capture parameters in the original declaration. */
+Record *closure_record_layout(Function *f, Context *context, const Param *params, const Type *types, int count) {
     Record *r = f->value_type;
     for (; r; r = r->next) {
-        if (r->callable_context != s->context) continue;
+        if (r->callable_context != context || r->count != count) continue;
         int j = 0;
-        while (j < f->captures && r->fields[j].type == values[j].type) ++j;
-        if (j == f->captures) return r;
+        while (j < count && r->fields[j].type == types[j] && is(r->fields[j].name, params[j].name->text)) ++j;
+        if (j == count) return r;
     }
     r = new_record(NULL, f->name);
     r->defined = true;
     r->callable = f;
-    r->callable_context = s->context;
-    if (f->captures) {
-        r->fields = allocate((size_t)f->captures * sizeof(Field));
-        for (int j = 0; j < f->captures; ++j) {
-            Type type = values[j].type;
-            r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = type};
+    r->callable_context = context;
+    if (count) {
+        r->fields = allocate((size_t)count * sizeof(Field));
+        for (int j = 0; j < count; ++j) {
+            Type type = types[j];
+            r->fields[j] = (Field){.name = params[j].name, .type = type};
             Record *inner = record(list_leaf(type));
             r->view_capture |= borrowed_view(list_leaf(type)) || (inner && inner->view_capture);
             if (linear(type) && !r->destroyers) {
@@ -1017,12 +1050,19 @@ static Record *capture_record(Check *s, Function *f, const Ref *values) {
                 *r->destroyers = (Destroyer){.name = f->name, .function = f};
             }
         }
-        r->count = f->captures;
+        r->count = count;
     }
     r->next = f->value_type;
     f->value_type = r;
     value_slots(r->type);
     return r;
+}
+
+static Record *capture_record(Check *s, Function *f, const Ref *values) {
+    Type types[MAX_ARGS];
+    for (int j = 0; j < f->captures; ++j) types[j] = values[j].type;
+    return closure_record_layout(f, s->context, f->captures ? f->params + f->count - f->captures : NULL,
+                                 types, f->captures);
 }
 
 Ref function_value(Check *s, Token *site, Function *f) {
@@ -1091,7 +1131,9 @@ Ref function_value(Check *s, Token *site, Function *f) {
         else if (s->instance->pointers)
             copy_pointers(s, site, dst + r->fields[j].offset, values[j].slot, values[j].type);
     }
-    return reference(dst, r->type);
+    Ref result = reference(dst, r->type);
+    for (int j = 0; j < f->captures; ++j) inherit_text_view_origins(&result, values[j]);
+    return result;
 }
 
 Function *named_function(Check *s, Token *name) {
@@ -1201,6 +1243,14 @@ Ref call(Check *s, Node *n, Type expected) {
     }
     if (is(name, "join")) return thread_call(s, n, name);
     if (math_member(name)) return native_call(s, n, expected);
+    if ((is(name, "list") || is(name, "sum")) && n->b && reverse_iterator_expression(n->b->a)) {
+        if (n->b->next || n->b->name || n->b->mode)
+            error(name, "reverse iterator consumption expects one positional argument");
+        Token *item = hidden_token(name, "reverse item");
+        Node expression = {.kind = IDENT, .token = item};
+        Node generator = {.kind = GENERATOR, .token = name, .name = item, .a = &expression, .b = n->b->a};
+        return is(name, "list") ? collect_generator(s, &generator, expected) : each(s, &generator, UNKNOWN);
+    }
     if (is(name, "list")) {
         if (!n->b || n->b->name || n->b->next || n->b->a->kind != GENERATOR)
             error(name, "list requires one generator expression");
@@ -1226,7 +1276,21 @@ Ref call(Check *s, Node *n, Type expected) {
     if (is(name, "read_line")) return input_call(s, n, 0);
     if (is(name, "read_int")) return input_call(s, n, I32);
     if (is(name, "panic") || is(name, "err")) {
-        Ref msg = single_argument(s, n, STR);
+        Ref msg = single_argument(s, n, UNKNOWN);
+        if (msg.type >= 256 && record(msg.type)) {
+            unsigned outcome = is(name, "panic") ? PANIC : ERROR;
+            if (s->guards) check_escape(s, name, msg.type, msg.slot);
+            fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, (uint64_t)msg.type << 32), outcome);
+            return reference(0, NEVER);
+        }
+        msg = convert(s, name, msg, STR, false);
+        // The current RISC native subset has only static text storage and
+        // returns an unretained span. The legacy amd64 string diagnostic
+        // does not yet express failure-borrow lifetimes; do not retain a
+        // view to fake whole-string ownership.
+        if ((msg.text_view || text_view_type(msg.type)) &&
+            (msg.text_local_borrow || s->program->arch == ARCH_AMD64))
+            error(name, "a string failure requires whole text; use copy(view) to transfer independent owned text");
         if (s->guards) check_escape(s, name, msg.type, msg.slot);
         unsigned outcome = is(name, "panic") ? PANIC : ERROR;
         fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, outcome), outcome);
@@ -1238,6 +1302,7 @@ Ref call(Check *s, Node *n, Type expected) {
         if (!string(v.type)) v = format_value(s, name, v);
         if (unqualified(v.type) != STR) v.access = TEXT_READ;
         v.type = constructor | (v.type & TAINT);
+        if (v.text_view || text_view_type(constructor)) return immutable_text_view(s, v, v);
         return v;
     }
     if (string(constructor)) {
@@ -1248,7 +1313,8 @@ Ref call(Check *s, Node *n, Type expected) {
         Type type = constructor | (v.type & TAINT);
         if (type_concrete_subtype(v.type, type)) return convert(s, name, v, type, false);
         fallible(s, emit(s, name, STRING_OP, dst, v.slot, 0, VALIDATE | (type << 8)), ERROR);
-        return reference(dst, type);
+        Ref result = reference(dst, type);
+        return v.text_view || text_view_type(type) ? immutable_text_view(s, result, v) : result;
     }
     if (is(name, "copy")) {
         Ref v = single_argument(s, n, expected);
@@ -1262,6 +1328,19 @@ Ref call(Check *s, Node *n, Type expected) {
 
 static Ref string_method(Check *s, Node *n, Ref v) {
     Token *t = n->name;
+    if (is(t, "reversed") && string(v.type)) {
+        if (n->b) error(t, "expected no arguments");
+        if (v.known && !s->unevaluated) {
+            size_t length = v.text->imm, width = text_width(v.type);
+            constant_work(s, t, length * width);
+            unsigned char *data = allocate(length * width + width);
+            reverse_text(data, (const unsigned char *)v.text->text, length, v.type);
+            return text_value(s, t, whole_text_type(v.type), (char *)data, length);
+        }
+        int dst = slots(s, t, 1);
+        fallible(s, emit(s, t, STRING_OP, dst, v.slot, 0, TEXT_REVERSED | (v.type << 8)), ERROR);
+        return reference(dst, whole_text_type(v.type));
+    }
     static const char *const names[] = {
         "upper", "lower", "strip", "lstrip", "rstrip", "startswith", "endswith",
         "split", "join", "replace", "lines"
@@ -1271,11 +1350,11 @@ static Ref string_method(Check *s, Node *n, Ref v) {
     if (op > LINES) error(t, "unknown method '%s' on %s", t->text, type_string(v.type));
     if (op == JOIN ? !string(element(v.type)) || !(v.type & LIST) : !string(v.type))
         error(t, "invalid receiver for '%s'", t->text);
-    Type result = op == JOIN ? element(v.type) : v.type;
+    Type result = op == JOIN ? whole_text_type(element(v.type)) : whole_text_type(v.type);
     Ref arg = {0}, extra = {0};
     if (op <= LOWER || op == LINES) {
         if (n->b) error(t, "expected no arguments");
-        if (op == LINES) result |= LIST;
+        if (op == LINES) result = immutable_text_type(result) | LIST;
     } else if (op <= RSTRIP) {
         if (n->b) arg = single_argument(s, n, v.type);
     } else if (op == JOIN && !n->b) {
@@ -1288,7 +1367,7 @@ static Ref string_method(Check *s, Node *n, Ref v) {
         if (n->b->next) extra = value(s, n->b->next->a, op == SPLIT ? I32 : v.type);
         else if (op == REPLACE) error(t, "replace requires a replacement");
         else extra = constant(s, t, I32, UINT64_MAX);
-        if (op == SPLIT) result |= LIST;
+        if (op == SPLIT) result = immutable_text_type(result) | LIST;
     } else {
         arg = single_argument(s, n, result);
         if (op == STARTS || op == ENDS) {
@@ -1307,7 +1386,13 @@ static Ref string_method(Check *s, Node *n, Ref v) {
     Instruction *i = emit(s, t, STRING_OP, dst, v.slot, arg.slot, op | (v.type << 8));
     i->c = extra.slot;
     if (unqualified(result) != BOOL) fallible(s, i, ERROR);
-    return reference(dst, result);
+    Ref out = reference(dst, result);
+    if (op >= STRIP && op <= RSTRIP) return immutable_text_view(s, out, v);
+    if (op == SPLIT || op == LINES) {
+        Ref view_source = immutable_text_view(s, reference(v.slot, v.type), v);
+        inherit_text_view_origins(&out, view_source);
+    }
+    return out;
 }
 
 static bool list_mutator(Token *t) {
@@ -1339,6 +1424,10 @@ static Ref change_list(Check *s, Node *n) {
     if (is(t, "clear")) {
         if (n->b) error(t, "clear takes no arguments");
         mutate_list(s, t, &place, NEW_LIST, 0, 0, 0, 0);
+        if (!place.count) {
+            place.root->ref.text_owner = 0;
+            place.root->ref.text_origins = NULL;
+        }
     } else if (is(t, "append") || is(t, "extend")) {
         bool extend = is(t, "extend");
         Ref item;
@@ -1346,6 +1435,9 @@ static Ref change_list(Check *s, Node *n) {
             if (!n->b || n->b->next || n->b->name) error(t, "expected one positional argument");
             item = row_value(s, n->b->a, element(v.type));
         } else item = single_argument(s, n, extend ? v.type : element(v.type));
+        if (!extend && string(element(v.type)) && !text_view_type(element(v.type)) && item.text_view)
+            error(t, "string view cannot be stored in a whole string list; use copy(view)");
+        inherit_text_view_origins(&place.root->ref, item);
         mutate_list(s, t, &place, extend ? EXTEND : APPEND, item.slot, 0, 0, ERROR);
     } else if (is(t, "sort") || is(t, "reverse")) {
         if (n->b && is(t, "reverse")) error(t, "expected no arguments");
@@ -1372,16 +1464,23 @@ static Ref change_list(Check *s, Node *n) {
         if (insert) {
             Ref item = row_record(v.type) ? row_value(s, n->b->next->a, element(v.type)) :
                        value(s, n->b->next->a, element(v.type));
+            if (string(element(v.type)) && !text_view_type(element(v.type)) && item.text_view)
+                error(t, "string view cannot be stored in a whole string list; use copy(view)");
+            inherit_text_view_origins(&place.root->ref, item);
             mutate_list(s, t, &place, INSERT, index.slot, item.slot, flags, ERROR | PANIC);
         } else {
             int dst = slots(s, t, value_slots(element(v.type)));
             mutate_list(s, t, &place, REMOVE, dst, index.slot, flags, ERROR | PANIC);
-            return reference(dst, element(v.type));
+            Ref result = reference(dst, element(v.type));
+            if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
+            return result;
         }
     } else {
         int dst = slots(s, t, value_slots(element(v.type)));
         mutate_list(s, t, &place, POP, dst, 0, 0, ERROR | PANIC);
-        return reference(dst, element(v.type));
+        Ref result = reference(dst, element(v.type));
+            if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
+            return result;
     }
     return reference(0, VOID);
 }
@@ -1575,6 +1674,20 @@ Ref method(Check *s, Node *n, Type expected) {
     int dst = slots(s, t, 1);
     if (list_depth(v.type) > 1 && is(t, "sort"))
         error(t, "ordering is not defined for %s", type_string(element(v.type)));
+    if (is(t, "reversed") && (v.type & LIST)) {
+        if (n->b) error(t, "expected no arguments");
+        Record *row = row_record(v.type);
+        Ref result = reference(dst, v.type);
+        if (row) {
+            fallible(s, row_instruction(s, t, row, ROW_CLONE, dst, v.slot, 0, 0), ERROR);
+            fallible(s, row_update(s, t, result, REVERSE, 0, 0, 0), ERROR);
+        } else {
+            fallible(s, emit(s, t, CLONE, dst, v.slot, 0, v.type), ERROR);
+            fallible(s, emit(s, t, REVERSE, dst, 0, 0, v.type), ERROR);
+        }
+        inherit_text_view_origins(&result, v);
+        return result;
+    }
     if (is(t, "sorted")) {
         sort_options(s, t, n->b, v.type);
         Record *row = row_record(v.type);
@@ -1584,6 +1697,7 @@ Ref method(Check *s, Node *n, Type expected) {
             fallible(s, row_update(s, t, result, SORT, 0, 0, 0), ERROR);
             s->sort_key = NULL;
             s->sort_reverse = false;
+            inherit_text_view_origins(&result, v);
             return result;
         }
         if (s->sort_key) {
@@ -1596,7 +1710,9 @@ Ref method(Check *s, Node *n, Type expected) {
         fallible(s, emit(s, t, SORT, dst, 0, 0, v.type), ERROR);
         if (s->sort_reverse) fallible(s, emit(s, t, REVERSE, dst, 0, 0, v.type), ERROR);
         s->sort_reverse = false;
-        return reference(dst, v.type);
+        Ref result = reference(dst, v.type);
+        inherit_text_view_origins(&result, v);
+        return result;
     }
     if (list_mutator(t)) error(t, "mutating method requires a named list");
     error(t, "unknown list method '%s'", t->text);

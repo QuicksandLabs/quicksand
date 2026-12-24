@@ -8,6 +8,12 @@
 #include "numeric.h"
 #include "type_solver.h"
 
+typedef struct TextViewOrigin {
+    struct TextViewOrigin *next;
+    uint16_t owner;
+    unsigned epoch;
+} TextViewOrigin;
+
 typedef struct {
     int slot;
     Type type;
@@ -16,8 +22,12 @@ typedef struct {
         uint8_t access;
         uint8_t merged;
     };
-    bool zero_literal : 1, unit_literal : 1;
+    bool zero_literal : 1, unit_literal : 1, text_view : 1, contains_views : 1,
+         text_persistent : 1, text_local_borrow : 1;
+    uint16_t text_owner;
+    unsigned text_epoch;
     uint32_t shape;
+    TextViewOrigin *text_origins;
     union {
         uint64_t bits;
         Instruction *text;
@@ -82,6 +92,13 @@ typedef struct Loan {
     struct Loan *next;
 } Loan;
 
+typedef struct TextViewRead {
+    struct TextViewRead *next;
+    Token *site;
+    Variable *owner;
+    unsigned epoch;
+} TextViewRead;
+
 typedef struct Loop {
     Label *step, *end;
     Node *node;
@@ -94,6 +111,7 @@ typedef struct Loop {
     ListPlace *path;
     bool breaks, clause;
     unsigned entry_clock;
+    TextViewRead *text_reads;
 } Loop;
 
 typedef struct RowEdit RowEdit;
@@ -124,6 +142,7 @@ struct Check {
     struct ContextPath *path;
     struct Guard *guards;
     Variable *vars, *parameters, *receiver;
+    TextViewOrigin *expired_text_owners;
     struct Exclusive *exclusive;
     struct IndexUse *indices;
     struct Separation *separate;
@@ -154,6 +173,7 @@ struct Check {
     bool lifting;
     unsigned jump_steps;
     unsigned handled;
+    OutcomeRow typed_handled;
     int depth, call_depth;
     unsigned statement_depth;
     bool rebind_borrows;
@@ -174,7 +194,8 @@ static inline bool pure_clause(Check *s) {
 }
 
 static inline Ref reference(int slot, Type type) {
-    return (Ref){.slot = slot, .type = type};
+    return (Ref){.slot = slot, .type = type, .text_view = text_view_type(type),
+                 .contains_views = (type & LIST) && text_view_type(list_leaf(type))};
 }
 
 static inline Record *borrowed_record(Type type) {
@@ -213,11 +234,17 @@ Ref interpolate(Check *s, Node *n);
 Ref format_value(Check *s, Token *t, Ref v);
 Ref temporary_value(Check *s, Node *n, Type expected);
 bool text_update(Check *s, Node *n, Variable *var);
+void observe_text_view(Check *, Variable *, Token *);
+void finish_text_view_loop(Loop *loop);
+void inherit_text_view_origins(Ref *result, Ref source);
+bool type_contains_text_views(Type type);
+Ref immutable_text_view(Check *s, Ref result, Ref source);
 void require_text_access(Check *s, Token *at, Ref text, unsigned access);
 Ref transcode(Check *s, Token *t, Ref v, Type type);
 char *encoded_literal(Check *s, Token *t, Type type, uint64_t *length);
 Ref text_value(Check *s, Token *t, Type type, char *data, size_t size);
 Literal parse_literal(Node *n, Type expected, Type adjacent);
+Literal parse_literal_seed(Node *n);
 Ref convert(Check *s, Token *t, Ref value, Type target, bool cast);
 Ref arithmetic(Check *s, Token *t, Operator op, Node *left, Node *right, Type expected);
 Ref arithmetic_operand(Check *s, Operator op, Node *n, Type peer, bool left, Type context);
@@ -234,6 +261,7 @@ void capture_receiver(Check *s, Variable *root);
 void layout_borrows(Record *r);
 struct Pointer *pointer_fact(Check *s, int slot);
 bool plain_target(Type type);
+unsigned pointer_target_bytes(Type type);
 Ref pointer_value(Check *s, Ref value);
 void remember_pointer(Check *s, Token *site, int slot, struct Pointer *pointer);
 void copy_pointers(Check *s, Token *site, int dst, int src, Type type);
@@ -339,6 +367,7 @@ Ref field_value(Check *s, Ref base, Token *name);
 Type stored_type(Check *s, Node *n);
 Ref measure_value(Check *s, Node *n);
 Ref machine_field(Check *s, Node *n);
+Type machine_field_type(Node *n);
 Ref system_comparison(Check *s, Node *n);
 void comptime_step(Check *s, Node *n);
 Ref comptime_value(Check *s, Node *n, Type expected);
@@ -366,6 +395,7 @@ typedef bool (*LambdaCaptureVisible)(void *context, Token *name);
 int lambda_capture_names(Function *f, LambdaCaptureVisible visible, void *context, Token **names);
 bool lambda_capture_written(Function *f, Token *name, bool fields);
 Ref function_value(Check *s, Token *site, Function *f);
+Record *closure_record_layout(Function *f, Context *context, const Param *params, const Type *types, int count);
 Function *named_function(Check *s, Token *name);
 bool captured_name(Check *s, Token *name);
 bool captures_block_context(Check *s, Type type);
@@ -398,6 +428,7 @@ Ref vector_constructor(Check *s, Node *n, Type type);
 Ref vector_binary(Check *s, Token *t, Operator kind, Ref a, Ref b);
 Ref vector_method(Check *s, Node *n, Ref v);
 Ref vector_intrinsic(Check *s, Token *name, Ref *args);
+Type vector_operator_type(Token *site, Operator kind, Type type);
 static inline bool view_list(Type type) {
     return list_depth(type) == 1 && type >= 256 && type < TYPE_VARIABLE && record(element(type))->view_of;
 }
@@ -472,6 +503,8 @@ ListPlace list_place(Check *s, Node *receiver, ListUse use);
 Ref iteration_item(Check *s, Token *t, Variable *v);
 void mutate_list(Check *s, Token *t, ListPlace *place, Opcode kind, int a, int b, unsigned flags, unsigned outcomes);
 Ref method(Check *s, Node *n, Type expected);
+bool reverse_iterator_expression(Node *n);
+void bind_reverse_iterator(Check *s, Node *assignment);
 void bind_range_generator(Check *s, Node *assignment);
 Ref next_range_generator(Check *s, Node *n, Variable *variable);
 bool iterate_stored_generator(Check *s, Node *loop);

@@ -1,4 +1,6 @@
 #include "risc_frame.h"
+#include "direct_array_layout.h"
+#include "text_loan.h"
 #include "generic.h"
 #include "risc_float.h"
 #include "native_ops.h"
@@ -34,7 +36,8 @@ static bool plain_group(Type type) {
 static bool basic(Type type) {
     type = unit_storage(type);
     if (record(type) && record(type)->callable) return !record(type)->count;
-    if (pointer_type(type)) return !(type & INDEX_POINTER) && plain_group(pointee(type));
+    if (pointer_type(type))
+        return type & INDEX_POINTER ? scalar_word(pointee(type)) : plain_group(pointee(type));
     return scalar_word(type) || string(type);
 }
 
@@ -61,10 +64,23 @@ static void signature(Risc *e, Instance *i) {
     f->args = allocate((size_t)fn->count * sizeof(*f->args));
     unsigned gp = 0, fp = 0, stack = 0;
     for (int j = 0; j < fn->count; ++j) {
-        if (!basic(i->args[j])) r_unsupported(e, fn->params[j].name, "this argument type");
         Type type = unit_storage(i->args[j]);
-        bool pair = string(type);
+        uint32_t count = parameter_shape(i, j);
+        size_t payload_words;
+        bool array = count && r_fixed_array_type(type) && !fn->params[j].copy &&
+                     direct_array_words(count, element_bytes(element(type)), &payload_words);
+        if (!basic(type) && !array) r_unsupported(e, fn->params[j].name, "this argument type");
+        bool by_value = array && payload_words <= 2;
+        bool pair = string(type) || (by_value && payload_words == 2);
         f->slots[j + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
+        if (array) {
+            RSlot *slot = f->slots + j + 1;
+            slot->array_count = count;
+            slot->array_type = type;
+            slot->array_root = (unsigned)j + 1;
+            slot->array_indirect = !by_value;
+            slot->addressed = by_value;
+        }
         if (floating(type)) f->uses_real = true;
         if (floating(type) && fp < 8) f->args[j] = (RArgument){fp++, true};
         else if (floating(type) && e->arm) f->args[j].index = 8 + stack++;
@@ -85,6 +101,93 @@ static void signature(Risc *e, Instance *i) {
 
 static void note(RFunction *f, int slot) {
     if (slot) ++f->slots[slot].uses;
+}
+
+static void array_home(Risc *e, RFunction *f, Instruction *op, Type type, uint32_t count, unsigned root) {
+    size_t words;
+    if (!r_fixed_array_type(type) || !direct_array_words(count, element_bytes(element(type)), &words))
+        r_unsupported(e, op->token, "this fixed scalar array layout");
+    RSlot *slot = f->slots + op->dst;
+    if (slot->array_indirect || (slot->written && (!slot->array_count || slot->array_type != type ||
+                          slot->array_count != count || slot->array_root != root)))
+        r_unsupported(e, op->token, "changing the native fixed array layout");
+    slot->array_count = count;
+    slot->array_type = type;
+    slot->array_root = root;
+    slot->addressed = slot->written = true;
+    slot->constant = false;
+    ++slot->uses;
+}
+
+static void scalar_span_home(Risc *e, RFunction *f, Instruction *op, Type type, unsigned root) {
+    RSlot *slot = f->slots + op->dst;
+    if (!root || !r_fixed_array_type(type) || slot->array_count ||
+        (slot->written && (slot->span_type != type || slot->span_root != root)))
+        r_unsupported(e, op->token, "changing the native scalar slice origin");
+    slot->span_type = type;
+    slot->span_root = root;
+    slot->written = slot->pair = true;
+    slot->constant = false;
+    ++slot->uses;
+}
+
+static bool last_fixed_move(RFunction *f, Instruction *op) {
+    Instruction *drop = op->next;
+    return f->slots[op->a].definitions == 1 && f->slots[op->dst].definitions == 1 &&
+           op->a != op->dst && drop && drop->op == DROP && drop->dst == op->a &&
+           op->profile == drop->profile && !op->target && !drop->target &&
+           !op->reasons && !drop->reasons && !op->pins && !drop->pins &&
+           !op->inactive && !drop->inactive;
+}
+
+/* Only a direct argument packet can borrow its source for a call.
+ * Between the packet copy and the invocation no operation may mutate or
+ * rebind the source. A post-observation use count checks that the packet
+ * has no other reader or writer (including a second invocation). */
+static bool fixed_call_packet(Risc *e, RFunction *f, Instruction *op) {
+    int packet = op->dst;
+    if (packet <= f->instance->arguments || f->slots[packet].definitions != 1 ||
+        f->slots[packet].packet_reads != 1 ||
+        op->target || op->reasons || op->resource || op->pins || op->inactive) return false;
+    RSlot source = f->slots[op->a];
+    Instruction *call = op->next;
+    unsigned budget = 3 * MAX_ARGS + 1;
+    while (call && (call->op == COPY || call->op == CONSTANT || call->op == DROP) && budget--) {
+        if (call->target || call->reasons || call->resource || call->pins || call->inactive ||
+            (call->op != DROP && (call->dst == op->a || call->dst == (int)source.array_root)) ||
+            call->dst == packet || (call->op == COPY && value_slots(call->imm) != 1)) return false;
+        if (call->op == COPY && call->a == packet) {
+            packet = call->dst;
+            if (call->imm != source.array_type || packet <= f->instance->arguments ||
+                f->slots[packet].definitions != 1 || f->slots[packet].packet_reads != 1) return false;
+        }
+        call = call->next;
+    }
+    if (!call || call->op != INVOKE || call->dispatch || call->resource || call->tail ||
+        packet < call->a || packet >= call->a + call->callee->arguments) return false;
+    RFunction *target = r_callee(e, call->callee);
+    RSlot formal = target->slots[packet - call->a + 1];
+    return formal.array_count && formal.array_type == source.array_type &&
+           formal.array_count == source.array_count;
+}
+
+static void packet_read(RFunction *f, int slot) {
+    if (slot > 0 && slot < native_body(f->instance)->slots && f->slots[slot].packet_reads < 2) ++f->slots[slot].packet_reads;
+}
+
+static void packet_reads(RFunction *f, Instruction *op) {
+    if (op->op == DROP || op->op == LABEL || op->op == JUMP) return;
+    int count = 1;
+    if (op->op == INVOKE && op->callee) count = op->callee->arguments;
+    else if (op->op == ARRAY_STORAGE && array_mode(op->imm) == ARRAY_VALUES)
+        count = (int)(op->imm >> 32);
+    else if (op->op == POINTER_ADDRESS || op->op == COPY) count = value_slots(op->imm);
+    if (op->a > 0 && count >= 0 && count <= native_body(f->instance)->slots - op->a)
+        for (int j = 0; j < count; ++j) packet_read(f, op->a + j);
+    packet_read(f, op->b);
+    packet_read(f, op->c);
+    if (op->op == VIEW && op->b) packet_read(f, op->b + 1);
+    if (op->op == SET || op->op == POINTER_SET) packet_read(f, op->dst);
 }
 
 static void observe(Risc *e, RFunction *f, Instruction *op) {
@@ -122,11 +225,22 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case TEXT: case TEXT16: pair = true; break;
     case VIEW: {
         Type type = instruction_type(op->imm);
+        RSlot source = f->slots[op->a];
+        if (r_fixed_array_type(type) && !op->contract &&
+            (source.array_count || source.span_type)) {
+            Type previous = source.array_count ? source.array_type : source.span_type;
+            if (type != previous) r_unsupported(e, op->token, "this scalar slice element layout");
+            scalar_span_home(e, f, op, type, source.array_count ? source.array_root : source.span_root);
+            note(f, op->a);
+            note(f, op->b);
+            note(f, op->b + 1);
+            if (op->target) e->recover = f->calls = f->handlers = true;
+            return;
+        }
         if (!string(type)) r_unsupported(e, op->token, "this sequence view");
         if (!wide_string(type) && unqualified(type) != UTF8) f->views = true;
         pair = true;
         note(f, op->b + 1);
-        note(f, op->b + 2);
         break;
     }
     case POINTER_ADDRESS: {
@@ -142,10 +256,82 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         break;
     }
+    case POINTER_VIEW: {
+        RSlot source = f->slots[op->a];
+        if (!source.array_count || f->slots[source.array_root].array_indirect || op->contract || op->scratch ||
+            source.array_type != (Type)(op->imm & ~UINT64_C(0x80000000)) ||
+            op->cell_extent != element_bytes(element(source.array_type)))
+            r_unsupported(e, op->token, "this indexed pointer origin");
+        break;
+    }
+    case POINTER_GET: case POINTER_SET:
+        if (!op->cell_type || !scalar_word(op->cell_type) || op->imm || op->scratch)
+            r_unsupported(e, op->token, "this indexed pointer cell");
+        if (op->op == POINTER_SET) {
+            note(f, op->dst);
+            note(f, op->a);
+            // Direct scalar cell stores cannot allocate or fail.
+            if (op->reasons & ~(1u << E_MEMORY))
+                r_unsupported(e, op->token, "this indexed pointer store failure");
+            return;
+        }
+        break;
+    case POINTER_EQUAL: break;
     case POINTER_LOAD: case POINTER_OFFSET: case POINTER_STORE:
         if (op->imm > INT32_MAX / 8) fatal("invalid pointer field offset");
         break;
+    case ARRAY_STORAGE: {
+        Type type = instruction_type(op->imm);
+        uint32_t count = (uint32_t)(op->imm >> 32);
+        unsigned mode = array_mode(op->imm);
+        if (op->contract || (op->imm & (PACK_OWNED | PACK_LAZY)) ||
+            (mode != ARRAY_VALUES && mode != ARRAY_ZERO && mode != ARRAY_COPY))
+            r_unsupported(e, op->token, "this fixed array storage");
+        array_home(e, f, op, type, count, (unsigned)op->dst);
+        if (mode == ARRAY_VALUES) {
+            if (!op->a || count > MAX_ARGS) fatal("invalid fixed array initializer");
+            for (unsigned j = 0; j < count; ++j) note(f, op->a + (int)j);
+        } else if (mode == ARRAY_COPY) {
+            RSlot source = f->slots[op->a];
+            if (source.array_count != count || source.array_type != type)
+                r_unsupported(e, op->token, "copying into a fixed scalar array");
+            note(f, op->a);
+        }
+        if (op->target) e->recover = f->calls = f->handlers = true;
+        return;
+    }
+    case SET:
+        if (!f->slots[op->dst].array_count || f->slots[f->slots[op->dst].array_root].array_indirect || path_indices(op) ||
+            f->slots[op->dst].array_type != instruction_type(op->imm))
+            r_unsupported(e, op->token, "this mutable collection storage");
+        note(f, op->dst);
+        note(f, op->a);
+        note(f, op->b);
+        if (op->target) e->recover = f->calls = f->handlers = true;
+        return;
     case COPY:
+        if (f->slots[op->a].span_type) {
+            RSlot source = f->slots[op->a];
+            if (source.span_type != (Type)op->imm)
+                r_unsupported(e, op->token, "converting a scalar slice");
+            if (op->a != op->dst) {
+                scalar_span_home(e, f, op, source.span_type, source.span_root);
+                note(f, op->a);
+            }
+            return;
+        }
+        if (f->slots[op->a].array_count) {
+            RSlot source = f->slots[op->a];
+            if (source.array_type != (Type)op->imm)
+                r_unsupported(e, op->token, "converting a fixed scalar array");
+            if (op->a == op->dst) return;
+            bool packet = fixed_call_packet(e, f, op);
+            unsigned root = packet || last_fixed_move(f, op) ? source.array_root : (unsigned)op->dst;
+            array_home(e, f, op, source.array_type, source.array_count, root);
+            f->slots[op->dst].array_packet = packet;
+            note(f, op->a);
+            return;
+        }
         if (!basic(op->imm)) r_unsupported(e, op->token, "copying this value");
         pair = string(op->imm);
         break;
@@ -165,6 +351,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         pair = method != STARTS && method != ENDS;
         break;
     }
+    case REDUCE: {
+        RSlot source = f->slots[op->a];
+        unsigned method = (unsigned)(op->imm >> 8) & 255;
+        Type type = source.array_count ? source.array_type : source.span_type;
+        if (!type || !integer(element(type)) ||
+            (op->imm >> 16) || (method != SUM && method != MINIMUM && method != MAXIMUM))
+            r_unsupported(e, op->token, "this fixed array reduction");
+        break;
+    }
     case CONSTANT: case CONVERT: case MATH: case COMPARE: case INTRINSIC:
     case LENGTH: case GET: case CHECK_INDEX: case ITER_BEGIN: case ITER_END:
     case ITER_LOAD: case ITER_NEXT: break;
@@ -181,14 +376,20 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         e->writes = f->calls = true;
         if (integer(op->imm)) e->prints = f->decimal = true;
         if (floating(op->imm)) e->prints_real = f->shows_real = true;
-        if (byte_string(op->imm)) f->shows_text = true;
         if (wide_string(op->imm)) e->prints_wide = f->shows_wide = true;
         break;
     case INVOKE: {
         RFunction *callee = r_callee(e, op->callee);
         if (op->tail) r_unsupported(e, op->token, "this tail call");
         if (callee->incoming > f->outgoing) f->outgoing = callee->incoming;
-        for (int j = 1; j < op->callee->arguments; ++j) note(f, op->a + j);
+        for (int j = 0; j < op->callee->arguments; ++j) {
+            RSlot actual = f->slots[op->a + j], formal = callee->slots[j + 1];
+            if (actual.span_type) r_unsupported(e, op->token, "this scalar slice call layout");
+            if (formal.array_count && (actual.array_type != formal.array_type ||
+                                         actual.array_count != formal.array_count))
+                r_unsupported(e, op->token, "this fixed array call layout");
+            if (j) note(f, op->a + j);
+        }
         f->calls = true;
         pair = string(op->callee->result);
         break;
@@ -201,6 +402,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     note(f, op->c);
     if (op->dst) {
         RSlot *slot = f->slots + op->dst;
+        if (slot->array_count || slot->span_type)
+            r_unsupported(e, op->token, "overwriting a native scalar collection");
         if (!f->calls) {
             Type type = UNKNOWN;
             if (op->op == MATH || op->op == UNIT_SCALE) type = unqualified(op->imm & 255);
@@ -219,19 +422,107 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     }
 }
 
-static void assign(Risc *e, RFunction *f) {
-    for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
-    if (f->views && !e->strided) {
-        for (Instruction *op = f->first; op; op = op->next) {
-            if (op->op != VIEW) continue;
-            RSlot step = f->slots[op->b + 2];
-            if (!step.constant || step.bits != 1) {
-                e->strided = true;
-                break;
-            }
-        }
+typedef struct {
+    int first, last, write, end;
+    bool blocked;
+} RSpanLoan;
+
+static bool scalar_span_read(Opcode op) {
+    switch (op) {
+    case VIEW: case COPY: case LENGTH: case GET: case CHECK_INDEX:
+    case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: case REDUCE:
+        return true;
+    default: return false;
     }
+}
+
+static bool is_scalar_span(RFunction *f, int slot) {
+    return slot > 0 && slot < native_body(f->instance)->slots && f->slots[slot].span_type;
+}
+
+static void span_use(RFunction *f, RSpanLoan *loans, int slot, int pc) {
+    if (slot <= 0 || slot >= native_body(f->instance)->slots || !f->slots[slot].span_type) return;
+    RSpanLoan *loan = loans + f->slots[slot].span_root;
+    if (!loan->first) loan->first = pc;
+    loan->last = pc;
+}
+
+/* Each scalar slice names one compiler-known array payload. Check its
+ * lexical generation using the same bounded rewind/interval rule as
+ * local native text loans. A DROP of an inline array has no runtime
+ * action; actual writes to that payload, even through last-use aliases,
+ * are the events that may invalidate the view. Reject unmodelled pointer
+ * mutations or escaping slices rather than add a runtime owner. */
+static void prove_scalar_spans(Risc *e, RFunction *f) {
     int n = native_body(f->instance)->slots;
+    bool any = false;
+    for (int j = 1; j < n; ++j) any |= f->slots[j].span_type != 0;
+    if (!any) return;
+    if (f->instance->pointers) r_unsupported(e, f->instance->function->name, "scalar slices with pointer aliases");
+    RSpanLoan *loans = allocate((size_t)n * sizeof(*loans));
+    int operations = 1;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++operations;
+        if (op->op == LABEL) op->target->position = (size_t)operations;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || omitted_check(op)) continue;
+        if ((is_scalar_span(f, op->a) && !scalar_span_read(op->op)) ||
+            is_scalar_span(f, op->b) || is_scalar_span(f, op->c) ||
+            (is_scalar_span(f, op->dst) && op->op != VIEW && op->op != COPY))
+            r_unsupported(e, op->token, "this scalar slice operation");
+        span_use(f, loans, op->dst, operations);
+        span_use(f, loans, op->a, operations);
+        span_use(f, loans, op->b, operations);
+        span_use(f, loans, op->c, operations);
+    }
+    int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
+    for (int j = 1; j <= f->instance->arguments; ++j)
+        if (f->slots[j].array_count && loans[j].first) loans[j].write = 1;
+    int pc = 1;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL) {
+            if (!op->target->position || op->target->position > (size_t)operations)
+                r_unsupported(e, op->token, "this scalar slice control-flow edge");
+            if (op->target->position < (size_t)pc)
+                rewind[op->target->position] = pc;
+        }
+        if (omitted_check(op) || op->op == DROP || op->op == IF_TAG ||
+            op->op == IF_REASON || !op->dst) continue;
+        RSlot target = f->slots[op->dst];
+        if (!target.array_count) continue;
+        RSpanLoan *loan = loans + target.array_root;
+        if (!loan->first) continue;
+        if (op->op == COPY && f->slots[op->a].array_root == target.array_root) continue;
+        // SET and array construction/copy are the only accepted writes
+        // to inline scalar arrays in this backend.
+        if (op->op != COPY && op->op != SET && op->op != ARRAY_STORAGE)
+            r_unsupported(e, op->token, "this scalar slice owner mutation");
+        text_loan_owner_event(loan->first, loan->last, pc, false, &loan->write, &loan->end, &loan->blocked);
+    }
+    text_loan_rewinds(rewind, operations);
+    for (int j = 1; j < n; ++j) {
+        RSpanLoan loan = loans[j];
+        if (loan.first && (loan.blocked ||
+            !text_loan_interval(loan.first, loan.last, loan.write, loan.end,
+                                rewind[loan.write], rewind[loan.last])))
+            r_unsupported(e, f->instance->function->name, "a scalar slice requiring an independent snapshot");
+    }
+}
+
+static void assign(Risc *e, RFunction *f) {
+    // A move may share one payload only when both slot definitions are
+    // unique. A later reinitialization must not overwrite the moved value.
+    for (Instruction *op = f->first; op; op = op->next) {
+        if ((op->op == ARRAY_STORAGE || op->op == COPY) && op->dst &&
+            f->slots[op->dst].definitions < 2) ++f->slots[op->dst].definitions;
+        packet_reads(f, op);
+    }
+    for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
+    prove_scalar_spans(e, f);
+    int n = native_body(f->instance)->slots;
+    for (int j = 1; j < n; ++j)
+        if (f->slots[j].array_packet && f->slots[j].uses != 2)
+            r_unsupported(e, f->instance->function->name, "a shared fixed array call packet");
     unsigned next = 0, limit = f->calls ? 10 : 8;
     if (!f->calls) {
         for (int j = 0; j < f->instance->arguments; ++j) {
@@ -259,9 +550,24 @@ static void assign(Risc *e, RFunction *f) {
     for (int j = 1; j < n; ++j) {
         RSlot *slot = f->slots + j;
         if (slot->reg || slot->fp || slot->constant || (!slot->uses && !slot->written)) continue;
-        slot->offset = words * 8;
-        words += 1 + slot->pair;
+        if (slot->array_count && slot->array_root != (unsigned)j) continue;
+        if (slot->array_count && !slot->array_indirect) {
+            size_t payload_words;
+            if (!direct_array_words(slot->array_count, element_bytes(element(slot->array_type)), &payload_words))
+                fatal("invalid fixed array payload");
+            if (words > (unsigned)(INT32_MAX / 8 - 2) || payload_words > (size_t)(INT32_MAX / 8 - 2) - words)
+                r_unsupported(e, f->instance->function->name, "this fixed array frame size");
+            slot->offset = words * 8;
+            words += (unsigned)payload_words;
+        } else {
+            if (words > (unsigned)(INT32_MAX / 8 - 4))
+                r_unsupported(e, f->instance->function->name, "this native frame size");
+            slot->offset = words * 8;
+            words += 1 + slot->pair;
+        }
     }
+    for (int j = 1; j < n; ++j)
+        if (f->slots[j].array_count) f->slots[j].offset = f->slots[f->slots[j].array_root].offset;
     f->frame = (words * 8 + 15) & ~15u;
     e->program->risc[f->instance->ordinal].frame = f->frame;
 }
@@ -272,9 +578,9 @@ typedef struct {
     size_t child;
 } Walk;
 
-static unsigned helper_stack(Risc *e, RFunction *f) {
+static unsigned helper_stack(RFunction *f) {
     if (f->shows_real) return R_REAL_FRAME;
-    if ((e->strided && f->shows_text) || f->shows_wide) return R_TEXT_FRAME;
+    if (f->shows_wide) return R_TEXT_FRAME;
     if (f->searches) return R_SEARCH_FRAME;
     return f->decimal ? 32 : 0;
 }
@@ -286,7 +592,7 @@ static void peaks(Risc *e) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->retained || seen[i->ordinal]) continue;
         RFunction *f = r_callee(e, i);
-        stack[0] = (Walk){f, f->first, helper_stack(e, f)};
+        stack[0] = (Walk){f, f->first, helper_stack(f)};
         seen[i->ordinal] = 1;
         int depth = 1;
         while (depth) {
@@ -305,7 +611,7 @@ static void peaks(Risc *e) {
                 unsigned index = op->callee->ordinal;
                 if (!seen[index]) {
                     RFunction *next = r_callee(e, op->callee);
-                    stack[depth++] = (Walk){next, next->first, helper_stack(e, next)};
+                    stack[depth++] = (Walk){next, next->first, helper_stack(next)};
                     seen[index] = 1;
                     continue;
                 }
@@ -337,6 +643,18 @@ void r_prepare(Risc *e) {
 RRegister r_read(Risc *e, RFunction *f, int slot, unsigned part, RRegister scratch) {
     if (!slot) fatal("missing native source");
     RSlot in = f->slots[slot];
+    if (in.array_count) {
+        if (part > 1 || !in.written) fatal("invalid fixed array source");
+        if (part) {
+            r_load(e, scratch, in.array_count);
+            return scratch;
+        }
+        in = f->slots[in.array_root];
+        if (!in.array_indirect) {
+            r_step(e, scratch, RR_SP, (int)in.offset);
+            return scratch;
+        }
+    }
     if (!in.written || part > in.pair) fatal("invalid native source");
     if (in.reg) return r_reg(in, part);
     if (in.fp) r_from_float(e, scratch, in.fp - 1, in.real == F32);
@@ -350,7 +668,7 @@ RRegister r_read(Risc *e, RFunction *f, int slot, unsigned part, RRegister scrat
 void r_write(Risc *e, RFunction *f, int slot, unsigned part, RRegister source) {
     if (!slot) fatal("missing native destination");
     RSlot out = f->slots[slot];
-    if (out.constant || !out.written || part > out.pair) fatal("invalid native destination");
+    if ((out.array_count && (!out.array_indirect || out.array_root != (unsigned)slot)) || out.constant || !out.written || part > out.pair) fatal("invalid native destination");
     if (out.fp) r_to_float(e, out.fp - 1, source, out.real == F32);
     else if (out.reg) r_move(e, r_reg(out, part), source);
     else r_memory(e, false, 8, source, RR_SP, out.offset + 8 * part);
@@ -390,6 +708,13 @@ void r_prologue(Risc *e, RFunction *f) {
                 arg = RR_T0;
                 r_memory(e, true, 8, arg, RR_SP, f->frame + 8 * (index - 8));
             }
+            RSlot home = f->slots[j + 1];
+            if (home.array_count && !home.array_indirect) {
+                // This frame owns its own by-value array. Word rounding is
+                // part of the stack layout, so writing the last word is safe.
+                r_memory(e, false, 8, arg, RR_SP, home.offset + 8 * k);
+                continue;
+            }
             if (single) {
                 unsigned scratch = r_temporary_float(e, 0);
                 r_float(e, RF_S_FROM_W, scratch, r_physical(e, arg), 0, 0);
@@ -416,6 +741,35 @@ void r_epilogue(Risc *e, RFunction *f) {
     r_return(e);
 }
 
+/* Pack exactly the bytes of one by-value argument word. The last partial
+ * word must not read padding or another slot, even when a stack word happens
+ * to be available. Both native targets here are little-endian. */
+static RRegister fixed_argument_word(Risc *e, RFunction *f, int slot, unsigned part) {
+    RSlot actual = f->slots[slot];
+    size_t bytes = (size_t)actual.array_count * element_bytes(element(actual.array_type));
+    unsigned count = direct_array_argument_bytes(bytes, part);
+    if (!count) fatal("invalid fixed array argument word");
+    unsigned offset = 8 * part;
+    RRegister base = r_read(e, f, slot, 0, RR_T0);
+    if (direct_array_argument_piece(count) == count) {
+        r_memory(e, true, count, RR_T1, base, offset);
+        return RR_T1;
+    }
+    unsigned done = 0;
+    while (done < count) {
+        unsigned left = count - done;
+        unsigned width = direct_array_argument_piece(left);
+        RRegister chunk = done ? RR_T2 : RR_T1;
+        r_memory(e, true, width, chunk, base, offset + done);
+        if (done) {
+            r_shift(e, LEFT, RR_T2, RR_T2, 8 * done);
+            r_binary(e, BIT_OR, RR_T1, RR_T1, RR_T2);
+        }
+        done += width;
+    }
+    return RR_T1;
+}
+
 void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     RFunction *callee = r_callee(e, op->callee);
     for (int j = 0; j < op->callee->arguments; ++j) {
@@ -427,7 +781,10 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
         }
         for (unsigned k = 0; k <= callee->slots[j + 1].pair; ++k) {
             unsigned index = callee->args[j].index + k;
-            RRegister arg = r_read(e, f, op->a + j, k, RR_T0);
+            RSlot formal = callee->slots[j + 1];
+            RRegister arg = formal.array_count && !formal.array_indirect ?
+                            fixed_argument_word(e, f, op->a + j, k) :
+                            r_read(e, f, op->a + j, k, RR_T0);
             if (single) {
                 unsigned scratch = r_temporary_float(e, 0);
                 r_to_float(e, scratch, arg, true);

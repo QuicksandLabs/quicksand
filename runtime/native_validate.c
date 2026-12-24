@@ -1,8 +1,7 @@
 #include "runtime.h"
 
-/* The native encoding check operates on a contiguous typed span and never
-   constructs a generic Value. Keep the strided compatibility kernel in its
-   existing translation unit until its callers also have typed storage. */
+/* All language byte strings and views are contiguous. Validation checks
+   only their typed span; the compiler publishes the result on success. */
 static int validate_span(State *s, const unsigned char *data, size_t length, Type type, AsciiSpan span) {
     for (size_t at = 0; at < length;) {
         if (data[at] < 128) {

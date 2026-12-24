@@ -1,4 +1,6 @@
 #include "runtime.h"
+#include "slice_layout.h"
+#include "text_edit.h"
 
 int compare_value(Type t, Value a, Value b) {
     if (!sequence(t)) return compare_numbers(t, a.bits, b.bits);
@@ -21,26 +23,6 @@ int compare_value(Type t, Value a, Value b) {
         }
     }
     return (a.length > b.length) - (a.length < b.length);
-}
-
-void rt_compare_numbers(State *s, Value *dst, Value *a, Value *b, unsigned info) {
-    (void)s;
-    Type type = element(info & 255);
-    Operator op = (info >> 8) & 255;
-    bool result;
-    if (op == CONTAINS) {
-        int64_t i = 0;
-        while (i < b->length && compare_numbers(type, a->bits, list_value(*b, i, type).bits)) ++i;
-        result = (i < b->length) != (info >> 16 != 0);
-    } else {
-        int order = 0;
-        int64_t length = a->length < b->length ? a->length : b->length;
-        for (int64_t i = 0; i < length && !order; ++i)
-            order = compare_numbers(type, list_value(*a, i, type).bits, list_value(*b, i, type).bits);
-        if (!order) order = (a->length > b->length) - (a->length < b->length);
-        result = relation(op, order);
-    }
-    replace(dst, number(result));
 }
 
 void rt_compare(State *s, Value *dst, Value *a, Value *b, unsigned info) {
@@ -97,7 +79,7 @@ int unique(State *s, Value *v, size_t extra, Type type) {
     if (remap) available += allocated_bytes(p);
     if (capacity > MAX_LENGTH || block_bytes(capacity * size + prefix) > available) capacity = needed;
     if (remap) {
-        Allocation *grown = grow_direct(s, p, capacity * size + prefix);
+        Allocation *grown = grow_unique_direct(s, p, capacity * size + prefix);
         if (!grown) return failure(s, E_MEMORY);
         v->owner = grown;
         v->bits = (uintptr_t)(grown->data + prefix);
@@ -274,20 +256,6 @@ int rt_remove(State *s, Value *dst, Value *base, Value *index, unsigned flags) {
     return OK;
 }
 
-int rt_extreme(State *s, Value *dst, Value *base, Value *unused, unsigned info) {
-    (void)unused;
-    Type type = element(info & 255);
-    int order = info >> 8 == MINIMUM ? 1 : -1;
-    if (!base->length) return failure(s, R_ABSENT);
-    uint64_t result = list_value(*base, 0, type).bits;
-    for (int64_t i = 1; i < base->length; ++i) {
-        uint64_t next = list_value(*base, i, type).bits;
-        if (compare_numbers(type, result, next) == order) result = next;
-    }
-    replace(dst, number(result));
-    return OK;
-}
-
 int rt_extreme_text(State *s, Value *dst, Value *base, Value *unused, unsigned info) {
     (void)unused;
     int order = info >> 8 == MINIMUM ? 1 : -1;
@@ -355,20 +323,6 @@ int rt_stream(State *s, Value *base, Value *value, Value *index, unsigned flags)
     return rt_stream_bits(s, base, value->bits, index->bits, flags);
 }
 
-static bool utf8_edit(Value text, int64_t pos, unsigned char byte) {
-    if (unit(text, pos) < 128) return byte < 128;
-    int64_t start = pos;
-    while (start > 0 && pos - start < 3 && (unit(text, start) & 192) == 128) --start;
-    unsigned char scalar[4];
-    size_t n = (size_t)(text.length - start);
-    if (n > sizeof(scalar)) n = sizeof(scalar);
-    size_t index = (size_t)(pos - start);
-    if (index >= n) return false;
-    for (size_t i = 0; i < n; ++i) scalar[i] = unit(text, start + (int64_t)i);
-    size_t original = scalar_width(scalar, n);
-    scalar[index] = byte;
-    return index < original && scalar_width(scalar, n) == original;
-}
 
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags) {
     int64_t pos = offset(*base, *index, flags);
@@ -376,7 +330,7 @@ int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flag
     Type type = unqualified(flags & 255);
     unsigned char byte = (unsigned char)value->bits;
     if (unit(*base, pos) == byte) return OK;
-    if ((type == ASCII && byte >= 128) || (type == UTF8 && !utf8_edit(*base, pos, byte)))
+    if ((type == ASCII && byte >= 128) || (type == UTF8 && !utf8_edit_span(data(*base), base->length, base->stride, pos, byte)))
         return failure(s, E_ENCODING);
     if (!reserve_text(s, base, (size_t)base->length, (size_t)base->length)) return failure(s, E_MEMORY);
     data(*base)[pos] = byte;
@@ -390,17 +344,51 @@ int rt_set16(State *s, Value *base, Value *value, Value *index, unsigned flags) 
     uint16_t existing = read_unit16(data(*base) + 2 * pos);
     uint16_t next = (uint16_t)value->bits;
     if (existing == next) return OK;
-    if (unit_kind(existing) != unit_kind(next)) return failure(s, E_ENCODING);
+    if (!utf16_edit_unit(existing, next)) return failure(s, E_ENCODING);
     if (!reserve_units(s, base, (size_t)base->length, (size_t)base->length, 2)) return failure(s, E_MEMORY);
     store_unit16(data(*base) + 2 * pos, next);
     terminate_units(*base, 2);
     return OK;
 }
 
-static int64_t clamp(int64_t x, int64_t length, bool reverse) {
-    if (x < 0) return reverse ? -1 : 0;
-    if (x >= length) return length - reverse;
-    return x;
+static inline __attribute__((always_inline)) int set_whole_byte(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags, Type type) {
+    size_t length = whole_text_length(*header);
+    int64_t pos = signed_bits(index + (flags & RELATIVE ? length : 0));
+    if (pos < 0 || (uint64_t)pos >= length) return failure(s, P_INDEX);
+    unsigned char *chars = whole_text_chars(*header);
+    unsigned char byte = (unsigned char)value;
+    if (chars[pos] == byte) return OK;
+    if ((type == ASCII && byte >= 128) ||
+        (type == UTF8 && !utf8_edit_span(chars, (int64_t)length, 1, pos, byte)))
+        return failure(s, E_ENCODING);
+    if (!reserve_whole_text(s, header, length, length)) return failure(s, E_MEMORY);
+    whole_text_chars(*header)[pos] = byte;
+    return OK;
+}
+
+int rt_set_whole_text(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_byte(s, header, value, index, flags, STR);
+}
+
+int rt_set_whole_ascii(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_byte(s, header, value, index, flags, ASCII);
+}
+
+int rt_set_whole_utf8(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_byte(s, header, value, index, flags, UTF8);
+}
+
+int rt_set_whole_text16(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    size_t length = whole_text_length(*header);
+    int64_t pos = signed_bits(index + (flags & RELATIVE ? length : 0));
+    if (pos < 0 || (uint64_t)pos >= length) return failure(s, P_INDEX);
+    uint16_t existing = read_unit16(whole_text_chars(*header) + pos * 2);
+    uint16_t next = (uint16_t)value;
+    if (existing == next) return OK;
+    if (!utf16_edit_unit(existing, next)) return failure(s, E_ENCODING);
+    if (!reserve_whole_text16(s, header, length, length)) return failure(s, E_MEMORY);
+    store_unit16(whole_text_chars(*header) + pos * 2, next);
+    return OK;
 }
 
 static bool boundary(Value text, int64_t pos) {
@@ -412,42 +400,30 @@ static bool boundary16(Value text, int64_t pos) {
 }
 
 int rt_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags) {
-    int64_t len = base->length;
-    int64_t lo = bounds[0], hi = bounds[1], step = bounds[2];
-    if (step == 0 || (step < 0 && !(flags & REL_STEP))) return failure(s, P_STRIDE);
+    uint32_t len = (uint32_t)base->length;
+    int64_t lo = bounds[0], hi = bounds[1];
     if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
         return failure(s, P_INDEX);
-    bool reverse = step < 0;
-    if ((unqualified(flags & 255) == UTF8 || wide_string(flags & 255)) && step != 1)
-        return failure(s, P_STRIDE);
-    if (flags & RELATIVE) lo += len;
-    if (flags & REL_END) hi += len;
-    lo = flags & OMIT_START ? (reverse ? len - 1 : 0) : clamp(lo, len, reverse);
-    hi = flags & OMIT_END ? (reverse ? -1 : len) : clamp(hi, len, reverse);
-    if (unqualified(flags & 255) == UTF8 && (!boundary(*base, lo) || !boundary(*base, hi)))
+    uint32_t first = flags & OMIT_START ? 0 : contiguous_bound(lo, len, flags & RELATIVE);
+    uint32_t end = flags & OMIT_END ? len : contiguous_bound(hi, len, flags & REL_END);
+    if (unqualified(flags & 255) == UTF8 && (!boundary(*base, first) || !boundary(*base, end)))
         return failure(s, E_ENCODING);
-    if (wide_string(flags & 255) && (!boundary16(*base, lo) || !boundary16(*base, hi)))
+    if (wide_string(flags & 255) && (!boundary16(*base, first) || !boundary16(*base, end)))
         return failure(s, E_ENCODING);
-    int64_t span = reverse ? lo - hi : hi - lo;
-    uint64_t magnitude = reverse ? -(uint64_t)step : (uint64_t)step;
-    int64_t size = span <= 0 ? 0 : 1 + (int64_t)((uint64_t)(span - 1) / magnitude);
+    uint32_t count = end > first ? end - first : 0;
     Value v = retain(*base);
     if ((flags & 255) == LIST && borrowed_rows(v)) {
-        int64_t first = first_row(v), distance = row_step(v);
-        if (size) first += lo * distance;
-        if (size > 1) distance *= step;
-        v.stride = row_cursor(first, distance);
-    } else {
-        if (size) v.bits = (uintptr_t)(data(v) + lo * v.stride);
-        if (size > 1) v.stride *= step;
-    }
-    v.length = size;
+        int64_t row = first_row(v), distance = row_step(v);
+        if (count) row += (int64_t)first * distance;
+        v.stride = row_cursor(row, distance);
+    } else if (count) v.bits = (uintptr_t)(data(v) + (int64_t)first * v.stride);
+    v.length = count;
     replace(dst, v);
     return OK;
 }
 
 int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags) {
-    const int64_t words[] = {signed_bits(bounds[0].bits), signed_bits(bounds[1].bits), signed_bits(bounds[2].bits)};
+    const int64_t words[] = {signed_bits(bounds[0].bits), signed_bits(bounds[1].bits)};
     return rt_view_words(s, dst, base, words, flags);
 }
 

@@ -5,7 +5,7 @@ static inline __attribute__((always_inline)) int owned_wide_window(State *s, Pac
                              const int64_t *bounds, unsigned flags, bool transfer, bool same) {
     const unsigned char *data = owner ? owner->data + offset : NULL;
     SliceWindow window;
-    Reason reason = borrowed_wide_window(data, length, bounds[0], bounds[1], bounds[2], flags, &window);
+    Reason reason = borrowed_wide_window(data, length, bounds[0], bounds[1], flags, &window);
     if (reason != R_OK) return failure(s, reason);
     if (window.length) offset = slice_byte_offset(offset, window.first, 2);
     if (!same) {
@@ -43,7 +43,7 @@ int rt_move_view_text_owned_slice16(State *s, PackedSlice *dst, PackedSlice *src
 int rt_view_text_span16(State *s, TextBytes *dst, const unsigned char *data, size_t length,
                         const int64_t *bounds, unsigned flags) {
     SliceWindow window;
-    Reason reason = borrowed_wide_window(data, (uint32_t)length, bounds[0], bounds[1], bounds[2], flags, &window);
+    Reason reason = borrowed_wide_window(data, (uint32_t)length, bounds[0], bounds[1], flags, &window);
     if (reason != R_OK) return failure(s, reason);
     if (window.length) data += (size_t)window.first * 2;
     *dst = (TextBytes){(uintptr_t)data, window.length};

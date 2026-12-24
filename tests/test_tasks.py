@@ -336,13 +336,13 @@ apply (sched = Scheduler(threads = 4)) {
 read(list(int) xs) { print(xs) }
 enqueue(int n) {
     int xs[3] = [n, n+1, n+2]
-    spawn read(xs[::-1])
+    spawn read(xs[:])
 }
 apply (sched = Scheduler()) {
     enqueue(1)
     enqueue(9)
 }
-""", "[3, 2, 1]\n[11, 10, 9]\n")
+""", '[1, 2, 3]\n[9, 10, 11]\n')
 
     def test_task_can_own_an_arena(self):
         self.output("""

@@ -107,15 +107,13 @@ static void stop(State *s) {
 }
 
 static int make_pool(State *s) {
-    Value n = {0};
-    if (s->parallelism) n = number(s->parallelism);
-    else rt_available(s, &n);
-    if (!n.bits || n.bits > THREAD_CORES) return failure(s, E_DENIED);
-    size_t bytes = sizeof(ParallelPool) + n.bits * sizeof(Lane);
+    uint64_t n = s->parallelism ? s->parallelism : rt_available_native(s);
+    if (!n || n > THREAD_CORES) return failure(s, E_DENIED);
+    size_t bytes = sizeof(ParallelPool) + n * sizeof(Lane);
     ParallelPool *pool = worker_map(s, bytes);
     if (!pool) return failure(s, E_MEMORY);
     pool->bytes = bytes;
-    pool->capacity = (unsigned)n.bits;
+    pool->capacity = (unsigned)n;
     s->stop_parallel = stop;
     s->parallel = pool;
     return OK;

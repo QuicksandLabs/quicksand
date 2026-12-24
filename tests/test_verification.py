@@ -5,9 +5,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_command, verified
+from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_checked_command, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, source_choose, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
+from verification.value_inventory import inventory, OWNERSHIP_TOKENS
+from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, source_binary_operation, source_choose, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -39,6 +40,29 @@ class Verification(unittest.TestCase):
         self.assertIn("ChooseProgramTheorem",term)
         self.assertIn("checkedChooseProgram minimum_checked",term)
 
+    def test_value_inventory_ignores_comments_and_literals(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "src").mkdir()
+            (root / "runtime").mkdir()
+            (root / "src" / "layout.h").write_text('/* Value */ #define SIZE SLOT_SIZE\n')
+            (root / "runtime" / "types.c").write_text('Value x; const char *s="Value SLOT_SIZE"; // Value\n')
+            report = inventory(root)
+            self.assertEqual(report["totals"], {"Value": 1, "SLOT_SIZE": 1})
+            (root / "src" / "layout.h").write_text('#define SIZE 8\n')
+            (root / "runtime" / "types.c").write_text('uint64_t x;')
+            self.assertEqual(inventory(root)["totals"], {"Value": 0, "SLOT_SIZE": 0})
+
+    def test_ownership_inventory_counts_runtime_operations(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "runtime").mkdir()
+            (root / "runtime" / "refs.c").write_text('/* retain_reference */ drop_reference(p); retain_reference(p); "exclusive_owner";\n')
+            report = inventory(root, OWNERSHIP_TOKENS)
+            self.assertEqual(report["totals"], {"retain_reference": 1, "drop_reference": 1, "exclusive_owner": 0, "reference_count": 0, "SHARED_REFERENCES": 0})
+
     def test_binary_sum_source_witness_and_certificate(self):
         source=b"noinline sum_two(int x, int y) { return x+y }\nmain() { return sum_two(40,2) }\n"
         self.assertEqual(source_binary_sum(source),(40,2))
@@ -51,6 +75,22 @@ class Verification(unittest.TestCase):
         term=fixture(bytes([0,255,42]),(40,2),True,"binary_sum",source,("binary_sum",))
         self.assertIn("SignedBinarySumProgramTheorem",term)
         self.assertIn("checkedSignedBinarySumProgram binary_sum_checked",term)
+
+    def test_signed_difference_and_product_source_witnesses(self):
+        for kind, name, operator, operation, overflow in (
+            ("binary_difference", "difference", "-", "sub", "2147483647,-1"),
+            ("binary_product", "product", "*", "mul", "46341,46341"),
+        ):
+            source=f"noinline {name}(int x, int y) {{ return x{operator}y }}\nmain() {{ return {name}(-6,7) }}\n".encode()
+            self.assertEqual(source_binary_operation(source,kind),(-6,7))
+            self.assertEqual(source_binary_operation(source.replace(b"-6,7",b"0,-1"),kind),(0,-1))
+            for invalid in (source.replace(b"-6,7",overflow.encode()), source.replace(b"-6,7",b"-0,7"),
+                            source.replace(f"x{operator}y".encode(),b"x+y"),source+b"print(1)\n"):
+                with self.assertRaises(ValueError):
+                    source_binary_operation(invalid,kind)
+            term=fixture(bytes([0,255,42]),(-6,7),True,"arith",source,(kind,))
+            self.assertIn(f"SignedArithmeticProgramTheorem .{operation}",term)
+            self.assertIn("checkedSignedArithmeticProgram arith_checked",term)
 
     def test_increment_source_witness_and_certificate(self):
         source = b"noinline inc(int x) { return x+1 }\nmain() { return inc(41) }\n"
@@ -244,7 +284,67 @@ class Verification(unittest.TestCase):
             for width, command in zip((0, 1, 2, 4, 8), direct_arrays):
                 self.assertIn(f"DIRECT_WIDTH={width}", command)
                 self.assertIn("--unsigned-overflow-check", command)
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
+            view_types = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_view_types.c"]
+            self.assertEqual(len(view_types), 1)
+            view_lists = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_view_list_layout.c"]
+            self.assertEqual(len(view_lists), 1)
+            self.assertIn("--unsigned-overflow-check", view_lists[0])
+            view_ownership = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_view_list_ownership.c"]
+            self.assertEqual(len(view_ownership), 1)
+            self.assertIn(f"VIEW_OWNERSHIP_STEPS={8 if large else 6}", view_ownership[0])
+            unique_ownership = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/unique_packed_ownership.c"]
+            self.assertEqual(len(unique_ownership), 1)
+            self.assertIn("--unsigned-overflow-check", unique_ownership[0])
+            unique_text = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/unique_text_ownership.c"]
+            self.assertEqual(len(unique_text), 1)
+            self.assertIn("--unsigned-overflow-check", unique_text[0])
+            shared_budget = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/work_budget.c"]
+            self.assertEqual(len(shared_budget), 1)
+            self.assertIn("--unsigned-overflow-check", shared_budget[0])
+            reversals = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_reverse.c"]
+            self.assertEqual(len(reversals), 2)
+            for encoding, command in zip((8, 16), reversals):
+                self.assertIn(f"-D REVERSE_ENCODING={encoding}", command)
+                self.assertIn("--unsigned-overflow-check", command)
+            edits = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_edit.c"]
+            self.assertEqual(len(edits), 2)
+            for encoding, command in zip((8, 16), edits):
+                self.assertIn(f"EDIT_ENCODING={encoding}", command)
+                self.assertIn("--unsigned-overflow-check", command)
+            snapshot_lifetime = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/snapshot_lifetime.c"]
+            self.assertEqual(len(snapshot_lifetime), 1)
+            self.assertIn("--unsigned-overflow-check", snapshot_lifetime[0])
+            self.assertGreaterEqual(int(snapshot_lifetime[0][snapshot_lifetime[0].index("--unwind") + 1]), 8)
+            snapshot_graph = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/snapshot_graph.c"]
+            self.assertEqual(len(snapshot_graph), 1)
+            self.assertIn("--unsigned-overflow-check", snapshot_graph[0])
+            self.assertGreaterEqual(int(snapshot_graph[0][snapshot_graph[0].index("--unwind") + 1]), 14)
+            pointer_ranges = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/pointer_ranges.c"]
+            self.assertEqual(len(pointer_ranges), 1)
+            self.assertIn("--unsigned-overflow-check", pointer_ranges[0])
+            native_table = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/native_table_layout.c"]
+            self.assertEqual(len(native_table), 1)
+            self.assertIn("--unsigned-overflow-check", native_table[0])
+            table_update = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/native_table_update.c"]
+            self.assertEqual(len(table_update), 1)
+            self.assertIn("--unsigned-overflow-check", table_update[0])
+            table_loan = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/native_table_loan.c"]
+            self.assertEqual(len(table_loan), 1)
+            self.assertIn("--unsigned-overflow-check", table_loan[0])
+            result_mode = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/native_table_result_mode.c"]
+            self.assertEqual(len(result_mode), 1)
+            self.assertIn("--unsigned-overflow-check", result_mode[0])
+            header_transfer = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/native_text_header_transfer.c"]
+            self.assertEqual(len(header_transfer), 1)
+            self.assertIn("--unsigned-overflow-check", header_transfer[0])
+            table_origins = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/table_origin_mask.c"]
+            self.assertEqual(len(table_origins), 1)
+            self.assertIn("--unsigned-overflow-check", table_origins[0])
+            layout_components = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/layout_components.c"]
+            self.assertEqual(len(layout_components), 1)
+            self.assertIn("--unsigned-overflow-check", layout_components[0])
+            self.assertGreaterEqual(int(layout_components[0][layout_components[0].index("--unwind") + 1]), 4)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, owner_flow, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] not in ("tests/verification/layout_components.c", "tests/verification/direct_array.c", "tests/verification/text_reverse.c", "tests/verification/text_view_types.c", "tests/verification/text_edit.c", "tests/verification/text_view_list_layout.c", "tests/verification/text_view_list_ownership.c", "tests/verification/unique_packed_ownership.c", "tests/verification/unique_text_ownership.c", "tests/verification/work_budget.c", "tests/verification/header_list_ownership.c", "tests/verification/outcome_layout.c", "tests/verification/snapshot_lifetime.c", "tests/verification/snapshot_graph.c", "tests/verification/pointer_ranges.c", "tests/verification/native_table_layout.c", "tests/verification/native_table_update.c", "tests/verification/native_table_loan.c", "tests/verification/native_table_result_mode.c", "tests/verification/native_text_header_transfer.c", "tests/verification/table_origin_mask.c")]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -265,15 +365,14 @@ class Verification(unittest.TestCase):
             self.assertIn(f"WINDOW_LIMIT={16 if large else 8}", borrowed_windows)
             self.assertEqual(borrowed_text_windows[-1], "tests/verification/borrowed_text_windows.c")
             self.assertIn(f"TEXT_WINDOW_LIMIT={16 if large else 8}", borrowed_text_windows)
-            slices, strided, offsets, dynamic = views[:5], views[5:13], views[13:21], views[21:]
+            slices = views
             self.assertEqual(len(slices), 5)
-            self.assertEqual(len(strided), 8)
-            self.assertEqual(len(offsets), 8)
             self.assertEqual(formats[-1], "tests/verification/formats.c")
             self.assertIn(f"FORMAT_PART_LIMIT={16 if large else 8}", formats)
             self.assertEqual(text_loans[-1], "tests/verification/text_loans.c")
             self.assertIn(f"LOAN_OPS={7 if large else 5}", text_loans)
-            self.assertEqual(len(dynamic), 9)
+            self.assertEqual(owner_flow[-1], "tests/verification/text_owner_flow.c")
+            self.assertIn(f"LOAN_OPS={7 if large else 5}", owner_flow)
             self.assertEqual(repeat[-1], "tests/verification/text_repeat.c")
             self.assertIn("--unsigned-overflow-check", repeat)
             self.assertEqual(ownership[-1], "tests/verification/text_ownership.c")
@@ -320,21 +419,12 @@ class Verification(unittest.TestCase):
                 self.assertIn("--unsigned-overflow-check", trim)
             self.assertEqual(replace[-1], "tests/verification/text_replace.c")
             self.assertIn("--unsigned-overflow-check", replace)
-            for stride, cmd in zip((-16, -8, -3, -1, 0, 1, 3, 8, 16), dynamic):
-                self.assertEqual(cmd[-1], "tests/verification/dynamic_stride.c")
-                self.assertIn(f"SLICE_STRIDE={stride}", cmd)
-            for stride, cmd in zip((-16, -8, -3, -1, 1, 3, 8, 16), offsets):
-                self.assertEqual(cmd[-1], "tests/verification/strided_offsets.c")
-                self.assertIn(f"SLICE_STRIDE={stride}", cmd)
-            for step, cmd in zip((-8, -3, -2, -1, 1, 2, 3, 8), strided):
-                self.assertEqual(cmd[-1], "tests/verification/strided_slices.c")
-                self.assertIn(f"SLICE_STEP={step}", cmd)
             for width, cmd in zip((0, 1, 2, 4, 8), slices):
                 self.assertEqual(cmd[-1], "tests/verification/slices.c")
                 self.assertIn(f"SLICE_WIDTH={width}", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, owner_flow, formats, *views, search, scalar_search, comparison, mutation):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation, divide):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, owner_flow, formats, *views, search, scalar_search, comparison, mutation, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
 
@@ -402,6 +492,25 @@ class Verification(unittest.TestCase):
             self.assertEqual(cache.read(key), "VERIFICATION FAILED")
             tool.write_bytes(bytes(elf) + b"modified")
             self.assertIsNone(cache.key(command))
+
+    def test_wp_relocation_scope_matches_byte_pointer_direct_calls(self):
+        command, = commands("wp", False)
+        self.assertIn("-wp-rte", command)
+        self.assertIn("-rte-no-pointer-call", command)
+        self.assertIn("-no-warn-unaligned-pointer", command)
+        self.assertEqual(command[command.index("-wp-fct") + 1],
+                         "write_encoded32,put_displacement32,put_relative32")
+        self.assertEqual(command[-1], "tests/verification/relocation.c")
+
+    def test_wp_blocks_explicitly_if_local_solver_socket_is_unavailable(self):
+        work = ("wp", ["frama-c", "-wp", "relocation.c"], False)
+        with patch("verification.run.socket.socket", side_effect=PermissionError("blocked")), \
+             patch("verification.run.run_command") as runner:
+            ok, log = run_checked_command(work)
+            self.assertFalse(ok)
+            self.assertIn("Why3 local socket unavailable", "\n".join(log))
+            runner.assert_not_called()
+            self.assertFalse(verified("wp", "\n".join(log)))
 
     def test_runner_checks_status_and_report(self):
         for tool, status, text in [("lean", 1, ""), ("lean", 0, "warning: sorry"),

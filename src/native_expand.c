@@ -594,13 +594,16 @@ static void expand_instance(Program *program, Instance *instance) {
     body->tail_slots = instance->tail_slots;
     body->typed_arguments = instance->typed_arguments;
     body->typed_text_result = instance->typed_text_result;
+    body->typed_text_unique_result = instance->typed_text_unique_result;
     body->typed_text_arguments = instance->typed_text_arguments;
     body->typed_text_spans = instance->typed_text_spans;
     body->typed_list_arguments = instance->typed_list_arguments;
     body->typed_fixed_arguments = instance->typed_fixed_arguments;
+    body->typed_table_arguments = instance->typed_table_arguments;
     body->sizes = instance->sizes;
-    body->typed_list_strides = instance->typed_list_strides;
     body->typed_list_result = instance->typed_list_result;
+    body->typed_list_unique_result = instance->typed_list_unique_result;
+    body->typed_table_result = instance->typed_table_result;
     body->profile = instance->profile;
     Expansion e = {.output = output};
     if (program->coverage) e.coverage = cover_plan(program->coverage, instance);

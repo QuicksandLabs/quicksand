@@ -52,7 +52,7 @@ show("pears", 0)
     def test_view_and_alias_escape_remains_owned(self):
         self.output("""
 label(str name) { return f"({name})" }
-view(str name) { value = f"[{name}]"; return value[1:] }
+view(str name) { value = f"[{name}]"; return copy(value[1:]) }
 print(label("red"), label("blue"), view("red"), view("blue"))
 """, "(red) (blue) red] blue]\n")
         lower = self.command("lower").stdout

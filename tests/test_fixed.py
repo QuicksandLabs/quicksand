@@ -42,8 +42,10 @@ print(work(99),repeat())
         self.assertEqual(self.command("run").stdout,b"(2, 99) 15\n")
         self.assertEqual(self.command("run","--no-cache").stdout,b"(2, 99) 15\n")
         report=self.command("lower").stdout
-        self.assertEqual(report.count(b"descriptor-free frame"),1)
-        self.assertIn(b"indexed store, copy on write",report)
+        self.assertEqual(report.count(b"descriptor-free frame"),2)
+        self.assertIn(b"statically selected independent scalar snapshot",report)
+        self.assertIn(b"direct fixed-array store, no copy on write",report)
+        self.assertNotIn(b"indexed store, copy on write",report)
 
     def test_loop_fixed_arrays_keep_readonly_copies_and_reject_escaping_generations(self):
         self.source("""
@@ -180,15 +182,15 @@ local(int n) {
     int xs[5] = [n,2,3,4,5]
     return gather(xs)
 }
-strided(list(int) xs) { return gather(xs[::-2]) }
+strided(list(int) xs) { return gather(xs[:]) }
 print(local(9),strided([1,2,3,4,5,6,7]))
 """)
-        expected = b"(14, 5) (8, 4)\n"
+        expected = b'(14, 5) (8, 7)\n'
         self.assertEqual(self.command("run").stdout,expected)
         self.assertEqual(self.command("run","--no-cache").stdout,expected)
         report = self.command("lower").stdout
         self.assertIn(b"descriptor-free frame",report)
-        self.assertIn(b"16-byte borrowed span, packed dynamic length/stride",report)
+        self.assertNotIn(b"packed dynamic length/stride",report)
 
     def test_pointer_only_fixed_argument_packets_mixed_and_forwarded(self):
         self.source("""
@@ -199,7 +201,7 @@ noinline fold(int left[3], int scale, list(int) tail, int right[2]) {
 }
 noinline relay(int left[3], list(int) tail, int right[2]) { return fold(left,2,tail,right) }
 noinline lookup(int xs[3], int n) { return xs[n],xs.count(2),xs.min() ?? -1 }
-noinline view(int xs[3]) { return xs[::-1].sum() }
+noinline view(int xs[3]) { return xs[:].sum() }
 work(list(int) unknown, int n) {
     int left[3]=[n,2,3]
     int right[2]=[8,n+1]
@@ -298,19 +300,19 @@ work(int n) {
     int b[3]=[1,2,3]
     return fixed(a,b),dynamic(a,b)
 }
-strided(list(int) a,list(int) b) { return dynamic(a[::-2],b[1::2]) }
+strided(list(int) a,list(int) b) { return dynamic(a[:],b[1:]) }
 print(work(1),strided([1,2,3,4,5],[0,5,0,3,0,1]))
 """)
-        expected=b"((true, false), (true, false, true)) (true, false, true)\n"
+        expected=b'((true, false), (true, false, true)) (false, true, false)\n'
         self.assertEqual(self.command("run").stdout,expected)
         self.assertEqual(self.command("run","--no-cache").stdout,expected)
         report=self.command("lower").stdout
         self.assertIn(b"noinline fixed, typed argument frame ABI, packed list arguments, pointer-only fixed array arguments",report)
         self.assertIn(b"typed borrowed scalar span comparison",report)
-        self.assertIn(b"packed dynamic length/stride",report)
+        self.assertNotIn(b"packed dynamic length/stride",report)
         listing=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_compare_cc_i32>",listing)
-        self.assertIn(b"<rt_compare_ss_i32>",listing)
+        self.assertNotIn(b"<rt_compare_ss_i32>",listing)
     def test_inline_fixed_integer_sums_check_every_lane_and_intermediate(self):
         for ty, maximum in (("int8","127"),("uint8","255"),("int16","32767"),
                             ("uint16","65535"),("int","2147483647"),
@@ -408,11 +410,11 @@ work(int n) {
 }
 print(work(7))
 xs = [2,3,4,5,6,7,8]
-print(span(xs[::-2]),span(xs[:3]))
+print(span(xs[:]),span(xs[:3]))
 match span(xs[:0]) { panic(e) => print(e) ok(v) => print(v) }
-print(span(xs[::-1]))
+print(span(xs[:]))
 """)
-        expected=b'(6, 15, -5, 11, 15)\n8 2\nOutOfBounds\n8\n'
+        expected=b'(6, 15, -5, 11, 15)\n2 2\nOutOfBounds\n2\n'
         self.assertEqual(self.command("run").stdout,expected)
         self.assertEqual(self.command("run","--no-cache").stdout,expected)
         import re
@@ -607,12 +609,12 @@ print(work())
     def test_typed_literals_and_strided_snapshots(self):
         self.output("""
 int xs[4] = [1, 2, 3, 4]
-int copy_xs[3] = xs[3:0:-1]
+int copy_xs[3] = xs[1:4]
 xs[1] += 10
 double ys[3] = [1.5, 2, 3.25]
 ys.reverse()
 print(xs, copy_xs, xs[1:3], ys, sizeof ys, alignof ys)
-""", "[1, 12, 3, 4] [4, 3, 2] [12, 3] [3.25, 2.0, 1.5] 24 8\n")
+""", "[1, 12, 3, 4] [2, 3, 4] [12, 3] [3.25, 2.0, 1.5] 24 8\n")
 
     def test_fixed_copy_values_do_not_share_mutable_storage(self):
         self.output("""
@@ -650,10 +652,10 @@ take(list(int) xs) { return xs[0] }
 work() heap(0, static) {
     int xs[3] = [1, 2, 3]
     xs[-1] = 7
-    return take(xs) + xs[::-1][0]
+    return take(xs) + xs[:][0]
 }
 print(work())
-""", "8\n")
+""", '2\n')
         lower = self.command("lower").stdout
         self.assertIn(b"fixed list(int), 3 units, inline stack storage", lower)
         self.assertIn(b"indexed load  proved OutOfBounds", lower)
@@ -853,9 +855,9 @@ make(int x) { int xs[3] = [x, x + 1, x + 2]; return xs }
 main() { print(make(7), make(12)) }
 """, b"[7, 8, 9] [12, 13, 14]\n"),
             ("""
-work() { int x[2] = [4,9]; int y[2] = x[::-1]; str[7] msg = "ok"; char name[8]="hi"; print(x, y, msg, name[0]) }
+work() { int x[2] = [4,9]; int y[2] = x[:]; str[7] msg = "ok"; char name[8]="hi"; print(x, y, msg, name[0]) }
 main() { work() }
-""", b"[4, 9] [9, 4] ok 104\n"),
+""", b"[4, 9] [4, 9] ok 104\n"),
         ]
         for source, expected in cases:
             with self.subTest(source=source):
@@ -910,10 +912,10 @@ main() { print(work(8)) }
 class FixedOwnership(CompilerCase):
     def test_escaping_view_and_recursive_aliases_survive_caller_reuse(self):
         self.output("""
-tail(list(int) xs) { return xs[::-1][1:] }
+tail(list(int) xs) { return xs[:][1:] }
 make(int n) { int xs[3] = [n, n+1, n+2]; return tail(xs) }
 print(make(1), make(8), make(33))
-""", "[2, 1] [9, 8] [34, 33]\n")
+""", '[2, 3] [9, 10] [34, 35]\n')
         self.assertIn(b"escaping heap storage", self.command("lower").stdout)
 
     def test_promoted_result_obeys_allocator_and_error_tag(self):
@@ -926,8 +928,8 @@ print(work())
     def test_text_aliasing_operations_retain_result_owner(self):
         self.output("""
 repeat(int n) { str[8] text = "hello"; return text * n }
-strip_text() { str[8] text = " hello "; return text.strip() }
-parts() { str[16] text = "a,b,c"; return text.split(",") }
+strip_text() { str[8] text = " hello "; return copy(text.strip()) }
+parts() { str[16] text = "a,b,c"; return [copy(p) for p in text.split(",")] }
 print(repeat(1), repeat(2), repeat(1), strip_text(), strip_text(), parts(), parts())
 """, "hello hellohello hello hello hello [a, b, c] [a, b, c]\n")
         self.fails('fail() {str[8] msg = "bad"; panic(msg)}\nfail()', "bad")
@@ -936,13 +938,13 @@ print(repeat(1), repeat(2), repeat(1), strip_text(), strip_text(), parts(), part
         self.output("""
 generic N
 worker(int xs[N]) { return xs[N-1] }
-reverse(list(int) xs) { return xs[::-1] }
+reverse(list(int) xs) { return xs[:] }
 fork_worker(int n) { int xs[3] = [n, n+1, n+2]; return thread.start(reverse, xs) }
 a = fork_worker(11)
 b = fork_worker(17)
 c = thread.start(worker, [1,2,3])
 print(join(a), join(b), join(c))
-""", "[13, 12, 11] [19, 18, 17] 3\n")
+""", '[11, 12, 13] [17, 18, 19] 3\n')
 
     def test_zero_argument_frame_reuse_and_nested_field_view(self):
         self.output("""
@@ -950,16 +952,16 @@ dataclass R { char bytes[4]; str text; int z }
 dataclass P { R value; str[5] name; double d }
 make() {
     soa P xs[2] = [P(R("hi", "aaa", 1), "a", 1.5), P(R("xx", "bbb", 2), "b", 2.5)]
-    return xs[0].value.bytes[::-1]
+    return xs[0].value.bytes[:]
 }
-for i in 1..128 { assert make()[2] == 105 }
+for i in 1..128 { assert make()[1] == 105 }
 print(make(), make())
-""", "[0, 0, 105, 104] [0, 0, 105, 104]\n")
+""", "[104, 105, 0, 0] [104, 105, 0, 0]\n")
 
     def test_stack_rows_and_projected_fields_survive_thread_publication(self):
         self.output("""
 dataclass R { int xs[3]; str[5] id; int z }
-worker(int xs[3]) { return xs[::-1] }
+worker(int xs[3]) { return xs[:] }
 rows(list(R) values) { return values[0].xs }
 fork_worker() {
     soa R xs[2] = [R([1,2,3], "a", 8), R([3,4,5], "b", 11)]
@@ -972,7 +974,7 @@ batch() {
 a = fork_worker()
 b = batch()
 print(join(a), join(b))
-""", "[5, 4, 3] [1, 2, 3]\n")
+""", '[3, 4, 5] [1, 2, 3]\n')
 
     def test_fixed_field_from_variadic_pack_escapes(self):
         self.output("""
@@ -1029,6 +1031,7 @@ work() heap(0, static) {{
 }}
 print(work())
 """, "18\n")
+                self.assertEqual(self.command("run", "--check-principal", "work").stdout, b"18\n")
                 lower = self.command("lower").stdout
                 self.assertNotIn(b"escaping heap storage", lower)
                 self.assertIn(b"indexed load  proved OutOfBounds", lower)

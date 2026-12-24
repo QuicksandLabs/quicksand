@@ -1,7 +1,7 @@
 #include "runtime.h"
 
 static inline __attribute__((always_inline)) int join_wide_spans(State *s, unsigned char **dst,
-                                                                const TextBytes *parts, unsigned count, bool grow) {
+                                                                const TextBytes *parts, unsigned count, bool grow, bool unique) {
     size_t start = grow ? whole_text_length(*dst) : 0, length = start;
     for (unsigned j = 0; j < count; ++j)
         if (!checked_text_length(length, parts[j].length, &length)) return failure(s, E_MEMORY);
@@ -9,10 +9,11 @@ static inline __attribute__((always_inline)) int join_wide_spans(State *s, unsig
     unsigned char *header;
     if (grow) {
         if (length == start) return OK;
-        if (!reserve_whole_text16(s, dst, length, MAX_LENGTH)) return failure(s, E_MEMORY);
+        if (!(unique ? reserve_unique_whole_text16(s, dst, length, MAX_LENGTH) :
+                        reserve_whole_text16(s, dst, length, MAX_LENGTH))) return failure(s, E_MEMORY);
         header = *dst;
     } else {
-        Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * 2);
+        Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (length + 1) * 2) : acquire(s, TEXT_PREFIX + (length + 1) * 2);
         if (!fresh) return failure(s, E_MEMORY);
         header = fresh->data;
     }
@@ -29,17 +30,25 @@ static inline __attribute__((always_inline)) int join_wide_spans(State *s, unsig
     __builtin_memcpy(header, &length, TEXT_PREFIX);
     store_unit16(header + TEXT_PREFIX + length * 2, 0);
     if (!grow) {
-        release_whole_text(*dst);
+        release_whole_text_selected(*dst, unique);
         *dst = header;
     }
     return OK;
 }
 
 int rt_concat_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count) {
-    return join_wide_spans(s, dst, parts, count, false);
+    return join_wide_spans(s, dst, parts, count, false, false);
 }
 
 int rt_extend_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count) {
-    return join_wide_spans(s, dst, parts, count, true);
+    return join_wide_spans(s, dst, parts, count, true, false);
 }
 
+
+int rt_unique_concat_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count) {
+    return join_wide_spans(s, dst, parts, count, false, true);
+}
+
+int rt_unique_extend_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count) {
+    return join_wide_spans(s, dst, parts, count, true, true);
+}

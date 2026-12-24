@@ -18,7 +18,7 @@ static Reason append_line(State *s, unsigned char **line, bool carriage, const u
     size_t start = whole_text_length(*line);
     size_t needed = start + carriage + n;
     if (needed > max) return E_LONG;
-    if (!reserve_whole_text(s, line, needed, max)) return E_MEMORY;
+    if (!reserve_unique_whole_text(s, line, needed, max)) return E_MEMORY;
     unsigned char *out = whole_text_chars(*line);
     if (carriage) out[start++] = '\r';
     move_bytes(out + start, p, n);
@@ -71,7 +71,7 @@ static Reason read_whole_line(State *s, unsigned char **result, unsigned max) {
 #ifdef QS_THREADS
     stream_unlock(&input->input_lock);
 #endif
-    if (problem != R_OK) release_whole_text(line);
+    if (problem != R_OK) release_unique_whole_text(line);
     else *result = line;
     return problem;
 }
@@ -80,7 +80,17 @@ int rt_input_whole(State *s, unsigned char **dst, unsigned max) {
     unsigned char *line = NULL;
     Reason problem = read_whole_line(s, &line, max);
     if (problem != R_OK) return failure(s, problem);
+    if (line) whole_text_owner(line)->references = 1;
     release_whole_text(*dst);
+    *dst = line;
+    return OK;
+}
+
+int rt_unique_input_whole(State *s, unsigned char **dst, unsigned max) {
+    unsigned char *line = NULL;
+    Reason problem = read_whole_line(s, &line, max);
+    if (problem != R_OK) return failure(s, problem);
+    release_unique_whole_text(*dst);
     *dst = line;
     return OK;
 }
@@ -91,15 +101,16 @@ int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
     unsigned char *line = NULL;
     Reason problem = read_whole_line(s, &line, max);
     if (problem != R_OK) return failure(s, problem);
+    if (line) whole_text_owner(line)->references = 1;
     Value value = line ? (Value){.bits = (uintptr_t)whole_text_chars(line), .owner = whole_text_owner(line),
                                 .length = (int64_t)whole_text_length(line), .stride = 1} : bytes("", 0);
     replace(dst, value);
     return OK;
 }
 
-ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type) {
+ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, Type type) {
     ScalarNumber result = {0};
-    if (!parse_decimal_integer(text, length, stride, type, &result.bits)) {
+    if (!parse_decimal_integer(text, length, type, &result.bits)) {
         result.reason = E_INTEGER;
         failure(s, result.reason);
     }
@@ -107,7 +118,7 @@ ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, i
 }
 
 ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type) {
-    return rt_parse_int(s, whole_text_chars(header), (int64_t)whole_text_length(header), 1, type);
+    return rt_parse_int(s, whole_text_chars(header), (int64_t)whole_text_length(header), type);
 }
 
 typedef struct {

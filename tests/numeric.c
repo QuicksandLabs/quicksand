@@ -99,18 +99,18 @@ static void decimal_parsing(void) {
         for (Type t = I8; t <= U8; ++t) {
             bool fits = t == I8 ? n >= -128 && n <= 127 : n >= 0 && n <= 255;
             uint64_t value = 42;
-            assert(parse_decimal_integer((const unsigned char *)text, length, 1, t, &value) == fits);
+            assert(parse_decimal_integer((const unsigned char *)text, length, t, &value) == fits);
             assert(value == (fits ? (uint64_t)n : 42));
         }
     }
     uint64_t value = 0;
-    const unsigned char strided[] = {'3', 0, '2', 0, '1'};
-    assert(parse_decimal_integer(strided + 4, 3, -2, I32, &value) && value == 123);
-    assert(parse_decimal_integer((const unsigned char *)"-9223372036854775808", 20, 1, I64, &value));
+    const unsigned char window[] = {'x', '1', '2', '3', 'x'};
+    assert(parse_decimal_integer(window + 1, 3, I32, &value) && value == 123);
+    assert(parse_decimal_integer((const unsigned char *)"-9223372036854775808", 20, I64, &value));
     assert(value == UINT64_C(1) << 63);
-    assert(parse_decimal_integer((const unsigned char *)"18446744073709551615", 20, 1, U64, &value));
+    assert(parse_decimal_integer((const unsigned char *)"18446744073709551615", 20, U64, &value));
     assert(value == UINT64_MAX);
-    assert(!parse_decimal_integer((const unsigned char *)"18446744073709551616", 20, 1, U64, &value));
+    assert(!parse_decimal_integer((const unsigned char *)"18446744073709551616", 20, U64, &value));
     assert(value == UINT64_MAX);
 }
 

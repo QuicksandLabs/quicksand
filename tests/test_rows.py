@@ -14,7 +14,7 @@ dataclass Cell {
     float i; double j; bool k
 }
 LAYOUT xs = [Cell(-3, 255, -15000, 50000, -200000, 4000000000, -9, 9, 3.25, 0.25, true) for p in 1..513]
-other = xs[1::2]
+other = xs[1:]
 for v in xs {
     v.a--
     v.b--
@@ -39,8 +39,10 @@ print(other[0].a, other[-1].k, xs[256])
                 self.source(source.replace("LAYOUT", layout))
                 lower = self.command("lower").stdout
                 self.assertEqual(lower.count(b"indexed field store"), 11)
-                self.assertEqual(lower.count(b"indexed field load"), 22)
-                self.assertIn(b"rt_rows_get", lower)
+                self.assertEqual(lower.count(b"indexed field load"), 24)
+                self.assertIn(b"read plain aggregate through native scalar row packet", lower)
+                self.assertIn(b"independent native row snapshot", lower)
+                self.assertNotIn(b"rt_rows_get", lower)
                 for target in ("v1", "v2", "v3"):
                     result = self.command("run", "--target=" + target)
                     self.assertEqual(result.stdout.decode(), expected)
@@ -140,10 +142,10 @@ print(cells[0], cells == particles)
 {layout} dataclass Item {{ int x; int y }}
 source = [Item(1, 4), Item(2, 5)]
 soa selected = source
-aos contiguous = selected[::-1]
+aos contiguous = selected[:]
 selected[0].x++
-print(source[0].x, selected[0].x, contiguous[0].y, source[::-1] == contiguous)
-""", "1 2 5 true\n")
+print(source[0].x, selected[0].x, contiguous[0].y, source[:] == contiguous)
+""", '1 2 4 true\n')
 
     def test_typed_empty_list_and_implicit_loop_inference(self):
         self.output(POINT + """
@@ -240,8 +242,245 @@ print(xs[0].x, xs[0].y, xs[1].x, xs[1].y)
             with self.subTest(layout=layout):
                 self.output(source.replace("LAYOUT", layout), "1 4 8 2\n")
                 report = self.command("lower").stdout
-                self.assertEqual(report.count(b"indexed field store"), 6)
+                self.assertEqual(report.count(b"native indexed field store, statically unique row owner"), 6)
                 self.assertNotIn(b"rt_rows_get", report)
+                self.assertNotIn(b"copy on write", report)
+
+    def test_native_plain_row_slice_snapshot_keeps_layout_and_source(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; double y }}
+n=read_int(stdin)
+{layout} xs=[Row(1,2.5),Row(3,4.5),Row(5,6.5)]
+ys=xs[n:]
+xs[1].x=99
+ys[0].y=17.25
+print(ys[0],ys[-1],xs[1],xs.len(),ys.len())
+""")
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run", "--target="+target, stdin=b"1\n").stdout,
+                        b"Row(x=3, y=17.25) Row(x=5, y=6.5) Row(x=99, y=4.5) 3 2\n")
+                    self.assertIn(b"OutOfBounds",self.command("run", "--target="+target, stdin=b"-1\n",status=1).stderr)
+                    asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    self.assertIn(b"<rt_snapshot_unique_rows>", asm)
+                    self.assertNotIn(b"<rt_rows_", asm)
+                    self.assertNotIn(b"<rt_view>", asm)
+                    self.assertIn(b"independent native row snapshot, source layout preserved", self.command("lower","--target="+target).stdout)
+
+    def test_native_read_only_row_slice_borrows_without_copy(self):
+        source="""
+struct Row { uint8 id; double v; int x }
+n=read_int(stdin)
+LAYOUT xs=[Row((uint8)(i&255),(double)i+0.25,i) for i in 0..1000]
+ys=xs[n:-1]
+print(ys[0],ys[-1],ys[0].id,ys[-1].x,ys.len(),xs[-1].x)
+"""
+        for layout in (*LAYOUTS, "aosoa(256)"):
+            with self.subTest(layout=layout):
+                self.source(source.replace("LAYOUT",layout))
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run","--target="+target,stdin=b"299\n").stdout,
+                        b"Row(id=43, v=299.25, x=299) Row(id=231, v=999.25, x=999) 43 999 701 1000\n")
+                    asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    aos = layout in ("aos","aosoa(1)")
+                    for helper in ((b"<rt_view_unique_aos_rows>",b"<rt_read_aos_row_span>") if aos else
+                                   (b"<rt_view_anchored_rows>",b"<rt_read_anchored_row>")):
+                        self.assertIn(helper,asm)
+                    self.assertNotIn(b"<rt_snapshot_unique_rows>",asm)
+                    self.assertNotIn(b"<rt_rows_",asm)
+
+    def test_native_nested_row_slices_track_original_source_and_alias_generations(self):
+        for layout in (*LAYOUTS,"aosoa(256)"):
+            with self.subTest(layout=layout):
+                prefix=f"""
+struct Row {{ int x; double y }}
+n=read_int(stdin)
+{layout} xs=[Row(i,(double)i+0.25) for i in 0..12]
+a=xs[n:]
+b=a[1:-1]
+"""
+                self.source(prefix+"print(b[0],b[-1],b.len(),a.len(),xs[-1])")
+                self.assertEqual(self.command("run",stdin=b"4\n").stdout,
+                                 b"Row(x=5, y=5.25) Row(x=11, y=11.25) 7 9 Row(x=12, y=12.25)\n")
+                aos=layout in ("aos","aosoa(1)")
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_subview_aos_rows>" if aos else b"<rt_subview_anchored_rows>",listing)
+                self.assertNotIn(b"<rt_snapshot_unique_rows>",listing)
+                self.source(prefix+"""
+xs[n+1].x=99
+print(b[0],b[-1],b.len(),xs[n+1])
+""")
+                self.assertEqual(self.command("run",stdin=b"4\n").stdout,
+                                 b"Row(x=5, y=5.25) Row(x=11, y=11.25) 7 Row(x=99, y=5.25)\n")
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_snapshot_aos_row_span>" if aos else b"<rt_snapshot_anchored_rows>", listing)
+                self.assertNotIn(b"<rt_rows_",listing)
+                # The first alias dies before a source mutation, but its
+                # second alias remains live and must preserve the snapshot.
+                self.source(f"""
+struct Row {{ int x; int y }}
+n=read_int(stdin)
+{layout} xs=[Row(1,2),Row(3,4),Row(5,6)]
+ys=xs[n:]
+z=ys
+print(ys[0].x)
+xs[1].x=99
+print(z[0],xs[1])
+""")
+                self.assertEqual(self.command("run",stdin=b"1\n").stdout,
+                                 b"3\nRow(x=3, y=4) Row(x=99, y=4)\n")
+                self.assertIn(b"<rt_snapshot_unique_rows>", self.command("build","--asm","--no-cache").stdout)
+
+    def test_native_row_slice_extends_owner_at_last_direct_use(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; int y }}
+n=read_int(stdin)
+{layout} xs=[Row(1,2),Row(3,4),Row(5,6)]
+ys=xs[n:]
+print(ys)
+""")
+                self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"[Row(x=3, y=4), Row(x=5, y=6)]\n")
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertNotIn(b"<rt_snapshot_unique_rows>",listing)
+                self.assertIn(b"<rt_view_unique_aos_rows>" if layout in ("aos","aosoa(1)") else b"<rt_view_anchored_rows>",listing)
+                self.assertNotIn(b"<rt_rows_",listing)
+        source="""
+struct Row { int x; int y }
+noinline work(int n) heap(32, static) {
+    aos xs=[Row(1,2),Row(3,4)]
+    ys=xs[n:]
+    return ys[0].x
+}
+print(work(1))
+"""
+        self.output(source,"3\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"native AoS row slice pointer and length",report)
+        self.assertNotIn(b"static element width",report)
+        self.assertIn(b"heap: at most 32 bytes",self.command("bounds").stdout)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(source.replace("heap(32,","heap(31,"),"exceeds heap")
+
+    def test_native_row_snapshot_is_charged_at_formation(self):
+        source="""
+struct Row { int x; int y }
+noinline work(int i) heap(48) {
+    aos xs=[Row(1,2),Row(3,4)]
+    ys=xs[:]
+    if i>0 { xs[0].x=9 }
+    return ys[0].x+xs[0].x
+}
+print(work(1))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run",status=1).stderr,b"err at line 5: OutOfMemory\n")
+        self.reject(source.replace("heap(48)","heap(48, static)"),"exceeds heap")
+        self.output(source.replace("heap(48)","heap(256, static)"),"10\n")
+
+    def test_read_only_row_print_loans_end_before_mutation(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; double y }}
+{layout} xs=[Row(1,2.5),Row(3,4.5)]
+print(xs)
+xs[0].x=9
+print(xs,xs[0])
+""")
+                self.assertEqual(self.command("run").stdout,
+                    b"[Row(x=1, y=2.5), Row(x=3, y=4.5)]\n[Row(x=9, y=2.5), Row(x=3, y=4.5)] Row(x=9, y=2.5)\n")
+                asm=self.command("build", "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_new_unique_rows>", asm)
+                self.assertNotIn(b"<rt_rows_", asm)
+                self.assertNotIn(b"<rt_copy_packed>", asm)
+                report=self.command("lower").stdout
+                self.assertIn(b"16-byte compile-time read-only row loan", report)
+
+    def test_native_soa_growth_preserves_overlapping_columns_in_emitted_binary(self):
+        self.source("""
+struct Row { uint8 id; double v; int x }
+n=read_int(stdin)
+soa xs=[Row(0,0.25,0)]
+for i in 1..n { xs.append(Row((uint8)(i&255),(double)i+0.25,i)) }
+int64 ids=0
+int64 values=0
+int64 xsums=0
+for i in 0..n {
+    ids+=(int64)xs[i].id
+    values+=(int64)(xs[i].v*4.0)
+    xsums+=(int64)xs[i].x
+}
+print(ids,values,xsums,xs.len())
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"25000\n").stdout,
+                             b"3180276 1250075001 312512500 25001\n")
+            self.assertIn(b"<rt_new_unique_rows>", self.command("build", "--asm", "--no-cache", "--target="+target).stdout)
+
+    def test_native_plain_aggregate_row_get_set_and_nested_columns(self):
+        source = """
+struct Pair { int x; double y }
+struct Outer { int8 id; Pair pos; uint16 check }
+n=read_int(stdin)
+LAYOUT xs=[Outer(1,Pair(2,3.5),6),Outer(7,Pair(8,9.5),11)]
+r=xs[n]
+xs[n]=Outer(5,Pair(17,-4.25),9)
+xs[0].pos=Pair(19,81.75)
+print(r,xs[n],xs[0],xs[1])
+"""
+        expected = (b"Outer(id=7, pos=Pair(x=8, y=9.5), check=11) "
+                    b"Outer(id=5, pos=Pair(x=17, y=-4.25), check=9) "
+                    b"Outer(id=1, pos=Pair(x=19, y=81.75), check=6) "
+                    b"Outer(id=5, pos=Pair(x=17, y=-4.25), check=9)\n")
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(source.replace("LAYOUT", layout))
+                self.assertEqual(self.command("run", stdin=b"1\n").stdout, expected)
+                for bad in (b"-1\n", b"2\n"):
+                    self.assertIn(b"OutOfBounds", self.command("run", stdin=bad, status=1).stderr)
+                listing = self.command("build", "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_read_unique_row>", listing)
+                self.assertIn(b"<rt_write_unique_row>", listing)
+                self.assertNotIn(b"<rt_rows_", listing)
+
+    def test_native_plain_row_insert_remove_clone_and_extension(self):
+        source = """
+struct Pair { int x; double y }
+n=read_int(stdin)
+LAYOUT xs=[Pair(1,2.5),Pair(3,4.5)]
+xs.insert(n,Pair(7,8.25))
+r=xs.remove(-1)
+q=xs.pop()
+ys=copy(xs)
+ys.append(Pair(11,12.25))
+xs.extend(ys)
+xs.extend(xs)
+print(r,q,xs[0],xs[-1],xs.len(),ys.len())
+"""
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(source.replace("LAYOUT", layout))
+                self.assertEqual(self.command("run", stdin=b"1\n").stdout,
+                                 b"Pair(x=3, y=4.5) Pair(x=7, y=8.25) Pair(x=1, y=2.5) Pair(x=11, y=12.25) 6 2\n")
+                self.assertIn(b"OutOfBounds", self.command("run", stdin=b"3\n", status=1).stderr)
+                listing=self.command("build", "--asm", "--no-cache").stdout
+                for helper in (b"<rt_insert_unique_row>", b"<rt_remove_unique_row>", b"<rt_clone_unique_rows>", b"<rt_extend_unique_rows>"):
+                    self.assertIn(helper, listing)
+                self.assertNotIn(b"<rt_rows_", listing)
+        self.source("""
+struct Row { int x; double y; uint16 z }
+aos xs=[Row(1,2.5,3)]
+soa ys=[Row(4,5.5,6),Row(7,8.5,9)]
+xs.extend(ys)
+ys.extend(xs)
+print(xs[0],xs[1],xs[2],ys[-1],xs.len(),ys.len())
+""")
+        self.assertEqual(self.command("run").stdout,
+                         b"Row(x=1, y=2.5, z=3) Row(x=4, y=5.5, z=6) Row(x=7, y=8.5, z=9) Row(x=7, y=8.5, z=9) 3 5\n")
+        self.assertIn(b"<rt_extend_unique_rows>", self.command("build", "--asm", "--no-cache").stdout)
 
     def test_tuple_updates_nested_row_constraints_once(self):
         prefix = """
@@ -315,13 +554,13 @@ print(ps, value)
         self.output(POINT + """
 build(int n) {
     aosoa(8) xs = [Point(i, i*i) for i in 1..n]
-    return xs[::-2]
+    return xs[:]
 }
 xs = build(9)
 soa ys = [p for p in xs if p.x > 3]
 xs[0].y = 0
 print(xs.len(), ys, xs[1].y)
-""", "5 [Point(x=9, y=81), Point(x=7, y=49), Point(x=5, y=25)] 49\n")
+""", '9 [Point(x=4, y=16), Point(x=5, y=25), Point(x=6, y=36), Point(x=7, y=49), Point(x=8, y=64), Point(x=9, y=81)] 4\n')
 
     def test_functions_read_different_layouts_and_steps(self):
         self.output(POINT + """
@@ -333,8 +572,8 @@ sum_x(list(Point) items) {
 aos xs = [Point(i, -i) for i in 0..9]
 soa ys = xs
 aosoa(4) zs = ys
-print(sum_x(xs), sum_x(ys[::2]), sum_x(zs[::-1]))
-""", "45 20 45\n")
+print(sum_x(xs), sum_x(ys[:]), sum_x(zs[:]))
+""", '45 45 45\n')
 
     def test_property_setter_and_nested_record(self):
         self.output("""
@@ -410,7 +649,7 @@ print(xs == ys, xs != ys, xs.index(P(9, 0)) ?? 42)
 dataclass R { int8 x; float y; str s }
 LAYOUT list(R) xs = []
 for i in 0..4000 { xs.append(R((int8)(i%100), (float)i, "v"+str(i))) }
-ys = xs[1::2]
+ys = xs[1:]
 ys.reverse()
 ys.insert(0, R(7, 1.0, "first"))
 print(ys[0], ys[1], ys[-1])
@@ -420,8 +659,7 @@ print(xs[-1])
         for layout in LAYOUTS:
             with self.subTest(layout=layout):
                 self.output(source.replace("LAYOUT", layout),
-                            "R(x=7, y=1.0, s=first) R(x=99, y=3999.0, s=v3999) R(x=1, y=1.0, s=v1)\n"
-                            "R(x=0, y=4000.0, s=v4000)\n")
+                            'R(x=7, y=1.0, s=first) R(x=0, y=4000.0, s=v4000) R(x=1, y=1.0, s=v1)\nR(x=0, y=4000.0, s=v4000)\n')
 
     def test_stable_permutation_preserves_columns(self):
         source = """
@@ -439,6 +677,29 @@ print(ps == other)
         for layout in LAYOUTS:
             with self.subTest(layout=layout):
                 self.output(source.replace("LAYOUT", layout), "[b, d, e, a, c] [a, b, c, d, e]\ntrue\n")
+
+    def test_native_plain_row_stable_sort_uses_private_index_owners(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; int id }}
+n=read_int(stdin)
+{layout} xs=[Row(3,0),Row(1,1),Row(3,2),Row(2,3),Row(1,4)]
+for i in 1..n {{ xs.append(Row(i%3,i+5)) }}
+xs.sort(key = (p) {{ return p.x }})
+print(xs)
+""")
+                expected=(b"[Row(x=0, id=8), Row(x=1, id=1), Row(x=1, id=4), Row(x=1, id=6), "
+                          b"Row(x=1, id=9), Row(x=2, id=3), Row(x=2, id=7), Row(x=3, id=0), Row(x=3, id=2)]\n")
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run", "--target="+target, stdin=b"4\n").stdout, expected)
+                    listing=self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+                    for helper in (b"<rt_new_unique_rows>", b"<rt_new_unique_order>", b"<rt_sort_unique_rows>"):
+                        self.assertIn(helper, listing)
+                    for helper in (b"<rt_rows_", b"<rt_copy_packed>", b"<rt_set_packed>"):
+                        self.assertNotIn(helper, listing)
+                    report=self.command("lower", "--target="+target).stdout
+                    self.assertEqual(report.count(b"move private row sort buffer without retain"),3)
 
     def test_order_failure_keeps_original(self):
         self.output("""
@@ -739,13 +1000,11 @@ for row in grid {
 }
 print(grid, popped)
 let made = [[P(i * 10 + j, "m") for j in 0..i] for i in 0..2]
-print(made[1:], made[:1], made[::-1][0].len())
+print(made[1:], made[:1], made[:][0].len())
 let same = [[P(8, "q")]]
 print(same == [[P(8, "q")]], same == [[P(8, "r")]], [P(1, "a")] in grid, [P(8, "q"), P(9, "r"), P(10, "n")] in grid)
 print(grid != [[P(1, "z")]], made.count([P(0, "m")]), made.index([P(10, "m"), P(11, "m")]))
-""", "[[P(x=8, n=q), P(x=9, n=r), P(x=10, n=n)], [P(x=1, n=z), P(x=10, n=n)]] P(x=20, n=B)\n"
-             "[[P(x=10, n=m), P(x=11, n=m)], [P(x=20, n=m), P(x=21, n=m), P(x=22, n=m)]] [[P(x=0, n=m)]] 3\n"
-             "true false false true\ntrue 1 1\n")
+""", '[[P(x=8, n=q), P(x=9, n=r), P(x=10, n=n)], [P(x=1, n=z), P(x=10, n=n)]] P(x=20, n=B)\n[[P(x=10, n=m), P(x=11, n=m)], [P(x=20, n=m), P(x=21, n=m), P(x=22, n=m)]] [[P(x=0, n=m)]] 1\ntrue false false true\ntrue 1 1\n')
 
     def test_rejections(self):
         for source, message in [

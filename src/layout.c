@@ -81,7 +81,32 @@ static void structure_layout(Record *r, size_t line) {
 static void result_layout(Instance *i, size_t line) {
     Function *f = i->function;
     unsigned outcomes = f->outcomes | i->outcomes;
-    if (f->implicit || !outcomes || !i->result || i->result == NEVER) return;
+    if (f->implicit || !outcomes || !i->result || (i->result == NEVER && !typed_outcome_return(i))) return;
+    if (typed_outcome_return(i)) {
+        OutcomeRow row = i->outcome_result.count ? i->outcome_result : f->outcome_row;
+        OutcomePayload success = native_outcome_payload_layout(i->result), failure = {0, 1};
+        for (size_t j = 0; j < row.count; ++j) {
+            OutcomeAlternative item = row.items[j];
+            OutcomePayload payload = item.payload ? native_outcome_payload_layout(item.payload) :
+                (OutcomePayload){i->exported ? 4u : 0u, i->exported ? 4u : 1u};
+            if (!outcome_payload_union(&failure, payload)) fatal("invalid reported outcome union");
+        }
+        OutcomeLayout layout;
+        if (!outcome_layout(success, failure, outcomes, false, &layout)) fatal("invalid reported outcome layout");
+        printf("result %s   %s   %s   flat %u bytes   alignment %u   payload offset %u\n",
+               f->name->text, type_string(i->result), i->outcome_register ? "native register tag and payload" :
+               "native tag and caller-owned failure payload", layout.bytes, layout.alignment, layout.payload_offset);
+        for (size_t j = 0; j < row.count; ++j) {
+            OutcomeAlternative item = row.items[j];
+            if (!item.payload) continue;
+            uint16_t tag;
+            if (!outcome_row_tag(row, item, &tag)) fatal("invalid reported outcome tag");
+            OutcomePayload payload = native_outcome_payload_layout(item.payload);
+            printf("  %s(%s)   tag 0x%04X   %u payload bytes   alignment %u\n",
+                   item.family == PANIC ? "panic" : "err", type_string(item.payload), tag, payload.bytes, payload.alignment);
+        }
+        return;
+    }
     bool empty = i->result == VOID;
     size_t size = empty ? 0 : layout_size(i->result, false);
     size_t alignment = empty ? 1 : layout_size(i->result, true);
@@ -112,7 +137,7 @@ typedef struct {
     Type type;
     Instruction *source;
     unsigned groups;
-    bool inspected, ordered, removed;
+    bool inspected, ordered, removed, native;
 } TableUse;
 
 static TableUse *alias(TableUse *uses, int slot) {
@@ -148,6 +173,7 @@ static void inspect_tables(Program *p, Instance *i, TableUse *uses) {
             if (!use->source) {
                 use->source = op;
                 use->type = (Type)op->imm;
+                use->native = i->storage && native_table_home(i->storage[op->dst]);
             }
         }
         if (probes_table(op->op)) {
@@ -190,8 +216,10 @@ static void table_summary(TableUse *use, bool advice) {
                site->token->source->path, site->token->line, type_string(type), value ? "FlatDict" : "FlatSet");
         return;
     }
-    printf("%s   %s:%u   descriptor %u bytes   alignment 8\n",
-           type_string(type), site->token->source->path, site->token->line, SLOT_SIZE);
+    printf("%s   %s:%u   %s %u bytes   alignment 8%s\n",
+           type_string(type), site->token->source->path, site->token->line,
+           use->native ? "native owner" : "descriptor", use->native ? 16u : SLOT_SIZE,
+           use->native ? "   statically owned" : "");
     printf("  Swiss table   %s   load limit 7/8", type & FLAT_TABLE ? "flat" : "ordered");
     if (!use->groups) printf("   no probe");
     if (use->groups & 8) printf("   8 byte scalar groups");
@@ -216,15 +244,16 @@ static const char *column_name(Record *r, int j) {
     return name ? name->text : format(".%d", j);
 }
 
-static void row_summary(Instruction *op, size_t line) {
+static void row_summary(Instruction *op, size_t line, bool unique) {
     const RowLayout *layout = (const RowLayout *)row_bytes(op);
     Record *r = op->contract;
-    printf("%s   %s:%u   descriptor %u bytes   alignment 8\n",
-           type_string(r->type | LIST), op->token->source->path, op->token->line, SLOT_SIZE);
+    printf("%s   %s:%u   %s %u bytes   alignment 8\n",
+           type_string(r->type | LIST), op->token->source->path, op->token->line,
+           unique ? "native statically owned row list" : "descriptor", unique ? 16 : SLOT_SIZE);
     if (!layout->block) printf("  soa   %u bytes per row   capacity multiple %u", layout->pitch, layout->quantum);
     else if (layout->block == 1) printf("  aos   stride %u", layout->pitch);
     else printf("  aosoa(%u)   block stride %u", layout->block, layout->pitch);
-    printf("   storage prefix %u bytes\n", MANAGED_PREFIX);
+    printf("   storage prefix %u bytes\n", unique ? 0 : MANAGED_PREFIX);
     for (int j = 0; j < (int)layout->count; ++j) {
         const RowColumn *c = layout->columns + j;
         const char *name = r->tag_type ? j ? format("payload %d", j) : "tag" : column_name(r, j);
@@ -273,13 +302,18 @@ static void collection_layout(Program *p, Instance *i, bool advice) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->inactive) continue;
         if (!advice && (op->op == ROW_NEW || (op->op == ARRAY_STORAGE && op->contract)))
-            row_summary(op, target_line(p));
+            row_summary(op, target_line(p), i->storage && unique_row_home(i->storage[op->dst]));
         if (advice && op->op == LABEL && op->target->counted) row_advice(op);
         if (op->op >= TABLE_NEW && op->op <= TABLE_EQUAL) tables = true;
         if (advice || op->op != NEW_LIST) continue;
         Type list = instruction_type(op->imm);
-        printf("%s   %s:%u   descriptor %u bytes   alignment 8   stride %u\n",
-               type_string(list), op->token->source->path, op->token->line, SLOT_SIZE, element_bytes(element(list)));
+        Storage home = i->storage ? i->storage[op->dst] : (Storage){0};
+        unsigned header = home.header_list_home || home.list_home || home.slice_home ? 16 : SLOT_SIZE;
+        unsigned cell = home.header_list_home ? (unsigned)sizeof(uintptr_t) : element_bytes(element(list));
+        printf("%s   %s:%u   %s %u bytes   alignment 8   stride %u%s\n",
+               type_string(list), op->token->source->path, op->token->line,
+               home.header_list_home || home.list_home || home.slice_home ? "native owner" : "legacy descriptor",
+               header, cell, home.header_list_home || home.unique_owner ? "   statically owned" : "");
     }
     if (!tables) return;
     TableUse *uses = allocate((size_t)i->slots * sizeof(*uses));

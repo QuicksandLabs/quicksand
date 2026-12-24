@@ -28,8 +28,8 @@ class NativeInterleave(CompilerCase):
                 xs = (values * 5)[:length]
                 lines += [f"list({ty}) xs{length} = {str(xs).lower()}",
                           f"interleave(4) for x in xs{length} {{ print(x) }}",
-                          f"show(xs{length}[::-1])", f"show(xs{length}[::2])"]
-                expected.extend(str(x).lower() for x in xs + xs[::-1] + xs[::2])
+                          f"show(xs{length}[1:])", f"show(xs{length}[:-1])"]
+                expected.extend(str(x).lower() for x in xs + xs[1:] + xs[:-1])
             with self.subTest(ty=ty):
                 self.output("\n".join(lines), "\n".join(expected) + "\n")
 
@@ -42,7 +42,7 @@ check(int n) {{
     total = 0
     peel(2) interleave({factor}) for x in xs {{
         if unlikely x == 4 {{ continue }}
-        interleave(3) for y in ys[::-2] {{
+        interleave(3) for y in ys[:] {{
             if y == 1 {{ continue }}
             if x < y {{ break }}
             total += x * 2 - y
@@ -61,7 +61,7 @@ for n in 0..72 {{ check(n) }}
                     x = i * 3 - 11
                     if x == 4:
                         continue
-                    for y in range(3, -8, -2):
+                    for y in range(-7, 4):
                         if y == 1:
                             continue
                         if x < y:
@@ -77,7 +77,7 @@ for n in 0..72 {{ check(n) }}
         self.source("""
 inline total(list(int) xs) {
     answer = 0
-    for x in xs[::-2] { answer += x }
+    for x in xs[:] { answer += x }
     return answer
 }
 outer(list(int) xs) {
@@ -89,7 +89,7 @@ outer(list(int) xs) {
 }
 outer([1,2,3,4,5,6])
 """)
-        self.assertEqual(self.command("run").stdout, b"93\n")
+        self.assertEqual(self.command("run").stdout, b'147\n')
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertGreater(listing.count(b"<rt_view_words>"), 1)
         self.assertNotIn(b"<rt_view>", listing)

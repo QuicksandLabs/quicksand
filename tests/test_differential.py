@@ -120,9 +120,10 @@ sample(double a, double b) {
                     seq.reverse()
                     source.append("xs.reverse()")
                 elif op == "slice":
-                    step = rng.choice([-3, -1, 2])
-                    seq = seq[::step]
-                    source.append(f"xs = xs[::{step}]")
+                    start = rng.randrange(0, len(seq) + 1)
+                    stop = rng.randrange(start, len(seq) + 1)
+                    seq = seq[start:stop]
+                    source.append(f"xs = xs[{start}:{stop}]")
                 else:
                     seq.extend(seq[:3])
                     source.append("xs.extend(xs[:3])")

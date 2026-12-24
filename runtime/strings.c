@@ -1,12 +1,16 @@
 #include "runtime.h"
 #include "case_tables.h"
 #include "unicode_space.h"
+#include "text_reverse.h"
 #include <emmintrin.h>
 
 static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
 }
 
+/* Callers establish exclusive access, either statically or at the remaining
+ * shared-storage boundary. The allocator need not repeat that check, nor
+ * dispatch on ownership mode. */
 static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length, size_t needed,
                                         size_t max, size_t width, bool exclusive, bool *reused) {
     if (needed > max || needed > MAX_LENGTH || needed < length) return NULL;
@@ -20,9 +24,9 @@ static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length
     bool remap = exclusive && direct_block(old);
     size_t available = available_heap(s) + (remap ? allocated_bytes(old) : 0);
     if (capacity < required || block_bytes(capacity) > available) capacity = required;
-    Allocation *fresh = remap ? grow_direct(s, old, capacity) : acquire(s, capacity);
+    Allocation *fresh = remap ? grow_unique_direct(s, old, capacity) : acquire_unique(s, capacity);
     if (!fresh && capacity > required)
-        fresh = remap ? grow_direct(s, old, required) : acquire(s, required);
+        fresh = remap ? grow_unique_direct(s, old, required) : acquire_unique(s, required);
     *reused = remap;
     return fresh;
 }
@@ -36,6 +40,7 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
     Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
     if (!reused) {
+        fresh->references = 1;
         copy_elements(fresh->data + TEXT_PREFIX, *text, width);
         release(*text);
     }
@@ -45,40 +50,41 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
     return true;
 }
 
-bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+static inline __attribute__((always_inline)) bool reserve_whole_selected(State *s, unsigned char **header,
+        size_t needed, size_t max, unsigned width, bool unique) {
     Allocation *old = whole_text_owner(*header);
     size_t length = whole_text_length(*header);
-    bool exclusive = old && exclusive_owner(old) &&
+    bool exclusive = old && (unique || exclusive_owner(old)) &&
                      ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
     bool reused;
-    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 1, exclusive, &reused);
+    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
     if (!reused) {
-        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length);
-        release_whole_text(*header);
+        if (!unique) fresh->references = 1;
+        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * width);
+        release_whole_text_selected(*header, unique);
     }
     __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
-    fresh->data[TEXT_PREFIX + length] = 0;
+    if (width == 2) store_unit16(fresh->data + TEXT_PREFIX + length * 2, 0);
+    else fresh->data[TEXT_PREFIX + length] = 0;
     *header = fresh->data;
     return true;
 }
 
+bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+    return reserve_whole_selected(s, header, needed, max, 1, false);
+}
+
 bool reserve_whole_text16(State *s, unsigned char **header, size_t needed, size_t max) {
-    Allocation *old = whole_text_owner(*header);
-    size_t length = whole_text_length(*header);
-    bool exclusive = old && exclusive_owner(old) &&
-                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
-    bool reused;
-    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 2, exclusive, &reused);
-    if (!fresh) return false;
-    if (!reused) {
-        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * 2);
-        release_whole_text(*header);
-    }
-    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
-    store_unit16(fresh->data + TEXT_PREFIX + length * 2, 0);
-    *header = fresh->data;
-    return true;
+    return reserve_whole_selected(s, header, needed, max, 2, false);
+}
+
+bool reserve_unique_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+    return reserve_whole_selected(s, header, needed, max, 1, true);
+}
+
+bool reserve_unique_whole_text16(State *s, unsigned char **header, size_t needed, size_t max) {
+    return reserve_whole_selected(s, header, needed, max, 2, true);
 }
 
 bool reserve_text(State *s, Value *text, size_t needed, size_t max) {
@@ -178,27 +184,6 @@ int rt_concat(State *s, Value *dst, Value *a, Value *b) {
     return OK;
 }
 
-static int text_order(Value a, Value b, CompareBytes compare) {
-    int64_t common = a.length < b.length ? a.length : b.length;
-    int result = 0;
-    if (common && a.stride == 1 && b.stride == 1) {
-        result = compare(data(a), data(b), (size_t)common);
-    } else {
-        for (int64_t j = 0; j < common; ++j) {
-            unsigned x = unit(a, j), y = unit(b, j);
-            if (x != y) return x < y ? -1 : 1;
-        }
-    }
-    if (result) return result;
-    return (a.length > b.length) - (a.length < b.length);
-}
-
-static bool affix(Value text, Value pattern, unsigned info, CompareBytes compare) {
-    if (pattern.length > text.length) return false;
-    int64_t at = (info & 255) == STARTS ? 0 : text.length - pattern.length;
-    return !text_order(substring(text, at, pattern.length), pattern, compare);
-}
-
 static TextSpan span_of(Value text) {
     return (TextSpan){data(text), text.length, text.stride};
 }
@@ -213,27 +198,6 @@ int64_t find_pattern(const Pattern *pattern, Value text, int64_t start) {
 
 static int64_t occurrences(Value text, const Pattern *pattern) {
     return span_occurrences(span_of(text), pattern);
-}
-
-int rt_find_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
-    Type t = element(type);
-    for (int64_t i = 0; i < v->length; ++i) {
-        if (!compare_numbers(t, list_value(*v, i, t).bits, pattern->bits)) {
-            replace(dst, number((uint64_t)i));
-            return OK;
-        }
-    }
-    return failure(s, R_ABSENT);
-}
-
-int rt_count_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
-    (void)s;
-    Type t = element(type);
-    uint64_t hits = 0;
-    for (int64_t i = 0; i < v->length; ++i)
-        hits += !compare_numbers(t, list_value(*v, i, t).bits, pattern->bits);
-    replace(dst, number(hits));
-    return OK;
 }
 
 int rt_find(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
@@ -283,78 +247,7 @@ static int split(State *s, Value *dst, Value source, const Pattern *pattern, int
     return OK;
 }
 
-typedef unsigned (*LineBreak)(TextSpan text, int64_t *at);
-
-static unsigned byte_line(TextSpan text, int64_t *at) {
-    int64_t i = *at;
-    if (text.stride == 1) {
-        __m128i newline = _mm_set1_epi8('\n'), carriage = _mm_set1_epi8('\r');
-        for (; text.length - i >= 16; i += 16) {
-            __m128i chunk = _mm_loadu_si128((const __m128i_u *)(const void *)(text.base + i));
-            __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(chunk, newline), _mm_cmpeq_epi8(chunk, carriage));
-            unsigned mask = (unsigned)_mm_movemask_epi8(hits);
-            if (mask) {
-                *at = i + __builtin_ctz(mask);
-                return 1;
-            }
-        }
-    }
-    for (int64_t offset = i * text.stride; i < text.length; ++i, offset += text.stride) {
-        unsigned byte = text.base[offset];
-        if (byte == '\r' || byte == '\n') break;
-    }
-    *at = i;
-    return i < text.length;
-}
-
-static inline bool ascii_line_break(unsigned c) {
-    return (c - 0x0a <= 3) || (c - 0x1c <= 2);
-}
-
-static int64_t ordinary_ascii_prefix(TextSpan text, int64_t at, bool wide) {
-    unsigned width = wide ? 2 : 1;
-    int64_t lanes = 16 / width;
-    if (text.stride != width) return at;
-    __m128i floor = wide ? _mm_set1_epi16(31) : _mm_set1_epi8(31);
-    __m128i ceiling = _mm_set1_epi16(128);
-    for (; text.length - at >= lanes; at += lanes) {
-        const unsigned char *start = text.base + at * width;
-        __m128i chunk = _mm_loadu_si128((const __m128i_u *)(const void *)start);
-        __m128i plain = wide ? _mm_and_si128(_mm_cmpgt_epi16(chunk, floor), _mm_cmpgt_epi16(ceiling, chunk)) :
-                             _mm_cmpgt_epi8(chunk, floor);
-        if (_mm_movemask_epi8(plain) != 0xffff) break;
-    }
-    return at;
-}
-
-static unsigned utf8_line(TextSpan text, int64_t *at) {
-    int64_t i = ordinary_ascii_prefix(text, *at, false), offset = i * text.stride;
-    unsigned width = 0;
-    for (; i < text.length; ++i, offset += text.stride) {
-        unsigned byte = text.base[offset];
-        if (byte < 0x20) {
-            if (ascii_line_break(byte)) width = 1;
-        } else if (byte == 0xc2 && text.length - i >= 2 && text.base[offset + text.stride] == 0x85) {
-            width = 2;
-        } else if (byte == 0xe2 && text.length - i >= 3 && text.base[offset + text.stride] == 0x80 &&
-                   (unsigned)text.base[offset + 2 * text.stride] - 0xa8 <= 1) {
-            width = 3;
-        }
-        if (width) break;
-    }
-    *at = i;
-    return width;
-}
-
-static unsigned utf16_line(TextSpan text, int64_t *at) {
-    int64_t i = ordinary_ascii_prefix(text, *at, true), offset = i * text.stride;
-    for (; i < text.length; ++i, offset += text.stride) {
-        unsigned code = read_unit16(text.base + offset);
-        if (code < 0x80 ? ascii_line_break(code) : code == 0x85 || code - 0x2028 <= 1) break;
-    }
-    *at = i;
-    return i < text.length;
-}
+#include "text_lines.h"
 
 static int lines(State *s, Value *dst, Value source, bool wide, LineBreak find) {
     Value out = {0};
@@ -425,24 +318,6 @@ static int join(State *s, Value *dst, Value parts, Value sep, Type type) {
     return OK;
 }
 
-static int validate(State *s, Value *dst, Value source, Type type, AsciiSpan span) {
-    for (int64_t i = 0; i < source.length;) {
-        if (source.stride == 1 && unit(source, i) < 128) {
-            i += (int64_t)span(data(source) + i, (size_t)(source.length - i));
-            if (i == source.length) break;
-        }
-        unsigned char buf[4] = {0};
-        size_t left = (size_t)(source.length - i);
-        size_t n = left < 4 ? left : 4;
-        for (size_t j = 0; j < n; ++j) buf[j] = unit(source, i + (int64_t)j);
-        size_t width = scalar_width(buf, n);
-        if (!width || (unqualified(type) == ASCII && width > 1)) return failure(s, E_ENCODING);
-        i += (int64_t)width;
-    }
-    replace(dst, retain(source));
-    return OK;
-}
-
 int rt_join(State *s, Value *dst, Value *v, Value *arg) {
     return join(s, dst, *v, *arg, STR);
 }
@@ -455,38 +330,7 @@ int rt_lines16(State *s, Value *dst, Value *v) {
     return lines(s, dst, *v, true, utf16_line);
 }
 
-void rt_affix16(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
-    (void)s;
-    int64_t at = (info & 255) == STARTS ? 0 : v->length - arg->length;
-    bool result = v->length >= arg->length && !compare_bytes(data(*v) + at * 2, data(*arg), (size_t)arg->length * 2);
-    replace(dst, number(result));
-}
-
-#define SEARCH_HELPERS(suffix, scan, wide, counter) \
-int rt_find_text##suffix(State *s, Value *dst, Value *v, Value *arg) { \
-    (void)s; \
-    Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
-    int64_t found = find_pattern(&pattern, *v, 0); \
-    if (found < 0) return failure(s, R_ABSENT); \
-    replace(dst, number((uint64_t)found)); \
-    return OK; \
-} \
-void rt_count_text##suffix(State *s, Value *dst, Value *v, Value *arg) { \
-    (void)s; \
-    if (arg->length == 1 && v->stride == 1 && !wide) { \
-        CountByte count = counter; \
-        replace(dst, number(count(data(*v), (size_t)v->length, *data(*arg)))); \
-    } else { \
-        Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
-        replace(dst, number((uint64_t)occurrences(*v, &pattern))); \
-    } \
-} \
-void rt_substring##suffix(State *s, Value *dst, Value *needle, Value *text, unsigned invert) { \
-    (void)s; \
-    Pattern pattern = prepare_pattern(span_of(*needle), scan, wide); \
-    bool found = find_pattern(&pattern, *text, 0) >= 0; \
-    replace(dst, number(found != ((invert & 1) != 0))); \
-} \
+#define SEARCH_HELPERS(suffix, scan, wide) \
 int rt_split##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info, Value *extra) { \
     (void)info; \
     if (!arg->length) return failure(s, E_SEPARATOR); \
@@ -500,25 +344,10 @@ int rt_replace##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info
     return substitute(s, dst, *v, &pattern, *extra); \
 }
 
-#define TEXT_HELPERS(suffix, scan, compare, span, counter) \
-SEARCH_HELPERS(suffix, scan, false, counter) \
-void rt_affix##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
-    (void)s; \
-    replace(dst, number(affix(*v, *arg, info, compare))); \
-} \
-void rt_compare_text##suffix(State *s, Value *dst, Value *a, Value *b, unsigned info) { \
-    (void)s; \
-    replace(dst, number(relation((info >> 8) & 255, text_order(*a, *b, compare)))); \
-} \
-int rt_validate##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
-    (void)arg; \
-    return validate(s, dst, *v, info >> 8, span); \
-}
-
-SEARCH_HELPERS(16, NULL, true, NULL)
-TEXT_HELPERS(, find_byte_baseline, compare_bytes, ascii_span, count_byte_baseline)
-TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, ascii_span_target, count_byte_target)
-TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_ascii(s), select_count(s))
+SEARCH_HELPERS(16, NULL, true)
+SEARCH_HELPERS(, find_byte_baseline, false)
+SEARCH_HELPERS(_target, find_byte_target, false)
+SEARCH_HELPERS(_auto, select_find(s), false)
 
 static inline TextSpan whole_span(unsigned char *header) {
     return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 1};
@@ -670,13 +499,13 @@ int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
 /* Native case results carry only the ordinary length header, never Value.
    Source encoding is selected by the compiler, and the source is a span. */
 static inline __attribute__((always_inline)) int native_case(State *s, unsigned char **dst, const unsigned char *data,
-                                                              size_t length, bool upper, unsigned encoding) {
+                                                              size_t length, bool upper, unsigned encoding, bool unique) {
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     unsigned width = encoding == UTF16 ? 2 : 1;
     TextSpan input = {data, (int64_t)length, width};
     size_t count = encoding == STR ? length : case_convert_span(input, upper, width == 2, NULL);
     if (count > MAX_LENGTH) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, TEXT_PREFIX + (count + 1) * width);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (count + 1) * width) : acquire(s, TEXT_PREFIX + (count + 1) * width);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *out = fresh->data + TEXT_PREFIX;
     if (encoding == STR) {
@@ -689,23 +518,119 @@ static inline __attribute__((always_inline)) int native_case(State *s, unsigned 
     __builtin_memcpy(fresh->data, &count, TEXT_PREFIX);
     if (width == 2) store_unit16(out + count * 2, 0);
     else out[count] = 0;
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = fresh->data;
     return OK;
 }
 
 int rt_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
-    return native_case(s, dst, data, length, upper, STR);
+    return native_case(s, dst, data, length, upper, STR, false);
 }
 
 int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
-    return native_case(s, dst, data, length, upper, UTF8);
+    return native_case(s, dst, data, length, upper, UTF8, false);
 }
 
 int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
-    return native_case(s, dst, data, length, upper, UTF16);
+    return native_case(s, dst, data, length, upper, UTF16, false);
 }
 
+
+int rt_unique_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, STR, true);
+}
+
+int rt_unique_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF8, true);
+}
+
+int rt_unique_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF16, true);
+}
+int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)arg;
+    Type type = unqualified(info >> 8);
+    Value out = {0};
+    size_t length = (size_t)v->length;
+    if (allocate_value(s, &out, length, wide_string(type) ? UTF16 : STR)) return ERROR;
+    reverse_text(data(out), data(*v), length, type);
+    out.length = v->length;
+    terminate_units(out, text_width(type));
+    replace(dst, out);
+    return OK;
+}
+
+static inline __attribute__((always_inline)) int native_text_copy(State *s, unsigned char **dst,
+                                                                  const unsigned char *data, size_t length, unsigned width, bool unique) {
+    if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (length + 1) * width) : acquire(s, TEXT_PREFIX + (length + 1) * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    move_bytes(out, data, length * width);
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    if (width == 2) store_unit16(out + length * 2, 0);
+    else out[length] = 0;
+    release_whole_text_selected(*dst, unique);
+    *dst = fresh->data;
+    return OK;
+}
+
+int rt_clone_native_text(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 1, false);
+}
+
+int rt_clone_native_text16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 2, false);
+}
+
+
+int rt_unique_clone_native_text(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 1, true);
+}
+
+int rt_unique_clone_native_text16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 2, true);
+}
+static inline __attribute__((always_inline)) int native_reverse(State *s, unsigned char **dst,
+                                                                 const unsigned char *data, size_t length, Type encoding, bool unique) {
+    size_t width = text_width(encoding);
+    if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (length + 1) * width) : acquire(s, TEXT_PREFIX + (length + 1) * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    reverse_text(out, data, length, encoding);
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    if (width == 2) store_unit16(out + length * 2, 0);
+    else out[length] = 0;
+    release_whole_text_selected(*dst, unique);
+    *dst = fresh->data;
+    return OK;
+}
+
+int rt_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, STR, false);
+}
+
+int rt_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF8, false);
+}
+
+int rt_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF16, false);
+}
+
+
+int rt_unique_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, STR, true);
+}
+
+int rt_unique_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF8, true);
+}
+
+int rt_unique_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF16, true);
+}
 int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)s;
     (void)arg;

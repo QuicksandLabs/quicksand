@@ -120,22 +120,29 @@ static Ref lane_math(Check *s, Token *t, Operator op, Type type, Ref a, Ref b) {
     return reference(dst, result);
 }
 
+Type vector_operator_type(Token *t, Operator kind, Type type) {
+    Type lane = vector_scalar(type);
+    bool comparison = kind >= EQ && kind <= GE;
+    bool bits = kind == BIT_AND || kind == BIT_OR || kind == BIT_XOR || kind == INVERT;
+    if (kind == CONTAINS || (lane == BOOL && !bits && kind != NOT && kind != EQ && kind != NE) ||
+        (floating(lane) && (bits || kind == LEFT || kind == RIGHT)) || (kind == NOT && lane != BOOL))
+        error(t, "operator '%s' is not defined for %s", t->text, type_string(type));
+    if (kind == DIV && lane == I32) return (VD2 + unqualified(type) - VI2) | (type & TAINT);
+    return comparison ? vector_mask(type) | (type & TAINT) : type;
+}
+
 Ref vector_binary(Check *s, Token *t, Operator kind, Ref a, Ref b) {
     Type type = (vector_type(a.type) ? a.type : b.type) | ((a.type | b.type) & TAINT);
     Type lane = vector_scalar(type);
     bool comparison = kind >= EQ && kind <= GE;
     bool unary = kind >= NEG && kind <= POS;
-    bool bits = kind == BIT_AND || kind == BIT_OR || kind == BIT_XOR || kind == INVERT;
-    if (kind == CONTAINS || (lane == BOOL && !bits && kind != NOT && kind != EQ && kind != NE) ||
-        (floating(lane) && (bits || kind == LEFT || kind == RIGHT)) || (kind == NOT && lane != BOOL))
-        error(t, "operator '%s' is not defined for %s", t->text, type_string(type));
+    Type result = vector_operator_type(t, kind, type);
     a = broadcast(s, t, a, type);
     if (unary) b = (Ref){0};
     else b = broadcast(s, t, b, type);
     if (kind == POS) return a;
     if (kind == FLOOR_DIV || kind == MOD || kind == LEFT || kind == RIGHT || (kind == DIV && lane == I32))
         return lane_math(s, t, kind, type, a, b);
-    Type result = comparison ? vector_mask(type) | (type & TAINT) : type;
     return vector_result(s, t, comparison ? VECTOR_COMPARE : VECTOR_MATH, result, a, b, (Ref){0},
                          type | (kind << 8));
 }

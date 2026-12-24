@@ -203,7 +203,7 @@ static int ensure_rows(State *s, Value *v, size_t extra) {
     if (block_bytes(row_payload(layout, capacity)) > available) capacity = needed;
     if (!remap) return clone_rows(s, v, *v, capacity, exclusive);
     size_t bytes = row_payload(layout, capacity);
-    Allocation *grown = bytes == SIZE_MAX ? NULL : grow_direct(s, p, bytes);
+    Allocation *grown = bytes == SIZE_MAX ? NULL : grow_unique_direct(s, p, bytes);
     if (!grown) return failure(s, E_MEMORY);
     unsigned char *base = grown->data + MANAGED_PREFIX;
     size_t current = row_capacity(layout, payload_bytes(grown));

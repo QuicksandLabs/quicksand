@@ -9,6 +9,27 @@ from support import CompilerCase, ROOT
 
 
 class MachineTests(CompilerCase):
+    def test_runtime_context_queries_return_native_scalar_words(self):
+        self.source("""
+#import <thread>
+noinline inspect() {
+    n = thread.available()
+    r = rand()
+    start = clock.monotonic()
+    sleep(0ns)
+    end = clock.monotonic()
+    print(n>0,cpu.here.page.size>0,r>=-2147483648 && r<=2147483647,end>=start)
+}
+inspect()
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"true true true true\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"rt_available", b"rt_random", b"rt_cpu_here"):
+            self.assertIn(b"<" + helper + b"_native>", listing)
+            self.assertNotIn(b"<" + helper + b">", listing)
+        self.assertIn(b"<rt_time_native>", listing)
+        self.assertNotIn(b"<rt_time_slot>", listing)
+
     def test_machine_profiles_and_tile_sizing(self):
         self.source("""
 const TILE = comptime isqrt(target.cache.l2.size / (3 * sizeof(float)))

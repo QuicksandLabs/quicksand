@@ -77,12 +77,44 @@ static inline const uint32_t *row_inline_sizes(Instruction *op) {
     return r->inline_sizes + (column < 0 ? 0 : r->fields[column].offset);
 }
 
+/* Unique row containers reuse the two-word owning list home, but
+ * deliberately never masquerade as packed scalar arrays. */
+static inline bool unique_row_home(Storage slot) {
+    return slot.list_home && slot.unique_owner && !slot.packed;
+}
+
+static inline bool native_row_home(Storage slot) {
+    return unique_row_home(slot) || (slot.list_home && slot.borrowed_list && !slot.packed);
+}
+
+static inline bool row_span_home(Storage slot) {
+    return native_row_home(slot) && slot.borrowed_list && slot.slice_home;
+}
+
+typedef struct RowBorrow {
+    const RowLayout *layout;
+    int owner;
+} RowBorrow;
+
+static inline const RowLayout *native_row_layout(Storage slot) {
+    return row_span_home(slot) ? slot.row_borrow->layout : (const RowLayout *)slot.row_layout;
+}
+
+static inline bool row_anchor_home(Storage slot) {
+    return row_span_home(slot) && native_row_layout(slot)->block != 1;
+}
+
+
+
+
 void require_row(Token *site, Record *r);
 char *row_layout_data(Check *s, Token *site, Record *r, uint8_t policy);
 void row_creation(Check *s, Instruction *op, Record *r, uint8_t layout, unsigned capacity);
 Instruction *row_instruction(Check *s, Token *t, Record *r, Opcode op, int dst, int a, int b, unsigned flags);
 int row_order(Check *s, Token *site, Type type, int source);
 void plan_rows(Instance *fn);
+int row_layout_address(Encoder *e, const RowLayout *layout, unsigned field, Label *shared, unsigned *offset);
+int unique_row_address(Encoder *e, const RowLayout *layout, unsigned field, unsigned base, unsigned *offset);
 int row_address(Encoder *e, Instruction *op, Label *shared, unsigned *offset);
 
 #endif

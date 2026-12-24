@@ -11,6 +11,7 @@ Ref row_get(Check *s, Token *site, Ref list, int index, unsigned flags, bool che
     if (checked) fallible(s, op, PANIC);
     Ref result = reference(dst, type);
     if (column) result.shape = r->fields[column - 1].shape;
+    if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, list);
     return result;
 }
 

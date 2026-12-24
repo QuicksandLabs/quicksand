@@ -1,5 +1,6 @@
 #include "compiler.h"
 #include "foreign.h"
+#include "outcome_layout.h"
 #include "unit.h"
 #include <string.h>
 
@@ -181,13 +182,15 @@ static void direct_result(Signature *s, Type t) {
     unsigned bytes = t == VOID ? 1 : (unsigned)layout_size(t, false);
     uint8_t *classes = s->code->result;
     if (plan->outcomes) {
-        if (plan->outcomes != NONE) {
-            if (align < 4) align = 4;
-            if (bytes < 4) bytes = 4;
-            classes[align / 8] = FOREIGN_INTEGER;
-        }
-        plan->payload = align;
-        bytes = align + ((bytes + align - 1) & ~(align - 1));
+        // The established C boundary exposes a source line for builtin
+        // failures. It is a concrete four-byte ABI member, not a generic
+        // runtime Value. Typed rows will add their actual payload layouts.
+        OutcomeLayout layout;
+        if (!outcome_layout((OutcomePayload){bytes, align}, (OutcomePayload){4, 4},
+                            plan->outcomes, false, &layout)) fatal("invalid native outcome layout");
+        plan->payload = layout.payload_offset;
+        bytes = layout.bytes;
+        if (plan->outcomes != NONE) classes[layout.payload_offset / 8] = FOREIGN_INTEGER;
         classes[0] = FOREIGN_INTEGER;
     }
     if (bytes > 16) {
@@ -197,8 +200,89 @@ static void direct_result(Signature *s, Type t) {
     fields(s, s->outputs, t, plan->payload, NULL, false);
 }
 
+static void prepare_typed_export(Instance *i, ForeignExport *code) {
+    Function *f = i->function;
+    if (i->entry_dispatch || i->reads_cpu || f->single_thread || f->rest || f->keywords ||
+        !i->typed_arguments)
+        unsupported(f->name, "typed outcome with this C export calling convention");
+    Type result = unit_storage(i->result);
+    if (result != VOID && !integer(result) && !floating(result) && unqualified(result) != BOOL)
+        unsupported(f->name, "a nonscalar success in a typed C export");
+    if ((f->outcomes & ERROR) && !outcome_row_family_count(f->outcome_row, ERROR))
+        error(f->name, "C exports must name each error type");
+    if ((f->outcomes & PANIC) && !outcome_row_family_count(f->outcome_row, PANIC))
+        error(f->name, "C exports must name each panic type");
+    if (f->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)))
+        unsupported(f->name, "string failures across C");
+    OutcomePayload failure = {0, 1};
+    for (size_t j = 0; j < f->outcome_row.count; ++j) {
+        OutcomeAlternative item = f->outcome_row.items[j];
+        OutcomePayload storage = {4, 4}; // builtin diagnostics expose the line
+        if (item.payload) {
+            if (record(item.payload)->count) check_type(f->name, item.payload);
+            else if (private_name(record(item.payload)->name)) error(f->name, "private type in a C export");
+            storage = native_outcome_payload_layout(item.payload);
+        }
+        if (!outcome_payload_union(&failure, storage)) fatal("invalid typed C outcome alternative");
+    }
+    OutcomePayload success = result == VOID ? (OutcomePayload){1, 1} : native_outcome_payload_layout(result);
+    OutcomeLayout layout;
+    if (!outcome_layout(success, failure, f->outcomes, false, &layout)) fatal("invalid typed C outcome layout");
+    size_t errors = outcome_row_family_count(f->outcome_row, ERROR);
+    size_t panics = outcome_row_family_count(f->outcome_row, PANIC);
+    size_t bytes = sizeof(NativeOutcomePlan) + (size_t)i->arguments * sizeof(NativeOutcomeArg) +
+                   (errors + panics) * sizeof(uint32_t);
+    NativeOutcomePlan *plan = code->typed_plan = allocate(bytes);
+    code->bytes = (unsigned)bytes;
+    code->reserve = (unsigned)native_outcome_export_reserve((unsigned)i->arguments);
+    plan->line = f->name->line;
+    plan->payload_offset = layout.payload_offset;
+    plan->arguments = (uint16_t)i->arguments;
+    plan->errors = (uint16_t)errors;
+    plan->panics = (uint16_t)panics;
+    plan->result_type = unqualified(result) & ~WRAP;
+    plan->register_result = i->outcome_register;
+    plan->memory = layout.bytes > 16;
+    plan->checked = (f->reason_mask & (1u << E_BAD_VALUE)) != 0;
+    if (plan->memory) ++code->gp;
+    else {
+        code->result[0] = FOREIGN_INTEGER;
+        if (result != VOID) classify(result, layout.payload_offset, code->result);
+    }
+    uint32_t *sizes = (uint32_t *)(void *)(plan->inputs + plan->arguments);
+    for (size_t j = 0; j < f->outcome_row.count; ++j) {
+        OutcomeAlternative item = f->outcome_row.items[j];
+        uint16_t tag;
+        if (!outcome_row_tag(f->outcome_row, item, &tag)) fatal("invalid exported outcome tag");
+        size_t index = (tag & OUTCOME_INDEX_MASK) + (item.family == PANIC ? errors : 0);
+        if (item.payload) {
+            sizes[index] = native_outcome_payload_layout(item.payload).bytes;
+            if (!plan->memory && sizes[index]) classify(item.payload, layout.payload_offset, code->result);
+        } else {
+            plan->builtin_tags[item.builtin] = tag;
+            sizes[index] = 4;
+            if (!plan->memory) classify(U32, layout.payload_offset, code->result);
+        }
+    }
+    unsigned stack = FOREIGN_STACK;
+    for (int j = 0; j < f->count; ++j) {
+        Type t = unit_storage(i->args[j]);
+        Type raw = unqualified(t) & ~WRAP;
+        if (f->params[j].shape || (!integer(t) && !floating(t) && raw != BOOL))
+            unsupported(f->params[j].name, "a nonscalar argument in a typed C export");
+        unsigned word;
+        if (floating(t)) {
+            code->floating = true;
+            word = code->fp < FOREIGN_FP ? (unsigned)FOREIGN_GP + code->fp++ : stack++;
+        } else word = code->gp < FOREIGN_GP ? code->gp++ : stack++;
+        plan->inputs[j] = (NativeOutcomeArg){(uint16_t)word, (uint8_t)raw, 0};
+    }
+    if (floating(result)) code->floating = true;
+}
+
 static void prepare(Instance *i, ForeignExport *code) {
     Function *f = i->function;
+    if (typed_outcome_return(i)) { prepare_typed_export(i, code); return; }
     Type t = unit_storage(i->result);
     if ((f->outcomes & ERROR) && !(f->reason_mask & ERROR_MASK)) error(f->name, "C exports must name each error type");
     if ((f->outcomes & PANIC) && !(f->reason_mask & PANIC_MASK)) error(f->name, "C exports must name each panic type");
@@ -244,7 +328,7 @@ static void prepare(Instance *i, ForeignExport *code) {
     plan->outcomes = outcomes;
     plan->split = split;
     plan->checked = checked;
-    memcpy(plan->order, f->reason_order, sizeof(plan->order));
+    function_reason_order(f, plan->order);
     ForeignField *input = (ForeignField *)(void *)(plan->buffers + pointers);
     Signature s = {.code = code, .plan = plan, .inputs = input, .outputs = input + i->arguments,
                    .stack = FOREIGN_STACK};

@@ -52,4 +52,26 @@ static inline TableStorage table_storage(Type type, uint32_t capacity) {
     return (TableStorage){header, keys, values, other};
 }
 
+
+/* Text-key tables store a native header pointer per key. The compiler
+ * chooses static or unique ownership for the whole table. No managed
+ * prefix, runtime type word or per-entry ownership flag is needed. */
+static inline TableStorage native_text_table_storage(Type type, uint32_t capacity) {
+    size_t keys = sizeof(Swiss) + capacity + CTRL_BLOCK;
+    if (!(type & FLAT_TABLE)) keys += capacity * sizeof(uint32_t) + dead_bytes(capacity);
+    size_t values = keys + capacity * sizeof(uint64_t);
+    Type item = table_item(type);
+    return (TableStorage){0, keys, values, values + (item ? (size_t)capacity * element_bytes(item) : 0)};
+}
+
+/* The scalar key and immutable header-pointer item columns have their
+ * native cell widths. Neither an item descriptor nor a managed prefix
+ * exists in this representation. */
+static inline TableStorage native_text_item_table_storage(Type type, uint32_t capacity) {
+    size_t keys = sizeof(Swiss) + capacity + CTRL_BLOCK;
+    if (!(type & FLAT_TABLE)) keys += capacity * sizeof(uint32_t) + dead_bytes(capacity);
+    size_t values = keys + (size_t)capacity * element_bytes(table_key(type));
+    return (TableStorage){0, keys, values, values + (size_t)capacity * sizeof(uint64_t)};
+}
+
 #endif

@@ -13,10 +13,27 @@ class Dependencies(CompilerCase):
         self.source("\n".join(program))
         self.command("check", "-Werror", "--no-cache", "-j1")
         self.command("check", "-Werror", "--no-cache", "-j4")
+        self.command("check", "--require-algebraic-result", "--no-cache", "-j1")
+        self.command("check", "--require-algebraic-result", "--no-cache", "-j4")
         self.stack(depth)
         program[0] = 'f0() { return 1 }'
         self.source("\n".join(program))
         self.assertIn(b"unused result", self.command("check", status=1).stderr)
+
+    def test_closed_scalar_summary_orders_forward_dependencies_without_type_depth_fallback(self):
+        depth = 110
+        program = ["f0(int x) { return x }"] + [
+            f"f{i}(int x) {{ return f{i - 1}(x) }}" for i in range(1, depth)
+        ]
+        self.source("\n".join(reversed(program)) + f"\nprint(f{depth - 1}(37))")
+        self.assertEqual(self.command("run", "--require-algebraic-result", "--no-cache").stdout, b"37\n")
+        report = self.command("lower", "--inference-all").stdout
+        self.assertEqual(report.count(b"algebraic result int"), depth)
+        self.assertNotIn(b"checked result", report)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
 
     def stack(self, depth):
         report = self.command("stack").stdout

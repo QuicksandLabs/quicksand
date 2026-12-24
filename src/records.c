@@ -1,4 +1,5 @@
 #include "check.h"
+#include "unit.h"
 #include "arguments.h"
 #include "links.h"
 #include "query.h"
@@ -268,9 +269,31 @@ size_t layout_size(Type type, bool alignment) {
     return alignment ? r->alignment : r->bytes;
 }
 
+bool plain_outcome_payload(Type type) {
+    Type scalar = unit_storage(type);
+    if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) return true;
+    Record *r = record(type);
+    if (!r || r->quantity || r->view_of || r->tag_type || r->worker || r->task || r->capability ||
+        r->destroyers || r->constrained || r->invariants || vector_type(type)) return false;
+    value_slots(type);
+    for (int j = 0; j < r->count; ++j)
+        if (r->fields[j].shape || !plain_outcome_payload(r->fields[j].type)) return false;
+    return true;
+}
+
+OutcomePayload native_outcome_payload_layout(Type type) {
+    if (type == VOID || type == NEVER) return (OutcomePayload){0, 1};
+    Record *r = record(type);
+    if (r && type >= 256 && !r->count) return (OutcomePayload){0, 1};
+    size_t bytes = layout_size(type, false), align = layout_size(type, true);
+    if (bytes > UINT32_MAX || align > UINT32_MAX) fatal("typed outcome layout overflow");
+    return (OutcomePayload){(uint32_t)bytes, (uint32_t)align};
+}
+
 bool large_value(Type type) {
     if (vector_type(type)) return false;
-    return (type & LIST) || table_type(type) || (record(type) && layout_size(type, false) > 16);
+    return (type & LIST) || table_type(type) || (string(type) && !text_view_type(type)) ||
+           (record(type) && layout_size(type, false) > 16);
 }
 
 const char *record_name(Record *r) {
@@ -297,9 +320,24 @@ const char *record_name(Record *r) {
     return (char *)b.data;
 }
 
+static bool contains_text_views(Type type, unsigned depth) {
+    if (depth == MAX_DEPTH) return true;
+    if (text_view_type(list_leaf(type))) return true;
+    Record *r = record(list_leaf(type));
+    if (!r) return false;
+    for (int j = 0; j < r->count; ++j)
+        if (contains_text_views(r->fields[j].type, depth + 1)) return true;
+    return false;
+}
+
+bool type_contains_text_views(Type type) {
+    return contains_text_views(type, 0);
+}
+
 Ref field_ref(Ref v, Field field) {
     Ref result = reference(v.slot + field.offset, field.type | (v.type & TAINT));
     result.shape = field.shape;
+    if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, v);
     return result;
 }
 
@@ -348,7 +386,7 @@ static void clone_fields(Check *s, Token *t, Ref v) {
     Record *r = record(v.type);
     Record *row = row_record(v.type);
     if (row) fallible(s, row_instruction(s, t, row, ROW_CLONE, v.slot, v.slot, 0, 0), ERROR);
-    else if (sequence(v.type)) fallible(s, emit(s, t, CLONE, v.slot, v.slot, 0, v.type), ERROR);
+    else if (sequence(v.type) || table_type(v.type)) fallible(s, emit(s, t, CLONE, v.slot, v.slot, 0, v.type), ERROR);
     if (!r) return;
     for (int j = 0; j < r->count; ++j) {
         Label *next = NULL;
@@ -370,12 +408,39 @@ static void clone_fields(Check *s, Token *t, Ref v) {
 Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && input.shape) {
         Ref copy = fixed_copy(s, name, input, input.shape);
-        if (string(copy.type)) copy.access = TEXT_WRITE;
+        if (string(copy.type)) {
+            copy.type = whole_text_type(copy.type);
+            copy.access = TEXT_WRITE;
+            copy.text_view = false;
+            copy.text_persistent = false;
+            copy.text_local_borrow = false;
+            copy.text_owner = 0;
+        }
         return copy;
     }
     if (clone && record(input.type) && record(input.type)->capability)
         error(name, "cannot clone an opaque capability");
     if (clone && linear(input.type)) error(name, "cannot copy a linear value");
+    Type cell = element(input.type);
+    // A homogeneous scalar list has no recursively managed element fields.
+    // Clone directly into independent storage, just as for a whole string or
+    // table. A temporary shallow snapshot would introduce an unnecessary
+    // retain and obscure the compiler's single-owner proof.
+    bool plain_list = list_depth(input.type) == 1 && !view_list(input.type) &&
+                      (integer(cell) || floating(cell) || unqualified(cell) == BOOL);
+    if (clone && (table_type(input.type) || plain_list)) {
+        int dst = slots(s, name, 1);
+        fallible(s, emit(s, name, CLONE, dst, input.slot, 0, input.type), ERROR);
+        return reference(dst, input.type);
+    }
+    if (clone && string(input.type)) {
+        int dst = slots(s, name, 1);
+        Type whole = whole_text_type(input.type);
+        fallible(s, emit(s, name, CLONE, dst, input.slot, 0, whole), ERROR);
+        Ref result = reference(dst, whole);
+        result.access = TEXT_GROW;
+        return result;
+    }
     int dst = slots(s, name, value_slots(input.type));
     emit(s, name, COPY, dst, input.slot, 0, input.type);
     if (input.merged && record(input.type) && record(input.type)->tag_type) {
@@ -386,7 +451,13 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     input.slot = dst;
     if (clone) {
         clone_fields(s, name, input);
-        if (string(input.type)) input.access = TEXT_GROW;
+        if (string(input.type)) {
+            input.access = TEXT_GROW;
+            input.text_view = false;
+            input.text_persistent = false;
+            input.text_local_borrow = false;
+            input.text_owner = 0;
+        }
     }
     return input;
 }
@@ -540,6 +611,8 @@ Ref aggregate(Check *s, Node *n, Record *r) {
         } else if (shape) v = fixed_value(s, arg->a, expected, shape, ROW_DEFAULT);
         else v = value(s, arg->a, expected);
         if (infer) check_argument(s, model, j, v.type, bindings, arg->token);
+        if (!infer && expected && string(expected) && !text_view_type(expected) && text_view_type(v.type))
+            error(arg->token, "string view cannot be stored in a whole string field; use copy(view)");
         if (record(v.type) && record(v.type)->capability)
             error(arg->token, "cannot store a scoped capability in an aggregate");
         if (!provided) ++count;
@@ -581,6 +654,7 @@ Ref aggregate(Check *s, Node *n, Record *r) {
         emit(s, t, COPY, dst + r->fields[j].offset, v.slot, 0, v.type);
     }
     Ref object = reference(dst, r->type);
+    for (int j = prefix; j < count; ++j) inherit_text_view_origins(&object, values[j]);
     if (r->constrained) check_object(s, t, object, values);
     return object;
 }

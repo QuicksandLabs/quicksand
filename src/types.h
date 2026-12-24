@@ -49,17 +49,6 @@ static inline size_t packed_slot_offset(size_t slots, size_t whole, size_t packe
     return whole_slot_offset(slots, whole + 2 * packed);
 }
 
-/*@ requires slots <= MAX_STACK / SLOT_SIZE;
-    requires whole + 2 * packed + 3 * dynamic <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
-    assigns \nothing;
-    ensures \result == slots * SLOT_SIZE + (whole + 2 * packed + 3 * dynamic) * WHOLE_SLOT_SIZE;
-    ensures \result <= MAX_STACK;
-*/
-static inline size_t dynamic_slice_slot_offset(size_t slots, size_t whole, size_t packed, size_t dynamic) {
-    return whole_slot_offset(slots, whole + 2 * packed + 3 * dynamic);
-}
-
-
 /*@ requires bytes <= MAX_STACK && bytes % 8 == 0;
     assigns \nothing;
     ensures \result >= bytes && \result <= bytes + 8;
@@ -122,6 +111,7 @@ enum {
     F32, F64, ASCII, UTF8, STR, NEVER, UNION_SLOT,
     VF2, VF3, VF4, VF8, VD2, VD3, VD4, VI2, VI3, VI4, VM2, VM3, VM4, VM8,
     VF16 = 50, VD8, VM16, ATOMIC_REF,
+    ASCII_VIEW, UTF8_VIEW, STR_VIEW, UTF16_VIEW,
     WRAP = 32, UTF16 = WRAP | STR, LIST = 64, TAINT = 128
 };
 
@@ -138,7 +128,7 @@ enum {
 };
 
 typedef enum {
-    R_OK, P_OVERFLOW, P_ZERO, P_SHIFT, P_CAST, P_ASSERT, P_LOOP, P_STACK, P_INDEX, P_STRIDE,
+    R_OK, P_OVERFLOW, P_ZERO, P_SHIFT, P_CAST, P_ASSERT, P_LOOP, P_STACK, P_INDEX,
     P_DEPTH, P_PRE, P_POST, P_INVARIANT, P_PRECHECK, P_CUSTOM, P_COUNT,
     E_MEMORY = P_COUNT, E_ENCODING, E_SEPARATOR, E_WRITE, E_READ, E_DEEP, E_LONG, E_INTEGER,
     E_RANDOM, E_BUDGET, E_DENIED, E_REVOKED, E_PANICKED, E_BAD_VALUE, E_CUSTOM,
@@ -173,7 +163,6 @@ static inline const char *reason_name(Reason p) {
     case P_LOOP: return "LoopBoundExceeded";
     case P_STACK: return "StackOverflow";
     case P_INDEX: return "OutOfBounds";
-    case P_STRIDE: return "InvalidStride";
     case P_DEPTH: return "RecursionLimitExceeded";
     case P_PRE: return "PreconditionFailed";
     case P_POST: return "PostconditionFailed";
@@ -204,7 +193,7 @@ typedef enum {
 } Operator;
 
 enum {
-    UPPER, LOWER, STRIP, LSTRIP, RSTRIP, STARTS, ENDS, SPLIT, JOIN, REPLACE, LINES, VALIDATE
+    UPPER, LOWER, STRIP, LSTRIP, RSTRIP, STARTS, ENDS, SPLIT, JOIN, REPLACE, LINES, VALIDATE, TEXT_REVERSED
 };
 
 enum { SUM, MINIMUM, MAXIMUM };
@@ -237,7 +226,7 @@ static inline unsigned db_layout(unsigned width, unsigned key, unsigned owner, u
 
 enum {
     RELATIVE = 1 << 8, OMIT_START = 1 << 9, OMIT_END = 1 << 10,
-    REL_END = 1 << 11, REL_STEP = 1 << 12, STREAM_STORE = 1 << 13
+    REL_END = 1 << 11, STREAM_STORE = 1 << 13
 };
 
 enum {
@@ -342,8 +331,36 @@ static inline unsigned list_reserve(unsigned info) {
     return (info & ~LIST_LEVELS) >> 8;
 }
 
+static inline bool text_view_type(Type type) {
+    Type raw = type & ~TAINT;
+    return raw >= ASCII_VIEW && raw <= UTF16_VIEW;
+}
+
+static inline Type whole_text_type(Type t) {
+    Type raw = t & ~TAINT;
+    if (raw == UTF16_VIEW) return UTF16 | (t & TAINT);
+    if (raw >= ASCII_VIEW && raw <= STR_VIEW) return (ASCII + raw - ASCII_VIEW) | (t & TAINT);
+    return t;
+}
+
+static inline Type physical_text_leaf(Type t) {
+    Type leaf = t & (255u & ~LIST);
+    return (t & ~(255u & ~LIST)) | whole_text_type(leaf);
+}
+
+static inline Type immutable_text_type(Type t) {
+    Type raw = whole_text_type(t) & ~TAINT;
+    if (raw == UTF16) return UTF16_VIEW | (t & TAINT);
+    if (raw >= ASCII && raw <= STR) return (ASCII_VIEW + raw - ASCII) | (t & TAINT);
+    return t;
+}
+
 static inline Type unqualified(Type t) {
+#ifdef QS_RUNTIME_PHYSICAL_TYPES
     return t & ~TAINT;
+#else
+    return whole_text_type(t) & ~TAINT;
+#endif
 }
 
 static inline bool vector_type(Type t) {
@@ -366,7 +383,7 @@ static inline int vector_lanes(Type t) {
     static const int lanes[] = {2, 3, 4, 8, 2, 3, 4, 2, 3, 4, 2, 3, 4, 8};
     Type base = unqualified(t);
     if (base >= VF16) return base == VD8 ? 8 : 16;
-    return lanes[base - VF2];
+    return base >= VF2 && base <= VM8 ? lanes[base - VF2] : 0;
 }
 
 static inline unsigned vector_bytes(Type t) {
@@ -387,6 +404,16 @@ static inline bool floating(Type t) {
     return unqualified(t) == F32 || unqualified(t) == F64;
 }
 
+static inline bool plain_scalar_table_type(Type t) {
+    if (!table_type(t)) return false;
+    Type k = table_key(t), v = table_item(t);
+    return (integer(k) || floating(k) || unqualified(k) == BOOL) &&
+           (!v || integer(v) || floating(v) || unqualified(v) == BOOL);
+}
+
+
+
+
 static inline bool byte_string(Type t) {
     return unqualified(t) >= ASCII && unqualified(t) <= STR;
 }
@@ -397,6 +424,23 @@ static inline bool wide_string(Type t) {
 
 static inline bool string(Type t) {
     return byte_string(t) || wide_string(t);
+}
+
+/* Header-pointer text keys may be statically immortal or uniquely owned.
+ * The compiler proves the lifetime mode; this predicate checks the shape. */
+static inline bool native_text_key_table_type(Type t) {
+    if (!table_type(t)) return false;
+    Type k = table_key(t), v = table_item(t);
+    return string(k) && !text_view_type(k) &&
+           (!v || integer(v) || floating(v) || unqualified(v) == BOOL);
+}
+
+/* Native scalar-key table with statically immortal text items. */
+static inline bool native_text_item_table_type(Type t) {
+    if (!table_type(t)) return false;
+    Type k = table_key(t), v = table_item(t);
+    return (integer(k) || floating(k) || unqualified(k) == BOOL) &&
+           string(v) && !text_view_type(v);
 }
 
 static inline size_t text_width(Type t) {

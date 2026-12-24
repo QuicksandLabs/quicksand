@@ -1,0 +1,3 @@
+#define QS_NATIVE_TEXT_ITEMS
+#define rt_collect_unique_table rt_collect_static_text_items
+#include "native_table_collect_impl.h"

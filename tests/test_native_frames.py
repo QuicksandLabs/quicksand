@@ -124,44 +124,45 @@ int main(void) {
                                cwd=self.work, check=True, timeout=15)
                 subprocess.run([self.work / "guards"], check=True, timeout=5)
 
-    def test_native_owned_text_slice_result_entry(self):
+    def test_native_explicit_text_copy_result_entry(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")
         self.source("""
 noinline cut(str a, str b, int end) {
     text = a+b
-    return text[1:end]
+    return copy(text[1:end])
 }
 print(cut("abc","def",5))
 """)
-        self.assertIn(b"noinline cut, typed argument frame ABI, 16-byte owned-text slice result",
+        self.assertIn(b"noinline cut, typed argument frame ABI, whole-text result",
                       self.command("lower").stdout)
         listing = self.command("build", "--asm", "--no-cache").stdout.decode()
         entry = int(self.code("cut").split()[0], 16)
-        drop = int(re.search(r"call 0x([0-9a-f]+) <rt_drop_slice>", listing)[1], 16)
-        self.native_entries({"cut": entry, "drop_slice": drop})
+        drop = int(re.search(r"call 0x([0-9a-f]+) <rt_drop_unique_whole_text>", listing)[1], 16)
+        self.assertIn("rt_move_unique_whole_text",listing)
+        self.native_entries({"cut": entry, "drop_text": drop})
         (self.work / "slice.c").write_text("""
 #include "runtime.h"
 #include <assert.h>
 #include <string.h>
-extern int cut(State *, PackedSlice *, const uint64_t *);
-extern void drop_slice(PackedSlice *);
+extern int cut(State *, unsigned char **, const uint64_t *);
+extern void drop_text(unsigned char **);
 int main(void) {
     struct { size_t length; unsigned char text[4]; } a = {3, "abc"}, b = {3, "def"};
     uint64_t args[] = {(uintptr_t)&a,(uintptr_t)&b,5};
     State state = {.limit = MAX_HEAP, .stack_limit = MAX_STACK};
-    PackedSlice out = {0};
+    unsigned char *out = NULL;
     assert(cut(&state, &out, args) == OK);
-    assert(out.allocation && out.length == 4 && out.offset == TEXT_PREFIX + 1);
-    assert(!memcmp(out.allocation->data + out.offset, "bcde", 4));
-    Allocation *held = out.allocation;
+    assert(out && whole_text_length(out) == 4);
+    assert(!memcmp(whole_text_chars(out), "bcde", 4));
+    unsigned char *held = out;
     size_t used = state.heap;
     args[2] = (uint64_t)-1;
     assert(cut(&state, &out, args) == PANIC && state.problem == P_INDEX);
-    assert(out.allocation == held && out.length == 4 && state.heap == used);
+    assert(out == held && whole_text_length(out) == 4 && state.heap == used);
     assert(!state.stack && !state.frame);
-    drop_slice(&out);
-    assert(!out.allocation && !state.heap);
+    drop_text(&out);
+    assert(!out && !state.heap);
     return 0;
 }
 """)
@@ -208,14 +209,15 @@ int main(void) {
     def test_native_borrowed_span_static_and_dynamic_stride_words(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")
-        for dynamic in (False, True):
-            with self.subTest(dynamic=dynamic):
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
                 self.source("""noinline access_at(list(int) values, int index) { return values[index] }
 values = [3,10,19]
-print(access_at(values[::-1],0))
-""" + ("print(access_at(values,0))\n" if dynamic else ""))
+print(access_at(values[:],0))
+""" + ("print(access_at(values,0))\n" if mixed else ""))
                 report = self.command("lower").stdout
-                self.assertIn(b"packed dynamic length/stride" if dynamic else b"static borrowed byte stride", report)
+                self.assertIn(b"packed list arguments", report)
+                self.assertNotIn(b"packed dynamic length/stride", report)
                 self.native_entries({"access_at": int(self.leaf("access_at").split()[0], 16)})
                 (self.work / "span.c").write_text("""
 #include "runtime.h"
@@ -227,12 +229,10 @@ int main(void) {
     for (unsigned j = 0; j <= 3; ++j) {
         State state = {.stack_limit = MAX_STACK};
         Value out = {0};
-        uint64_t words[] = {(uintptr_t)&values[2], """ +
-                    ("packet_span_word(3,-4)" if dynamic else "3") +
-                    """, j};
+        uint64_t words[] = {(uintptr_t)values, 3, j};
         int status = call_access_at(&state,&out,(Value *)(void *)words);
         if (j == 3) assert(status == PANIC && state.problem == P_INDEX && !out.bits);
-        else assert(status == OK && !state.problem && out.bits == (uint64_t)values[2-j]);
+        else assert(status == OK && !state.problem && out.bits == (uint64_t)values[j]);
         assert(!state.stack && !state.heap && values[0] == 3 && values[1] == 10 && values[2] == 19);
     }
     return 0;
@@ -253,11 +253,11 @@ walk(list(int) xs) {
 read(str name, int k) { return name[k] }
 xs = [2, 6, 8, 11, 18]
 saved = xs[:]
-print(first(xs[::-1], 2), walk(xs[::-2]), read("fast", 3))
+print(first(xs[:], 2), walk(xs[:]), read("fast", 3))
 match first(xs[1:3], 2) { panic(e) => print(e) }
 xs[0] = 900
 print(first(xs, 0), walk(saved), xs, saved)
-""", "8 28 116\nOutOfBounds\n900 45 [900, 6, 8, 11, 18] [2, 6, 8, 11, 18]\n")
+""", '8 45 116\nOutOfBounds\n900 45 [900, 6, 8, 11, 18] [2, 6, 8, 11, 18]\n')
         for name in ("first", "walk", "read"):
             text = self.leaf(name)
             self.assertIn("[rbx", text)
@@ -385,12 +385,12 @@ print(bounded(xs), edit(xs), grow(xs), box(xs), xs)
 }
 for i in 0..32 {
     src = [i, i+1, i+2, i+3]
-    t = thread.start(entry, src[::-1], 2, stack = 64KiB)
+    t = thread.start(entry, src[:], 2, stack = 64KiB)
     src[1] = 40
     print(join(t), src[1])
 }
 """
-        self.output(source, "".join(f"{(i+1)*10+4} 40\n" for i in range(33)))
+        self.output(source, "".join(f"{(i+2)*10+4} 40\n" for i in range(33)))
         self.leaf("entry")
 
     def test_coverage_and_profile_cache_with_borrowed_arguments(self):

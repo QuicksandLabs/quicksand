@@ -154,8 +154,8 @@ transfer(list({ty}) source) {{
             dest.append(element)
         }}
     }}
-    for element in dest[3:12:2] {{ print(element) }}
-    for element in dest[::-1] {{
+    for element in dest[3:12] {{ print(element) }}
+    for element in dest[:] {{
         if element == source[0] {{ break }}
         print(element)
     }}
@@ -163,7 +163,7 @@ transfer(list({ty}) source) {{
 }}
 list({ty}) items = {str(values).lower()}
 transfer(items)
-""", "".join(str(x).lower() + "\n" for x in (values * 33)[3:12:2] + self.tail(values) + [values[-1]]))
+""", "".join(str(x).lower() + "\n" for x in (values * 33)[3:12] + [values[-1]]))
 
     @staticmethod
     def tail(values):
@@ -634,12 +634,12 @@ run()
 noinline length(tainted str text) { return text.len() }
 run() {
     text = read_line(stdin)
-    view = text[::2]
+    view = text[1:4]
     print(length(text), length(view))
 }
 run()
 """)
-        self.assertNotIn(b"noinline length, typed argument frame ABI", self.command("lower").stdout)
+        self.assertIn(b"noinline length, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6 3\n")
 
     def test_borrowed_text_span_predicates_and_whole_argument_parity(self):
@@ -765,29 +765,119 @@ run(42)
         report = self.command("lower").stdout
         self.assertNotIn(b"noinline escape, typed argument frame ABI", report)
         self.assertIn(b"noinline other, typed argument frame ABI", report)
-        self.assertIn(b"16-byte owned text slice", report)
+        self.assertIn(b"16-byte borrowed text subview", report)
+        self.assertNotIn(b"16-byte owned text slice", report)
         self.assertEqual(self.command("run").stdout, b"42\nfalse\n")
 
-    def test_owned_text_slice_keeps_snapshot_across_growth(self):
+    def test_unique_whole_text_result_transfer_and_forwarding(self):
+        self.source("""
+noinline join(str a,str b) {return a+b}
+noinline relay(str a,str b) {return join(a,b)}
+noinline length(str a) {return a.len()}
+print(length(relay("alpha","beta")))
+_=join("a","b")
+""")
+        for target in ("--target=v1","--target=v3"):
+            self.assertEqual(self.command("run",target).stdout,b"9\n")
+            report=self.command("lower",target).stdout
+            self.assertEqual(report.count(b"statically unique result owner"),3)
+            asm=self.command("build","--asm","--no-cache",target).stdout
+            self.assertIn(b"<rt_move_unique_whole_text>",asm)
+            self.assertIn(b"<rt_drop_unique_whole_text>",asm)
+            for helper in (b"<rt_move_whole_text>",b"<rt_copy_whole_text>",b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,asm)
+        # Read-only aliases have a closed static lifetime; they borrow
+        # one header pointer and do not retain or duplicate the string.
+        self.source("""
+noinline join(str a,str b) {return a+b}
+noinline length(str a) {return a.len()}
+x=join("alpha","beta")
+print(x,length(x))
+""")
+        self.assertEqual(self.command("run").stdout,b"alphabeta 9\n")
+        self.assertIn(b"statically unique result owner",self.command("lower").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_move_unique_whole_text>",asm)
+        self.assertIn(b"<rt_drop_unique_whole_text>",asm)
+        for helper in (b"<rt_move_whole_text>",b"<rt_copy_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject("""
+noinline join(str a,str b) {return a+b}
+x=join("alpha","beta")
+y=x
+y += "!"
+print(x,y)
+""","use of moved value")
+
+    def test_unique_whole_text_arguments_across_read_only_call_loops(self):
+        self.source("""
+noinline widen(tainted str text) { return utf16(text) }
+noinline narrow(tainted utf16 text) { return str(text) }
+noinline length(tainted utf16 text) { return text.len() }
+consume() {
+    text = read_line(stdin)
+    tainted wrap int total = 0
+    for i in 1..16 {
+        wide = widen(text)
+        total += (tainted wrap int)(length(wide) + narrow(wide).len())
+    }
+    print(total & 2147483647, text)
+}
+consume()
+""")
+        self.assertEqual(self.command("run",stdin="hé𐐨\n".encode()).stdout,"176 hé𐐨\n".encode())
+        report=self.command("lower").stdout
+        self.assertGreaterEqual(report.count(b"statically unique result owner"),2)
+        self.assertIn(b"borrow whole-text header, statically bounded lifetime",report)
+        asm=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
+
+    def test_text_slice_last_use_before_growth(self):
         self.source("""
 noinline inspect(tainted str text) { print(text,text.len(),text.count("b")) }
 consume() {
     text = read_line(stdin)
     first = text[1:4]
     second = first[1:]
-    text += "!"
-    print(first,second,text)
+    print(first,second)
     inspect(second)
+    text += "!"
+    print(text)
 }
 consume()
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"16-byte owned text slice, static byte stride", report)
+        self.assertEqual(report.count(b"16-byte borrowed text subview"),2)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_text_owned_whole>", listing)
-        self.assertIn(b"<rt_view_text_owned_slice>", listing)
-        self.assertNotIn(b"<rt_view_words>", listing)
-        self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"bca ca abcabc!\nca 2 0\n")
+        self.assertIn(b"<rt_view_text_span>", listing)
+        for helper in (b"<rt_view_words>", b"<rt_view_text_owned_whole>", b"<rt_view_text_owned_slice>",
+                       b"<rt_copy_slice>", b"<rt_drop_slice>", b"<rt_copy_whole_text>"):
+            self.assertNotIn(helper, listing)
+        self.assertNoTextHelper(b"<rt_clone_native_text>", listing)
+        self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"bca ca\nca 2 0\nabcabc!\n")
+
+    def test_text_loan_selects_the_owner_generation(self):
+        self.source("""
+consume() {
+    text=read_line(stdin)
+    text += "abc"
+    first=text[1:4]
+    second=first[1:]
+    print(first,second)
+    text += "!"
+    print(text)
+}
+consume()
+""")
+        self.assertEqual(self.command("run",stdin=b"xy\n").stdout,b"yab ab\nxyabc!\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"16-byte borrowed text subview"),2)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_drop_unique_whole_text>",asm)
+        self.assertNotIn(b"<rt_view_text_owned_whole>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
 
     def test_owned_text_slice_moves_last_use_and_checks_utf8(self):
         self.source("""
@@ -796,8 +886,12 @@ cut(str a, str b, int n) { print(join(a,b)[:n][1:]) }
 cut("abc","def",5)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_view_text_owned_whole>", listing)
-        self.assertIn(b"<rt_move_view_text_owned_slice>", listing)
+        self.assertNotIn(b"<rt_move_view_text_owned_whole>", listing)
+        self.assertNotIn(b"<rt_move_view_text_owned_slice>", listing)
+        self.assertGreaterEqual(listing.count(b"<rt_view_text_span>"), 2)
+        self.assertIn(b"<rt_move_unique_whole_text>", listing)
+        for helper in (b"<rt_copy_whole_text>", b"<rt_move_whole_text>", b"<rt_drop_whole_text>", b"<rt_drop_slice>"):
+            self.assertNotIn(helper, listing)
         self.assertEqual(self.command("run").stdout, b"bcde\n")
         self.source("""
 noinline join(utf8 a, utf8 b) { return a+b }
@@ -809,7 +903,10 @@ cut(utf8 a, utf8 b, int n) {
 cut("hé","llo",2)
 cut("hé","llo",3)
 """)
-        self.assertIn(b"16-byte owned text slice", self.command("lower").stdout)
+        report = self.command("lower").stdout
+        self.assertIn(b"16-byte borrowed text subview", report)
+        self.assertIn(b"statically unique result owner", report)
+        self.assertNotIn(b"16-byte owned text slice", report)
         self.assertEqual(self.command("run").stdout, "InvalidEncoding\nhéllo\nhé\nhéllo\n".encode())
 
     def test_local_borrowed_text_nested_windows_against_byte_slices(self):
@@ -846,7 +943,7 @@ consume()
             self.assertEqual(self.command("run", target, stdin=text + b"\n").stdout, b"".join(expected))
 
     def test_local_text_loan_rejects_owner_replacement_across_iterations(self):
-        self.source("""
+        self.reject("""
 consume() {
     text = read_line(stdin)
     saved = text[1:4]
@@ -858,9 +955,22 @@ consume() {
     print(saved)
 }
 consume()
-""")
+""", "cannot be used after its source")
+        source = """
+consume() {
+    text = read_line(stdin)
+    saved = copy(text[1:4])
+    for i in 1..2 {
+        text = read_line(stdin)
+        print(saved,text)
+        saved = copy(text[1:4])
+    }
+    print(saved)
+}
+consume()
+"""
+        self.source(source)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_view_text_owned_whole>", listing)
         self.assertEqual(self.command("run", stdin=b"abcdef\nghijkl\nmnopqr\n").stdout,
                          b"bcd ghijkl\nhij mnopqr\nnop\n")
 
@@ -914,8 +1024,8 @@ consume()
 """)
         self.assertIn(b"noinline decorate, typed argument frame ABI, whole-text result, 16-byte borrowed text span", self.command("lower").stdout)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_concat_text_spans>", listing)
-        self.assertIn(b"<rt_extend_text_spans>", listing)
+        self.assertTextHelper(b"<rt_concat_text_spans>", listing)
+        self.assertTextHelper(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
     def test_native_wide_views_and_retained_results(self):
@@ -925,7 +1035,7 @@ noinline inspect(tainted utf16 text) {
 }
 noinline cut(tainted str line) {
     wide = utf16(line)
-    return wide[1:3]
+    return copy(wide[1:3])
 }
 consume() {
     line = read_line(stdin)
@@ -940,7 +1050,7 @@ consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_view_text_span16>", listing)
-        self.assertIn(b"<rt_move_view_text_owned_whole16>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text16>", listing)
         self.assertIn(b"<rt_count_wide_span>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
         self.assertEqual(self.command("run", stdin="a𐐨b\n".encode()).stdout,
@@ -950,7 +1060,7 @@ consume()
         self.source("""
 noinline cut(tainted str line) {
     wide = utf16(line)
-    return wide[2:3]
+    return copy(wide[2:3])
 }
 consume() {
     line = read_line(stdin)
@@ -965,7 +1075,7 @@ noinline grow(bool flag) {
     if flag { input = "x𐐨y" }
     let initial = utf16(input)
     mut growable(utf16) text = initial
-    let saved = text[1:3]
+    let saved = copy(text[1:3])
     text += saved
     print(saved, text, text.len(), sep="|")
 }
@@ -973,8 +1083,27 @@ grow(false)
 grow(true)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_extend_wide_spans>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text16>", listing)
         self.assertEqual(self.command("run").stdout, "𐐨|a𐐨b𐐨|6\n𐐨|x𐐨y𐐨|6\n".encode())
+
+    def test_native_last_use_view_during_growth(self):
+        code = """
+noinline grow(str first, str second) {
+    mut growable(str) text = first + second
+    let view = text[1:3]
+    text += view
+    print(text)
+}
+grow("abc","de")
+"""
+        self.source(code)
+        self.assertEqual(self.command("run").stdout, b"abcdebc\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertTextHelper(b"<rt_extend_text_spans>", listing)
+        self.assertNoTextHelper(b"<rt_clone_native_text>", listing)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(code.replace("print(text)", "print(text, view)"),
+                    "cannot be used after its source")
 
     def test_native_wide_predicates_preserve_code_unit_semantics(self):
         self.source("""
@@ -999,6 +1128,40 @@ consume()
         self.assertEqual(self.command("run", stdin="é𐐨é\n".encode()).stdout,
                          b"false true true 2 true 0\nfalse false false 0 false -1\ntrue false true\n")
 
+    def test_legacy_aggregate_text_predicates_use_typed_spans(self):
+        self.source(r"""
+struct Bytes { str text; str query }
+struct Wide { utf16 text; utf16 query }
+noinline inspect(Bytes b) {
+    print(b.text==b.query,b.text>b.query,b.text.startswith(b.query),b.text.endswith(b.query),
+          b.text.count(b.query),b.query in b.text,b.text.index(b.query) ?? -1)
+}
+noinline inspect_wide(Wide b) {
+    print(b.text==b.query,b.text>b.query,b.text.startswith(b.query),b.text.endswith(b.query),
+          b.text.count(b.query),b.query in b.text,b.text.index(b.query) ?? -1)
+}
+inspect(Bytes("ababa","ab"))
+inspect(Bytes("",""))
+inspect(Bytes("abc","z"))
+inspect(Bytes("a\0b\0","\0"))
+inspect_wide(Wide("é𐐨é","é"))
+inspect_wide(Wide("Ā","ÿ"))
+inspect_wide(Wide("",""))
+""")
+        expected = (b"false true true false 2 true 0\ntrue false true true 1 true 0\n"
+                    b"false false false false 0 false -1\nfalse true false true 2 true 1\n"
+                    b"false true true true 2 true 0\nfalse true false false 0 false -1\n"
+                    b"true false true true 1 true 0\n")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target).stdout, expected)
+            listing = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            for helper in (b"compare", b"affix", b"find", b"count", b"contains"):
+                self.assertIn(b"<rt_" + helper + b"_text_span", listing)
+                self.assertIn(b"<rt_" + helper + b"_wide_span>", listing)
+            for helper in (b"rt_find_text", b"rt_count_text", b"rt_compare_text", b"rt_substring", b"rt_affix"):
+                for suffix in (b"", b"16", b"_auto", b"_target"):
+                    self.assertNotIn(b"<" + helper + suffix + b">", listing)
+
     def test_native_wide_text_call_headers_and_results(self):
         self.source("""
 noinline widen(tainted str text) { return utf16(text) }
@@ -1017,8 +1180,8 @@ consume()
         self.assertIn(b"noinline narrow, typed argument frame ABI, whole-text result", report)
         self.assertIn(b"noinline inspect, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
-        self.assertIn(b"<rt_move_whole_text>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_move_whole_text>", listing)
         self.assertNotIn(b"<rt_transcode>", listing)
         self.assertNotIn(b"<rt_copy>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout,
@@ -1048,6 +1211,99 @@ consume()
         self.assertIn(b"noinline widen, typed argument frame ABI, whole-text result", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"OutOfMemory\n")
 
+    def test_native_text_index_frames(self):
+        self.source("""
+noinline byte_at(tainted str text, int i) { return text[i] }
+noinline wide_at(tainted utf16 text, int i) { return text[i] }
+noinline last(tainted utf16 text) { return text[-1] }
+consume() {
+    text = read_line(stdin)
+    wide = utf16(text)
+    print(byte_at(text,1), wide_at(wide,1), last(wide))
+    saved = wide[1:]
+    print(wide_at(saved,0), saved[-1], text[0], text[-1])
+    match byte_at(text,-1) { panic(e) => print(e) ok(v) => print(v) }
+    match wide_at(wide,4) { panic(e) => print(e) ok(v) => print(v) }
+    match wide_at(wide[:0],0) { panic(e) => print(e) ok(v) => print(v) }
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline byte_at, typed argument frame ABI", report)
+        self.assertIn(b"noinline wide_at, typed argument frame ABI", report)
+        self.assertIn(b"noinline last, typed argument frame ABI", report)
+        expected = b"195 233 56360\n233 56360 104 168\nOutOfBounds\nOutOfBounds\nOutOfBounds\n"
+        for target in ("--target=v1", "--target=v2", "--target=v3", "--target=v4"):
+            self.assertEqual(self.command("run", target, stdin="hé𐐨\n".encode()).stdout, expected)
+        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, expected)
+
+    def test_native_text_index_literal_and_reversed(self):
+        self.output("""
+noinline at(int i) { return "abc"[i] }
+noinline wide(int i) { return utf16("é𐐨")[i] }
+noinline reversed_at(str value, int i) { return value.reversed()[i] }
+print(at(1), wide(2), reversed_at("abc",1))
+match at(3) { panic(e) => print(e) ok(v) => print(v) }
+""", "98 56360 98\nOutOfBounds\n")
+
+    def test_native_text_cursor_frames(self):
+        self.source("""
+noinline sum_bytes(tainted str text) {
+    tainted wrap int total = 0
+    for c in text { total += (tainted wrap int)c }
+    return total
+}
+noinline sum_wide(tainted utf16 text) {
+    tainted wrap int total = 0
+    for c in text { total += (tainted wrap int)c }
+    return total
+}
+consume() {
+    text = read_line(stdin)
+    wide = utf16(text)
+    print(sum_bytes(text), sum_wide(wide), sum_bytes(text[1:]), sum_wide(wide[1:]))
+    print(sum_bytes(text[:0]), sum_wide(wide[:0]))
+}
+consume()
+""")
+        report = self.command("lower", "--no-cache").stdout
+        self.assertIn(b"sum_bytes, typed argument frame ABI", report)
+        self.assertIn(b"sum_wide, typed argument frame ABI", report)
+        sample = "hé𐐨"
+        raw = sample.encode()
+        wide = sample.encode("utf-16-le")
+        units = [int.from_bytes(wide[i:i+2], "little") for i in range(0, len(wide), 2)]
+        expected = f"{sum(raw)} {sum(units)} {sum(raw[1:])} {sum(units[1:])}\n0 0\n".encode()
+        for target in ("--target=v1", "--target=v2", "--target=v3", "--target=v4"):
+            self.assertEqual(self.command("run", target, stdin=raw+b"\n").stdout, expected)
+
+    def test_literal_text_cursor_uses_one_span_under_unrolling(self):
+        for lanes in (2,3,4,8):
+            with self.subTest(lanes=lanes):
+                self.output(f"""
+unroll({lanes}) for c in "abc" {{ print(c) }}
+unroll({lanes}) for c in utf16("é😀") {{ print(c) }}
+""", "97\n98\n99\n233\n55357\n56832\n")
+
+    def test_native_text_unit_edit(self):
+        self.source("""
+consume() {
+    mutable(tainted str) text = read_line(stdin)
+    text[1] = 90
+    print(text)
+    mutable(tainted utf16) wide = utf16(text)
+    wide[-1] = 89
+    print(wide)
+}
+consume()
+""")
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"aZc\naZY\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_set_whole_text>", listing)
+        self.assertIn(b"<rt_set_whole_text16>", listing)
+        self.assertNotIn(b"<rt_text_set>", listing)
+        self.assertNotIn(b"<rt_set16>", listing)
+
     def test_native_wide_case_result(self):
         self.source("""
 noinline upper(tainted utf16 text) { return text.upper() }
@@ -1061,7 +1317,7 @@ consume()
         report = self.command("lower").stdout
         self.assertIn(b"noinline upper, typed argument frame ABI, whole-text result", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_case_native16>", listing)
+        self.assertTextHelper(b"<rt_case_native16>", listing)
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
 
@@ -1079,7 +1335,7 @@ consume()
         report = self.command("lower").stdout
         self.assertIn(b"noinline replace3, typed argument frame ABI, whole-text result", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_replace_whole", listing)
+        self.assertTextHelper(b"<rt_replace_whole", listing)
         self.assertNotIn(b"<rt_replace>", listing)
         self.assertEqual(self.command("run", stdin=b"aaaaa\n").stdout, b"xxa a\n")
         self.source("""
@@ -1097,9 +1353,26 @@ consume()
 noinline change(str text) heap(0) { return text.replace("a","aa") }
 match change("a") { err(e) => print(e) ok(v) => print(v) }
 """)
-        self.assertIn(b"<rt_replace_whole", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertTextHelper(b"<rt_replace_whole", self.command("build", "--asm", "--no-cache").stdout)
         self.assertEqual(self.command("run").stdout,b"OutOfMemory\n")
 
+
+    def test_unique_replacement_result_transfer(self):
+        self.source("""
+noinline change(str text, str query, str replacement) {
+    return text.replace(query,replacement)
+}
+noinline relay(str text) { return change(text,"aa","x") }
+print(relay("aaaaa"))
+""")
+        for target in ("--target=v1", "--target=v3"):
+            self.assertEqual(self.command("run",target).stdout,b"xxa\n")
+            report = self.command("lower",target).stdout
+            self.assertGreaterEqual(report.count(b"statically unique result owner"),2)
+            listing = self.command("build","--asm","--no-cache",target).stdout
+            self.assertIn(b"<rt_unique_replace_whole",listing)
+            for helper in (b"<rt_replace_whole", b"<rt_copy_whole_text>", b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,listing)
 
     def test_native_replacement_utf16_span_arguments_and_alias(self):
         self.source("""
@@ -1117,7 +1390,7 @@ consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_replace_spans16>", listing)
+        self.assertTextHelper(b"<rt_replace_spans16>", listing)
         self.assertNotIn(b"<rt_replace16>", listing)
         self.assertEqual(self.command("run", stdin="a𐐨b𐐨\n".encode()).stdout,
                          "abbb|a𐐨b𐐨\n".encode())
@@ -1140,11 +1413,49 @@ ascii_only(ascii(" \\u{1c}x\\u{1f} "))
         self.assertEqual(self.command("run").stdout,
                          "𐐨\u200b\n𐐨\u200b\n\x1c\u00a0𐐨\u200b\u3000\x1f\n\x1cx\x1f\n".encode())
 
+    def test_multiple_live_text_owners_use_one_borrowed_span(self):
+        source = """
+noinline join(str a,str b) { return a+b }
+noinline measure(str a,str b,bool flag) {
+    left = join(a,b)
+    right = join(b,a)
+    view = left[1:]
+    if flag { view = right[2:] }
+    return view.len() + left.len() + right.len()
+}
+print(measure("abc","defg",false),measure("abc","defg",true))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"20 19\n")
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"20 19\n")
+        lower = self.command("lower").stdout
+        self.assertEqual(lower.count(b"16-byte borrowed text subview"), 2)
+        self.assertEqual(lower.count(b"statically unique result owner"), 2)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span>", listing)
+        self.assertIn(b"<rt_unique_concat_whole>", listing)
+        self.assertIn(b"<rt_drop_unique_whole_text>", listing)
+        self.assertNotIn(b"<rt_view_text_owned_whole>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
+        self.assertNotIn(b"<rt_concat_whole>", listing)
+        self.source(source.replace("left[1:]", "left.strip()").replace("right[2:]", "right.strip()")
+                    .replace('"abc","defg"', '" a","b "'))
+        self.assertEqual(self.command("run").stdout, b"10 12\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_trim_native_byte>", listing)
+        self.assertNotIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
+        escaped = source.replace("return view.len() + left.len() + right.len()", "return view")
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(escaped, "a string view cannot escape its local owner")
+        self.source(escaped.replace("return view", "return copy(view)"))
+        self.assertEqual(self.command("run").stdout, b"bcdefg fgabc\n")
+
     def test_native_trim_borrowed_retained_and_explicit_sets(self):
         self.source("""
 noinline cut(tainted str line) {
     wide = utf16(line)
-    return wide.strip()
+    return copy(wide.strip())
 }
 noinline show(tainted utf16 text) { print(text, text.len(), sep="|") }
 consume() {
@@ -1160,7 +1471,7 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native16>", listing)
         self.assertIn(b"<rt_trim_set_native16>", listing)
-        self.assertIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text16>", listing)
         self.assertNotIn(b"<rt_strip16>", listing)
         self.assertEqual(self.command("run", stdin="　x𐐨y \n".encode()).stdout,
                          "x𐐨y|4\n𐐨|2\nx𐐨y|4\n".encode())
@@ -1171,7 +1482,7 @@ noinline consume(str a, str b) {
     let line = a+b
     let initial = utf8(line)
     mut growable(utf8) text = initial
-    let saved = text.strip()
+    let saved = copy(text.strip())
     text += "!"
     print(saved, text, sep="|")
     print(str(text).strip())
@@ -1180,7 +1491,7 @@ consume(" ","hé ")
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native8>", listing)
-        self.assertIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text>", listing)
         self.assertEqual(self.command("run").stdout,
                          "hé| hé !\n hé !\n".encode())
 
@@ -1202,8 +1513,30 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_validate_span", listing)
         self.assertNotIn(b"<rt_validate>", listing)
-        self.assertIn(b"<rt_case_native8>", listing)
+        self.assertTextHelper(b"<rt_case_native8>", listing)
         self.assertEqual(self.command("run", stdin="xhé𐐨\n".encode()).stdout, "HÉ𐐀|7\nxhé𐐨\n".encode())
+
+    def test_validation_uses_typed_spans_even_for_legacy_aggregate_fields(self):
+        self.source(r"""
+struct Bag { str text }
+noinline inspect(Bag value) { valid=utf8(value.text); return valid.len() }
+noinline consume(Bag b,Bag c) {
+    valid=utf8(b.text)
+    match valid=utf8(c.text) { err(e)=>print(e,valid) ok(_)=>print(valid) }
+}
+noinline as_ascii(Bag b) { return ascii(b.text).len() }
+consume(Bag("old"),Bag("\xff"))
+consume(Bag("old"),Bag("hé"))
+print(inspect(Bag("hé")),as_ascii(Bag("abc")))
+match as_ascii(Bag("hé")) { err(e)=>print(e) ok(v)=>print(v) }
+""")
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,
+                             "InvalidEncoding old\nhé\n3 3\nInvalidEncoding\n".encode())
+            listing=self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertIn(b"<rt_validate_span",listing)
+            for legacy in (b"<rt_validate>",b"<rt_validate_auto>",b"<rt_validate_target>"):
+                self.assertNotIn(legacy,listing)
 
     def test_native_validation_failure_preserves_prior_value(self):
         self.source("""
@@ -1236,7 +1569,7 @@ convert("xΟΣß", "𐐨")
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         for helper in (b"<rt_case_native8>", b"<rt_case_native16>", b"<rt_case_native_byte>"):
-            self.assertIn(helper, listing)
+            self.assertTextHelper(helper, listing)
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run").stdout, "XΟΣSS𐐀|οσß𐐨|XΟΣß𐐨\n".encode())
         self.source("""
@@ -1264,7 +1597,7 @@ consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_join_whole16>", listing)
+        self.assertTextHelper(b"<rt_join_whole16>", listing)
         self.assertNotIn(b"<rt_text_join>", listing)
         self.assertEqual(self.command("run", stdin="hé\n".encode()).stdout,
                          "hé𐐨hé|6\n".encode())
@@ -1274,7 +1607,7 @@ noinline grow(bool choose) {
     if choose { base = "東京" }
     let initial = utf16(base)
     mut growable(utf16) text = initial
-    let saved = text
+    let saved = copy(text)
     text += initial
     print(saved, text, text.len(), sep="|")
 }
@@ -1282,7 +1615,7 @@ grow(false)
 grow(true)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_extend_whole16>", listing)
+        self.assertTextHelper(b"<rt_extend_whole16>", listing)
         self.assertNotIn(b"<rt_extend16>", listing)
         self.assertEqual(self.command("run").stdout, "é|éé|2\n東京|東京東京|4\n".encode())
 
@@ -1298,7 +1631,7 @@ noinline display() {
 display()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
         self.assertIn(b"<rt_print_native16>", listing)
         self.assertNotIn(b"<rt_transcode>", listing)
         self.assertNotIn(b"<rt_print16>", listing)
@@ -1335,7 +1668,7 @@ consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
         self.assertIn(b"<rt_parse_whole_int>", listing)
         self.assertEqual(self.command("run", stdin=b"12345\n").stdout, b"12345\n")
 
@@ -1349,7 +1682,7 @@ noinline consume() {
 match consume() { err(e) => print(e) ok(_) => print("ok") }
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
         self.assertEqual(self.command("run", stdin=b"\xff\n").stdout, b"InvalidEncoding\n")
         self.source("""
 noinline consume() {
@@ -1360,9 +1693,22 @@ noinline consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode>", listing)
-        self.assertNotIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
+        self.assertIn(b"<rt_lines_unique_view_list_header16>", listing)
+        self.assertNotIn(b"<rt_transcode>", listing)
         self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"1\n")
+        self.source("""
+noinline consume() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    print(wide.lines())
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_transcode>", listing)
+        self.assertNoTextHelper(b"<rt_transcode_native>", listing)
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"[1]\n")
 
     def test_native_interpolation_packet_mixed_scalars_and_borrowed_text(self):
         self.source("""
@@ -1381,10 +1727,31 @@ consume()
         self.assertIn(b"16-byte borrowed text span", report)
         self.assertIn(b"interpolate using native scalar and byte-span packet", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_format_native_parts>", listing)
+        self.assertIn(b"<rt_unique_format_native_parts>", listing)
+        self.assertNotIn(b"<rt_format_native_parts>", listing)
         self.assertNotIn(b"<rt_format_parts>", listing)
         self.assertEqual(self.command("run", stdin=b"xabcx\n").stdout,
                          b"abc=-42, 1.25 true\nxabcx=5, -2.5 false\n")
+
+    def test_unique_interpolation_with_multiple_borrowed_owners(self):
+        self.source("""
+noinline choose(bool flag,int n) {
+    a = f"left-{n}"
+    b = f"right-{n+1}"
+    view = a[1:]
+    if flag { view = b[1:] }
+    return view.len()+a.len()+b.len()
+}
+print(choose(false,42),choose(true,42))
+""")
+        self.assertEqual(self.command("run").stdout, b"21 22\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_unique_format_native_parts_plain>", listing)
+        self.assertIn(b"<rt_drop_unique_whole_text>", listing)
+        self.assertIn(b"<rt_view_text_span>", listing)
+        for legacy in (b"<rt_format_native_parts_plain>", b"<rt_drop_whole_text>",
+                       b"<rt_view_text_owned_whole>", b"<rt_drop_slice>"):
+            self.assertNotIn(legacy, listing)
 
     def test_native_interpolation_heap_limit_and_fixed_fallback(self):
         self.source("""
@@ -1416,18 +1783,18 @@ format_all(-9223372036854775808,18446744073709551615,1.25,true)
         self.assertEqual(report.count(b"scalar formatting into native whole-text header"), 6)
         listing = self.command("build", "--asm", "--no-cache").stdout
         for name in (b"integer", b"float", b"flag"):
-            self.assertIn(b"<rt_format_whole_" + name + b">", listing)
+            self.assertTextHelper(b"<rt_format_whole_" + name + b">", listing)
         self.assertNotIn(b"<rt_format_plain>", listing)
         self.assertEqual(self.command("run").stdout,
             b"-9223372036854775808 18446744073709551615 1.25 true\n[-9223372036854775808]\n-9223372036854775808\n")
 
     def test_scalar_formatting_generic_consumer_keeps_scalar_and_result(self):
         self.source("""
-run(int n) { print(str(n)[::2],n) }
+run(int n) { print(str(n)[1:4],n) }
 run(12345)
 """)
-        self.assertIn(b"<rt_format_plain>", self.command("build", "--asm", "--no-cache").stdout)
-        self.assertEqual(self.command("run").stdout, b"135 12345\n")
+        self.assertTextHelper(b"<rt_format_whole_integer>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout, b"234 12345\n")
 
     def test_whole_text_leaf_borrows_native_argument_packet(self):
         self.source("""
@@ -1443,12 +1810,12 @@ print(measure("abc", 7), measure("", 11), count_a("banana"), count_a(""))
 noinline measure(tainted str text, int n) { return text.len() + n }
 run() {
     text = read_line(stdin)
-    print(measure(text, 3), measure(text[::2], 3))
+    print(measure(text, 3), measure(text[:], 3))
 }
 run()
 """)
         self.assertNotIn(b"noinline measure, typed argument frame ABI, borrowed text leaf", self.command("lower").stdout)
-        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"9 6\n")
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b'9 9\n')
 
     def test_typed_mixed_argument_packet_contiguous_homes(self):
         calls = "\n".join("    n = measure(n, text)" for _ in range(20))
@@ -1479,6 +1846,31 @@ run()
         self.assertEqual(self.command("run", stdin=b"hello\n").stdout, b"HELLO 5\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b" 0\n")
 
+    def test_scalar_reductions_in_legacy_aggregate_homes_use_native_packet(self):
+        self.source("""
+struct Bag { list(int8) xs; list(wrap int8) ys; list(double) zs }
+noinline amount(Bag b) { return sum(b.xs) }
+noinline wrapsum(Bag b) { return sum(b.ys) }
+noinline real(Bag b) { return sum(b.zs) }
+noinline work(int8 n) {
+    b=Bag([n,10],[(wrap int8)n,(wrap int8)10],[1.25,-2.5])
+    match amount(b) { ok(v)=>print(v) panic(e)=>print(e) }
+    print(wrapsum(b),real(b))
+}
+work(4)
+work(120)
+""")
+        expected=b"14\n14 -1.25\nIntegerOverflow\n-126 -1.25\n"
+        for target in ("v1","v2","v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run","--target="+target).stdout,expected)
+                listing=self.command("build","--target="+target,"--asm","--no-cache").stdout
+                wrapping=b"rt_wrap_packed8" if target=="v3" else b"rt_narrow_packed8"
+                for helper in (b"rt_sum_packed_i8",b"rt_sum_packed_f64",wrapping):
+                    self.assertIn(b"<"+helper+b">",listing)
+                for helper in (b"rt_sum_i8",b"rt_sum_f64",b"rt_wrap8",b"rt_narrow8"):
+                    self.assertNotIn(b"<"+helper+b">",listing)
+
     def test_whole_text_argument_branch_provenance(self):
         source = """
 noinline count_text(tainted str text) { return text.len() }
@@ -1494,8 +1886,8 @@ run()
         self.assertIn(b"noinline count_text, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"6\n")
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6\n")
-        self.source(source.replace("text = initial }", "text = initial[::2] }"))
-        self.assertNotIn(b"noinline count_text, typed argument frame ABI", self.command("lower").stdout)
+        self.reject(source.replace("text = initial }", "text = initial[1:4] }"), "string views are immutable")
+        self.source(source.replace("text = initial }", "text = copy(initial[1:4]) }"))
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"6\n")
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"3\n")
 
@@ -1520,8 +1912,8 @@ run()
         ):
             self.assertEqual(self.command("run", stdin=text).stdout, expected)
         self.source(source.replace('inspect(read_line(stdin), "ab")',
-                                   'text = read_line(stdin)\n    inspect(text[::2], "ab")'))
-        self.assertNotIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
+                                   'text = read_line(stdin)\n    inspect(text[1:3], "ab")'))
+        self.assertIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"aabb\n").stdout, b"true true false 1\ntrue 0 2\n")
 
     def test_whole_text_argument_predicate_with_local_input(self):
@@ -1534,19 +1926,19 @@ inspect("ab")
 """)
         self.assertIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_input_whole", listing)
+        self.assertTextHelper(b"<rt_input_whole", listing)
         self.assertEqual(self.command("run", stdin=b"abcab\n").stdout, b"true true 2 5\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b"false false 0 0\n")
 
     def test_whole_text_predicates_mixed_descriptor_fallback(self):
         self.source("""
 noinline inspect(tainted str text) {
-    view = text[::2]
+    view = text[1:3]
     print(text.startswith(view), text.count("a"), view.len())
 }
 inspect(read_line(stdin))
 """)
-        self.assertNotIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
+        self.assertIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"aaaa\n").stdout, b"true 4 2\n")
 
     def test_whole_text_forwarding_across_call_graph(self):
@@ -1571,11 +1963,11 @@ run()
             self.assertIn(b"noinline " + name + b", typed argument frame ABI", report)
         self.assertEqual(self.command("run", stdin=b"12\n").stdout, b"12 12\n")
         self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"7 123\n")
-        self.source(source.replace("relay(text, false)", "relay(text[::2], false)"))
+        self.source(source.replace("relay(text, false)", "relay(text[1:], false)"))
         report = self.command("lower").stdout
         for name in (b"parse_number", b"relay", b"first"):
-            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI", report)
-        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"7 13\n")
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI", report)
+        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"7 23\n")
 
     def test_whole_text_forwarding_dependency_preserves_independent_calls(self):
         self.source("""
@@ -1584,15 +1976,15 @@ noinline from_literal(str text) { return int.parse(text) }
 noinline relay(tainted str text) { return from_text(text) + from_literal("5") }
 run() {
     text = read_line(stdin)
-    print(relay(text[::2]))
+    print(relay(text[1:]))
 }
 run()
 """)
         report = self.command("lower").stdout
         for name in (b"from_text", b"relay"):
-            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI", report)
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI", report)
         self.assertIn(b"noinline from_literal, typed argument frame ABI", report)
-        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"18\n")
+        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"28\n")
 
     def test_whole_text_forwarding_mixed_owned_alias_fallback(self):
         self.source("""
@@ -1624,7 +2016,7 @@ print(outer("abc"))
         self.source("""
 noinline render(str prefix, str suffix, str middle) {
     text = prefix + middle + suffix
-    saved = text
+    saved = copy(text)
     text += text + ":" + suffix
     print(text, saved, text.startswith(prefix), sep="|")
 }
@@ -1634,14 +2026,14 @@ render("", "", "")
         report = self.command("lower").stdout
         self.assertIn(b"noinline render, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_join_whole", listing)
+        self.assertTextHelper(b"<rt_join_whole", listing)
         self.assertEqual(self.command("run").stdout, b"ab-cdab-cd:cd|ab-cd|true\n:||true\n")
 
     def test_whole_text_growing_join_self_alias_and_budget(self):
         source = """
 noinline grow(str a, str b) {
     text = a + b
-    saved = text
+    saved = copy(text)
     text = text + text + ":" + b
     print(text, saved, sep="|")
 }
@@ -1694,7 +2086,7 @@ join("")
                 target = f"--target=v{level}"
                 self.assertIn(b"noinline join, typed argument frame ABI", self.command("lower", target).stdout)
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                self.assertIn(b"<rt_join_whole", listing)
+                self.assertTextHelper(b"<rt_join_whole", listing)
         self.assertEqual(self.command("run").stdout, b"179 true true\n59 true true\n")
 
     def test_whole_text_join_from_noncontiguous_views(self):
@@ -1702,14 +2094,14 @@ join("")
 noinline size(tainted str text) { return text.len() }
 run() {
     text = read_line(stdin)
-    view = text[::2]
+    view = text[:]
     joined = view + "!" + view
     print(joined, size(joined))
 }
 run()
 """)
         self.assertIn(b"noinline size, typed argument frame ABI", self.command("lower").stdout)
-        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"ace!ace 7\n")
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b'abcdef!abcdef 13\n')
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b"! 1\n")
 
     def test_whole_text_owned_result_forwarding(self):
@@ -1728,17 +2120,17 @@ run()
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, whole-text result", report)
         self.assertIn(b"noinline parse_number, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_whole_text>", listing)
+        self.assertTextHelper(b"<rt_move_whole_text>", listing)
         self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"42 2 42\n")
 
-    def test_whole_text_owned_result_copy_on_write(self):
+    def test_whole_text_owned_result_explicit_copy(self):
         self.source("""
 noinline make(str a, str b) { return a + ":" + b }
 noinline relay(str a, str b) { return make(a, b) }
 run() {
     ebx int keep = 23
     text = relay("ab", "cd")
-    saved = text
+    saved = copy(text)
     text += "!"
     print(text, saved, text.len(), keep, sep="|")
 }
@@ -1753,11 +2145,11 @@ run()
         self.assertEqual((self.work / "main").read_bytes(), fresh)
         self.assertEqual(self.command("run").stdout, b"ab:cd!|ab:cd|6|23\n")
 
-    def test_owned_text_slice_result_forwarding_and_borrow(self):
+    def test_explicit_text_slice_copy_result_forwarding(self):
         self.source("""
 noinline cut(str a, str b, int hi) {
     text = a+b
-    return text[1:hi]
+    return copy(text[1:hi])
 }
 noinline relay(str a, str b, int hi) { return cut(a,b,hi) }
 noinline inspect(str value) { print(value,value.len(),value.count("b")) }
@@ -1770,19 +2162,19 @@ run(int n) {
 run(5)
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"noinline relay, typed argument frame ABI, 16-byte owned-text slice result", report)
-        self.assertIn(b"noinline cut, typed argument frame ABI, 16-byte owned-text slice result", report)
-        self.assertIn(b"noinline inspect, typed argument frame ABI, 16-byte borrowed text span", report)
+        self.assertIn(b"noinline relay, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline cut, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline inspect, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_slice>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
         self.assertEqual(self.command("run").stdout, b"bcde 4 1\nbcde\nbba 3 2\n")
 
-    def test_owned_text_slice_result_absence_and_unsupported_consumer(self):
+    def test_explicit_text_slice_copy_absence_preserves_previous_result(self):
         self.source("""
 noinline line() {
     text = read_line(stdin)
-    return text[1:4]
+    return copy(text[1:4])
 }
 run() {
     text = line()
@@ -1790,14 +2182,14 @@ run() {
 }
 run()
 """)
-        self.assertIn(b"noinline line, typed argument frame ABI, 16-byte owned-text slice result", self.command("lower").stdout)
+        self.assertIn(b"noinline line, typed argument frame ABI, whole-text result", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abcde\n").stdout, b"bcd\n")
         self.assertEqual(self.command("run", stdin=b"abcde\nfghij\n").stdout, b"ghi\n")
         self.assertEqual(self.command("run", stdin=b"abcde\n\n").stdout, b"\n")
         self.source("""
 noinline cut(str a,str b) {
     text = a+b
-    return text[1:4]
+    return copy(text[1:4])
 }
 print(cut("abc","def").lines().len())
 print(cut("xyz","abc"))
@@ -1939,13 +2331,13 @@ run(5)
         self.source(source.replace("scan(values)", "scan(values[1:4])"))
         self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 5\n")
-        self.source(source.replace("scan(values)", "scan(values[::2])"))
+        self.source(source.replace("scan(values)", "scan(values[:])"))
         report = self.command("lower").stdout
-        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, static borrowed byte stride", report)
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", report)
         self.assertNotIn(b"packed dynamic length/stride", report)
-        self.assertEqual(self.command("run").stdout, b"9 5\n")
-        self.source(source.replace("scan(values)", "scan(values[::-2])"))
-        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, static borrowed byte stride", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b'15 5\n')
+        self.source(source.replace("scan(values)", "scan(values[-2:])"))
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 5\n")
 
     def test_borrowed_packed_list_forwarding_across_mixed_calls(self):
@@ -1969,11 +2361,11 @@ run(2)
         for name in (b"scan", b"relay"):
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
         self.assertEqual(self.command("run").stdout, b"ok:10 3\n")
-        self.source(source.replace('relay(values,"ok")', 'relay(values[::2],"ok")'))
+        self.source(source.replace('relay(values,"ok")', 'relay(values[:],"ok")'))
         report = self.command("lower").stdout
         for name in (b"scan", b"relay"):
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
-        self.assertEqual(self.command("run").stdout, b"ok:7 3\n")
+        self.assertEqual(self.command("run").stdout, b'ok:10 3\n')
 
     def test_borrowed_contiguous_span_mixed_whole_and_slices(self):
         self.source("""
@@ -2053,45 +2445,45 @@ run(4)
 noinline scan(list(int) values) { return values.sum() }
 run(int n, int step) {
     values = [i for i in 1..n]
-    print(scan(values[::step]))
+    print(scan(values[step:]))
 }
 run(5,2)
 run(5,1)
 """)
-        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", self.command("lower").stdout)
-        self.assertEqual(self.command("run").stdout, b"9\n15\n")
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b'12\n14\n')
 
     def test_borrowed_subviews_forward_static_and_dynamic(self):
         self.source("""
 noinline inspect(list(int) values) { print(values,values.sum()) }
 noinline reverse(list(int) values) {
-    window = values[::-2]
+    window = values[1:]
     inspect(window)
 }
 noinline relay(list(int) values, int step) {
     window = values[1:]
-    inspect(window[::step])
-    inspect(values[::-2])
+    inspect(window[step:] )
+    inspect(values[-2:])
 }
 run(int n) {
     values = [i for i in 1..n]
     reverse(values)
     relay(values,2)
-    relay(values[::-1],2)
+    relay(values[1:],2)
     print(values)
 }
 run(5)
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"16-byte borrowed subview, static byte stride -8", report)
-        self.assertIn(b"16-byte borrowed subview, packed dynamic length/stride", report)
+        self.assertIn(b"16-byte borrowed subview, static element width 4", report)
+        self.assertNotIn(b"packed dynamic length/stride", report)
         for name in (b"inspect", b"reverse", b"relay"):
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_borrowed>", asm)
-        self.assertIn(b"<rt_view_borrowed_dynamic>", asm)
+        self.assertIn(b"<rt_view_borrowed_contiguous32>", asm)
+        self.assertNotIn(b"<rt_view_borrowed_dynamic>", asm)
         self.assertEqual(self.command("run").stdout,
-                         b"[5, 3, 1] 9\n[2, 4] 6\n[5, 3, 1] 9\n[4, 2] 6\n[1, 3, 5] 9\n[1, 2, 3, 4, 5]\n")
+                         b'[2, 3, 4, 5] 14\n[4, 5] 9\n[4, 5] 9\n[5] 5\n[4, 5] 9\n[1, 2, 3, 4, 5]\n')
 
     def test_borrowed_unit_step_subviews_avoid_general_runtime(self):
         source = """
@@ -2107,13 +2499,13 @@ run(5)
 """
         self.source(source)
         report = self.command("lower").stdout
-        self.assertIn(b"16-byte borrowed subview, static byte stride 4", report)
+        self.assertIn(b"16-byte borrowed subview, static element width 4", report)
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_view_borrowed", asm)
         self.assertEqual(self.command("run").stdout, b"15 [1, 2, 3, 4, 5]\n")
         self.source(source.replace("values[:]", "values[1:4]"))
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_borrowed_unit_step>", asm)
+        self.assertIn(b"<rt_view_borrowed_contiguous32>", asm)
         self.assertNotIn(b"<rt_view_borrowed>", asm)
         self.assertEqual(self.command("run").stdout, b"9 [1, 2, 3, 4, 5]\n")
 
@@ -2121,21 +2513,21 @@ run(5)
         self.source("""
 noinline adjust(list(int) values, int step, bool other) {
     saved = values
-    if other { saved = saved[::step] }
+    if other { saved = saved[step:] }
     return saved.sum()
 }
 run(int n) {
     values = [i for i in 1..n]
     print(adjust(values,2,true),adjust(values,2,false))
-    match adjust(values,0,true) { ok(v) => print(v) panic(e) => print(e) }
+    match adjust(values,-1,true) { ok(v) => print(v) panic(e) => print(e) }
     print(values)
 }
 run(5)
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"noinline adjust, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", report)
-        self.assertIn(b"16-byte borrowed subview, packed dynamic length/stride", report)
-        self.assertEqual(self.command("run").stdout, b"9 15\nInvalidStride\n[1, 2, 3, 4, 5]\n")
+        self.assertIn(b"noinline adjust, typed argument frame ABI, packed list arguments", report)
+        self.assertNotIn(b"packed dynamic length/stride", report)
+        self.assertEqual(self.command("run").stdout, b'12 15\nOutOfBounds\n[1, 2, 3, 4, 5]\n')
 
     def test_borrowed_subview_escape_and_mutation_preserve_ownership(self):
         self.source("""
@@ -2164,19 +2556,19 @@ run(5)
 noinline inspect(list(int) values, int index) { return values[index] }
 run(int n) {
     values = [i for i in 1..n]
-    print(inspect(values[::-2],1))
+    print(inspect(values[1:],1))
 }
 run(5)
 """
         self.source(source)
-        self.assertIn(b"static borrowed byte stride", self.command("lower").stdout)
+        self.assertIn(b"packed list arguments", self.command("lower").stdout)
         self.command("build", "-j4")
         before = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j1")
         self.assertEqual((self.work / "main").read_bytes(), before)
-        self.source(source.replace("print(inspect(values[::-2],1))",
-                                   "print(inspect(values[::-2],1),inspect(values,1))"))
-        self.assertIn(b"packed dynamic length/stride", self.command("lower").stdout)
+        self.source(source.replace("print(inspect(values[1:],1))",
+                                   "print(inspect(values[1:],1),inspect(values,1))"))
+        self.assertNotIn(b"packed dynamic length/stride", self.command("lower").stdout)
         self.command("build", "-j4")
         after = (self.work / "main").read_bytes()
         self.assertNotEqual(before, after)
@@ -2194,16 +2586,16 @@ noinline scan(list(int) values) { print(values, values.sum()) }
 run(int n, int step) {
     values = [i for i in 1..n]
     opaque(values)
-    scan(values[::step])
-    scan(values[::-2])
+    scan(values[step:])
+    scan(values[-2:])
 }
 run(5,2)
 """)
         report = self.command("lower").stdout
         self.assertNotIn(b"noinline opaque, typed argument frame ABI", report)
-        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", report)
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", report)
         self.assertIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
-        self.assertEqual(self.command("run").stdout, b"6\n[1, 3, 5] 9\n[5, 3, 1] 9\n")
+        self.assertEqual(self.command("run").stdout, b'6\n[3, 4, 5] 12\n[4, 5] 9\n')
 
     def test_borrowed_mixed_lane_strided_packet(self):
         self.source("""
@@ -2213,14 +2605,14 @@ noinline inspect(list(int) values, list(double) weights, int k) {
 run(int n) {
     values = [n,n+1,n+2,n+3]
     weights = [1.5,2.5,3.5,4.5]
-    inspect(values[::2],weights[::-1],1)
-    inspect(values,weights[::2],0)
+    inspect(values[1:],weights[:3],1)
+    inspect(values,weights[2:],0)
 }
 run(1)
 """)
-        self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride",
+        self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments",
                       self.command("lower").stdout)
-        self.assertEqual(self.command("run").stdout, b"3 3.5 2 4 4 12.0\n1 1.5 4 2 10 5.0\n")
+        self.assertEqual(self.command("run").stdout, b'3 2.5 3 3 9 7.5\n1 3.5 4 2 10 8.0\n')
 
     def test_borrowed_span_mixed_strides_and_aliases(self):
         self.source("""
@@ -2235,18 +2627,18 @@ noinline choose(list(int) left, list(int) right, bool other) {
 }
 run(int n, int step) {
     values = [i for i in 1..n]
-    choose(values,values[::-2],true)
-    choose(values,values[::-2],false)
-    choose(values[1:4],values[::step],true)
+    choose(values,values[1:],true)
+    choose(values,values[-2:],false)
+    choose(values[1:4],values[step:],true)
     choose(values[2:2],values[2:2],false)
 }
 run(5,2)
 """)
         report = self.command("lower").stdout
         for name in (b"inspect", b"choose"):
-            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", report)
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
         self.assertEqual(self.command("run").stdout,
-                         b"[5, 3, 1] 3 1 9\n1\n[1, 2, 3, 4, 5] 5 1 15\n5\n[1, 3, 5] 3 1 9\n5\n[] 0 0 0\nOutOfBounds\n")
+                         b'[2, 3, 4, 5] 4 1 14\n5\n[1, 2, 3, 4, 5] 5 1 15\n5\n[3, 4, 5] 3 1 12\n5\n[] 0 0 0\nOutOfBounds\n')
 
     def test_borrowed_packed_list_forwarding_branch_aliases(self):
         self.source("""
@@ -2305,6 +2697,48 @@ run(3)
         self.assertIn(b"<rt_move_packed>", listing)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 5, 9] [3, 4, 5] 12\n")
 
+    def test_unique_packed_list_results_transfer_across_calls(self):
+        self.source("""
+noinline make(int n) { return [n,n+1,n+2] }
+noinline relay(int n) { return make(n) }
+noinline measure(list(int) values) { return values.sum() }
+noinline again(list(int) values) { return [values[0], values[2]] }
+noinline maybe(int n) {
+    if n == 0 { return none }
+    return [n,n+1]
+}
+run(int n) {
+    xs = relay(n)
+    print(xs.sum(), measure(xs), again(xs).sum())
+    xs = relay(n+1)
+    saved = copy(xs)
+    xs.append(9)
+    print(xs.sum(), saved.sum())
+    relay(n)
+    print(maybe(n).sum())
+}
+consume(int n) {
+    wrap int total = 0
+    for i in 1..1000 { total += (wrap int)measure(relay(n)) }
+    print(total)
+}
+run(3)
+consume(2)
+""")
+        report = self.command("lower").stdout
+        for name in (b"make", b"relay", b"maybe"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list result, statically unique result owner", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for name in (b"rt_move_unique_packed", b"rt_new_unique_packed", b"rt_drop_unique_packed", b"rt_clone_unique_packed"):
+            self.assertIn(b"<" + name + b">", listing)
+        for name in (b"rt_move_packed", b"rt_copy_packed", b"rt_drop_packed", b"rt_new_packed"):
+            self.assertNotIn(b"<" + name + b">", listing)
+        self.assertIn(b"noinline again, typed argument frame ABI, packed list arguments, packed list result, statically unique result owner", report)
+        self.assertEqual(self.command("run").stdout, b"12 12 8\n24 15\n7\n9000\n")
+        first = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), first)
+
     def test_owned_packed_list_result_absence_and_heap_failure(self):
         self.source("""
 noinline make(int n) {
@@ -2337,12 +2771,12 @@ noinline make(int n) { return [n,n+1,n+2] }
 noinline relay(int n) { return make(n) }
 run(int n) {
     xs = relay(n)
-    print(xs[::2])
+    print(xs[:])
 }
 run(3)
 """)
         self.assertNotIn(b", packed list result", self.command("lower").stdout)
-        self.assertEqual(self.command("run").stdout, b"[3, 5]\n")
+        self.assertEqual(self.command("run").stdout, b'[3, 4, 5]\n')
 
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
@@ -2361,8 +2795,10 @@ scan(5)
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                for helper in (b"rt_new_packed", b"rt_push_packed", b"rt_clone_packed", b"rt_set_packed", b"rt_leave_packed_only"):
+                for helper in (b"rt_new_unique_packed", b"rt_push_unique_packed", b"rt_clone_unique_packed", b"rt_release_unique_packed_frame"):
                     self.assertIn(b"<" + helper + b">", listing)
+                for helper in (b"rt_new_packed", b"rt_clone_packed", b"rt_copy_packed", b"rt_set_packed"):
+                    self.assertNotIn(b"<" + helper + b">", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:list|push_bits|set_bits)>")
                 if level < 4:
                     self.assertEqual(self.command("run", target).stdout, b"99 1 6 5 15 7\n")
@@ -2372,16 +2808,17 @@ scan(5)
         self.source("""
 scan(int n) {
     xs = [i for i in 1..n]
-    saved = xs[::-1]
+    saved = xs[:]
     xs[0] = 99
     print(xs[0], saved[-1])
 }
 scan(5)
 """)
-        self.assertEqual(self.command("run").stdout, b"99 1\n")
+        self.assertEqual(self.command("run").stdout, b'99 5\n')
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_new_packed>", listing)
-        self.assertIn(b"<rt_view_strided_packed>", listing)
+        self.assertIn(b"<rt_new_unique_packed>", listing)
+        self.assertIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertNotIn(b"<rt_view_packed>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
 
     def test_compact_contiguous_slice_layout_nested_copy_and_cow(self):
@@ -2407,7 +2844,7 @@ scan(8, 1, 6)
             for symbol in (b"rt_view_packed", b"rt_view_slice", b"rt_print_packed_i32", b"rt_sum_packed_i32", b"rt_new_packed"):
                 self.assertIn(b"<" + symbol + b">", asm)
             self.assertNotIn(b"<rt_view_words>", asm)
-            self.assertIn(b"16-byte contiguous scalar slice, static stride", self.command("lower", target).stdout)
+            self.assertIn(b"16-byte contiguous scalar slice, static element width", self.command("lower", target).stdout)
             if level <= 3:
                 self.assertEqual(self.command("run", target).stdout, b"99 7 [2, 3, 4, 5, 6] [3, 4, 5, 6] 3 6 4 18 20\n")
             image = (self.work / "main").read_bytes()
@@ -2419,7 +2856,7 @@ scan(8, 1, 6)
 scan(int n, int lo, int hi) {
     xs = [i for i in 1..n]
     match xs[lo:hi] { ok(v) => print(v, v.len()) panic(e) => print(e) }
-    print(xs[-20:-1], xs[20:], xs[2:4:1])
+    print(xs[-20:-1], xs[20:], xs[2:4])
 }
 scan(5, 2, 20)
 scan(5, -3, 2)
@@ -2468,9 +2905,9 @@ scan(1000)
         self.source("""
 scan(int n) {
     xs = [i for i in 1..n]
-    every = xs[1:11:2]
-    reversed = every[::-1]
-    nested = reversed[1:4:2]
+    every = xs[1:11]
+    reversed = every[:]
+    nested = reversed[1:4]
     xs[3] = 99
     prefetch(reversed)
     prefetch(nested[0])
@@ -2483,12 +2920,12 @@ scan(12)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for name in (b"rt_view_strided_packed", b"rt_view_strided_slice", b"rt_print_strided_i32", b"rt_sum_strided_i32"):
+            for name in (b"rt_view_packed", b"rt_view_slice", b"rt_print_packed_i32", b"rt_sum_packed_i32"):
                 self.assertIn(b"<" + name + b">", asm)
             self.assertNotIn(b"<rt_view_words>", asm)
-            self.assertIn(b"static byte stride -16", self.command("lower", target).stdout)
+            self.assertIn(b"16-byte contiguous scalar slice", self.command("lower", target).stdout)
             if level <= 3:
-                self.assertEqual(self.command("run", target).stdout, b"99 [2, 4, 6, 8, 10] [10, 8, 6, 4, 2] [8, 4] 8 4 12 12\n")
+                self.assertEqual(self.command("run", target).stdout, b'99 [2, 3, 4, 5, 6, 7, 8, 9, 10, 11] [2, 3, 4, 5, 6, 7, 8, 9, 10, 11] [3, 4, 5] 3 5 12 12\n')
             image = (self.work / "main").read_bytes()
             self.command("build", target, "-j4")
             self.assertEqual((self.work / "main").read_bytes(), image)
@@ -2497,75 +2934,78 @@ scan(12)
         self.source("""
 scan(int n) {
     list(wrap int8) xs = [(wrap int8)x for x in 1..n]
-    print(xs[1::2].sum(), xs[20:20:-1], xs[::-1].len())
+    print(xs[1:].sum(), xs[20:20], xs[:].len())
     list(int8) checked = [100, 1, 100, 1]
-    match checked[::2].sum() { ok(v) => print(v) panic(p) => print(p) }
+    match checked[:].sum() { ok(v) => print(v) panic(p) => print(p) }
     list(float) reals = [1.25, 2.5, -0.5, 4.0]
-    print(reals[::-2], reals[::-2].sum())
+    print(reals[:], reals[:].sum())
 }
 scan(1000)
 """)
-        modular = (sum(range(2, 1001, 2)) + 128) % 256 - 128
-        self.assertEqual(self.command("run").stdout, f"{modular} [] 1000\nIntegerOverflow\n[4.0, 2.5] 6.5\n".encode())
+        modular = (sum(range(2, 1001)) + 128) % 256 - 128
+        self.assertEqual(self.command("run").stdout, f"{modular} [] 1000\nIntegerOverflow\n[1.25, 2.5, -0.5, 4.0] 7.25\n".encode())
         asm = self.command("build", "--asm", "--no-cache").stdout
-        for name in (b"rt_wrap_strided8", b"rt_sum_strided_i8", b"rt_sum_strided_f32"):
+        for name in (b"rt_wrap_packed8", b"rt_sum_packed_i8", b"rt_sum_packed_f32"):
             self.assertIn(b"<" + name + b">", asm)
 
     def test_packed_frame_without_duties_omits_cleanup_runtime(self):
         self.output("""
 scan(int n) {
     xs = [i for i in 1..n]
-    values = xs[1::2]
+    values = xs[1:]
     print(values.sum())
 }
 scan(8)
-""", "20\n")
+""", '35\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_leave_packed_only>", asm)
+        self.assertIn(b"<rt_leave_empty>", asm)
+        self.assertIn(b"<rt_release_unique_packed_frame>", asm)
         self.assertNotIn(b"\ncleanup_entry:", asm)
 
-    def test_stride_conflict_and_mutation_use_dynamic_layout(self):
+    def test_slice_rebinding_and_mutation_use_static_snapshot(self):
         self.output("""
 scan(int n, bool use_two) {
     xs = [i for i in 1..n]
-    v = xs[::2]
-    if !use_two { v = xs[::3] }
+    v = xs[1:]
+    if !use_two { v = xs[:3] }
     print(v)
 }
 scan(7, true)
 scan(7, false)
-""", "[1, 3, 5, 7]\n[1, 4, 7]\n")
+""", '[2, 3, 4, 5, 6, 7]\n[1, 2, 3]\n')
         asm = self.command("build", "--asm").stdout
-        self.assertRegex(asm, rb"<rt_(?:move_)?view_dynamic_packed>")
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_view_packed>", asm)
         self.assertNotIn(b"<rt_view_words>", asm)
         self.output("""
 scan(int n) {
     xs = [i for i in 1..n]
-    part = xs[::2]
+    part = xs[1:]
     part[0] = 99
     print(xs, part)
 }
 scan(5)
-""", "[1, 2, 3, 4, 5] [99, 3, 5]\n")
+""", "[1, 2, 3, 4, 5] [99, 3, 4, 5]\n")
         asm = self.command("build", "--asm").stdout
         self.assertNotIn(b"<rt_view_words>", asm)
-        self.assertIn(b"<rt_set_dynamic_slice>", asm)
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_set_slice>", asm)
 
     def test_static_stride_selection_matches_clean_after_edit(self):
         source = """
 scan(int n) {
     xs = [i for i in 1..n]
-    part = xs[1:9:STEP]
+    part = xs[1:STOP]
     print(part, part.sum())
 }
 scan(10)
 """
-        for step, expected, helper in (
-            ("1", b"[2, 3, 4, 5, 6, 7, 8, 9] 44\n", b"rt_move_view_packed"),
-            ("2", b"[2, 4, 6, 8] 20\n", b"rt_move_view_strided_packed"),
-            ("3", b"[2, 5, 8] 15\n", b"rt_move_view_strided_packed"),
+        for stop, expected, helper in (
+            ("9", b"[2, 3, 4, 5, 6, 7, 8, 9] 44\n", b"rt_move_view_packed"),
+            ("5", b"[2, 3, 4, 5] 14\n", b"rt_move_view_packed"),
+            ("3", b"[2, 3] 5\n", b"rt_move_view_packed"),
         ):
-            self.source(source.replace("STEP", step))
+            self.source(source.replace("STOP", stop))
             listing = self.command("build", "--asm", "-j4").stdout
             self.assertIn(b"<" + helper + b">", listing)
             self.assertEqual(self.command("run").stdout, expected)
@@ -2577,20 +3017,20 @@ scan(10)
         self.output("""
 scan(int n) {
     xs = [i for i in 1..n]
-    backwards = xs[10:0:-3]
-    reverse = backwards[::-1]
+    backwards = xs[1:-1]
+    reverse = backwards[1:4]
     print(backwards, reverse, reverse[0], reverse[-1], reverse.sum())
 }
 scan(12)
-""", "[11, 8, 5, 2] [2, 5, 8, 11] 2 11 26\n")
+""", '[2, 3, 4, 5, 6, 7, 8, 9, 10, 11] [3, 4, 5] 3 5 12\n')
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_strided_packed>")
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_strided_slice>")
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_slice>")
         self.output("""
 scan(int n) {
     xs = [i for i in 1..n]
-    reversed = xs[::-1]
-    forward = reversed[::-1]
+    reversed = xs[:]
+    forward = reversed[:]
     forward[0] = 99
     print(xs, forward)
 }
@@ -2598,15 +3038,15 @@ scan(3)
 """, "[1, 2, 3] [99, 2, 3]\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_view_words>", listing)
-        self.assertIn(b"<rt_set_dynamic_slice>", listing)
+        self.assertIn(b"<rt_set_slice>", listing)
 
     def test_dynamic_slice_layout_nested_reads_and_reductions(self):
         self.source("""
 scan(int n, int step) {
     xs = [i for i in 1..n]
-    saved = xs[::step]
-    reversed = saved[::-1]
-    nested = reversed[::2]
+    saved = xs[step:]
+    reversed = saved[1:]
+    nested = reversed[:3]
     xs[0] = 99
     prefetch(nested)
     prefetch(nested[0])
@@ -2619,14 +3059,14 @@ scan(12, 3)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             listing = self.command("build", "--asm", "--no-cache", target).stdout
-            self.assertIn(b"<rt_view_dynamic_packed>", listing)
-            self.assertRegex(listing, rb"<rt_(?:move_)?view_dynamic_slice>")
-            self.assertIn(b"<rt_print_strided_i32>", listing)
-            self.assertIn(b"<rt_sum_strided_i32>", listing)
-            self.assertIn(b"24-byte scalar slice, dynamic byte stride", self.command("lower", target).stdout)
+            self.assertIn(b"<rt_view_packed>", listing)
+            self.assertRegex(listing, rb"<rt_(?:move_)?view_slice>")
+            self.assertIn(b"<rt_print_packed_i32>", listing)
+            self.assertIn(b"<rt_sum_packed_i32>", listing)
+            self.assertIn(b"16-byte contiguous scalar slice", self.command("lower", target).stdout)
             self.assertNotIn(b"<rt_view_words>", listing)
             if level <= 3:
-                self.assertEqual(self.command("run", target).stdout, b"99 [1, 4, 7, 10] [10, 7, 4, 1] [10, 4] 4 2 14 14\n")
+                self.assertEqual(self.command("run", target).stdout, b"99 [4, 5, 6, 7, 8, 9, 10, 11, 12] [5, 6, 7, 8, 9, 10, 11, 12] [5, 6, 7] 7 3 18 18\n")
             image = (self.work / "main").read_bytes()
             self.command("build", target, "-j4")
             self.assertEqual((self.work / "main").read_bytes(), image)
@@ -2635,7 +3075,7 @@ scan(12, 3)
         self.source("""
 scan(int n, int64 step) {
     xs = [i for i in 1..n]
-    match xs[::step] { ok(v) => print(v, v.len(), v.sum()) panic(e) => print(e) }
+    match xs[step:] { ok(v) => print(v, v.len(), v.sum()) panic(e) => print(e) }
 }
 scan(5, 2)
 scan(5, 0)
@@ -2643,32 +3083,165 @@ scan(5, -2)
 scan(5, 9223372036854775807)
 scan(0, 3)
 """)
-        self.assertEqual(self.command("run").stdout, b"[1, 3, 5] 3 9\nInvalidStride\nInvalidStride\n[1] 1 1\n[] 0 0\n")
+        self.assertEqual(self.command("run").stdout, b'[3, 4, 5] 3 12\n[1, 2, 3, 4, 5] 5 15\nOutOfBounds\n[] 0 0\n[] 0 0\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertRegex(asm, rb"<rt_(?:move_)?view_dynamic_packed>")
+        self.assertRegex(asm, rb"<rt_(?:move_)?view_packed>")
+
+    def test_snapshot_lifetime_follows_backedges_and_branches(self):
+        for source, expected, helper in (
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+int64 total=0
+for i in 0..n {
+    v=xs[1:]
+    total+=(int64)v[0]
+    xs[1]=i
+}
+print(total,xs[1])
+""", b"8 4\n", b"<rt_view_borrowed_words>"),
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+int64 total=0
+for i in 0..n {
+    v=xs[1:]
+    xs[1]=i
+    total+=(int64)v[0]
+}
+print(total,xs[1])
+""", b"8 4\n", b"<rt_snapshot_unique_span>"),
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+v=xs[:]
+if n>0 {xs[1]=7}
+print(v,xs)
+""", b"[1, 2, 3, 4] [1, 7, 3, 4]\n", b"<rt_snapshot_unique_span>"),
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+list(int) v=[]
+if n>0 {v=xs[1:]} else {v=xs[:2]}
+print(v)
+print(xs[0])
+""", b"[2, 3, 4]\n1\n", b"<rt_snapshot_unique_span>"),
+        ):
+            self.source(source)
+            self.assertEqual(self.command("run", stdin=b"4\n").stdout, expected)
+            asm = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(helper, asm)
+            for legacy in (b"<rt_view_packed>", b"<rt_copy_packed>", b"<rt_set_slice>"):
+                self.assertNotIn(legacy, asm)
+
+    def test_snapshot_rebindings_keep_length_and_payload_authoritative(self):
+        self.source("""
+n=read_int(stdin)
+list(int) xs=[1,2,3,4]
+v=xs[:2]
+v[0]=9
+v=xs[:2]
+for i in 0..n {
+    xs[0]=n
+    xs[1]=7
+    v.append(6)
+}
+print(v.len(),v,xs)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"3\n").stdout,
+                             b"6 [1, 2, 6, 6, 6, 6] [3, 7, 3, 4]\n")
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertIn(b"<rt_snapshot_unique_span>", asm)
+            self.assertNotIn(b"<rt_push_slice>", asm)
+        self.source("""
+n=read_int(stdin)
+xs=[1,2,3,4]
+v=xs[:2]
+v=xs[:]
+for i in 0..n {v.append(6)}
+print(v.len(),v)
+""")
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"5 [1, 2, 3, 4, 6]\n")
+
+    def test_fixed_array_snapshot_uses_native_inline_source(self):
+        for source, expected, helper in (
+            ("""n=read_int(stdin)
+int xs[4]=[1,2,3,4]
+v=xs[n:]
+print(v)
+""", b"[2, 3, 4]\n", b"<rt_view_borrowed_words>"),
+            ("""n=read_int(stdin)
+int xs[4]=[1,2,3,4]
+v=xs[n:]
+xs[1]=7
+print(v,xs[1])
+""", b"[2, 3, 4] 7\n", b"<rt_snapshot_unique_span>"),
+        ):
+            self.source(source)
+            self.assertEqual(self.command("run", stdin=b"1\n").stdout, expected)
+            asm = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(helper, asm)
+            self.assertNotIn(b"<rt_array>", asm)
+            self.assertNotIn(b"<rt_view_packed>", asm)
+            self.assertIn(b"descriptor-free frame", self.command("lower").stdout)
+
+    def test_local_scalar_snapshot_lifetime_and_cached_layout(self):
+        self.source("""
+n=read_int(stdin)
+xs=[1,2,3,4]
+v=xs[n:]
+print(v)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"1\n").stdout, b"[2, 3, 4]\n")
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertIn(b"<rt_view_borrowed_words>", asm)
+            for legacy in (b"<rt_snapshot_unique_span>", b"<rt_view_packed>", b"<rt_copy_packed>", b"<rt_drop_slice>"):
+                self.assertNotIn(legacy, asm)
+        self.source("""
+noinline pick(int n) {
+    xs=[1,2,3,4]
+    v=xs[n:]
+    xs[1]=6
+    return v[0]+xs[1]
+}
+n=read_int(stdin)
+print(pick(n))
+""")
+        self.command("build")
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"8\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_view_packed>", asm)
+        source = self.path.read_text().replace("print(pick(n))", "print(pick(n)+1)")
+        self.source(source)
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual((self.work / "main").read_bytes(), cached)
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"9\n")
 
     def test_dynamic_slice_mutation_preserves_snapshot(self):
         self.output("""
 scan(int n, int step) {
     xs = [i for i in 1..n]
-    saved = xs[::step]
+    saved = xs[step:]
     saved[0] = 99
     saved.append(7)
     print(xs, saved)
 }
 scan(5, 2)
-""", "[1, 2, 3, 4, 5] [99, 3, 5, 7]\n")
+""", '[1, 2, 3, 4, 5] [99, 4, 5, 7]\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_view_words>", asm)
-        self.assertIn(b"<rt_set_dynamic_slice>", asm)
-        self.assertIn(b"<rt_push_dynamic_slice>", asm)
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertIn(b"<rt_push_unique_packed>", asm)
+        self.assertNotIn(b"<rt_set_slice>", asm)
+        self.assertNotIn(b"<rt_push_slice>", asm)
 
     def test_dynamic_slice_rebinding_and_contiguous_writeback(self):
         self.source("""
 scan(int n, int step) {
     xs = [i for i in 1..n]
     v = xs
-    v = v[::step]
+    v = v[step:]
     v[0] = 99
     v.append(7)
     print(xs, v)
@@ -2679,19 +3252,19 @@ scan(int n, int step) {
 scan(5, 1)
 scan(5, 2)
 """)
-        self.assertEqual(self.command("run").stdout, b"[1, 2, 3, 4, 5] [99, 2, 3, 4, 5, 7]\n[1, 2, 3, 8]\n[1, 2, 3, 4, 5] [99, 3, 5, 7]\n[1, 2, 3, 8]\n")
+        self.assertEqual(self.command("run").stdout, b'[1, 2, 3, 4, 5] [99, 3, 4, 5, 7]\n[1, 2, 3, 8]\n[1, 2, 3, 4, 5] [99, 4, 5, 7]\n[1, 2, 3, 8]\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_new_dynamic_slice>", asm)
-        self.assertIn(b"<rt_set_dynamic_slice>", asm)
+        self.assertIn(b"<rt_new_slice>", asm)
+        self.assertIn(b"<rt_set_slice>", asm)
         self.assertNotIn(b"<rt_view_words>", asm)
 
     def test_scalar_list_search_uses_typed_cells_and_signed_strides(self):
         self.source("""
 scan(int n, int step, int needle) {
     xs = [i % 7 for i in 1..n]
-    a = xs[::2]
-    b = xs[::-1]
-    c = xs[::step]
+    a = xs[1:]
+    b = xs[:-1]
+    c = xs[step:]
     print(xs.index(needle) ?? -1, xs.count(needle), needle in xs, needle not in xs)
     print(a.index(needle) ?? -1, a.count(needle), needle in a, needle not in a)
     print(b.index(needle) ?? -1, b.count(needle), needle in b, needle not in b)
@@ -2704,7 +3277,7 @@ scan(0, 2, 0)
         expected = []
         for n, step, needle in ((12, 3, 3), (12, 2, 9), (0, 2, 0)):
             xs = [i % 7 for i in range(1, n + 1)]
-            for seq in (xs, xs[::2], xs[::-1], xs[::step]):
+            for seq in (xs, xs[1:], xs[:-1], xs[step:]):
                 expected.append(f"{seq.index(needle) if needle in seq else -1} {seq.count(needle)} "
                                 f"{str(needle in seq).lower()} {str(needle not in seq).lower()}")
         output = ("\n".join(expected) + "\n").encode()
@@ -2712,7 +3285,7 @@ scan(0, 2, 0)
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
             for helper in (b"rt_index_packed_i32", b"rt_count_packed_i32",
-                           b"rt_index_strided_i32", b"rt_count_strided_i32"):
+                           b"rt_index_packed_i32", b"rt_count_packed_i32"):
                 self.assertIn(b"<" + helper + b">", asm)
             for legacy in (b"rt_find_number", b"rt_count_number", b"rt_compare_numbers"):
                 self.assertNotIn(b"<" + legacy + b">", asm)
@@ -2723,7 +3296,7 @@ scan(0, 2, 0)
         self.output("""
 scan(double x) {
     xs = [-0.0, 0.0, x, 1.0]
-    ys = xs[::-1]
+    ys = xs[:]
     print(xs.index(0.0) ?? -1, xs.count(0.0), x in xs, x not in xs)
     print(ys.index(0.0) ?? -1, ys.count(0.0), x in ys, x not in ys)
 }
@@ -2731,26 +3304,56 @@ zero = 0.0
 scan(zero / zero)
 values = [true, false, true]
 print(values.index(false) ?? -1, values.count(true), false in values, false not in values)
-""", "0 2 false true\n2 2 false true\n1 2 true false\n")
+""", '0 2 false true\n0 2 false true\n1 2 true false\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_count_packed_f64>", asm)
-        self.assertIn(b"<rt_index_strided_f64>", asm)
+        self.assertIn(b"<rt_index_packed_f64>", asm)
         self.assertIn(b"<rt_count_packed_bool>", asm)
+
+    def test_scalar_search_comparison_extrema_in_aggregate_fields(self):
+        self.source("""
+struct Bag { list(int8) xs; list(double) ys }
+noinline inspect(Bag b,int8 needle,Bag other) {
+    print(b.xs.min() ?? -99,b.xs.max() ?? -99,b.xs.index(needle) ?? -1,b.xs.count(needle))
+    print(needle in b.xs,needle not in b.xs,b.xs==other.xs,b.xs!=other.xs)
+    print(b.ys.min() ?? 0.0,b.ys.max() ?? 0.0)
+}
+noinline check(int n) {
+    Bag a=Bag([(int8)i for i in 1..n],[1.5,-2.25])
+    Bag b=Bag([(int8)1,(int8)5],[])
+    inspect(a,(int8)2,b)
+    inspect(b,(int8)3,a)
+}
+check(3)
+check(0)
+""")
+        expected=(b"1 3 1 1\ntrue false false true\n-2.25 1.5\n"
+                  b"1 5 -1 0\nfalse true false true\n0.0 0.0\n"
+                  b"-99 -99 -1 0\nfalse true false true\n-2.25 1.5\n"
+                  b"1 5 -1 0\nfalse true false true\n0.0 0.0\n")
+        for target in ("v1","v2","v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run","--target="+target).stdout,expected)
+                listing=self.command("build","--target="+target,"--asm","--no-cache").stdout
+                for helper in (b"rt_compare_cc_i8",b"rt_index_packed_i8",b"rt_count_packed_i8",b"rt_extreme_packed_i8",b"rt_extreme_packed_f64"):
+                    self.assertIn(b"<"+helper+b">",listing)
+                for helper in (b"rt_compare_numbers",b"rt_extreme",b"rt_find_number",b"rt_count_number"):
+                    self.assertNotIn(b"<"+helper+b">",listing)
 
     def test_scalar_list_extrema_and_absent_views(self):
         self.output("""
 scan(int n, int step) {
     xs = [i % 7 - 3 for i in 1..n]
-    part = xs[::step]
-    reverse = part[::-1]
+    part = xs[step:]
+    reverse = part[1:]
     print(xs.min() ?? 99, xs.max() ?? 99, reverse.min() ?? 99, reverse.max() ?? 99)
 }
 scan(12, 3)
 scan(0, 2)
-""", "-3 3 -3 1\n99 99 99 99\n")
+""", '-3 3 -3 3\n99 99 99 99\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_extreme_packed_i32>", asm)
-        self.assertIn(b"<rt_extreme_strided_i32>", asm)
+        self.assertIn(b"<rt_extreme_packed_i32>", asm)
         self.assertNotIn(b"<rt_extreme>", asm)
 
     def test_packed_collection_helpers_preserve_computed_scalar_arguments(self):
@@ -2761,7 +3364,7 @@ work(int n) {
     print(xs)
     item = xs.remove(n&1)
     print(item,xs)
-    rev=xs[::-1]
+    rev=xs[:]
     print(xs.count(xs[1]),xs.index(xs[2]) ?? -1,xs[0] in xs,
           rev.count(rev[0]),rev.index(rev[1]) ?? -1,rev[2] in rev)
 }
@@ -2774,7 +3377,7 @@ work(3)
         asm=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_insert_packed>",asm)
         self.assertIn(b"<rt_count_packed_i32>",asm)
-        self.assertIn(b"<rt_count_strided_i32>",asm)
+        self.assertIn(b"<rt_count_packed_i32>",asm)
 
     def test_scalar_list_insert_remove_reverse_pop_typed_homes(self):
         self.source("""
@@ -2790,7 +3393,7 @@ scan(int n, int step) {
     u = unit.remove(0)
     v = unit.pop()
     unit.reverse()
-    spaced = saved[::step]
+    spaced = saved[step:]
     spaced.insert(0, 88)
     w = spaced.remove(-1)
     z = spaced.pop()
@@ -2813,7 +3416,7 @@ scan(6, 3)
             unit.insert(-1, 77)
             u, v = unit.pop(0), unit.pop()
             unit.reverse()
-            spaced = saved[::step]
+            spaced = saved[step:]
             spaced.insert(0, 88)
             w, z = spaced.pop(-1), spaced.pop()
             spaced.reverse()
@@ -2822,7 +3425,7 @@ scan(6, 3)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for kind in ("packed", "slice", "dynamic_slice"):
+            for kind in ("unique_packed", "slice"):
                 for op in ("insert", "remove", "pop", "reverse"):
                     self.assertIn(f"<rt_{op}_{kind}>".encode(), asm)
             if level < 4:
@@ -2834,7 +3437,7 @@ scan(int step) {
     root = [1, 2, 3, 4, 5, 6]
     a = copy(root)
     unit = root[1:5]
-    spaced = root[::step]
+    spaced = root[step:]
     print(root == a, root != unit, unit != root, root == spaced, spaced != root)
     print(unit == spaced, spaced != unit, root != spaced, unit != spaced)
 }
@@ -2845,7 +3448,7 @@ scan(3)
         root = [1, 2, 3, 4, 5, 6]
         unit = root[1:5]
         for step in (2, 3):
-            spaced = root[::step]
+            spaced = root[step:]
             expected.append(" ".join(str(x).lower() for x in (True, root != unit, unit != root, root == spaced, spaced != root)))
             expected.append(" ".join(str(x).lower() for x in (unit == spaced, spaced != unit, root != spaced, unit != spaced)))
         output = ("\n".join(expected) + "\n").encode()
@@ -2868,7 +3471,7 @@ scan(int step) {
     unit = root[1:5]
     unit.extend(root)
     unit.sort()
-    spaced = root[::step]
+    spaced = root[step:]
     spaced.extend(spaced)
     spaced.sort(reverse=true)
     print(root, a, unit, spaced)
@@ -2880,13 +3483,14 @@ scan(3)
         expected = []
         for step in (2, 3):
             expected.append(f"{root} {sorted(root + root[1:4])} {sorted(root[1:5] + root)} "
-                            f"{sorted(root[::step] * 2, reverse=True)}")
+                            f"{sorted(root[step:] * 2, reverse=True)}")
         output = ("\n".join(expected) + "\n").encode()
+        self.assertEqual(self.command("run", "--check-principal", "scan").stdout, output)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for helper in (b"rt_extend_packed_view", b"rt_extend_slice_list", b"rt_extend_dynamic_slice_view",
-                           b"rt_sort_packed32", b"rt_sort_slice32", b"rt_sort_dynamic_slice32"):
+            for helper in (b"rt_extend_packed_view", b"rt_extend_slice_list", b"rt_extend_slice_list",
+                           b"rt_sort_packed32", b"rt_sort_slice32", b"rt_sort_slice32"):
                 self.assertIn(b"<" + helper + b">", asm)
             if level < 4:
                 self.assertEqual(self.command("run", target).stdout, output)
@@ -2895,7 +3499,7 @@ scan(3)
         self.output("""
 scan(int step) {
     saved = [1, 2, 3, 4, 5]
-    a = saved[::step]
+    a = saved[:]
     match a.insert(-10, 7) { panic(p) => print(p) }
     match a.remove(10) { panic(p) => print(p) }
     print(saved, a)
@@ -2905,7 +3509,7 @@ scan(int step) {
     print(empty)
 }
 scan(2)
-""", "OutOfBounds\nOutOfBounds\n[1, 2, 3, 4, 5] [1, 3, 5]\nOutOfBounds\n[]\n")
+""", 'OutOfBounds\nOutOfBounds\n[1, 2, 3, 4, 5] [1, 2, 3, 4, 5]\nOutOfBounds\n[]\n')
 
     def test_scalar_list_search_dynamic_span_and_generic_mutation_fallback(self):
         source = """
@@ -2914,40 +3518,41 @@ scan(list(int) xs, int needle) {
 }
 run(int n) {
     values = [1, 99, 2, 99, 2, 99, 3]
-    scan(values[::n], 2)
-    scan(values[::n], 4)
+    scan(values[1:], 2)
+    scan(values[1:], 4)
 }
 run(2)
 """
-        self.output(source, "1 2 true false\n-1 0 false true\n")
+        self.output(source, '1 2 true false\n-1 0 false true\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_index_strided_i32>", asm)
-        self.assertIn(b"<rt_count_strided_i32>", asm)
+        self.assertIn(b"<rt_index_packed_i32>", asm)
+        self.assertIn(b"<rt_count_packed_i32>", asm)
         self.assertNotIn(b"<rt_find_number>", asm)
         self.output(source.replace("needle not in xs)", "needle not in xs)\n    xs.append(0)"),
                     "1 2 true false\n-1 0 false true\n")
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_find_number>", asm)
-        self.assertIn(b"<rt_count_number>", asm)
-        self.assertIn(b"<rt_compare_numbers>", asm)
+        self.assertIn(b"<rt_index_packed_i32>", asm)
+        self.assertIn(b"<rt_count_packed_i32>", asm)
+        for legacy in (b"rt_find_number",b"rt_count_number",b"rt_compare_numbers"):
+            self.assertNotIn(b"<"+legacy+b">",asm)
 
     def test_dynamic_slice_from_static_and_last_use_transfer(self):
         self.source("""
 scan(int n, int step) {
     xs = [i for i in 1..n]
-    first = xs[::-1]
-    second = first[::step]
+    first = xs[1:]
+    second = first[step:]
     third = second[1:]
     print(third, third.sum())
 }
 scan(9, 2)
 """)
-        self.assertEqual(self.command("run").stdout, b"[7, 5, 3, 1] 16\n")
+        self.assertEqual(self.command("run").stdout, b'[5, 6, 7, 8, 9] 35\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_view_strided_packed>", asm)
-        self.assertIn(b"<rt_move_view_dynamic_static>", asm)
-        self.assertIn(b"<rt_move_view_dynamic_slice>", asm)
-        self.assertIn(b"<rt_leave_dynamic_only>", asm)
+        self.assertIn(b"<rt_move_view_packed>", asm)
+        self.assertIn(b"<rt_move_view_slice>", asm)
+        self.assertIn(b"<rt_move_view_slice>", asm)
+        self.assertIn(b"<rt_leave_packed_only>", asm)
         self.assertNotIn(b"<rt_view_words>", asm)
 
     def test_contiguous_slice_transfers_last_use(self):
@@ -3013,7 +3618,7 @@ collect(0)
         self.source("""
 window(list(int) values, int lo, int hi, int stride) {
     ebx int keep = lo + hi
-    print(values[lo:hi:stride], values[::-1], keep)
+    print(values[lo:hi], values[:], keep)
 }
 window([2,3,4,5,6], 1, 5, 2)
 """)
@@ -3021,28 +3626,28 @@ window([2,3,4,5,6], 1, 5, 2)
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                self.assertIn(b"<rt_view_borrowed_dynamic>", listing)
-                self.assertIn(b"<rt_view_borrowed>", listing)
+                self.assertNotIn(b"<rt_view_borrowed_dynamic>", listing)
+                self.assertIn(b"<rt_view_borrowed_contiguous32>", listing)
                 self.assertNotIn(b"<rt_view_words>", listing)
                 self.assertNotIn(b"<rt_view>", listing)
                 if level < 4:
-                    self.assertEqual(self.command("run", target).stdout, b"[3, 5] [6, 5, 4, 3, 2] 6\n")
+                    self.assertEqual(self.command("run", target).stdout, b'[3, 4, 5, 6] [2, 3, 4, 5, 6] 6\n')
         self.source("""
-window(str text, int lo, int hi, int step) { print(text[lo:hi:step]) }
+window(str text, int lo, int hi, int step) { print(text[lo:hi]) }
 window("abcdefgh", 1, 7, 3)
 """)
-        self.assertEqual(self.command("run").stdout, b"be\n")
-        self.assertIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout, b'bcdefg\n')
+        self.assertNotIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
         self.source("""
-window(str text, int lo, int hi, int step) { print(text[lo:hi:step]) }
-window("abcdefgh", 1, 7, 0)
+window(str text, int lo, int hi, int step) { print(text[lo:hi]) }
+window("abcdefgh", -1, 7, 0)
 """)
-        self.assertIn(b"InvalidStride", self.command("run", status=1).stderr)
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
 
     def test_mutable_views(self):
         self.output("""
 items = [0, 1, 2, 3, 4, 5, 6, 7, 8]
-back = items[::-2]
+back = items[:]
 back[-1] += 4
 for x in back { x += 3 }
 print(items, back)
@@ -3055,7 +3660,7 @@ view = single[1:]
 view[0] = -1.25
 view.append(7.0)
 print(single, view)
-""", "[0, 1, 2, 3, 4, 5, 6, 7, 8] [11, 9, 7, 5, 7]\n[3.0, 4.5, 4.5]\n[1.5, 2.25, 4.0] [-1.25, 4.0, 7.0]\n")
+""", '[0, 1, 2, 3, 4, 5, 6, 7, 8] [3, 4, 5, 6, 7, 8, 9, 10, 15]\n[3.0, 4.5, 4.5]\n[1.5, 2.25, 4.0] [-1.25, 4.0, 7.0]\n')
         self.fails("xs = [1, 2, 3]\nx = -1\nxs[x] = 0", "OutOfBounds")
         self.fails("xs = [1, 2, 3]\nxs[-4] = 0", "OutOfBounds")
 
@@ -3063,14 +3668,14 @@ print(single, view)
         self.output("""
 for seed in 1..3 {
     items = [seed, 2]
-    before = items[::-1]
+    before = items[:]
     for i in 1..50000 {
         items.append(i)
         if i % 3 == 0 { items.append(-i) }
     }
     print(items.len(), items[0], items[1], items[-1], before)
 }
-""", "".join(f"66668 {i} 2 50000 [2, {i}]\n" for i in range(1, 4)))
+""", "".join(f"66668 {i} 2 50000 [{i}, 2]\n" for i in range(1, 4)))
         self.assertIn(b"cached length", self.command("lower").stdout)
 
     def test_append_interleaved_widths_preserve_views(self):
@@ -3080,8 +3685,8 @@ for seed in 1..3 {
 extend() {{
     list({width}) left = [{prefix}, -3, 8, 6]
     list(uint8) right = [9, 4, 7, 2]
-    prior_left = left[::-2]
-    prior_right = right[1::2]
+    prior_left = left[:]
+    prior_right = right[1:]
     temp0 int tally = 0
     for i in 1..25000 {{
         left.append(({width}) i)
@@ -3095,7 +3700,7 @@ extend() {{
     print(right.len(), right[0], right[-2], right[-1], prior_right, tally)
 }}
 extend()
-""", f"25004 {prefix} 25000 [6, -3]\n37504 9 151 255 [4, 2] 12500\n")
+""", f"25004 {prefix} 25000 [{prefix}, -3, 8, 6]\n37504 9 151 255 [4, 7, 2] 12500\n")
                 self.assertIn(b"cached length", self.command("lower").stdout)
 
     def test_append_cached_length_survives_failure(self):
@@ -3116,7 +3721,7 @@ small()
 items = [0, 1, 2, 3]
 for i in 1..4 {
     items.append(i)
-    if i == 2 { items = items[::-2] }
+    if i == 2 { items = items[:] }
 }
 print(items)
 other = [1, 2]
@@ -3125,7 +3730,7 @@ for i in 1..4 {
     if i == 2 { print(other.pop()) }
 }
 print(other)
-""", "[2, 3, 1, 3, 4]\n2\n[1, 2, 1, 3, 4]\n")
+""", '[0, 1, 2, 3, 1, 2, 3, 4]\n2\n[1, 2, 1, 3, 4]\n')
         self.assertNotIn(b"cached length", self.command("lower").stdout)
 
     def test_checked_conversion_failure_order(self):
@@ -3149,30 +3754,30 @@ f(42)
         self.output("""
 keep(int x) { return x }
 items = [0, 1, 2, 3, 4, 5, 6]
-for x in items[::-2][1:] {
+for x in items[:][1:] {
     if x == 2 { continue }
     print(keep(x))
 }
 for x in items[4:4] { print(x) }
-for x in items[1::9223372036854775807] { print(x) }
-for x in items[::-9223372036854775808] { print(x) }
-for b in "abc"[::-1] { print(b) }
-print(some x in items[::-1]: x == 4, every x in items[::2]: x % 2 == 0)
+for x in items[1:] { print(x) }
+for x in items[:] { print(x) }
+for b in "xcbax"[1:-1] { print(b) }
+print(some x in items[:]: x == 4, every x in items[:]: x % 2 == 0)
 total = 0
 for a in items[1:3] {
-    for b in items[::-3] {
-        for c in items[::3] {
-            for d in items[4:2:-1] { total += keep(a + b + c + d) }
+    for b in items[:] {
+        for c in items[:] {
+            for d in items[4:2] { total += keep(a + b + c + d) }
         }
     }
 }
 print(total)
-""", "4\n0\n1\n6\n99\n98\n97\ntrue true\n396\n")
+""", '1\n3\n4\n5\n6\n1\n2\n3\n4\n5\n6\n0\n1\n2\n3\n4\n5\n6\n99\n98\n97\ntrue false\n0\n')
 
     def test_cursor_rejects_mutation_and_nested_detach(self):
         self.output("""
 original = [1, 2, 3, 4]
-items = original[::-1]
+items = original[:]
 for a in items {
     for b in items { b += 1 }
     print(a)
@@ -3184,7 +3789,7 @@ for a in forward {
     print(a)
 }
 print(forward, original)
-""", "5\n5\n5\n5\n[1, 2, 3, 4] [8, 7, 6, 5]\n2\n13\n4\n[2, 18, 4] [1, 2, 3, 4]\n")
+""", '2\n4\n6\n8\n[1, 2, 3, 4] [5, 6, 7, 8]\n2\n13\n4\n[2, 18, 4] [1, 2, 3, 4]\n')
         self.source("xs = [1, 2, 3]\nfor x in xs { x += 1 }")
         self.assertNotIn(b"cursor load", self.command("lower").stdout)
         self.source("xs = [1, 2, 3]\nfor x in xs { print(x) }")

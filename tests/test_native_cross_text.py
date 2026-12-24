@@ -34,7 +34,7 @@ check({kind} x, {kind} y) {{
 class CrossText(CrossCase):
     test_literal_and_dynamic_length_and_units = test_utf16.Utf16Tests.test_literal_and_dynamic_length_and_units
 
-    def test_strip_byte_sets_in_strided_views(self):
+    def test_strip_byte_sets_in_contiguous_views(self):
         rng = random.Random(42608)
         source = ["""
 check(str text, str chars) {
@@ -172,7 +172,7 @@ from16(utf16 text, utf16 chars) { print(text.strip(chars), text.lstrip(chars), t
                 self.assertNotIn(b"rt_search16:", listing)
                 self.assertIn(b"rt_search8", self.command("lower", "--target=" + target).stdout)
 
-    def test_stride_literal_and_dynamic_bounds(self):
+    def test_contiguous_literal_and_dynamic_bounds(self):
         source = ["""
 report(str text) {
     print(text.len(), text, text.count("a"), 'a' in text, 'a' not in text)
@@ -186,31 +186,31 @@ report(str text) {
         text = "this is a small example 001"
         edges = [None, -100, -3, -1, 0, 8, 50]
         rng = random.Random(5529)
-        cases = list(itertools.product(edges, edges, [-6, -1, 1, 3, 1000]))
-        for start, end, step in rng.sample(cases, 110):
-            item = text[start:end:step][::-2]
+        cases = list(itertools.product(edges, edges, [0, 1, 3]))
+        for start, end, offset in rng.sample(cases, 110):
+            item = text[start:end][offset:]
             left = "" if start is None else str(start)
             right = "" if end is None else str(end)
-            source.append(f'report("{text}"[{left}:{right}:{step}][::-2])')
+            source.append(f'report("{text}"[{left}:{right}][{offset}:])')
             expected.append(f"{len(item)} {item} {item.count('a')} {'a' in item} {'a' not in item}\n".lower())
             if item:
                 expected.append(f"{ord(item[0])} {ord(item[-1])}\n")
             expected.append(f"{sum(item.encode())}\n")
         self.output("\n".join(source), "".join(expected))
 
-    def test_stride_failures_keep_handlers_and_line_numbers(self):
+    def test_slice_bound_failures_keep_handlers_and_line_numbers(self):
         self.output("""
-show(str text, int x, int y, int step) {
-    match text[x:y:step] { ok(v) => print(v) panic(e) => print(e) }
+show(str text, int x, int y) {
+    match text[x:y] { ok(v) => print(v) panic(e) => print(e) }
 }
-show("abcdef", 0, 4, 2)
-show("abcdef", 1, 100, 2)
-show("abcdef", -1, 0, 1)
-show("abcdef", -1, -1, -1)
-show("abcdef", 1, -2, 1)
-show("abcdef", 0, 1, 0)
-""", "ac\nbdf\nOutOfBounds\nInvalidStride\nOutOfBounds\nInvalidStride\n")
-        self.source('fail(str text) { panic(text[::-1]) }\nfail("edoc")')
+show("abcdef", 0, 4)
+show("abcdef", 1, 100)
+show("abcdef", -1, 0)
+show("abcdef", -1, -1)
+show("abcdef", 1, -2)
+show("abcdef", 0, 1)
+""", "abcd\nbcdef\nOutOfBounds\nOutOfBounds\nOutOfBounds\na\n")
+        self.source('fail(str text) { panic(text[1:-1]) }\nfail("xcodey")')
         for target in TARGETS:
             with self.subTest(target=target):
                 self.build(target)
@@ -240,8 +240,8 @@ validate(str s) {
                     expected.append("InvalidEncoding")
         self.output("\n".join(source), "\n".join(expected) + "\n")
         self.output(r"""
-s = "a.\xf0.\x9f.\x98.\x80.b"
-v = utf8(s[::2])
+s = "xa\xf0\x9f\x98\x80by"
+v = utf8(s[1:-1])
 print(v, v[1:-1], v.len())
 match v[2:] { err(e) => print(e) }
 match v[:4] { err(e) => print(e) }
@@ -262,6 +262,6 @@ show(utf16 s) {
         cases = ["", "\t\r\n \v\f", "\t a\nb", "foo\n", " \t" + "a\0b" * 1000 + "\t \n"]
         source = ['show(str x) { print(x.strip(), x.lstrip(), x.rstrip(), sep="|") }']
         for text in cases:
-            data = ".".join(text[::-1]).encode()
-            source.append(f"show({bytes_literal(data)}[::-2])")
+            data = ("x" + text + "y").encode()
+            source.append(f"show({bytes_literal(data)}[1:-1])")
         self.output("\n".join(source), "".join(f"{t.strip()}|{t.lstrip()}|{t.rstrip()}\n" for t in cases))

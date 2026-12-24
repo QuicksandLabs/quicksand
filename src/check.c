@@ -18,6 +18,24 @@ int slots(Check *s, Token *t, int count) {
     return slot;
 }
 
+static uint64_t physical_operation_type(Opcode op, uint64_t imm) {
+    switch (op) {
+    case CLONE:
+        if ((imm & ~(uint64_t)(255 | LIST_LEVELS)) == 0) return physical_text_leaf((Type)imm);
+        return imm;
+    case PRINT: case DISPLAY: case TRANSCODE: case GET: case CHECK_INDEX: case SET:
+    case VIEW: case NEW_LIST: case APPEND: case EXTEND: case INSERT: case REMOVE:
+    case POP: case SORT: case REVERSE: case FIND: case COUNT: case REDUCE:
+    case COMPARE: case IF_COMPARE: case SUBSTRING: case PREFETCH: case ARRAY_STORAGE:
+    case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
+        return (imm & ~UINT64_C(255)) | (physical_text_leaf((Type)imm & 255) & 255);
+    case STRING_OP:
+        return (imm & ~UINT64_C(0xff00)) | ((uint64_t)(physical_text_leaf((Type)(imm >> 8) & 255) & 255) << 8);
+    default:
+        return imm;
+    }
+}
+
 Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t imm) {
     if (op == COPY && dst && a && imm >= 256 && s->instance->pointers)
         copy_pointers(s, t, dst, a, (Type)imm);
@@ -42,7 +60,11 @@ Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t
     i->dst = dst;
     i->a = a;
     i->b = b;
-    i->imm = imm;
+    i->imm = physical_operation_type(op, imm);
+    if (op == NEW_LIST || op == APPEND) {
+        Type collection_type = instruction_type(imm);
+        i->owned_text_elements = (collection_type & LIST) && string(element(collection_type)) && !text_view_type(element(collection_type));
+    }
     if (s->exclusive && op < KEEP_ALIVE && !row_operation(i)) observe_access(s, i);
     if (s->encoding) check_encoding(s, i);
     if (s->guards && (op == INVOKE || op == DB_WRITE || op == DB_BEGIN))
@@ -66,12 +88,41 @@ Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t
     return i;
 }
 
+static void add_outcome_alternative(OutcomeRow *row, OutcomeAlternative item) {
+    uint16_t tag;
+    if (outcome_row_tag(*row, item, &tag)) return;
+    if (outcome_row_family_count(*row, item.family) >= OUTCOME_LIMIT)
+        fatal("typed outcome row exceeds its tag range");
+    OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
+    if (row->count) memcpy(items, row->items, row->count * sizeof(*items));
+    items[row->count] = item;
+    *row = (OutcomeRow){items, row->count + 1};
+}
+
+static bool note_typed_outcome(Check *s, Token *site, OutcomeAlternative item) {
+    if (s->program->arch != ARCH_AMD64 || s->program->coverage ||
+        !plain_outcome_payload(item.payload) || item.payload < 256)
+        unsupported(site, "native outcome payload outside plain records on x86-64");
+    add_outcome_alternative(&s->instance->outcome_active, item);
+    uint16_t tag;
+    unsigned mask = family_mask(item.family);
+    bool handled = (s->handled & mask) == mask || outcome_row_tag(s->typed_handled, item, &tag);
+    if (handled) return true;
+    Function *f = s->instance->function;
+    if (outcome_row_family_count(f->outcome_row, item.family) &&
+        !outcome_row_tag(f->outcome_row, item, &tag))
+        error(site, "undeclared %s type %s", item.family == PANIC ? "panic" : "error", type_string(item.payload));
+    add_outcome_alternative(&s->instance->outcome_result, item);
+    s->instance->typed_return_mask |= typed_outcome_marker(item.family);
+    return false;
+}
+
 void fallible(Check *s, Instruction *i, unsigned outcomes) {
     if (outcomes & NONE) i->reasons |= ABSENT_MASK;
     if ((outcomes & PANIC) && !(i->reasons & PANIC_MASK)) {
         switch (i->op) {
         case CONVERT: i->reasons |= 1u << P_CAST; break;
-        case VIEW: i->reasons |= (1u << P_STRIDE) | (1u << P_INDEX); break;
+        case VIEW: i->reasons |= 1u << P_INDEX; break;
         case SET: case GET: case CHECK_INDEX: case VIEW_AT: case PREFETCH: case POP: case INSERT: case REMOVE:
         case ROW_SET: case ROW_GET: case ROW_INSERT: case ROW_REMOVE: case POINTER_VIEW:
             i->reasons |= 1u << P_INDEX;
@@ -97,11 +148,40 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
         default: i->reasons |= 1u << E_MEMORY; break;
         }
     }
-    if (i->op == FAIL) i->imm = (unsigned)__builtin_ctz(i->reasons);
+    if (i->op == FAIL) i->imm = (i->imm & ~UINT64_C(0xffffffff)) | (unsigned)__builtin_ctz(i->reasons);
+    unsigned typed_bits = 0, unhandled_typed = 0, legacy = 0;
+    if (i->op == FAIL) {
+        Type payload = typed_outcome_payload(i);
+        if (payload) {
+            unsigned family = typed_outcome_family(i);
+            typed_bits = typed_outcome_marker(family);
+            if (!note_typed_outcome(s, i->token, (OutcomeAlternative){.payload = payload, .family = family}))
+                unhandled_typed |= typed_bits;
+        } else legacy = i->reasons & ((1u << E_CUSTOM) | (1u << P_CUSTOM));
+    }
+    if (i->op == INVOKE && i->callee) {
+        Instance *callee = i->callee;
+        if (typed_outcome_return(callee)) {
+            if (i->dispatch || callee->function->inlining == INLINE_CALL)
+                unsupported(i->token, "typed outcome in a dynamic or explicitly inlined call");
+            OutcomeRow row = callee->outcome_result;
+            if (!row.count) row = callee->function->outcome_row;
+            for (size_t j = 0; j < row.count; ++j) {
+                OutcomeAlternative item = row.items[j];
+                if (!item.payload) continue;
+                unsigned marker = typed_outcome_marker(item.family);
+                typed_bits |= marker;
+                if (!note_typed_outcome(s, i->token, item)) unhandled_typed |= marker;
+            }
+        }
+        legacy = callee->legacy_custom_mask;
+    }
+    i->reasons |= typed_bits;
+    s->instance->legacy_custom_mask |= legacy & ~s->handled;
     if (s->program->contexts && (i->reasons & (1u << E_MEMORY)))
         context_binding(s, ALLOC_SLOT);
     i->target = s->handler;
-    i->handled = s->handled;
+    i->handled = (s->handled | (typed_bits & ~legacy & ~unhandled_typed)) & ~unhandled_typed;
     s->instance->reason_mask |= i->reasons & ~i->handled;
 }
 
@@ -137,11 +217,54 @@ bool captured_name(Check *s, Token *name) {
     return false;
 }
 
+static void observe_text_origin(Check *s, Variable *view, Token *site, uint16_t source, unsigned epoch) {
+    if (!source) return;
+    for (Variable *owner = s->vars; owner; owner = owner->next) {
+        if (owner == view || owner->ref.slot != source) continue;
+        if (owner->written_at > epoch)
+            error(site, "string view '%s' cannot be used after its source '%s' changed; copy(view) first",
+                  view->name->text, owner->name->text);
+        for (Loop *loop = s->loop; loop; loop = loop->outer) {
+            if (epoch > loop->entry_clock) continue;
+            bool outside = false;
+            for (Variable *at = loop->scope; at; at = at->next)
+                if (at == view) { outside = true; break; }
+            if (!outside) continue;
+            bool found = false;
+            for (TextViewRead *read = loop->text_reads; read; read = read->next)
+                if (read->owner == owner) { found = true; break; }
+            if (found) continue;
+            TextViewRead *read = allocate(sizeof(*read));
+            *read = (TextViewRead){loop->text_reads, site, owner, epoch};
+            loop->text_reads = read;
+        }
+        return;
+    }
+    for (TextViewOrigin *owner = s->expired_text_owners; owner; owner = owner->next)
+        if (owner->owner == source)
+            error(site, "string view '%s' cannot outlive its local source; copy(view) before the source ends",
+                  view->name->text);
+}
+
+void observe_text_view(Check *s, Variable *view, Token *site) {
+    if (!view->ref.text_view && !view->ref.contains_views) return;
+    observe_text_origin(s, view, site, view->ref.text_owner, view->ref.text_epoch);
+    for (TextViewOrigin *origin = view->ref.text_origins; origin; origin = origin->next)
+        observe_text_origin(s, view, site, origin->owner, origin->epoch);
+}
+
+void finish_text_view_loop(Loop *loop) {
+    for (TextViewRead *read = loop->text_reads; read; read = read->next)
+        if (read->epoch <= loop->entry_clock && read->owner->written_at > loop->entry_clock)
+            error(read->site, "a string view cannot survive a change to its source across iterations; copy(view) first");
+}
+
 Variable *lookup(Check *s, Token *name, bool required) {
     for (Variable *v = s->vars; v; v = v->next) {
         if (is(name, v->name->text)) {
             if (required) {
                 if (v->generator) error(name, "a stored generator cannot escape its binding; use .next()");
+                observe_text_view(s, v, name);
                 if (v->atomic) error(name, "use an atomic operation on '%s'", name->text);
                 if (v->fuel) error(name, "a work allowance can only be used with apply (budget = ...)");
                 v->used = true;
@@ -205,6 +328,7 @@ Variable *declare(Check *s, Token *name, Ref v, bool immutable) {
 
 void writable(Check *s, Variable *v, Token *t, bool resize) {
     if (v->generator) error(t, "a stored generator cannot be replaced");
+    if (v->ref.text_view && !resize) error(t, "string views are immutable; use copy(view)");
     if (v->capture) unsupported(t, "assigning to a captured variable inside a lambda");
     if (v->captured) unsupported(t, format("changing '%s' after a lambda captured it", v->name->text));
     if (v->generator_capture) error(t, "cannot change '%s' after a stored generator captured it", v->name->text);
@@ -218,6 +342,7 @@ void writable(Check *s, Variable *v, Token *t, bool resize) {
                                       v->path ? v->path->base : v->collection ? v->collection : v->ref.slot);
     if (resize && v->borrowed) error(t, "cannot resize or replace '%s' while borrowed for iteration", v->name->text);
     v->changed = true;
+    if (string(v->ref.type) && !v->ref.text_view) v->ref.text_persistent = false;
     v->written_at = ++s->write_clock;
     if (s->program->querying && is(t, v->name->text))
         query_local(s->instance, t, v->name, v->ref.type, v->ref.shape);
@@ -245,6 +370,11 @@ void leave(Check *s, Variable *outer) {
         if (v->pin) release_pin(s, v, v->name, false);
         if (s->instance->pointers && s->instance->pointers->links) drop_pool(s, v->name, v);
         v->expired = true;
+        if (!v->parameter && string(v->ref.type) && !v->ref.text_view && !v->ref.text_persistent) {
+            TextViewOrigin *owner = allocate(sizeof(*owner));
+            *owner = (TextViewOrigin){s->expired_text_owners, (uint16_t)v->ref.slot, s->write_clock};
+            s->expired_text_owners = owner;
+        }
         if (!v->payload) emit(s, v->name, END_BINDING, v->ref.slot, 0, 0, 0);
         if (s->loans && s->loans->view == v) s->loans = s->loans->next;
         s->vars = v->next;
@@ -338,6 +468,11 @@ Ref join_result(Check *s, Join *join, Token *t, Type taint) {
     for (JoinArm *arm = join->first; arm; arm = arm->next) {
         if (pointer_type(type)) join_pointer(t, &result, arm->value);
         else if (borrowed_record(type)) join_borrowed(s, t, result, arm->value);
+        else if (string(type) && arm->value.text_view) {
+            if (!result.text_view) result = immutable_text_view(s, result, arm->value);
+            else inherit_text_view_origins(&result, arm->value);
+        }
+        if (arm->value.contains_views) inherit_text_view_origins(&result, arm->value);
         Instruction *store = arm->store;
         store->dst = join->condition ? slots(s, t, 1) : dst;
         if (!arm->literal) merge_value(store, type);
@@ -609,6 +744,7 @@ static Ref range_contains(Check *s, Node *n, Label *target, Opcode branch, int p
     jump(s, t, IF_FALSE, result.slot, done);
     emit(s, t, COPY, result.slot, below.slot, 0, BOOL);
     bind_label(s, done);
+    if (is(t, "not")) result = math_op(s, t, NOT, result, (Ref){0});
     if (target) jump_predicate(s, t, branch, n, result, target, preference);
     return result;
 }
@@ -708,6 +844,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
             error(t, "dynamic borrow cannot escape, call a method or forward to a dyn parameter");
         if (v->collection) return iteration_item(s, t, v);
         Ref result = v->ref;
+        if (string(result.type) && !result.text_view && !result.text_owner) result.text_owner = (uint16_t)result.slot;
         if ((result.type & OPTIONAL_POINTER) && linked_pointer(result.type) && link_present(s, result))
             result.type &= ~OPTIONAL_POINTER;
         return result;
@@ -903,20 +1040,49 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     if (n->type) return match_value(s, n, expected, exits);
     Label *outer = s->handler, *done = label();
     unsigned handled = s->handled;
+    OutcomeRow typed_handled = s->typed_handled;
     s->handler = label();
     unsigned covered = 0;
     bool wildcard = false;
     Label *arms[R_COUNT + 8] = {0};
+    size_t count = 0;
+    for (Node *arm = n->b; arm; arm = arm->next) ++count;
+    Label **ordered = allocate(count * sizeof(*ordered));
+    size_t index = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
+        Label *target_label = ordered[index++] = label();
         if (arm->mode == OTHERWISE) wildcard = true;
-        covered |= arm->type ? 1u << arm->type : family_mask(arm->mode);
-        int key = arm->type ? 8 + (int)arm->type : arm->mode;
-        arms[key] = label();
+        if (arm->type >= 256) {
+            if (!plain_outcome_payload(arm->type) || s->program->arch != ARCH_AMD64)
+                unsupported(arm->token, "native matching of nonplain typed outcome payloads");
+            OutcomeAlternative alternative = {.payload = arm->type, .family = (unsigned)arm->mode};
+            add_outcome_alternative(&s->typed_handled, alternative);
+            add_outcome_alternative(&s->instance->outcome_active, alternative);
+        } else {
+            covered |= arm->type ? 1u << arm->type : family_mask(arm->mode);
+            int key = arm->type ? 8 + (int)arm->type : arm->mode;
+            arms[key] = target_label;
+        }
     }
     s->handled |= covered | (wildcard ? ERROR_MASK : 0);
     Instruction *previous = s->instance->last;
     ReceiverWrite *start = s->writes;
     Ref subject = expression(s, n->a, UNKNOWN);
+    for (Node *arm = n->b; arm; arm = arm->next) {
+        if (arm->type || !arm->name || is(arm->name, "_") ||
+            (arm->mode != ERROR && arm->mode != PANIC)) continue;
+        for (Instruction *op = previous ? previous->next : s->instance->first; op; op = op->next) {
+            if (op->op == FAIL && typed_outcome_payload(op) && typed_outcome_family(op) == (unsigned)arm->mode)
+                unsupported(arm->token, "an untyped family binding over typed outcome alternatives; name the payload type");
+            if (op->op == INVOKE && op->callee) {
+                OutcomeRow row = op->callee->outcome_result;
+                if (!row.count) row = op->callee->function->outcome_row;
+                for (size_t j = 0; j < row.count; ++j)
+                    if (row.items[j].payload && row.items[j].family == (unsigned)arm->mode)
+                        unsupported(arm->token, "an untyped family binding over typed outcome alternatives; name the payload type");
+            }
+        }
+    }
     ReceiverWrite *writes = s->writes;
     if (!(handled & PANIC_MASK & ~covered)) s->writes = start;
     Label *dispatch = s->handler;
@@ -927,6 +1093,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     }
     s->handler = outer;
     s->handled = handled;
+    s->typed_handled = typed_handled;
     Variable *target = NULL;
     if (n->name) {
         target = lookup(s, n->name, false);
@@ -948,14 +1115,20 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     }
     bind_label(s, dispatch);
     int hottest = 0;
+    index = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
         if (arm->preference > hottest) hottest = arm->preference;
-        int key = arm->type ? 8 + (int)arm->type : arm->mode;
+        Label *destination = ordered[index++];
         if (arm->mode == OTHERWISE) {
-            if (!separate) jump(s, arm->token, IF_TAG, OK, arms[key]);
-            jump(s, arm->token, IF_TAG, ERROR, arms[key]);
-        } else if (arm->type) jump(s, arm->token, IF_REASON, arm->type, arms[key]);
-        else if (!separate || arm->mode != OK) jump(s, arm->token, IF_TAG, arm->mode, arms[key]);
+            if (!separate) jump(s, arm->token, IF_TAG, OK, destination);
+            jump(s, arm->token, IF_TAG, ERROR, destination);
+        } else if (arm->type >= 256) {
+            Instruction *test = emit(s, arm->token, IF_REASON, 0,
+                arm->mode == PANIC ? P_CUSTOM : E_CUSTOM, 0,
+                ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
+            test->target = destination;
+        } else if (arm->type) jump(s, arm->token, IF_REASON, arm->type, destination);
+        else if (!separate || arm->mode != OK) jump(s, arm->token, IF_TAG, arm->mode, destination);
     }
     if (!arms[OK] && !wildcard) {
         if (!n->mode && subject.type != NEVER) error(n->token, "match expression needs an ok arm");
@@ -964,11 +1137,12 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     jump(s, n->token, PROPAGATE, 0, outer);
     Join join = {.type = NEVER, .expected = expected};
     bool all_exit = wildcard || arms[OK] || subject.type == NEVER;
+    index = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
-        int key = arm->type ? 8 + (int)arm->type : arm->mode;
-        arms[key]->detached = arm->preference < hottest;
-        bind_label(s, arms[key]);
-        if (arms[key]->detached) s->instance->last->token = arm->token;
+        Label *destination = ordered[index++];
+        destination->detached = arm->preference < hottest;
+        bind_label(s, destination);
+        if (destination->detached) s->instance->last->token = arm->token;
         if (instrument_match(s)) emit(s, arm->token, COV_MATCH, 0, 0, 0, MATCH_ARM_SITE);
         Variable *scope = s->vars;
         Ref payload = subject;
@@ -984,7 +1158,12 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
             // code. Its public string is a compile-time literal, not a value
             // to reconstruct from the runtime's outcome state. Custom text
             // reasons still transfer their actual payload.
-            if (binding && arm->type && arm->type != E_CUSTOM && arm->type != P_CUSTOM) {
+            if (arm->type >= 256) {
+                if (!plain_outcome_payload(arm->type)) unsupported(arm->token, "a nonplain typed outcome payload");
+                int slot = binding ? slots(s, arm->token, value_slots(arm->type)) : 0;
+                emit(s, arm->token, CATCH, slot, 0, 0, ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
+                payload = reference(slot, arm->type);
+            } else if (binding && arm->type && arm->type != E_CUSTOM && arm->type != P_CUSTOM) {
                 emit(s, arm->token, CATCH, 0, 0, 0, 0);
                 const char *name = reason_name((Reason)arm->type);
                 size_t length = strlen(name);
@@ -1011,7 +1190,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         } else join_arm(s, &join, arm->token, arm->a);
         leave(s, scope);
         jump(s, arm->token, JUMP, 0, done);
-        if (arms[key]->detached) {
+        if (destination->detached) {
             Label *resume = label();
             resume->resume = true;
             bind_label(s, resume);

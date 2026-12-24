@@ -26,21 +26,8 @@ theorem typedSliceByteBounds (length first count offset width : Nat)
   rw [Nat.add_assoc, ← Nat.add_mul]
   exact Nat.add_le_add_left (Nat.mul_le_mul_right width inside) offset
 
-theorem stridedCountBound (span step : Nat) :
-    ((span - 1) / step) * step ≤ span - 1 := Nat.div_mul_le_self _ _
-
-theorem forwardStridedLast (first stop length step : Nat)
-    (ordered : first < stop) (bound : stop ≤ length) :
-    first + ((stop - first - 1) / step) * step < length := by
-  have fit := stridedCountBound (stop - first) step
-  omega
-
-theorem reverseStridedLast (first span step : Nat)
-    (bound : span ≤ first + 1) :
-    ((span - 1) / step) * step ≤ first := by
-  have fit := stridedCountBound span step
-  omega
-
+-- Affine addresses remain useful for statically shaped aggregate and
+-- vector layouts; this is not a variable-stride language slice model.
 theorem forwardAffineAddress (offset stride : Int) (index last : Nat)
     (ordered : index ≤ last) (positive : 0 ≤ stride) :
     offset ≤ offset + (index : Int) * stride ∧
@@ -427,6 +414,18 @@ theorem variableArgumentPacketAdjacent (index pairs : Nat) (pair : Bool) :
     (index + 1 + pairs + (if pair then 1 else 0)) * 8 := by
   cases pair <;> simp <;> omega
 
+theorem contiguousSliceCountBounds (first last length : Nat)
+    (startBound : first ≤ length) (endBound : last ≤ length) :
+    first + (last - first) ≤ length := by
+  omega
+
+theorem contiguousSliceElement (first last length index width : Nat)
+    (endBound : last ≤ length)
+    (inSlice : index < last - first) :
+    (first + index + 1) * width ≤ length * width := by
+  have position : first + index + 1 ≤ length := by omega
+  exact Nat.mul_le_mul_right width position
+
 theorem borrowedContiguousSpanAccess (owner header offset first index count length width : Nat)
     (window : first + count ≤ length) (inside : index < count) :
     (owner + header + offset + first * width) + index * width + width =
@@ -439,6 +438,28 @@ theorem borrowedContiguousSpanAccess (owner header offset first index count leng
     have scaled := Nat.mul_le_mul_right width bound
     simp only [Nat.add_mul, Nat.one_mul] at scaled
     omega
+
+theorem nativeTextRelativeIndex (length index : Int)
+    (bounded : 0 ≤ length ∧ length ≤ 2147483647)
+    (literal : -9223372036854775808 ≤ index ∧ index < 0) :
+    -9223372036854775808 ≤ length + index ∧ length + index < 9223372036854775808 := by
+  omega
+
+theorem nativeTextUnsignedIndex (length index : Int)
+    (bounded : 0 ≤ length ∧ length ≤ 2147483647)
+    (signed : -9223372036854775808 ≤ index ∧ index < 9223372036854775808) :
+    index % 18446744073709551616 < length ↔ 0 ≤ index ∧ index < length := by
+  omega
+
+theorem nativeTextCursorStep (base units index width : Nat)
+    (encoding : width = 1 ∨ width = 2)
+    (inside : index < units)
+    (addressBound : base + units * width < 18446744073709551616) :
+    base + index * width < base + units * width ∧
+    base + index * width + width ≤ base + units * width ∧
+    base + index * width + width < 18446744073709551616 ∧
+    base + index * width + width = base + (index + 1) * width := by
+  rcases encoding with h | h <;> subst width <;> omega
 
 theorem nativeFormatPacketStep (words width parts : Nat)
     (previous : words ≤ 2 * parts) (partWidth : width ≤ 2) :
@@ -462,26 +483,16 @@ theorem borrowedPacketOwnerOutsideWrite (first count owner : Nat) :
 theorem readOnlyBorrowedCopiesPreserveReferenceBalance (live copies : Nat) :
     live + copies - copies = live := by omega
 
-def borrowedStrideWord (length strideBits : Nat) : Nat :=
-    length + strideBits * 4294967296
+-- Contiguous borrowed subviews carry a pointer and a count. The element
+-- width comes from the type, including when subviews are nested.
+theorem borrowedSubviewByteAccess (base first index width : Int) :
+    (base + first * width) + index * width = base + (first + index) * width := by
+  simp [Int.add_mul, Int.add_assoc]
 
-theorem borrowedStrideWordLength (length strideBits : Nat)
-    (bound : length < 4294967296) :
-    borrowedStrideWord length strideBits % 4294967296 = length := by
-  unfold borrowedStrideWord
-  omega
-
-theorem borrowedStrideWordStride (length strideBits : Nat)
-    (bound : length < 4294967296) :
-    borrowedStrideWord length strideBits / 4294967296 = strideBits := by
-  unfold borrowedStrideWord
-  omega
-
-theorem borrowedSubviewByteAccess (base first stride step index : Int) :
-    (base + first * stride) + index * (stride * step) =
-      base + (first + index * step) * stride := by
-  simp only [Int.add_mul]
-  rw [Int.add_assoc, Int.mul_assoc, Int.mul_comm stride step]
+theorem borrowedNestedSubviewByteAccess (base first next index width : Int) :
+    ((base + first * width) + next * width) + index * width =
+      base + (first + next + index) * width := by
+  simp [Int.add_mul, Int.add_assoc]
 
 theorem textSpanJoinRebasedAliasWithin (base before after offset count index : Nat)
     (preserved : before ≤ after) (sourceWithin : offset + count ≤ before) (inside : index < count) :
@@ -776,3 +787,279 @@ theorem schedulerDrainStackCharge (frame task cleanup worker : Nat) :
 
 theorem separateWorkerNeedsNoParentCleanup (task cleanup worker : Nat) :
     task + cleanup + worker ≤ task + 2 * cleanup + worker := by omega
+
+theorem reverseCursorAccessWithinLength (length remaining : Nat)
+    (nonempty : 0 < remaining) (within : remaining ≤ length) :
+    remaining - 1 < length ∧ remaining - 1 < remaining := by omega
+
+theorem reverseCursorVisitsDescendingIndex (length consumed : Nat)
+    (more : consumed < length) :
+    length - consumed - 1 = length - (consumed + 1) ∧
+    length - (consumed + 1) < length := by omega
+
+theorem reverseCursorExhausted (length consumed : Nat)
+    (within : consumed ≤ length) :
+    length - consumed = 0 ↔ consumed = length := by omega
+
+theorem textViewListCellBounds (count index : Nat) (inside : index < count) :
+    8 ≤ 8 + 16 * index ∧ 8 + 16 * index + 16 ≤ 8 + 16 * count := by omega
+
+theorem textViewListAppendPayload (count : Nat) :
+    8 + 16 * (count + 1) = (8 + 16 * count) + 16 := by omega
+
+theorem textViewListAddressBounds (count index : Nat) (inside : index < count) :
+    16 + 16 * index + 16 ≤ 16 + 16 * count := by omega
+
+theorem intervalMembershipNegated (x low high : Int) :
+    ¬ (low ≤ x ∧ x ≤ high) ↔ x < low ∨ high < x := by omega
+
+theorem contiguousTextViewPartWithinSource (start count length width : Nat)
+    (within : start + count ≤ length) :
+    start * width + count * width ≤ length * width := by
+  rw [← Nat.add_mul]
+  exact Nat.mul_le_mul_right width within
+
+def sharedViewSourceRefs (external aliases escaped : Nat) : Nat :=
+    external + (if aliases = 0 then 0 else 1) + escaped
+
+theorem sharedViewCopyPreservesSourceRefs (external aliases escaped : Nat) (live : 0 < aliases) :
+    sharedViewSourceRefs external (aliases + 1) escaped = sharedViewSourceRefs external aliases escaped := by
+  have positive : aliases ≠ 0 := by omega
+  simp [sharedViewSourceRefs, positive]
+
+theorem sharedViewDropLastSourceRef (external escaped : Nat) :
+    sharedViewSourceRefs external 1 escaped = sharedViewSourceRefs external 0 escaped + 1 := by
+  simp [sharedViewSourceRefs]
+  omega
+
+theorem sharedViewDropSharedSourceRef (external aliases escaped : Nat) (shared : 1 < aliases) :
+    sharedViewSourceRefs external (aliases - 1) escaped = sharedViewSourceRefs external aliases escaped := by
+  have positive : aliases ≠ 0 := by omega
+  have remaining : aliases - 1 ≠ 0 := by omega
+  simp [sharedViewSourceRefs, positive, remaining]
+
+theorem sharedViewEscapeAddsSourceRef (external aliases escaped : Nat) :
+    sharedViewSourceRefs external aliases (escaped + 1) = sharedViewSourceRefs external aliases escaped + 1 := by
+  simp [sharedViewSourceRefs, Nat.add_assoc]
+
+theorem sharedViewBorrowSourceAlive (external aliases escaped : Nat) (live : 0 < aliases) :
+    0 < sharedViewSourceRefs external aliases escaped := by
+  have positive : aliases ≠ 0 := by omega
+  simp [sharedViewSourceRefs, positive]
+  omega
+
+-- Arithmetic refinement for native SoA extent-derived capacity.
+theorem rowCapacityReciprocal (n d m base : Nat)
+    (dPos : 0 < d)
+    (roundedUp : base ≤ d * m) (roundedBound : d * m < base + d)
+    (extentBound : n * d < base) :
+    n * m / base = n / d := by
+  have lo : d * (n / d) ≤ n := by
+    have h := Nat.div_add_mod n d
+    omega
+  have hi : n + 1 ≤ d * (n / d + 1) := by
+    have h := Nat.div_add_mod n d
+    have r := Nat.mod_lt n dPos
+    rw [Nat.mul_add, Nat.mul_one]
+    omega
+  have loScaled : d * ((n / d) * base) ≤ d * (n * m) := by
+    calc
+      d * ((n / d) * base) = (d * (n / d)) * base := by ac_rfl
+      _ ≤ n * base := Nat.mul_le_mul_right base lo
+      _ ≤ n * (d * m) := Nat.mul_le_mul_left n roundedUp
+      _ = d * (n * m) := by ac_rfl
+  have hiScaled : d * (n * m) < d * ((n / d + 1) * base) := by
+    calc
+      d * (n * m) = n * (d * m) := by ac_rfl
+      _ ≤ n * (base + d) := Nat.mul_le_mul_left n (Nat.le_of_lt roundedBound)
+      _ = n * base + n * d := Nat.mul_add n base d
+      _ < n * base + base := Nat.add_lt_add_left extentBound _
+      _ = (n + 1) * base := by rw [Nat.add_mul, Nat.one_mul]
+      _ ≤ (d * (n / d + 1)) * base := Nat.mul_le_mul_right base hi
+      _ = d * ((n / d + 1) * base) := by ac_rfl
+  have low : (n / d) * base ≤ n * m := by
+    apply Nat.le_of_mul_le_mul_right (c := d) _ dPos
+    simpa [Nat.mul_comm d] using loScaled
+  have high : n * m < (n / d + 1) * base := by
+    apply Nat.lt_of_mul_lt_mul_right (a := d)
+    simpa [Nat.mul_comm d] using hiScaled
+  exact Nat.div_eq_of_lt_le low high
+
+theorem rowExtentCapacity (n d : Nat) (dBig : 1 < d)
+    (nBound : n ≤ 2^28) (dBound : d < 2^32) :
+    n * ((2^64 - 1) / d + 1) / 2^64 = n / d := by
+  apply rowCapacityReciprocal
+  · omega
+  · have h := Nat.div_add_mod (2^64 - 1) d
+    have r := Nat.mod_lt (2^64 - 1) (by omega : 0 < d)
+    rw [Nat.mul_add, Nat.mul_one]
+    omega
+  · have h := Nat.div_add_mod (2^64 - 1) d
+    rw [Nat.mul_add, Nat.mul_one]
+    omega
+  · have h : n * d ≤ 2^28 * 2^32 :=
+      Nat.mul_le_mul nBound (Nat.le_of_lt dBound)
+    omega
+
+theorem nativeSoAColumnFits (capacity row offset width pitch leaf bytes : Nat)
+    (rowBound : row < capacity) (columnBound : offset + width ≤ pitch)
+    (leafBound : leaf + bytes ≤ width) :
+    capacity * offset + row * width + leaf + bytes ≤ capacity * pitch := by
+  have h1 : (row + 1) * width ≤ capacity * width :=
+    Nat.mul_le_mul_right width (by omega)
+  have h2 : capacity * (offset + width) ≤ capacity * pitch :=
+    Nat.mul_le_mul_left capacity columnBound
+  rw [Nat.add_mul, Nat.one_mul] at h1
+  rw [Nat.mul_add] at h2
+  omega
+
+theorem nativeBlockedRowColumnFits (units groups lane block offset width pitch leaf bytes : Nat)
+    (groupBound : groups < units) (laneBound : lane < block)
+    (columnBound : offset + block * width ≤ pitch)
+    (leafBound : leaf + bytes ≤ width) :
+    groups * pitch + offset + lane * width + leaf + bytes ≤ units * pitch := by
+  have h1 : (lane + 1) * width ≤ block * width :=
+    Nat.mul_le_mul_right width (by omega)
+  have h2 : (groups + 1) * pitch ≤ units * pitch :=
+    Nat.mul_le_mul_right pitch (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h1 h2
+  omega
+
+-- During a SoA remap, process columns in descending order. The new
+-- destination of a later column cannot overlap any unread earlier one.
+theorem nativeSoABackwardsGrowth (used oldCapacity newCapacity earlier width later : Nat)
+    (usedBound : used ≤ oldCapacity) (growth : oldCapacity ≤ newCapacity)
+    (separated : earlier + width ≤ later) :
+    oldCapacity * earlier + used * width ≤ newCapacity * later := by
+  have h1 := Nat.mul_le_mul_right width usedBound
+  have h2 := Nat.mul_le_mul_left oldCapacity separated
+  have h3 := Nat.mul_le_mul_right later growth
+  rw [Nat.mul_add] at h2
+  omega
+
+-- The lifetime of one local owner plus its overlapping read-only loan
+-- is one continuous interval. A deferred static destruction point has
+-- the same allocation liveness as the former retained reference.
+theorem nativeRowLoanLifetime (born directEnd loanBorn loanEnd pc : Nat)
+    (ownerAlive : born ≤ loanBorn ∧ loanBorn ≤ directEnd) :
+    ((born ≤ pc ∧ pc < directEnd) ∨ (loanBorn ≤ pc ∧ pc < loanEnd)) ↔
+    (born ≤ pc ∧ pc < max directEnd loanEnd) := by
+  omega
+
+-- Private sort buffer exchange: each store targets an empty owner home.
+-- The final permutation has exactly the original allocations, swapped.
+def moveOrderOwner (destination source : Option Nat) : Option (Option Nat × Option Nat) :=
+  if destination.isNone then some (source, none) else none
+
+def exchangeOrderOwners (a b : Nat) : Option (Option Nat × Option Nat × Option Nat) := do
+  let (temp, first) ← moveOrderOwner none (some a)
+  let (first, second) ← moveOrderOwner first (some b)
+  let (second, temp) ← moveOrderOwner second temp
+  return (first, second, temp)
+
+theorem nativeOrderExchange (a b : Nat) :
+    exchangeOrderOwners a b = some (some b, some a, none) := by
+  rfl
+
+-- An AoS view begins at first*pitch and uses a pointer plus a count.
+-- Every valid field access stays in the original contiguous allocation.
+theorem nativeAoSRowSliceFits (first count row length pitch offset bytes : Nat)
+    (window : first + count ≤ length) (index : row < count)
+    (field : offset + bytes ≤ pitch) :
+    (first + row) * pitch + offset + bytes ≤ length * pitch := by
+  have h : (first + row + 1) * pitch ≤ length * pitch :=
+    Nat.mul_le_mul_right pitch (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega
+
+-- A split-row local borrow has a statically identified source; its
+-- first/count packet restores exactly the logical row of that source.
+theorem nativeAnchoredRowSliceFits (first count row length : Nat)
+    (window : first + count ≤ length) (index : row < count) :
+    first + row < length := by
+  omega
+
+-- With positive extents, comparing the difference of ordered addresses is
+-- equivalent to disjoint half-open byte intervals, without forming an
+-- overflowing one-past address.
+theorem nativePointerRangeDisjoint (a b left right : Nat)
+    (hl : 0 < left) (hr : 0 < right) :
+    (if a ≤ b then left ≤ b - a else right ≤ a - b) ↔
+      (a + left ≤ b ∨ b + right ≤ a) := by
+  split <;> omega
+
+-- A nested field's physical extent lies within its parent column.
+theorem nativeNestedPointerFits (column outer inner child : Nat)
+    (outerFits : outer ≤ column) (childFits : inner + child ≤ column - outer) :
+    outer + inner + child ≤ column := by omega
+
+-- Plain Swiss table columns are disjoint and contain the complete physical
+-- scalar cells at every occupied index. Layout metadata remains static.
+theorem nativeTableKeyCellFits (header capacity pos keyWidth : Nat)
+    (inside : pos < capacity) :
+    header + pos * keyWidth + keyWidth ≤ header + capacity * keyWidth := by
+  have h : (pos + 1) * keyWidth ≤ capacity * keyWidth :=
+    Nat.mul_le_mul_right keyWidth (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega
+
+theorem nativeTableValueCellFits (header capacity pos keyWidth valueWidth : Nat)
+    (inside : pos < capacity) :
+    header + capacity * keyWidth + pos * valueWidth + valueWidth ≤
+      header + capacity * keyWidth + capacity * valueWidth := by
+  have h : (pos + 1) * valueWidth ≤ capacity * valueWidth :=
+    Nat.mul_le_mul_right valueWidth (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega
+
+-- The text key's header pointer occupies exactly eight bytes. No
+-- descriptor is needed in the key column, regardless of text length.
+theorem staticTextTableKeyCellFits (header capacity pos : Nat)
+    (inside : pos < capacity) :
+    header + 8 * pos + 8 ≤ header + 8 * capacity := by omega
+
+-- Source key ownership persists until the capacity preflight succeeds.
+-- A duplicate consumes the incoming key without replacing the existing key.
+theorem uniqueTextKeyTransfer (preflight duplicate : Bool) :
+    let caller := if preflight || duplicate then 0 else 1
+    let inserted := if preflight && !duplicate then 1 else 0
+    let discarded := if duplicate then 1 else 0
+    caller + inserted + discarded = (1 : Nat) := by
+  cases preflight <;> cases duplicate <;> decide
+
+-- Replacing an owning item transfers the incoming header and releases
+-- exactly the preceding cell owner. Failed preflight changes neither.
+theorem uniqueTextHeaderExchange (preflight : Bool) :
+    let incomingSource := if preflight then 0 else 1
+    let incomingDest := if preflight then 1 else 0
+    let previousDest := if preflight then 0 else 1
+    let previousRelease := if preflight then 1 else 0
+    incomingSource + incomingDest = (1 : Nat) ∧
+    previousDest + previousRelease = (1 : Nat) := by
+  cases preflight <;> decide
+
+-- A result borrowed on either control-flow path requires every
+-- possible originating caller owner to outlive the result.
+theorem tableOriginJoin (left right live : Nat → Prop) :
+    (∀ p, left p ∨ right p → live p) ↔
+    ((∀ p, left p → live p) ∧ (∀ p, right p → live p)) := by
+  constructor
+  · intro h
+    exact ⟨fun p hp => h p (Or.inl hp), fun p hp => h p (Or.inr hp)⟩
+  · intro h p hp
+    cases hp with
+    | inl hl => exact h.1 p hl
+    | inr hr => exact h.2 p hr
+
+-- A preflighted table update needs no growth during its insertion phase.
+theorem nativeTableReservedInsert (length additions index limit : Nat)
+    (reserve : length + additions ≤ limit) (next : index < additions) :
+    length + index < limit := by omega
+
+
+-- Normal lexical fallthrough from a live borrowed-use region either
+-- stays inside it or reaches the exact terminal destruction point.
+theorem nativeLoanFallthrough (first last pc : Nat)
+    (inside : first < pc ∧ pc < last) :
+    (first < pc + 1 ∧ pc + 1 < last) ∨ pc + 1 = last := by
+  omega

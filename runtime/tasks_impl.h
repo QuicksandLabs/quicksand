@@ -20,6 +20,7 @@ struct Scheduler {
 #ifdef QS_THREADS
     unsigned active, epoch, closing, waiting;
     TaskLane *lanes;
+    void (*outer_budget_tasks)(State *, WorkBudget *);
 #endif
 };
 
@@ -50,7 +51,7 @@ struct Task {
     Task *left, *right;
     TaskLane *queue;
     State *transfer;
-    unsigned phase;
+    unsigned phase, budgeted;
 #endif
     Value values[];
 };
@@ -147,6 +148,26 @@ static void capture_task_diagnostic(Task *task, State *s) {
 }
 #endif
 
+#ifdef QS_THREADS
+_Static_assert(offsetof(Task, values) == offsetof(Task, phase) + sizeof(uint64_t),
+               "budget flag occupies the task header padding");
+
+static WorkBudget **task_budget_slot(Task *task) {
+#ifdef QS_TASK_WORD_PACKETS
+    unsigned char *after = task_reason_payload(task);
+    if (task_reason_texts(task)) after += task_reason_bytes(TASK_REASON_VALUES);
+    else if (task_reason_headers(task)) after += task_reason_bytes(TASK_REASON_HEADERS);
+    return (WorkBudget **)(void *)after;
+#else
+    return (WorkBudget **)(void *)(task->values + task->arguments + task->results);
+#endif
+}
+
+static WorkBudget *task_budget(Task *task) {
+    return task->budgeted ? *task_budget_slot(task) : NULL;
+}
+#endif
+
 static void task_drain(State *s, TaskScope *scope) {
     while (scope->first) {
         Value task = number((uintptr_t)scope->first);
@@ -155,12 +176,22 @@ static void task_drain(State *s, TaskScope *scope) {
     }
 }
 
+#ifdef QS_THREADS
+static void finish_budget_tasks(State *s, WorkBudget *budget);
+#endif
+
 static void task_call(State *s, Task *task, unsigned lane) {
     TaskScope *outer = s->tasks;
     TaskScope scope = {.pool = task->scope->pool, .lane = lane};
     unsigned line = s->line;
     s->line = task->line;
     s->tasks = &scope;
+#ifdef QS_THREADS
+    WorkBudget *outer_budget = s->budget;
+    void (*outer_budget_tasks)(State *, WorkBudget *) = s->finish_budget_tasks;
+    s->budget = task_budget(task);
+    s->finish_budget_tasks = finish_budget_tasks;
+#endif
 #ifdef QS_NUMA
     PageCache *placement = s->placement;
     if (task->policy != current_cache(s)->policy) {
@@ -193,6 +224,10 @@ static void task_call(State *s, Task *task, unsigned lane) {
     task->secondary = s->secondary;
 #endif
     s->tasks = outer;
+#ifdef QS_THREADS
+    s->budget = outer_budget;
+    s->finish_budget_tasks = outer_budget_tasks;
+#endif
     s->line = line;
     s->tag = s->problem = 0;
     s->reason = (ReasonPayload){0};
@@ -276,6 +311,23 @@ static bool task_claim(Task *task) {
     return false;
 }
 
+/* The task retains its result and can be awaited later, but it must no
+ * longer borrow the lexical budget record when that scope ends. Waiting
+ * here does not consume the task handle or silently serialize its spawn. */
+static void finish_budget_tasks(State *s, WorkBudget *budget) {
+    TaskScope *scope = s->tasks;
+    if (!scope) return;
+    for (Task *task = scope->first; task; task = task->next) {
+        if (task_budget(task) != budget) continue;
+        if (task_claim(task)) {
+            task_call(s, task, scope->lane);
+            task->entry = NULL;
+            __atomic_store_n(&task->phase, TASK_DONE, __ATOMIC_RELEASE);
+        }
+        task->budgeted = false;
+    }
+}
+
 static Task *task_take(TaskLane *lane) {
     Scheduler *pool = lane->pool;
     unsigned index = lane->id;
@@ -296,7 +348,7 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
         State *local = task->transfer;
         *local = (State){.root = heap_root(s), .limit = s->limit, .stack_limit = s->stack_limit,
                          .cpu = s->cpu, .machine = s->machine, .targets = s->targets, .facilities = s->facilities,
-                         .work = INT64_MAX, .spawn = s->spawn, .join = s->join};
+                         .spawn = s->spawn, .join = s->join};
 #ifdef QS_NUMA
         local->pages.policy = task->policy;
 #endif
@@ -393,6 +445,7 @@ static int task_finish_scheduler(State *s, Value *out, Value *handle) {
     task_drain(s, &pool->scope);
 #ifdef QS_THREADS
     task_stop(s, pool);
+    s->finish_budget_tasks = pool->outer_budget_tasks;
 #endif
     s->tasks = pool->outer;
     release((Value){.owner = pool->storage});
@@ -422,6 +475,10 @@ int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsign
     }
 #endif
     s->tasks = &pool->scope;
+#ifdef QS_THREADS
+    pool->outer_budget_tasks = s->finish_budget_tasks;
+    s->finish_budget_tasks = finish_budget_tasks;
+#endif
     *handle = number((uintptr_t)pool);
     rt_track(s, node, handle, task_finish_scheduler);
     return OK;
@@ -456,12 +513,10 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
 #endif
         return failure(s, E_DENIED);
-    bool bounded = s->work != INT64_MAX;
-    for (Frame *frame = s->frame; frame && !bounded; frame = frame->parent) {
-        if (!frame->limits) continue;
-        bounded = true;
-        break;
-    }
+    bool frame_bounded = false;
+    for (Frame *frame = s->frame; frame && !frame_bounded; frame = frame->parent)
+        frame_bounded = frame->limits != NULL;
+    bool bounded = frame_bounded || s->budget;
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_CODES_ONLY
     if (layout & TASK_LAYOUT_REASON_VALUES) return failure(s, E_DENIED);
@@ -484,9 +539,10 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     size_t bytes = sizeof(Task) + (count + results) * sizeof(Value);
 #endif
 #ifdef QS_THREADS
-    bool threaded = !bounded && group->pool->workers > 1;
+    bool threaded = !frame_bounded && group->pool->workers > 1;
     bool transfer = threaded && (layout & TASK_STATE);
     if (transfer) bytes += sizeof(State);
+    if (s->budget) bytes += sizeof(WorkBudget *);
 #ifdef QS_TASK_WORD_PACKETS
     if (threaded && !words) {
         for (unsigned i = 0; i < count; ++i)
@@ -545,15 +601,25 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
 #else
     *handle = number((uintptr_t)task);
 #endif
+#ifdef QS_THREADS
+    if (s->budget) {
+        task->budgeted = true;
+        *task_budget_slot(task) = s->budget;
+    }
+    if (bounded && !threaded) {
+#else
     if (bounded) {
+#endif
         task_call(s, task, group->lane);
         task->entry = NULL;
     }
 #ifdef QS_THREADS
 #ifdef QS_TASK_WORD_PACKETS
-    if (transfer) task->transfer = (State *)(void *)((unsigned char *)task->values + payload + reason_bytes);
+    if (transfer) task->transfer = (State *)(void *)((unsigned char *)task->values + payload + reason_bytes +
+                                                    (task->budgeted ? sizeof(WorkBudget *) : 0));
 #else
-    if (transfer) task->transfer = (State *)(void *)(task->values + count + results);
+    if (transfer) task->transfer = (State *)(void *)((unsigned char *)(task->values + count + results) +
+                                                    (task->budgeted ? sizeof(WorkBudget *) : 0));
 #endif
     if (threaded) task_queue(task);
 #endif

@@ -1,4 +1,5 @@
 #include "check.h"
+#include "unit.h"
 #include "pointers.h"
 #include "links.h"
 #include "proof.h"
@@ -64,7 +65,9 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->restored = false;
     instance->reuse = NULL;
     instance->storage = NULL;
-    instance->full_slots = instance->whole_slots = instance->static_text_slots = instance->borrowed_span_words = instance->packed_slots = instance->dynamic_slice_slots = instance->frame_bytes = instance->saved = instance->compact_frame = instance->call_stack_bytes = 0;
+    instance->whole_text_borrows = NULL;
+    instance->whole_text_plan = NULL;
+    instance->full_slots = instance->whole_slots = instance->unique_whole_slots = instance->static_text_slots = instance->borrowed_span_words = instance->packed_slots = instance->view_list_slots = instance->unique_packed_slots = instance->header_list_slots = instance->owned_text_table_slots = instance->frame_bytes = instance->saved = instance->compact_frame = instance->call_stack_bytes = 0;
     instance->no_calls = false;
     instance->query_facts = NULL;
     instance->projections = NULL;
@@ -73,10 +76,10 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->stack_args = NULL;
     instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
     instance->tail_slots = 0;
-    instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_list_result = instance->compact_raw_known = instance->compact_raw_safe = instance->accounted_calls = instance->static_stack = instance->typed_register_result = instance->task_word_packet = instance->task_reason_values = instance->task_reason_owned = false;
+    instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_text_unique_result = instance->typed_list_result = instance->typed_list_unique_result = instance->compact_raw_known = instance->compact_raw_safe = instance->accounted_calls = instance->static_stack = instance->typed_register_result = instance->task_word_packet = instance->task_reason_values = instance->task_reason_owned = false;
     instance->typed_register_arguments = 0;
-    instance->typed_text_arguments = instance->typed_list_arguments = instance->typed_text_spans = instance->typed_fixed_arguments = 0;
-    instance->typed_list_strides = NULL;
+    instance->typed_table_result = TABLE_RESULT_NONE;
+    instance->typed_text_arguments = instance->typed_list_arguments = instance->typed_text_spans = instance->typed_fixed_arguments = instance->typed_table_arguments = 0;
     instance->typed_text_result = TEXT_HOME_VALUE;
     instance->escapes = NULL;
     instance->uses = NULL;
@@ -86,12 +89,34 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     Type declared = declared_result(instance);
     Node *body = function_body(program, f);
     instance->seed_result = UNKNOWN;
-    if (declared) instance->result = declared;
+    instance->principal_gap = NULL;
+    if (declared) {
+        instance->result = declared;
+        if (program->explain_type_seed) instance->principal_gap = "explicitly declared result, not inferred";
+    } else if (!f->implicit && !f->test &&
+               (!program->skip_type_seed || program->explain_type_seed)) {
+        bool recursive = false;
+        instance->seed_result = principal_result_seed(program, f, instance->args, type_arguments(instance), instance->context, &recursive,
+            program->explain_type_seed ? &instance->principal_gap : NULL);
+        if (instance->seed_result) instance->result = instance->seed_result;
+        else if (program->require_algebraic_result)
+            error(f->name, "unresolved algebraic result for '%s': %s", f->name->text,
+                  instance->principal_gap ? instance->principal_gap : "no principal representation");
+    } else if (program->explain_type_seed) {
+        instance->principal_gap = "declaration outside the current principal result inference";
+    }
     instance->first = instance->last = NULL;
     instance->resources = NULL;
     instance->fold_work = 0;
     instance->text_access = NULL;
+    instance->result_text_view = false;
+    instance->text_result_aliases = 0;
+    instance->table_key_result_loans = instance->table_value_result_loans = 0;
     instance->reason_mask = 0;
+    instance->outcome_result = f->outcome_row;
+    instance->outcome_active = (OutcomeRow){0};
+    instance->typed_return_mask = instance->legacy_custom_mask = 0;
+    instance->outcome_register = instance->outcome_leaf = instance->native_cell_pointers = instance->has_scalar_slices = false;
     instance->active = true;
     instance->slots = 1;
     Check state = {.program = program, .module = f->module, .instance = instance, .usage = instance,
@@ -121,11 +146,19 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         if (f->parallel && f->params[i].name != f->parallel->output) var->immutable = true;
         var->ref.shape = parameter_shape(instance, i);
         var->keywords = f->params[i].rest == KEYWORD_REST;
+        if (type_contains_text_views(var->ref.type) && !string(var->ref.type)) {
+            var->ref.contains_views = true;
+            var->ref.text_owner = (uint16_t)slot;
+        }
         if (string(var->ref.type)) {
             if (!instance->text_access) instance->text_access = allocate((size_t)f->count);
             Param param = f->params[i];
             instance->text_access[i] = param.copy ? TEXT_READ : param.text_access;
-            var->ref.access = param.type ? param.text_access : param.copy ? TEXT_GROW : TEXT_FORWARD + i;
+            var->ref.access = var->ref.text_view ? TEXT_READ : param.type ? param.text_access : param.copy ? TEXT_GROW : TEXT_FORWARD + i;
+            if (!param.copy) {
+                var->ref.text_owner = (uint16_t)slot;
+                var->ref.text_persistent = true;
+            } else if (var->ref.text_view) var->ref.text_local_borrow = true;
         }
     }
     instance->arguments = instance->slots - 1;
@@ -171,10 +204,17 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         emit(&state, f->name, FINISH, 0, 0, 0, VOID);
     }
     if (!declared) {
-        instance->result = state.return_bounds.representation ? state.return_bounds.representation :
+        Type checked = state.return_bounds.representation ? state.return_bounds.representation :
             state.bare_return || !complete ? VOID : NEVER;
-        if (instance->seed_result && instance->seed_result != instance->result)
-            error(f->name, "checked return bounds disagree with the recursive result seed");
+        // Index-pointer representation is still chosen by the native borrow
+        // checker; it is not a difference in the source-level pointee type.
+        if (pointer_type(instance->seed_result) && pointer_type(checked) &&
+            (instance->seed_result ^ checked) == INDEX_POINTER)
+            instance->seed_result = checked;
+        if (instance->seed_result && instance->seed_result != checked)
+            error(f->name, "lowered return representation %s does not match the algebraic result %s",
+                  type_string(checked), type_string(instance->seed_result));
+        instance->result = instance->seed_result ? instance->seed_result : checked;
     } else if (pointer_type(declared)) {
         instance->result |= state.return_bounds.representation & INDEX_POINTER;
     }
@@ -306,9 +346,9 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
             i->recursive = true;
             if (!i->result && !program->skip_type_seed) {
                 bool recursive = false;
-                Type seed = principal_result_seed(program, f, function_body(program, f), i->args, &recursive);
+                Type seed = principal_result_seed(program, f, i->args, type_arguments(i), i->context, &recursive,
+                    program->explain_type_seed ? &i->principal_gap : NULL);
                 if (recursive) i->result = i->seed_result = seed;
-                if (!i->result) i->result = i->seed_result = principal_recursive_seed(program, f, i->args);
             }
             if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);
         }
@@ -393,9 +433,10 @@ static void check_outcomes(Program *program) {
         if (i->mock_contract && (i->reason_mask & ~i->mock_contract->reason_mask))
             error(f->name, "mock of '%s' can propagate an undeclared outcome", f->name->text);
         if (!explicit_result(f) || (trial_generator(f) && !f->outcomes)) continue;
+        unsigned builtin = i->reason_mask & ~(i->typed_return_mask & ~i->legacy_custom_mask);
         for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code) {
-            unsigned mask = code < P_COUNT ? PANIC_MASK : ERROR_MASK;
-            if ((f->reason_mask & mask) && (i->reason_mask & ~f->reason_mask & (1u << code)))
+            unsigned family = code < P_COUNT ? PANIC : ERROR;
+            if (outcome_row_family_count(f->outcome_row, family) && (builtin & ~f->reason_mask & (1u << code)))
                 error(f->name, "undeclared %s type %s", code < P_COUNT ? "panic" : "error", reason_name(code));
         }
         unsigned missing = i->outcomes & ~f->outcomes;
@@ -407,7 +448,34 @@ static void check_outcomes(Program *program) {
     }
 }
 
-static void check_instance(Program *program, Instance *i) {
+static void prepare_instance(Program *program, Instance *i) {
+    if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 || program->coverage ||
+        i->resources || i->needs_cleanup || i->pin_slots || i->thread_entry || i->external_variant ||
+        i->function->inlining == INLINE_CALL || i->function->stack || i->function->heap ||
+        i->function->recursion))
+        unsupported(i->function->name, "typed outcome in this target or constrained frame");
+    if (typed_outcome_return(i) && i == program->main && program->testing)
+        unsupported(i->function->name, "typed root outcomes inside a test launcher");
+    if (typed_outcome_return(i)) {
+        Type result = unit_storage(i->result);
+        bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
+        OutcomePayload failure = {0, 1};
+        bool plain = true;
+        OutcomeRow row = i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
+        for (size_t j = 0; j < row.count; ++j) {
+            OutcomeAlternative item = row.items[j];
+            if (!item.payload) continue;
+            if (!plain_outcome_payload(item.payload) ||
+                !outcome_payload_union(&failure, native_outcome_payload_layout(item.payload))) {
+                plain = false;
+                break;
+            }
+        }
+        OutcomeLayout layout;
+        i->outcome_register = scalar && plain && !i->legacy_custom_mask &&
+            outcome_layout(native_outcome_payload_layout(result), failure, ERROR | PANIC, false, &layout) &&
+            layout.bytes <= 16 && layout.payload_bytes <= 8;
+    }
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);
@@ -415,17 +483,22 @@ static void check_instance(Program *program, Instance *i) {
     }
     if (i->arrays) prepare_first_touch(i);
     if (i->compact_call && !i->restored) verify_compact_call(i);
+    if (started) i->checking_ns += nanos() - started;
+}
+
+static void finish_instance(Program *program, Instance *i) {
+    uint64_t started = program->timings ? nanos() : 0;
     if (!i->storage) assign_storage(i, program);
 #ifdef QS_AUDIT_NATIVE
     else {
         Instance expected = *i;
         expected.storage = NULL;
-        expected.saved = expected.frame_bytes = expected.full_slots = expected.whole_slots = expected.static_text_slots = expected.borrowed_span_words = expected.packed_slots = expected.dynamic_slice_slots = expected.call_stack_bytes = 0;
+        expected.saved = expected.frame_bytes = expected.full_slots = expected.whole_slots = expected.unique_whole_slots = expected.static_text_slots = expected.borrowed_span_words = expected.packed_slots = expected.view_list_slots = expected.unique_packed_slots = expected.header_list_slots = expected.owned_text_table_slots = expected.call_stack_bytes = 0;
         expected.reads_cpu = 0;
         assign_storage(&expected, program);
         if (expected.saved != i->saved || expected.frame_bytes != i->frame_bytes ||
-            expected.full_slots != i->full_slots || expected.whole_slots != i->whole_slots ||
-            expected.static_text_slots != i->static_text_slots || expected.borrowed_span_words != i->borrowed_span_words || expected.packed_slots != i->packed_slots || expected.dynamic_slice_slots != i->dynamic_slice_slots || expected.call_stack_bytes != i->call_stack_bytes || expected.reads_cpu != i->reads_cpu ||
+            expected.full_slots != i->full_slots || expected.whole_slots != i->whole_slots || expected.unique_whole_slots != i->unique_whole_slots ||
+            expected.static_text_slots != i->static_text_slots || expected.borrowed_span_words != i->borrowed_span_words || expected.packed_slots != i->packed_slots || expected.view_list_slots != i->view_list_slots || expected.unique_packed_slots != i->unique_packed_slots || expected.header_list_slots != i->header_list_slots || expected.owned_text_table_slots != i->owned_text_table_slots || expected.call_stack_bytes != i->call_stack_bytes || expected.reads_cpu != i->reads_cpu ||
             memcmp(expected.storage, i->storage, (size_t)i->slots * sizeof(Storage)))
             fatal("restored register layout differs from fresh allocation");
     }
@@ -433,6 +506,11 @@ static void check_instance(Program *program, Instance *i) {
     if (!i->restored) save_checks(program, i);
     prove_ranges(program, i);
     if (started) i->checking_ns += nanos() - started;
+}
+
+static void check_instance(Program *program, Instance *i) {
+    prepare_instance(program, i);
+    finish_instance(program, i);
 }
 
 static void retain_entries(Program *program, Instance *checked) {
@@ -579,9 +657,21 @@ void analyze(Program *program) {
     link_cleanup(program);
     if (program->has_tasks) resolve_tasks(program);
     resolve_stack_arguments(program);
+    infer_table_result_loans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     select_typed_arguments(program);
-    parallel(program, check_instance);
+    bool cells = projected_cell_candidates(program);
+    bool tables = native_table_call_candidates(program);
+    bool text_results = native_unique_text_result_candidates(program);
+    bool list_results = native_unique_list_result_candidates(program);
+    if (cells || tables || text_results || list_results) {
+        parallel(program, prepare_instance);
+        if (cells) select_native_cells(program);
+        if (tables) select_native_table_calls(program);
+        if (text_results) select_native_unique_text_results(program);
+        if (list_results) select_native_unique_list_results(program);
+        parallel(program, finish_instance);
+    } else parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);
     index_callers(program);
     propagate_ranges(program);

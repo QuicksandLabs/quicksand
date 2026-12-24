@@ -12,7 +12,7 @@ class Output(CompilerCase):
             ('n = [1, 2]\nprint(n.sum())', b"3\n", b"rt_print_word"),
             ('x = [true, false]\nprint(x[1])', b"false\n", b"rt_print_flag"),
             ('x = ["alpha", "beta"]\nprint(x[1])', b"beta\n", b"rt_print_text"),
-            ('a = {"one": 1, "two": 2}\nprint(a)', b"{one: 1, two: 2}\n", b"rt_print_table"),
+            ('a = {"one": 1, "two": 2}\nprint(a)', b"{one: 1, two: 2}\n", b"rt_print_static_text_table"),
         ]:
             with self.subTest(source=source):
                 self.source(source)
@@ -93,13 +93,32 @@ show(int n) {
 show(300)
 """)
         listing = self.command("build", "--asm").stdout
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertNotIn(b"<rt_view_packed>", listing)
+        self.assertNotIn(b"<rt_move_view_packed>", listing)
         self.assertIn(b"<rt_print_packed_i32>", listing)
         reader, writer = os.pipe()
         try:
             os.close(reader)
             result = subprocess.run([self.work / "main"], stdout=writer, stderr=subprocess.PIPE, timeout=10)
             self.assertEqual((result.returncode, result.stderr), (1, b"err at line 5: WriteFailed\n"))
+        finally:
+            os.close(writer)
+
+    def test_plain_row_print_loan_failure_keeps_reason_and_cleanup(self):
+        self.source("""
+struct Row { int x; double y }
+soa xs=[Row(1,2.5),Row(3,4.5)]
+print(xs,xs[0])
+""")
+        listing=self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_new_unique_rows>", listing)
+        self.assertNotIn(b"<rt_rows_", listing)
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result=subprocess.run([self.work / "main"], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1,b"err at line 4: WriteFailed\n"))
         finally:
             os.close(writer)
 
@@ -122,7 +141,8 @@ show([3,-7,11],1)
                 for helper in (b"rt_print_word", b"rt_print_flag", b"rt_print_float"):
                     self.assertIn(b"<" + helper + b">", asm)
                 self.assertNotIn(b"allocate_value:\n", asm)
-                for helper in (b"release", b"rt_new_packed"):
+                self.assertNotIn(b"<rt_new_packed>", asm)
+                for helper in (b"release", b"rt_new_unique_packed"):
                     entry = re.search(rb"(?m)^" + helper + rb":\n([0-9a-f]+)", asm)
                     self.assertIsNotNone(entry)
                     self.assertEqual(int(entry[1], 16) % 8, 0)
@@ -157,14 +177,14 @@ show([7],0)
 show(list(int) xs, bool reverse) {
     mut label = "ab"
     if reverse { label = "xyz" }
-    print(xs[0], label, label[::-1], label[1:], sep="/", end="!")
+    print(xs[0], label, label[:], label[1:], sep="/", end="!")
 }
 show([7],false)
 show([8],true)
 """)
-        self.assertEqual(self.command("run").stdout, b"7/ab/ba/b!8/xyz/zyx/yz!")
+        self.assertEqual(self.command("run").stdout, b'7/ab/ab/b!8/xyz/xyz/yz!')
         asm = self.command("build", "--asm").stdout
-        self.assertIn(b"\nrt_print_text:", asm)
+        self.assertNotIn(b"\nrt_print_text:", asm)
         self.assertIn(b"\nrt_print_whole:", asm)
 
     def test_scalar_output_failure_retains_source_location(self):
@@ -266,10 +286,10 @@ show([42])
                 x = ("ab" * 2100)[:width]
                 source = f"""
 s = "{x}"
-values = [s[::-1], "", s, "end"]
-print(values, values[::-1], sep = "|", end = "!")
+values = [s[:], "", s, "end"]
+print(values, values[:], sep = "|", end = "!")
 """
-                self.output(source, f"[{x[::-1]}, , {x}, end]|[end, {x}, , {x[::-1]}]!")
+                self.output(source, f"[{x}, , {x}, end]|[{x}, , {x}, end]!")
 
     def test_mixed_nested_formats(self):
         self.output("""

@@ -10,7 +10,7 @@ typedef struct {
 } Launch;
 
 static inline void launch_state(State *s, Launch layout, Machine *machine, uintptr_t *targets, CpuResolver resolve) {
-    *s = (State){.limit = MAX_HEAP, .work = INT64_MAX, .cpu = layout.flags & START_CPU_MASK,
+    *s = (State){.limit = MAX_HEAP, .cpu = layout.flags & START_CPU_MASK,
                  .stack_limit = layout.flags & ~(STACK_GRANULE - 1u), .machine = machine,
                  .input = layout.flags & START_READER ? (unsigned char *)(targets + layout.slots) : NULL,
                  .facilities = machine ? machine->facilities : 0, .targets = targets};

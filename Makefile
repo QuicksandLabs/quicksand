@@ -35,7 +35,7 @@ IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
          build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
 
 .DELETE_ON_ERROR:
-.PHONY: test-c sanitize-c all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check
+.PHONY: test-c sanitize-c all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check value-inventory value-free ownership-inventory ownership-static principal-inventory principal-regressions principal-result-gate principal-test-inventory principal-test-result-gate
 all: qs
 
 build:
@@ -66,8 +66,8 @@ build/rt-number_text.o: src/number_text.c Makefile | build
 build/v3-vector.o build/mtv3-vector.o: runtime/vector.c Makefile | build
 	$(CC) $(CPPFLAGS) $(WARN) $(RTFLAGS) -DQS_CPU=3 -march=x86-64 -MMD -MP -c $< -o $@
 
-build/rt-vector.o build/rt-sort.o build/v3-vector.o build/rt-probe.o \
-build/mt-vector.o build/mt-sort.o build/mtv3-vector.o build/mt-probe.o: RTFLAGS += -O3
+build/rt-vector.o build/rt-sort.o build/v3-vector.o build/rt-probe.o build/rt-native_probe.o \
+build/mt-vector.o build/mt-sort.o build/mtv3-vector.o build/mt-probe.o build/mt-native_probe.o: RTFLAGS += -O3
 
 build/linux.o: runtime/linux.S | build
 	$(CC) -c $< -o $@
@@ -275,6 +275,33 @@ fuzz: build/qs-sanitize $(FUZZ_DRIVER)
 examples: qs
 	python3 -B tests/example_runner.py $(EXAMPLE_ARGS)
 
+principal-inventory: qs
+	python3 -B tests/verification/principal_inventory.py --generated
+
+principal-regressions: qs
+	python3 -B tests/verification/principal_inventory.py --generated --baseline tests/verification/principal_inventory_baseline.json
+
+principal-result-gate: qs
+	python3 -B tests/verification/principal_inventory.py --generated --baseline tests/verification/principal_inventory_baseline.json --require-zero
+
+principal-test-inventory: qs
+	python3 -B tests/verification/principal_test_inventory.py --jobs $(TEST_JOBS) --json build/principal-test-inventory.json
+
+principal-test-result-gate: qs
+	python3 -B tests/verification/principal_test_inventory.py --jobs $(TEST_JOBS) --json build/principal-test-inventory.json --require-zero
+
+value-inventory:
+	python3 -B tests/verification/value_inventory.py
+
+value-free:
+	python3 -B tests/verification/value_inventory.py --require-zero
+
+ownership-inventory:
+	python3 -B tests/verification/value_inventory.py --ownership
+
+ownership-static:
+	python3 -B tests/verification/value_inventory.py --ownership --require-zero
+
 verify: $(if $(filter --inventory,$(VERIFY_ARGS)),,qs)
 	python3 -B tests/verification/run.py $(VERIFY_ARGS)
 
@@ -289,7 +316,7 @@ bench-compile: qs
 
 RUNTIME_TEST = tests/runtime.c tests/tables.c tests/samples.c tests/trial.c tests/foreign.c $(wildcard runtime/*.c) src/number_text.c runtime/linux.S
 
-RUNTIME_HEADERS = $(wildcard runtime/*.h) src/parallel.h src/table_layout.h src/row_layout.h src/number_text.h src/unicode.h src/search.h src/heap_layout.h \
+RUNTIME_HEADERS = $(wildcard runtime/*.h) src/parallel.h src/table_layout.h src/row_layout.h src/number_text.h src/unicode.h src/text_edit.h src/search.h src/text_view_list_layout.h src/heap_layout.h \
 	src/types.h src/numeric.h src/native_fma.h src/native_integer.h src/native_machine.h src/cpu.h src/sample_layout.h \
 	src/trial_layout.h src/foreign.h src/task_layout.h
 

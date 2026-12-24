@@ -6,10 +6,805 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_goto_selectors_and_label_flow_have_algebraic_constraints(self):
+        source = """
+generic T
+pick(T n) {
+    goto [one,two][n]
+one: return 11
+two: return 22
+}
+choose(int n) {
+    if n >= 0 && n < 3 {
+        goto [first, middle, last][n]
+    }
+    return 0
+first: return 11
+middle: return 22
+last: return 33
+}
+back(int n) {
+    total=0
+again:
+    if n <= 0 { goto done }
+    total += n
+    n--
+    goto again
+done:
+    return total
+}
+int64 union Op { Add() = -23; Sub() = 0; End() = 9223372036854775807 }
+step(Op op, int value) {
+    goto [add, sub, stop][op]
+add: return value + 1
+sub: return value - 1
+stop: return value
+}
+print(pick((uint64)1),choose(-1),choose(2),back(4))
+match pick(3) {ok(v)=>print(v) panic(e)=>print(e)}
+print(step(Add(),5),step(Sub(),7),step(End(),99))
+"""
+        self.source(source)
+        expected = b"22 0 33 10\nOutOfBounds\n6 6 99\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertIn(b"goto selector", self.report(source, "pick").stdout)
+        self.assertIn(b"OutOfBounds", self.report(source, "choose").stdout)
+        union_report = self.report(source, "step").stdout
+        self.assertNotIn(b"OutOfBounds", union_report)
+        self.assertNotIn(b"OverBudget", union_report)
+        self.assertIn(b"OverBudget", self.report(source, "back").stdout)
+        for invalid, diagnostic in (
+            ("bad(bool n) { goto [one][n]\none: return 1 }", b"checked integer index"),
+            ("bad(wrap int n) { goto [one][n]\none: return 1 }", b"checked integer index"),
+            ("union Mode { A(); B() }\nbad(Mode op) { goto [one][op]\none: return 1 }", b"one label per variant"),
+            ("union Mode { A(int n); B() }\nbad(Mode op) { goto [one,two][op]\none: return 1\ntwo: return 2 }", b"payloads"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIn(diagnostic, self.report(invalid, "bad", 1).stderr)
+
+    def test_join_preserves_text_encoding_and_owns_the_result(self):
+        source = r"""
+narrow(utf8 text) { return text.lines().join("|") }
+wide(utf16 text) { return text.lines().join("!") }
+raw(str text) { return text.split(",").join() }
+sliced(utf8 text) { return narrow(text[1:]) }
+empty(list(str) xs) { return xs.join() }
+sets(set(str) xs) { return xs.join("|") }
+dicts(dict(int,str) xs) { return xs.join() }
+print(narrow("a\nb"),wide("a\u{2028}b"),raw("a,b"),sliced("xa\nb"),empty([]),sets({"s"}),dicts({1:"d"}),sep="/")
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"a|b/a!b/ab/a|b//s/d\n")
+        report=self.command("lower","--inference-all").stdout
+        self.assertIn(b"wide: algebraic result utf16",report)
+        self.assertIn(b"narrow: algebraic result utf8",report)
+        self.assertIn(b"dicts: algebraic result str",report)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        bad="bad(list(int) xs) { return xs.join() }"
+        self.assertIn(b"join requires a collection of strings", self.report(bad,"bad",1).stderr)
+        self.assertIn(b"at most one positional argument", self.report(
+            'bad(list(str) xs) { return xs.join(",", "|") }',"bad",1).stderr)
+
+    def test_iteration_writes_constrain_existing_storage_and_cursor_values(self):
+        source = """
+change(int n) {
+    xs=[i for i in 1..n]
+    for x in xs { x*=2 }
+    for x in xs { x=x+1 }
+    return xs
+}
+scan() heap(0,static) {
+    g=(n*2 for n in 1..6 if n%2==0)
+    seen=0
+    for v in g { v+=1; seen+=v }
+    return seen+(g.next() ?? 0)
+}
+next_word(word) { for x in word { x++ }; return word }
+upgrade(mutable(ascii) word) { for x in word { x++ }; return word }
+s="abcd"
+r=s[:]
+mutable(ascii) a="xyz"
+print(change(4),scan(),next_word(copy(r)),upgrade(a),s,r,a)
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"[3, 5, 7, 9] 27 bcde yz{ abcd abcd xyz\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.assertIn(b"store ",self.report(source,"change").stdout)
+        self.source('bad(word) { for x in word { x++ }; return word }\ns="abc"\nprint(bad(s[:]))')
+        self.command("check","--require-algebraic-result",status=1)
+        self.source('bad() { let xs=[1,2]; for x in xs { x++ }; return xs }\nprint(bad())')
+        self.command("check","--require-algebraic-result",status=1)
+
+    def test_dependent_cast_resolves_the_instantiated_target(self):
+        source = """
+generic T
+inspect(T x) { T n=(T)1; return x,n,sizeof(T),alignof(T) }
+generic T
+identity(T value) { return (T)value }
+generic T
+narrow(T hint,int value) { return (T)value }
+uint64 x=9
+int8 y=-8
+print(inspect(x),inspect(y),identity("text"),narrow(y,127))
+match narrow(y,300) { ok(v)=>print(v) panic(e)=>print(e) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"(9, 1, 8, 8) (-8, 1, 1, 1) text 127\nCastOutOfRange\n")
+        self.assertIn(b"narrow: algebraic result int8",self.command("lower","--inference-all").stdout)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+
+    def test_large_constraint_graph_keeps_sparse_high_term_edges(self):
+        updates="\n".join(f"x += {i}" for i in range(721))
+        source=f"grow(bool skip, wrap int x) {{ if !skip {{ {updates} }}; return x }}\nprint(grow(true,3),grow(false,7))"
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"3 259567\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        count=1024
+        source="\n".join([f"noinline step{i}(int x) {{ return x+{i} }}" for i in range(count)]+
+            ["main() {","x=0"]+[f"x += step{i}(0)" for i in range(count)]+["print(x)","}"])
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"523776\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+
+    def test_long_binary_spine_preserves_left_to_right_constraints(self):
+        count=64
+        params=", ".join(f"int x{i}" for i in range(count))
+        args=", ".join(str(i+1) for i in range(count))
+        expr=" + ".join(f"x{i} * {i+3}" for i in range(count))
+        self.source(f"noinline add({params}) {{ return {expr} }}\nprint(add({args}))")
+        expected=f"{sum((i+1)*(i+3) for i in range(count))}\n".encode()
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,expected)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("noinline checked(int x) { return x+1-1 }\n"
+                    "match checked(2147483647) { ok(v)=>print(v) panic(e)=>print(e) }")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"IntegerOverflow\n")
+
+    def test_large_label_table_uses_one_flat_return_join(self):
+        labels = [f"item{j}" for j in range(367)]
+        arms = "\n".join(f"{label}: return {j + 1234}" for j, label in enumerate(labels))
+        self.source(f"choose(uint64 n) {{ goto [{', '.join(labels)}][n]\n{arms}\n}}\nprint(choose(0),choose(366))")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"1234 1600\n")
+
+    def test_comptime_expression_has_no_runtime_evaluation_effects(self):
+        source = """
+tile() { return comptime isqrt(target.cache.l2.size / (3 * sizeof(float))) }
+dynamic() { return cpu.here.page.size + cpu.page.size }
+main() { print(tile(), dynamic()) }
+"""
+        self.source(source)
+        for cpu, tile in (("zen5", 295), ("generic", 104), ("icelake", 209), ("alderlake", 330)):
+            with self.subTest(cpu=cpu):
+                expected = f"{tile} 8192\n".encode()
+                self.assertEqual(self.command("run", "--require-algebraic-result", "--cpu=" + cpu).stdout, expected)
+                self.command("build", "--no-type-seed", "--no-cache", "--cpu=" + cpu)
+                reference = (self.work / "main").read_bytes()
+                self.command("build", "--require-algebraic-result", "--no-cache", "--cpu=" + cpu)
+                self.assertEqual(reference, (self.work / "main").read_bytes())
+        report = self.report(source, "tile").stdout
+        self.assertIn(b"uint64", report)
+        self.assertNotIn(b"effects", report)
+        self.assertNotIn(b"reasons", report)
+        self.source("bad(int n) { return comptime n+1 }\nprint(bad(1))")
+        self.assertIn(b"deterministic constant", self.command("check", status=1).stderr)
+
+    def test_legacy_thread_handle_has_distinct_join_contract(self):
+        source="""
+#from <thread> import start,join
+noinline worker(int n) { return [n,n+1] }
+noinline run(int n) {
+    w=start(worker,n)
+    return join(w)
+}
+print(run(7))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"[7, 8]\n")
+        self.assertIn(b"run: algebraic result list(int)",self.command("lower","--inference").stdout)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("""
+noinline worker(int n) { return n+1 }
+noinline run(int n) {
+    thread.scope { thread.start(worker,n) }
+    t=thread.start(worker,n)
+    return thread.join(t)
+}
+print(run(7))
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"8\n")
+        self.assertIn(b"join expects a thread handle",self.report(
+            "worker(int n) { return n }\nbad(int n) { t=spawn worker(n); return join(t) }","bad",1).stderr)
+        self.assertIn(b"await expects a task",self.report(
+            "worker(int n) { return n }\nbad(int n) { t=thread.start(worker,n); return await t }","bad",1).stderr)
+
+    def test_imported_builtin_signatures_respect_lexical_resolution(self):
+        direct="""
+#from <stdio> import print,read_int,stdin
+#from <stdlib> import rand
+run() { print(read_int(stdin),rand()) }
+apply (rand=(){return 41}) { run() }
+"""
+        qualified="""
+#import <stdio> as io
+#import <stdlib> as std
+run() { io.print(io.read_int(stdin),std.rand()) }
+apply (rand=(){return 41}) { run() }
+"""
+        for source in (direct,qualified):
+            self.source(source)
+            self.assertEqual(self.command("run","--require-algebraic-result",stdin=b"7\n").stdout,b"7 41\n")
+            self.assertIn(b"run: algebraic result void",self.command("lower","--inference").stdout)
+            self.command("build","--no-type-seed","--no-cache")
+            reference=(self.work/"main").read_bytes()
+            self.command("build","--require-algebraic-result","--no-cache")
+            self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("rand() { return false }\nrun() { return rand() }\nprint(run())")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"false\n")
+
+    def test_disjoint_predicate_constrains_pointer_arguments(self):
+        source="""
+noinline swap(restrict int *a,restrict int *b) { x=*a; *a=*b; *b=x }
+noinline relay(int *a,int *b) { assert disjoint(a,b); swap(a,b) }
+x=1
+y=2
+relay(&x,&y)
+print(x,y)
+match relay(&x,&x) { panic(e)=>print(e) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"2 1\nAssertionFailed\n")
+        self.assertIn(b"relay: algebraic result void",self.command("lower","--inference").stdout)
+        self.assertIn(b"disjoint pointer constraint",self.report("test_ptr(a,b) { return disjoint(a,b) }","test_ptr").stdout)
+        self.assertIn(b"disjoint expects two pointers",self.report("bad(int a,int b) {return disjoint(a,b)}","bad",1).stderr)
+
+    def test_stream_store_constrains_writable_native_cell_types(self):
+        source="""
+noinline write(xs,n,value) { stream(xs[n],value); return xs }
+print(write([1,2,3],1,99))
+match write([1,2,3],3,99) { ok(v)=>print(v) panic(e)=>print(e) }
+"""
+        self.assertIn(b"stream storage constraint",self.report(source,"write").stdout)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"[1, 99, 3]\nOutOfBounds\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        invalid="bad(list(int8) xs) { stream(xs[0],1); return xs }"
+        self.assertIn(b"stream requires a list of 32-bit or 64-bit integers or floats",
+                      self.report(invalid,"bad",1).stderr)
+        self.source("stream(int a,int b) { return a+b }\nrun(int n) { return stream(n,2) }\nprint(run(4))")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"6\n")
+
+    def test_work_allowance_lexical_linear_constraints(self):
+        source = """
+noinline work(int n) {
+    b=Budget(fuel=Fuel(n))
+    consumed=0
+    apply (budget=b) { for i in 1..2 { consumed+=i } }
+    apply (budget=b) { consumed++ }
+    return consumed
+}
+for n in [1,2,3] {
+    match work(n) { ok(v)=>print(v) err(e)=>print(e) }
+}
+"""
+        self.source(source)
+        expected = b"OverBudget\n4\n4\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        report = self.report(source, "work").stdout
+        self.assertIn(b"store int into int64", report)
+        self.assertIn(b"OverBudget", report)
+        for body, diagnostic in (
+            ("b=Fuel(n); return b", b"only be used with apply"),
+            ("b=Fuel(n); apply (budget=b) { apply (budget=b) { return 1 } }", b"already active"),
+            ("b=n; apply (budget=b) { return 1 }", b"budget needs a Fuel or Budget binding"),
+            ("b=Fuel(true); apply (budget=b) { return 1 }", b"incompatible types"),
+            ("mut b=Fuel(n); return 1", b"new immutable binding"),
+            ("b=Fuel(n); c=Budget(fuel=b); return 1", b"cannot copy a work allowance"),
+        ):
+            with self.subTest(body=body):
+                self.assertIn(diagnostic, self.report("bad(int n) { "+body+" }", "bad", 1).stderr)
+        self.source("Fuel(int n) { return n+1 }\nwork(int n) { x=Fuel(n); return x }\nprint(work(3))")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"4\n")
+
+    def test_linked_node_pool_allocators_and_nullable_head_constraints(self):
+        source = """
+struct Node { int val; Node *? next; Node *? prev; links next <-> prev }
+struct Ring { pool(Node) nodes; Node *? head }
+noinline standalone(int x) {
+    nodes = pool(Node)
+    a = new(nodes) Node{val=x,next=none}
+    result = a->val
+    free(a)
+    return result
+}
+noinline region(int x) {
+    owner = arena()
+    a = new(owner) Node{x}
+    return a->val
+}
+noinline push(Ring *r, int v) {
+    n = new(r->nodes) Node{v}
+    h = r->head
+    if h == none {
+        n->next = n
+        r->head = n
+    } else {
+        p = h->prev
+        if p != none {
+            p->next = n
+            n->next = h
+        }
+    }
+}
+noinline remove(Ring *r, Node *n) {
+    p = n->prev
+    q = n->next
+    if p != none && p != n { p->next = q }
+    if r->head == n { r->head = q if q != n else none }
+    free(n)
+}
+ring = Ring()
+push(&ring, 10)
+push(&ring, 20)
+for i in 1..2 {
+    n = ring.head
+    if n != none { print(n->val); remove(&ring,n) }
+}
+print(ring.head == none,standalone(42),region(19))
+noinline cycles(int count) heap(1KiB) {
+    r=Ring()
+    for i in 1..count {
+        push(&r,i)
+        h=r.head
+        if h != none { assert h->val == i; remove(&r,h) }
+    }
+    return r.head == none
+}
+print(cycles(20))
+"""
+        self.source(source)
+        expected = b"10\n20\ntrue 42 19\ntrue\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertIn(b"OutOfMemory", self.report(source, "push").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "remove").stdout)
+        # The algebraic conversion never authorizes an unchecked nullable
+        # pointer: the normal static presence checker must reject this.
+        self.source(source + "\nbad(Ring *r) { h=r->head; remove(r,h) }\nbad(&ring)")
+        self.assertIn(b"cannot convert Node *? to Node *", self.command("check", status=1).stderr)
+        invalid = """
+struct Node { Node *? next; Node *? prev; links next <-> prev }
+struct Other { Other *? next; Other *? prev; links next <-> prev }
+bad() { nodes=pool(Node); n=new(nodes) Other{}; free(n) }
+"""
+        self.assertIn(b"node type does not match its pool", self.report(invalid,"bad",1).stderr)
+
+    def test_vector_lane_types_arithmetic_masks_and_intrinsics_infer(self):
+        self.source("""
+work(float4 a, float4 b) {
+    c = fma(b, float4(2, 2, 2, 2), a)
+    m = c > 5.0
+    d = select(m, c, float4(w=0, y=0, x=0, z=0))
+    return d.sum(), m.any(), m.all(), a.dot(b), a.x
+}
+quotient(int2 a) { return a / int2(2, 4) }
+print(work(float4(1,2,3,4), float4(2,2,2,2)), quotient(int2(8,12)).sum())
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"(21.0, true, false, 20.0, 1.0) 7.0\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_cpu_profile_specializations_and_internal_library_functions_infer_results(self):
+        self.source("""
+bits(int n) { return popcount(n) }
+scaled(int n) { return target.vector.bytes + (uint64)bits(n) }
+leaf(int n) target(v4, v3, v2, default) { return scaled(n) }
+identity() { return target.arch == "x86_64" && target.os == "linux" }
+print(dispatch(v4, v3, v2, default) { scaled(1) }, leaf(3), identity())
+""")
+        for level, expected in ((1, b"17 18 true\n"), (3, b"33 34 true\n")):
+            with self.subTest(level=level):
+                target = f"--target=x86-64-v{level}"
+                self.assertEqual(self.command("run", target, "--require-algebraic-result").stdout, expected)
+                self.command("build", target, "--no-type-seed", "--no-cache")
+                reference = (self.work / "main").read_bytes()
+                self.command("build", target, "--require-algebraic-result", "--no-cache")
+                self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("""
+private identity(int x) { return x }
+int api(int x) { return identity(x) }
+""")
+        self.command("build", "--lib", "shared", "main.q", "-o", "libapi.so", "--require-algebraic-result")
+        self.assertIn(b"identity: algebraic result int", self.command(
+            "build", "--lib", "shared", "main.q", "-o", "libapi.so", "--inference-all").stdout)
+
+    def test_scalar_math_intrinsics_constrain_width_and_outcomes(self):
+        self.source("""
+#import <math>
+counts(uint64 x) { return popcount(x), math.lzcnt(x), tzcnt(x) }
+arithmetic(int8 x) { return saturating_add(x, 3), wrapping_add(x, 2), checked_add(x, 3) ?? (int8)0 }
+roots(double x) { return sqrt(x), isqrt(x) ?? 0 }
+choose(bool flag, uint16 x) { return select(flag, x, 0) }
+product(uint64 x, uint64 y) { return mulhi(x, y) }
+print(counts(16), arithmetic(126), roots(9.0), choose(false, 17), product(4294967296, 4294967296))
+""")
+        expected = b"(1, 59, 4) (127, -128, 0) (3.0, 3) 0 1\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        report = self.report("try_add(int8 x) { return checked_add(x, 1) }", "try_add").stdout
+        self.assertIn(b"deferred reasons none", report)
+
+    def test_closed_scalar_summaries_preserve_typed_and_builtin_outcomes(self):
+        self.source("""
+struct Bad { int code }
+leaf(int x) {
+    if x < 0 { return err(Bad(x)) }
+    if x == 0 { return none }
+    return x
+}
+relay(int x) { return leaf(x) }
+consume(int x) {
+    return match relay(x) {
+        ok(n) => n
+        none => 17
+        err(Bad e) => e.code
+    }
+}
+emit(int x) { print(x); return x }
+quiet(int x) {
+    return match emit(x) { ok(n) => n, err(WriteFailed) => -1 }
+}
+print(consume(-2), consume(0), consume(9), quiet(5))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"5\n-2 17 9 5\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_machine_selection_and_placement_directives_keep_lexical_types(self):
+        self.source("""
+divide(int x) { isel {avoid:[div]} { return floordiv(x, 7) } }
+pinned(int x) {
+    temp1 int k = x + 1
+    release k
+    return isel(lea) k + 4
+}
+sum(list(int) xs, int x, bool plus) {
+    total = 0
+    unswitch(plus) for v in xs {
+        value = hoist(x*x)
+        if plus { total += value + v } else { total -= value + v }
+    }
+    return total
+}
+print(divide(42), pinned(6), sum([1,2,3], 2, true))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"6 11 18\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_inference_report_reuses_command_analysis_without_execution(self):
+        self.source("""
+inc(int x) { return x + 1 }
+print(inc(4))
+""")
+        for command in ("lower", "build", "run", "check"):
+            with self.subTest(command=command):
+                report = self.command(command, "--inference-all").stdout
+                self.assertIn(b"inc: algebraic result int", report)
+                self.assertIn(b"inference report complete: 1 instances", report)
+                self.assertNotIn(b"\n5\n", report)
+                self.assertFalse((self.work / "main").exists())
+        self.source("""
+inc(int x) { return x + 1 }
+test "inc" { assert inc(4) == 5 }
+""")
+        report = self.command("test", "--inference-all").stdout
+        self.assertIn(b"inc: algebraic result int", report)
+        self.assertNotIn(b"PASS inc", report)
+        self.assertIn(b"inference report complete: 1 instances", report)
+
+    def test_default_contextual_choice_preserves_native_width(self):
+        self.source("""
+uint8? maybe(bool present) { return (uint8)7 if present else none }
+read(bool present) { return maybe(present) ?? 0 }
+choose(bool flag, uint8 n) { return n if flag else 0 }
+print(read(true), read(false), choose(true, 9), choose(false, 9))
+""")
+        report = self.command("lower", "--inference").stdout
+        for name in (b"read", b"choose"):
+            self.assertIn(name + b": algebraic result uint8", report)
+        self.assertEqual(self.command("run").stdout, b"7 0 9 0\n")
+        self.command("build", "--no-type-seed")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_principal_results_with_scheduler_and_apply_contexts(self):
+        source = """
+identity(x) {return x}
+work(int n) {
+    apply (budget=Fuel(100)) {
+        mut i=0
+        while i<n {i++}
+        return i
+    }
+}
+pair(int n) {
+    first=spawn identity(n)
+    second=spawn identity(true)
+    return await first,await second
+}
+apply (sched=Scheduler(threads=2)) {print(pair(5),work(3))}
+apply (sched=Scheduler(threads=3)) {print(pair(6),work(4))}
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"identity: algebraic result int", b"identity: algebraic result bool",
+                      b"pair: algebraic result (int, bool)",b"work: algebraic result int"):
+            self.assertIn(entry,report)
+        self.assertIn(b"inference instance:",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"(5, true) 3\n(6, true) 4\n")
+        self.command("build","--no-type-seed","--require-algebraic-result",status=1)
+
+    def test_principal_refinement_guards_inherited_fields_and_record_interpolation(self):
+        source = """
+type Port = int where self > 0
+listen(Port p) {return p+1}
+checked(int n) {if n>0 {return listen(n)};return 0}
+dyn class Carrier {price(int n) {return n}}
+dataclass Bike extends Carrier {int fee;price(int n) {return this.fee+n}}
+dataclass Sensor {str name;list(int) readings}
+describe(Sensor item) {return f"sensor {item}"}
+parse(str duration) {print(int(ms).parse(duration))}
+print(checked(7),checked(0),Bike(4).price(3))
+print(describe(Sensor("a",[1,2])))
+parse("25ms")
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"checked: algebraic result int",b"price: algebraic result int",
+                      b"describe: algebraic result str",b"parse: algebraic result void"):
+            self.assertIn(entry,report)
+        self.assertIn(b"effects ...",self.report(source,"checked").stdout)
+        result=self.command("run","--require-algebraic-result").stdout
+        self.assertIn(b"8 0 7\n",result)
+        self.assertIn(b"sensor Sensor(name=a, readings=[1, 2])",result)
+        self.assertIn(b"25ms",result)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject('type Port = int where self>0\nlisten(Port p){return p}\n'
+                    'bad(){return listen(0)}\nprint(bad())',"does not meet the condition")
+
+    def test_returned_closure_layout_is_principal_not_concrete_fallback(self):
+        source = """
+make(int offset) {return (int x,step=offset+x) {return x+step}}
+box(value) {return () {return value}}
+counter(int first) {
+    mut next=first
+    return move () {next+=1;return next-1}
+}
+linear(close) struct Lease {int id}
+close(Lease lease) {id=destruct lease;print(id)}
+finish_later(Lease lease) {return () {close(lease)}}
+print(make(7)(3),box(4)(),box(true)())
+mut take=counter(20)
+print(take(),take())
+let done=finish_later(Lease(9))
+done()
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for function in (b"make",b"box",b"counter",b"finish_later"):
+            self.assertIn(function+b": algebraic result lambda",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"13 4 true\n20 21\n9\n")
+        self.command("build","--no-type-seed")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+
+    def test_default_authoritative_generic_capture_method_and_builtin_results(self):
+        self.source("""
+generic T
+struct Box { T value }
+make(x) { return Box(x) }
+dataclass Score { int value
+    adjusted(int delta) { return value + delta }
+}
+sum2(int n) {
+    offset = 3
+    f = (x) { return x + offset }
+    return f(n)
+}
+wide(str text) { return utf16(text) }
+parse(str text) { return int.parse(text) }
+repeat(str text, int n) { return text*n }
+same(list(int) a, list(int) b) { return a==b }
+print(make(5), Score(10).adjusted(3), sum2(7), wide("abc"), parse("42"), repeat("ab",2), same([1],[1]))
+""")
+        report = self.command("lower", "--inference").stdout
+        for signature in (b"make: algebraic result Box(int)", b"adjusted: algebraic result int",
+                          b"lambda: algebraic result int", b"sum2: algebraic result int",
+                          b"wide: algebraic result utf16", b"parse: algebraic result int",
+                          b"repeat: algebraic result str", b"same: algebraic result bool"):
+            self.assertIn(signature, report)
+        self.assertEqual(self.command("run").stdout, b"Box(value=5) 13 10 abc 42 abab true\n")
+        self.command("build", "--no-type-seed")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_default_inference_for_linear_destruct_dispatch_and_consuming_loops(self):
+        self.source("""
+linear(close) struct Lease { int id }
+close(Lease lease) { id = destruct lease; print(id) }
+use(int id) { reservation = Lease(id); close(reservation) }
+interface Sensor { int read() }
+class Gauge { int level; read() { return this.level } }
+read_sensor(dyn Sensor sensor) { return sensor.read() }
+class Fixed { read() { return 7 } }
+choose(int n) {
+    if n<0 { print("low"); return }
+    else if n>0 { print("high") }
+    else { print("zero") }
+}
+pairs(list(int) xs) {
+    for a,b in ((x,y) for x in xs for y in xs if x<y) { return a+b }
+    return -1
+}
+replace(str text) { return text.replace("a","z") }
+union Op { Push(int value); Add() }
+count(list(Op) ops) {
+    n=0
+    for op in ops { match op { Push(_) => n+=1; Add() => continue } }
+    return n
+}
+use(3)
+print(read_sensor(Gauge(4)), read_sensor(Fixed()), pairs([1,2]), replace("ab"), count([Push(3),Add()]))
+choose(-1); choose(0); choose(1)
+""")
+        report = self.command("lower", "--inference").stdout
+        for signature in (b"read: algebraic result int", b"read_sensor: algebraic result int",
+                          b"count: algebraic result int", b"replace: algebraic result str",
+                          b"pairs: algebraic result int", b"choose: algebraic result void",
+                          b"use: algebraic result void", b"close: algebraic result void"):
+            self.assertIn(signature, report)
+        self.assertNotIn(b"inference gap:", report)
+        self.assertEqual(self.command("run").stdout, b"3\n4 7 3 zb 1\nlow\nzero\nhigh\n")
+
+    def test_inference_report_labels_explicit_disabled_fallback(self):
+        self.source("int declared(int n) { return n }\ninferred(n) { return declared(n) }\nprint(inferred(1))")
+        report = self.command("lower", "--inference", "--no-type-seed").stdout
+        self.assertIn(b"explicitly declared result, not inferred", report)
+        self.assertIn(b"disabled by --no-type-seed", report)
+
+    def test_default_nonreturning_statement_and_forwarding(self):
+        self.source("""
+stop() { panic("stop") }
+relay() { stop() }
+match relay() { panic(reason) => print(reason) }
+""")
+        report = self.command("lower", "--inference").stdout
+        for name in (b"stop", b"relay"):
+            self.assertIn(name + b": algebraic result never", report)
+        self.assertEqual(self.command("run").stdout, b"stop\n")
+
+    def test_range_membership_uses_two_comparison_constraints(self):
+        source = """
+between(x,lo,hi) { return x in lo..hi }
+price(int age) { return 2 if age in 0..12 else 7 }
+print(between(3,1,4),between(1.5,1.0,2.0),between(4,5,2),price(8))
+"""
+        for name in ("between", "price"):
+            self.assertIn(b"bool", self.report(source,name).stdout)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"true true false 2\n")
+        self.assertIn(b"membership does not chain",self.report("bad() { return 2 in 1..3 in [true] }","bad",1).stderr)
+
+    def test_contains_method_membership_uses_method_inference(self):
+        source = """
+dataclass Span { int lo; int hi
+    contains(int v) { return lo <= v && v < hi }
+}
+dataclass Grid { int w; int h
+    contains((int,int) p) { return p.0 in 0..w-1 && p.1 in 0..h-1 }
+}
+has(c,x) { return x in c }
+test_span(Span s,int n) { return has(s,n) }
+inside(Grid g,(int,int) p) { return has(g,p) }
+print(test_span(Span(2,5),3),test_span(Span(2,5),5),has([1,2],1),inside(Grid(3,2),(2,1)))
+"""
+        for name in ("has","test_span","inside"):
+            self.assertIn(b"bool",self.report(source,name).stdout)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"true false true true\n")
+        bad = """
+class Bad { contains(int v) { return 1 } }
+wrong(Bad b,int n) { return n in b }
+"""
+        self.assertIn(b"incompatible types",self.report(bad,"wrong",1).stderr)
+
+    def test_text_and_tainted_contains_membership(self):
+        source = """
+dataclass Limit { int low
+    contains(tainted int n) { return n>=low }
+}
+has(Limit c,tainted int n) { return n in c }
+bytes(str s) { return "bc" in s && 97 in s }
+wide(utf16 s,utf16 part) { return part in s }
+print(has(Limit(2),3),bytes("abc"),wide(utf16("abc"),utf16("bc")))
+"""
+        self.assertIn(b"tainted bool",self.report(source,"has").stdout)
+        self.assertEqual(self.command("run","--check-principal","has").stdout,b"true true true\n")
+        for name in ("bytes","wide"):
+            self.assertIn(b"bool",self.report(source,name).stdout)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"true true true\n")
+        bad="bad(utf16 s) { return \"abc\" in s }"
+        self.assertIn(b"mixing utf16",self.report(bad,"bad",1).stderr)
+
+    def test_explicit_string_formatting_in_stored_generators(self):
+        source = """
+formatted(int n) { return str(n) }
+from_view(str s) { return str(s[:]) }
+invoice(int count) {
+    let lines=("line "+str(n) for n in 1..count)
+    print(lines.next()??"empty")
+    for line in lines { print(line) }
+}
+print(formatted(12),from_view("abc"))
+invoice(3)
+"""
+        for name in ("formatted","from_view","invoice"):
+            out=self.report(source,name).stdout
+            if name=="formatted": self.assertIn(b"str",out)
+            if name=="from_view": self.assertIn(b"str_view",out)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"12 abc\nline 1\nline 2\nline 3\n")
+
     def test_uncalled_function_keeps_both_branch_bounds(self):
         out = self.report("choose(flag, left, right) { return left if flag else right }", "choose").stdout
         self.assertEqual(out, b"choose(flag: t0, left: t1, right: t2) -> t3\n"
-                              b"  t0 <: bool\n  t1 <: t3\n  t2 <: t3\n")
+                              b"  t0 <: tainted bool\n  t1 <: t3\n  t2 <: t3\n"
+                              b"  conditional join if (t1, t2; predicate t0) -> t3\n")
         self.assertEqual(out, self.command("lower", "--principal", "choose", "--no-cache", "-j4").stdout)
 
     def test_implicit_typed_bindings_and_reassignments_share_storage_type(self):
@@ -31,6 +826,94 @@ infer(value) { local=value; int local=3; return local }
         self.assertEqual(self.command("run","--check-principal","infer").stdout,b"11 3\n")
         bad="wrong() { int64 total=1; int total=2; return total }"
         self.assertIn(b"incompatible types",self.report(bad,"wrong",1).stderr)
+
+    def test_immutable_string_view_storage_and_readonly_argument(self):
+        bad = """
+bad(str source) {
+    mut str result = ""
+    result = source[:]
+    return result
+}
+"""
+        self.assertIn(b"string view cannot replace a whole string binding",
+                      self.report(bad,"bad",1).stderr)
+        self.assertIn(b"-> str", self.report(bad.replace("source[:]", "copy(source[:])"), "bad").stdout)
+        readonly = """
+read(str value) { return value.len() }
+pass_view(str source) { return read(source[:]) }
+"""
+        report = self.report(readonly,"pass_view").stdout
+        self.assertIn(b"str_view <:", report)
+        self.assertIn(b"int <: t1", report)
+        self.source(readonly + 'print(pass_view("abc"))')
+        self.assertEqual(self.command("run", "--check-principal", "pass_view").stdout, b"3\n")
+
+    def test_callable_fields_in_nominal_records_and_tuple_lists(self):
+        source = """
+dataclass Item { str label; fn(int) -> int panic action }
+inc(int n) { return n+1 }
+trigger(Item item, int n) { return item.action(n) }
+chain(list(Item) items, int n) {
+    mut result = n
+    for item in items { result = item.action(result) }
+    return result
+}
+tuple_chain(list((str, fn(int) -> int panic)) items, int n) {
+    mut result = n
+    for label, action in items { result = action(result) }
+    return result
+}
+let list(Item) items = [Item("one",inc), Item("two",inc)]
+let list((str, fn(int) -> int panic)) pair = [("one",inc), ("two",inc)]
+print(trigger(items[0],5),chain(items,5),tuple_chain(pair,5))
+"""
+        for name in ("trigger", "chain", "tuple_chain"):
+            with self.subTest(name=name):
+                out = self.report(source,name).stdout
+                self.assertNotIn(b"method action",out)
+                self.assertIn(b"int",out)
+                self.assertEqual(self.command("run","--check-principal",name).stdout,b"6 7 7\n")
+
+    def test_callable_fields_preserve_nested_argument_and_result_arrows(self):
+        source = """
+dataclass Ops { fn(fn(int) -> int panic, int) -> int panic run }
+dataclass Factory { fn() -> fn(int) -> int panic make }
+inc(int x) { return x+1 }
+call_with(fn(int) -> int panic f,int x) { return f(x) }
+fn(int) -> int panic make() { return inc }
+execute(Ops ops,int x) { return ops.run(inc,x) }
+factory_call(Factory f,int x) { return f.make()(x) }
+print(execute(Ops(call_with),4),factory_call(Factory(make),8))
+"""
+        for name in ("execute","factory_call"):
+            with self.subTest(name=name):
+                self.assertIn(b"int",self.report(source,name).stdout)
+                self.assertEqual(self.command("run","--check-principal",name).stdout,b"5 9\n")
+
+    def test_callable_field_constraints_reject_invalid_application(self):
+        prefix = "dataclass Item { fn(int) -> int panic action }\n"
+        self.assertIn(b"expects 1 arguments",
+                      self.report(prefix+"bad(Item x) { return x.action() }","bad",1).stderr)
+        self.assertIn(b"incompatible types",
+                      self.report(prefix+"bad(Item x) { return x.action(true) }","bad",1).stderr)
+
+    def test_stored_generator_captures_and_owned_closure_principal(self):
+        source = """
+pull(list(int) xs,int k) {
+    g=(x*k for x in xs if x>0)
+    return g.next() ?? -1
+}
+counter(int start) {
+    mut n=start
+    return move () { n += 1; return n }
+}
+twice(int start) { mut c=counter(start); return c(),c() }
+print(pull([0,2,3],7),twice(1))
+"""
+        for name in ("pull","counter","twice"):
+            with self.subTest(name=name):
+                self.assertIn(b"int",self.report(source,name).stdout)
+                self.assertEqual(self.command("run","--check-principal",name).stdout,b"14 (2, 3)\n")
 
     def test_readonly_members_of_one_parameter_are_combined(self):
         out = self.report("choose(flag, row) { return row.id if flag else row.code }", "choose").stdout
@@ -191,7 +1074,7 @@ print(recur(3,7,plus),recur(2,-1,flag))
 identity(x) { return x }
 choose(flag, candidate) { return identity(candidate) if flag else identity(false) }
 """, "choose").stdout
-        self.assertIn(b"t0 <: bool", out)
+        self.assertIn(b"t0 <: tainted bool", out)
         self.assertNotIn(b"t1 <: bool", out)
         self.assertIn(b"bool <: ", out)
 
@@ -209,7 +1092,7 @@ second(flag, value) { return first(flag, value) }
         for name in ("first", "second"):
             out = self.report(source, name).stdout
             self.assertIn(f"{name}(flag: t0, value: t1) -> t".encode(), out)
-            self.assertIn(b"t0 <: bool", out)
+            self.assertIn(b"t0 <: tainted bool", out)
             self.assertIn(b"t1 <: t", out)
         self.source(source + "print(first(false, 7), first(true, false))")
         self.assertEqual(self.command("run", "--check-principal", "first").stdout, b"7 false\n")
@@ -321,7 +1204,7 @@ loop(flag, value) {
 }
 print(loop(false, 6))
 """)
-        self.assertIn(b"loop: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"loop: recursive seed result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"6\n")
 
     def test_recursive_operation_can_use_an_independent_return_anchor(self):
@@ -436,10 +1319,10 @@ flag = int.parse(read_line(stdin)) == 0
 print(identity(7), identity(true), pick(flag, 8, 9))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"identity: seedable result int\n", report)
-        self.assertIn(b"identity: seedable result bool\n", report)
-        self.assertIn(b"pick: seedable result int\n", report)
-        self.assertNotIn(b"seedable result", self.command("lower", "--inference", "--no-type-seed").stdout)
+        self.assertIn(b"identity: algebraic result int\n", report)
+        self.assertIn(b"identity: algebraic result bool\n", report)
+        self.assertIn(b"pick: algebraic result int\n", report)
+        self.assertNotIn(b"algebraic result", self.command("lower", "--inference", "--no-type-seed").stdout)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         for flags in (("--no-cache", "-j1"), ("-j4",), ("-j4",)):
@@ -453,7 +1336,7 @@ pick(flag, a, b) { return a if flag else b }
 print(pick(read_line(stdin).len() == 0, 7, 8.5))
 """
         self.source(source)
-        self.assertIn(b"pick: checked result", self.command("lower", "--inference").stdout)
+        self.assertIn(b"pick: algebraic result tainted double", self.command("lower", "--inference").stdout)
         before = self.command("run", "--no-type-seed", stdin=b"text\n")
         after = self.command("run", stdin=b"text\n")
         self.assertEqual((before.stdout, before.stderr), (after.stdout, after.stderr))
@@ -461,6 +1344,36 @@ print(pick(read_line(stdin).len() == 0, 7, 8.5))
         old = self.command("check", "--no-type-seed", status=1)
         new = self.command("check", status=1)
         self.assertEqual(old.stderr, new.stderr)
+
+    def test_tainted_predicates_keep_boolean_bounds_and_choice_qualifiers(self):
+        source = """
+noinline select(tainted bool flag,int a,double b) { return a if flag else b }
+noinline branch(tainted bool flag,int a,int b) { if flag { return a }; return b }
+noinline relay(tainted str text,tainted bool flag) {
+    value=text
+    if flag { value="7" }
+    return int.parse(value)
+}
+run() {
+    text=read_line(stdin)
+    flag=text.len()>2
+    print(select(flag,4,2.5),branch(flag,4,2),relay(text,flag))
+}
+run()
+"""
+        self.source(source)
+        for data, expected in ((b"12\n",b"2.5 2 12\n"), (b"123\n",b"4.0 4 7\n")):
+            self.assertEqual(self.command("run","--require-algebraic-result",stdin=data).stdout,expected)
+        report=self.command("lower","--inference").stdout
+        self.assertIn(b"select: algebraic result tainted double",report)
+        self.assertIn(b"branch: algebraic result int",report)
+        self.assertIn(b"relay: algebraic result int",report)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("bad(tainted bool flag) { int result=1 if flag else 2; return result }\nprint(bad(true))")
+        self.assertIn(b"tainted",self.command("check",status=1).stderr)
 
     def test_scalar_widths_and_conditions_match_previous_inference(self):
         kinds = ["int8", "uint8", "int16", "uint16", "int", "uint32", "int64", "uint64", "float", "double"]
@@ -483,8 +1396,8 @@ relay(row, other) { return choose(row, other) }
 print(relay(Row(true, Reading(17)), 8), relay(Row(false, Reading(17)), 9))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"choose: seedable result int\n", report)
-        self.assertIn(b"relay: seedable result int\n", report)
+        self.assertIn(b"choose: algebraic result int\n", report)
+        self.assertIn(b"relay: algebraic result int\n", report)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -498,8 +1411,8 @@ relay(flag, value) { return id(value) if id(flag) else id(value) }
 print(relay(true, 15), relay(false, false))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"relay: seedable result int\n", report)
-        self.assertIn(b"relay: seedable result bool\n", report)
+        self.assertIn(b"relay: algebraic result int\n", report)
+        self.assertIn(b"relay: algebraic result bool\n", report)
         self.assertEqual(self.command("run").stdout, b"15 false\n")
 
     def test_effectful_callees_and_unresolved_recursion_keep_effect_checks(self):
@@ -509,7 +1422,7 @@ relay(value) { return observe(value) }
 print(relay(4))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"relay: seedable result int\n", report)
+        self.assertIn(b"relay: algebraic result int\n", report)
         self.assertEqual(self.command("run").stdout, b"4\n4\n")
         self.source("left(x) { return right(x) }\nright(x) { return left(x) }\nprint(left(1))")
         old = self.command("check", "--no-type-seed", status=1)
@@ -537,7 +1450,7 @@ pick(flag, row, other) {
 flag = int.parse(read_line(stdin)) == 0
 print(pick(flag, Reading(17), 8))
 """)
-        self.assertIn(b"pick: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"pick: algebraic result int", self.command("lower", "--inference").stdout)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -561,7 +1474,7 @@ print(pick(flag, Reading(17), 8))
         self.source("\n".join(source))
         report = self.command("lower", "--inference").stdout
         for i, kind in enumerate(kinds):
-            self.assertIn(f"pick{i}: seedable result {kind}\n".encode(), report)
+            self.assertIn(f"pick{i}: algebraic result {kind}\n".encode(), report)
         for data in (b"0\n", b"1\n"):
             before = self.command("run", "--no-type-seed", "--no-cache", stdin=data)
             after = self.command("run", "--no-cache", stdin=data)
@@ -583,8 +1496,8 @@ flag = int.parse(read_line(stdin)) == 0
 print(change(flag, 5, 8), change(flag, false, true))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"change: seedable result int", report)
-        self.assertIn(b"change: seedable result bool", report)
+        self.assertIn(b"change: algebraic result int", report)
+        self.assertIn(b"change: algebraic result bool", report)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -603,7 +1516,7 @@ print(change(flag, 5, 8), change(flag, false, true))
 
         self.source(source + "\nprint(change((int64) 7, (int8) 3))")
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
-        self.assertIn(b"change: checked result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
 
     def test_explicit_scalar_parameter_types_constrain_the_result(self):
         source = """
@@ -621,8 +1534,8 @@ relay(flag, left, right) { return change(flag, left, right) }
 print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"change: seedable result int64", report)
-        self.assertIn(b"relay: seedable result int64", report)
+        self.assertIn(b"change: algebraic result int64", report)
+        self.assertIn(b"relay: algebraic result int64", report)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"8 3\n")
 
     def test_scalar_annotations_fix_local_storage_before_subsequent_writes(self):
@@ -632,10 +1545,10 @@ print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
         self.assertIn(b"store t0 into int64", out)
         self.assertIn(b"store t1 into int64", out)
         self.source(source + "\nprint(change((int64) 9, (int64) 3))")
-        self.assertIn(b"change: seedable result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
         self.source(source + "\nprint(change((int8) 9, (int8) 3))")
-        self.assertIn(b"change: checked result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
 
     def test_implicit_call_conversion_stays_with_ordinary_argument_rules(self):
@@ -644,7 +1557,7 @@ view(bool flag, int64 v) { return v if flag else v }
 relay(flag, v) { return view(flag, v) }
 print(relay(true, (int8) 4))
 """)
-        self.assertIn(b"relay: checked result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"relay: algebraic result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"4\n")
 
     def test_compound_writes_share_operator_and_store_constraints(self):
@@ -652,8 +1565,37 @@ print(relay(true, (int8) 4))
 change(x, y) { mut value = x; value |= y; return value }
 print(change(5, 8))
 """)
-        self.assertIn(b"change: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"13\n")
+
+    def test_value_parameter_storage_uses_algebraic_write_constraints(self):
+        self.source("""
+noinline calc(wrap int a,wrap int b,int n) {
+    for i in 1..n {
+        a=a*3+b
+        b^=a
+    }
+    return a+b
+}
+noinline add(x) {x=x+1;return x}
+noinline swap(int a,int b) {a,b=b,a;return (a,b)}
+a,b=swap(3,7)
+print(calc(1,2,2),add(5),a,b)
+""")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for name in (b"calc: algebraic result wrap int",b"add: algebraic result int",b"swap: algebraic result"):
+            self.assertIn(name,report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"39 6 7 3\n")
+        self.source("""
+edit(text) {text += "b";return text}
+forward(text) {return edit(text)}
+growable(str) s="a"
+print(forward(s),s)
+""")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"edit: algebraic result",report)
+        self.assertIn(b"forward: algebraic result",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"ab a\n")
 
     def test_duplicate_or_immutable_reassignment_preserves_diagnostics(self):
         for statements in ("let x = true", "let y = x; let y = false",
@@ -677,15 +1619,15 @@ select(flag, nested, left, center, right) {
 }
 """
         out = self.report(source, "select").stdout
-        self.assertIn(b"t0 <: bool", out)
-        self.assertIn(b"t1 <: bool", out)
+        self.assertIn(b"t0 <: tainted bool", out)
+        self.assertIn(b"t1 <: tainted bool", out)
         for param in (2, 3, 4):
             self.assertIn(f"t{param} <: t".encode(), out)
         self.source(source + """
 flag = int.parse(read_line(stdin)) == 0
 print(select(flag, true, 1, 3, 5), select(flag, false, 2, 4, 6))
 """)
-        self.assertIn(b"select: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"select: algebraic result int", self.command("lower", "--inference").stdout)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -698,7 +1640,7 @@ print(select(flag, true, 1, 3, 5), select(flag, false, 2, 4, 6))
 select(flag, a, b) { if flag { return a } else { return b } }
 print(select(int.parse(read_line(stdin)) == 0, 7, 8.5))
 """)
-        self.assertIn(b"select: checked result double", self.command("lower", "--inference").stdout)
+        self.assertIn(b"select: algebraic result double", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"7.0\n")
         self.source("select(flag, a) { if flag { return a } }\nprint(select(true, 7))")
         before = self.command("check", "--no-type-seed", status=1)
@@ -725,10 +1667,10 @@ flag = int.parse(read_line(stdin)) == 0
 print(qualified(flag, 7, 8), direct(flag, false, true))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"qualified: seedable result int", report)
-        self.assertIn(b"direct: seedable result bool", report)
+        self.assertIn(b"qualified: algebraic result int", report)
+        self.assertIn(b"direct: algebraic result bool", report)
         out = self.command("lower", "--principal", "qualified").stdout
-        self.assertIn(b"t0 <: bool", out)
+        self.assertIn(b"t0 <: tainted bool", out)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "-j4")
@@ -767,9 +1709,9 @@ print(listout(flag, [3, 4], [5, 6]))
 print(wordout(flag, "aa", "bb"))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"recordout: checked result Pair", report)
-        self.assertIn(b"listout: checked result list(int)", report)
-        self.assertIn(b"wordout: checked result", report)
+        self.assertIn(b"recordout: algebraic result Pair", report)
+        self.assertIn(b"listout: algebraic result list(int)", report)
+        self.assertIn(b"wordout: algebraic result", report)
         for data, expected in ((b"0\n", b"1\n[3, 4]\naa\n"),
                                (b"1\n", b"false\n2\n[5, 6]\nbb\n")):
             self.assertEqual(self.command("run", stdin=data).stdout, expected)
@@ -782,8 +1724,8 @@ print(choose(flag, (int8) -12, (uint8) 250))
 print(choose(flag, (int16) -1000, (uint16) 57000))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"choose: checked result int16", report)
-        self.assertIn(b"choose: checked result int", report)
+        self.assertIn(b"choose: algebraic result int16", report)
+        self.assertIn(b"choose: algebraic result int", report)
         self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"-12\n-1000\n")
         self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"250\n57000\n")
 
@@ -971,6 +1913,237 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_random_provider_slot_has_integer_result_and_contextual_effects(self):
+        report = self.report("draw() { return rand() }", "draw").stdout
+        self.assertIn(b"draw() -> int", report)
+        self.assertIn(b"effects rand", report)
+        self.assertIn(b"RandomFailed", report)
+        self.source("""
+#import <stdlib>
+first() { return 11 }
+second() { return 22 }
+read() { return rand()+stdlib.rand() }
+through() { return read() }
+named() { apply parser (rand=first) { return through() } }
+apply (rand=second) {
+    print(through(),named())
+    apply (parser.rand=second) { print(named()) }
+}
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"44 22\n44\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_implicit_receiver_collection_methods_use_local_field_rights(self):
+        self.source("""
+struct Buffer {
+    list(int) values
+    push(int n) { values.append(n); return values.len() }
+}
+generic T
+struct GenericBuffer {
+    list(T) values
+    push(T n) { values.append(n); return values.len() }
+}
+b=Buffer([2,3])
+g=GenericBuffer([4,5])
+x=b.push(8)
+y=g.push(9)
+print(x,y,b.values,g.values)
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"3 3 [2, 3, 8] [4, 5, 9]\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("struct Buffer { list(int) VALUES; push(int n) { VALUES.append(n); return VALUES.len() } }\nb=Buffer([2,3])\nprint(b.push(8))")
+        self.assertIn(b"cannot change immutable list storage",
+                      self.command("run", "--require-algebraic-result", status=1).stderr)
+
+    def test_generic_mutable_receiver_fields_keep_invariant_storage(self):
+        self.source("""
+generic T, N
+struct Packet {
+    T xs[N]
+    write(T value) { xs[N-1] = value; return xs[N-1] }
+}
+generic K,V
+struct Store {
+    dict(K,V) values
+    put(K key,V item) { values[key]=item; return values[key] }
+}
+p=Packet([1,2,3])
+w=p.write(5)
+t=Store({"a":6})
+v=t.put("b",8)
+print(w,p.xs[2],v,t.values["b"])
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"5 5 8 8\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_text_literals_inherit_adjacent_encoding_in_principal_operations(self):
+        self.source("""
+wide(utf16 text) { return "é"+text+"!", text == "abc", "abc"==text }
+utf16 text="abc"
+print(wide(text))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, "(éabc!, true, true)\n".encode())
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source('bad(utf16 a,str b) { return a+b }\nutf16 a="a"\nprint(bad(a,"b"))')
+        self.command("run", "--require-algebraic-result", status=1)
+
+    def test_implicit_receiver_writes_constrain_only_the_target_fields(self):
+        self.source("""
+struct Tile {
+    int xs[3]
+    int x
+    update(int n) { xs[0] = n; x += n; return xs[0] + x }
+    read() { return xs[1] + x }
+}
+run() {
+    t = Tile([1,2,3], 10)
+    updated = t.update(9)
+    return updated, t.xs[0], t.x, t.read()
+}
+print(run())
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"(28, 9, 19, 21)\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("struct Cell { int8 x; bad() { x = 300; return x } }\nc = Cell(1)\nprint(c.bad())")
+        self.assertIn(b"literal does not fit int8",
+                      self.command("run", "--require-algebraic-result", status=1).stderr)
+
+    def test_iteration_value_bindings_keep_their_types_when_updated(self):
+        self.source("""
+noinline walk(int8 lo, int8 hi) {
+    int total = 0
+    for x in lo..hi {
+        x = 0
+        total += x
+    }
+    return total
+}
+noinline other(int high) {
+    total = 0
+    for x in (i for i in 1..high) {
+        if x == 2 { continue }
+        x += 10
+        total += x
+    }
+    for x in [1,2,3].reverse_iter() {
+        x += 100
+        total += x
+    }
+    return total
+}
+print(walk(-2,2),other(3))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"0 330\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("bad(int8 lo,int8 hi) { for x in lo..hi { x = 300 }; return 0 }\nprint(bad(1,2))")
+        self.assertIn(b"literal does not fit int8", self.command("run", "--require-algebraic-result", status=1).stderr)
+        self.source("bad() { for X in 1..2 { X = 0 }; return 0 }\nprint(bad())")
+        self.command("run", "--require-algebraic-result", status=1)
+
+    def test_prefetch_and_split_reduction_are_principal_constraints(self):
+        self.source("""
+noinline total(xs, int n) {
+    prefetch(xs)
+    prefetch(xs[n], locality=2)
+    return sum(xs, split 4) + xs.sum(split(4))
+}
+noinline floating(list(double) xs) {
+    return sum(xs, split 2, reassociate)
+}
+print(total([1,2,3,4],1), floating([1.0,2.0,3.0]))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"20 6.0\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for body, diagnostic in (
+            ("prefetch(1); return 0", b"prefetch requires a list or string"),
+            ("prefetch([1], locality=4); return 0", b"prefetch locality must be a constant integer"),
+            ("prefetch([1][false]); return 0", b"expected a checked integer index"),
+            ("return sum([1], split 0)", b"split requires a constant integer"),
+            ("return sum([1.0], split 2)", b"a split floating reduction requires reassociate"),
+            ("return sum([1], reassociate)", b"reassociate requires split(n)"),
+        ):
+            with self.subTest(body=body):
+                self.source(f"bad() {{ {body} }}\nprint(bad())")
+                result = self.command("run", "--require-algebraic-result", status=1)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_full_unsigned_literal_range_requires_a_context(self):
+        self.source("""
+uint64 identity(uint64 x) { return x }
+choose(uint64 x, int n) {
+    uint64 top = 0xffff_ffff_ffff_ffff
+    a = match n { 0 => 9223372036854775808 1 => 18446744073709551615 _ => x }
+    b = match n { 0 => x 1 => 0x8000_0000_0000_0000 _ => 18446744073709551615 }
+    return a, b, top == identity(18446744073709551615)
+}
+wrap uint64 wrapped(wrap uint64 x, bool b) {
+    return match b { true => 18446744073709551615 false => x }
+}
+outcomes(uint64 x) {
+    a = match ilog2(x) { none => 18446744073709551615 ok(v) => v }
+    b = match ilog2(x) { ok(v) => v none => 0xffff_ffff_ffff_ffff }
+    return a, b
+}
+annotated(bool b) {
+    uint64 a = match b { true => 18446744073709551615 false => 0 }
+    uint64 c = 18446744073709551615 if b else 0
+    return a, c
+}
+print(choose(9,0), choose(9,1), choose(9,2), wrapped(7,true), wrapped(7,false))
+print(outcomes(0), outcomes(16), annotated(true), annotated(false))
+""")
+        expected = (b"(9223372036854775808, 9, true) (18446744073709551615, 9223372036854775808, true) "
+                    b"(9, 18446744073709551615, true) 18446744073709551615 7\n"
+                    b"(18446744073709551615, 18446744073709551615) (4, 4) "
+                    b"(18446744073709551615, 18446744073709551615) (0, 0)\n")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for expression, diagnostic in (
+            ("18446744073709551615", b"does not fit int64"),
+            ("18446744073709551616", b"outside the 64-bit range"),
+            ("-9223372036854775809", b"does not fit int64"),
+            ("18446744073709551615 + 1", b"does not fit int64"),
+        ):
+            with self.subTest(expression=expression):
+                self.source(f"bad() {{ return {expression} }}\nprint(bad())")
+                result = self.command("run", "--require-algebraic-result", status=1)
+                self.assertIn(diagnostic, result.stderr)
+        self.source("""
+bad(bool b) {
+    x = 18446744073709551615 if b else 0
+    uint64 y = x
+    return y
+}
+print(bad(true))
+""")
+        self.assertIn(b"does not fit int64", self.command(
+            "run", "--require-algebraic-result", status=1).stderr)
+
     def test_principal_text_literals_and_declared_string_results(self):
         source = """
 speak(str input) {
@@ -987,7 +2160,7 @@ speak(str input) {
         self.assertEqual(self.command("run", "--check-principal", "speak").stdout, b"input: hello\ndone\n")
         self.source("str " + source.lstrip() + 'print(speak("hello"))')
         error = self.command("check", "--check-principal", "speak", status=1).stderr
-        self.assertIn(b"undeclared outcome", error)
+        self.assertIn(b"outcome exceeds the principal outcome bound: err(WriteFailed)", error)
 
     def test_principal_operator_constraints_solve_after_argument_types_arrive(self):
         source = "combine(x) { return (x + 3) * x }"
@@ -1159,6 +2332,44 @@ bool check_flag(bool flag) {
         self.assertNotIn(b"  outcomes", self.report(source, "check_flag").stdout)
         self.source(source + "print(check_flag(true), check_flag(false))")
         self.assertEqual(self.command("run", "--check-principal", "check_flag").stdout, b"true false\n")
+
+    def test_typed_outcome_rows_keep_alternatives_and_filter_exact_matches(self):
+        source = """
+struct BadOffset { int offset }
+struct RetryLater { int delay }
+int err(BadOffset | RetryLater) produce(int n) {
+    if n < 0 { return err(BadOffset(n)) }
+    if n == 0 { return err(RetryLater(12)) }
+    return n
+}
+int? err(RetryLater | BadOffset) relay(int n) {
+    if n == 2 { return none }
+    return produce(n)
+}
+consume(int n) {
+    return match relay(n) {
+        ok(v) => v
+        none => -1
+        err(BadOffset e) => e.offset
+        err(RetryLater e) => e.delay
+    }
+}
+"""
+        produced = self.report(source, "produce").stdout
+        relayed = self.report(source, "relay").stdout
+        for name in (b"err(BadOffset)", b"err(RetryLater)"):
+            self.assertIn(name, produced)
+            self.assertIn(name, relayed)
+        self.assertIn(b"outcomes none err", relayed)
+        self.assertNotIn(b"  outcomes", self.report(source, "consume").stdout)
+        missing = self.report(source.replace("err(RetryLater | BadOffset)", "err(RetryLater)"), "relay", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound: err(BadOffset)", missing.stderr)
+        partial = source.replace("        err(RetryLater e) => e.delay\n", "")
+        report = self.report(partial, "consume").stdout
+        self.assertIn(b"err(RetryLater)", report)
+        self.assertNotIn(b"err(BadOffset)", report)
+        duplicate = source.replace("err(BadOffset | RetryLater)", "err(BadOffset | BadOffset)")
+        self.assertIn(b"duplicate outcome type", self.report(duplicate, "produce", 1).stderr)
 
     def test_principal_optional_outcomes_preserve_the_success_type(self):
         source = """
@@ -1992,6 +3203,200 @@ show(dyn Speaker x) { return x.speak() }
         self.source(source + 'print(show(Dog("dog")), show(Cat()))')
         self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"dog cat\n")
 
+    def test_inferred_dynamic_methods_and_callable_adapters_have_algebraic_results(self):
+        self.source("""
+dyn class Carrier {
+    price(int grams) { return grams }
+}
+dataclass Air extends Carrier {
+    int rate
+    price(int grams) { return grams * this.rate }
+}
+quote(dyn Carrier carrier, int grams) { return carrier.price(grams) + 5 }
+flat(int grams) { return 500 }
+fire(list(fn(int) -> int panic) handlers, int grams) {
+    total = 0
+    for handler in handlers { total += handler(grams) }
+    return total
+}
+let Air air = Air(3)
+let dyn Carrier carrier = air
+mut list(fn(int) -> int panic) handlers = [flat]
+handlers.append((grams) { return carrier.price(grams) })
+handlers.append((grams) { return 10 })
+print(quote(air, 40), fire(handlers, 40))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"125 630\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_print_outcome_is_constrained_in_expression_and_statement_positions(self):
+        source = """
+show(str text) { print(text) }
+quiet(str text) { match print(text) { err(_) => {} } }
+"""
+        self.assertIn(b"reasons err(WriteFailed)", self.report(source, "show").stdout)
+        quiet = self.report(source, "quiet").stdout
+        self.assertNotIn(b"err(WriteFailed)", quiet)
+        self.assertIn(b"effects io.write", quiet)
+        self.source(source + 'show("one")\nquiet("two")')
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"one\ntwo\n")
+
+    def test_contextual_print_does_not_require_the_system_writer_outcome(self):
+        (self.work / "memory.q").write_text("print(int x) { }\n")
+        self.source("""
+#import "memory.q" as memory
+pure emit(int n) { print(n); return n }
+load() { apply (io = memory) { return emit(7) } }
+print(load())
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"7\n")
+
+    def test_parallel_loop_and_private_reduction_worker_infer_exact_result(self):
+        self.source("""
+positive_sum(list(int) data, int offset) {
+    long total = 0
+    par for det(grain=2) (i = 0; i < data.len(); i++) reduce(+) {
+        adjusted = data[i] - offset
+        if adjusted > 0 { total += adjusted }
+    }
+    return total
+}
+scale(list(int) data) {
+    mut list(int) result = [0 for x in data]
+    par for (i = 0; i < data.len(); i++) { result[i] = data[i] * 2 }
+    return result
+}
+data = [-2, 1, 4, 2, 7]
+print(positive_sum(data, 1), positive_sum(data[:0], 1), positive_sum(data[:1], 1), scale(data))
+""")
+        expected = b"10 0 0 [-4, 2, 8, 4, 14]\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"positive_sum: algebraic result int64", report)
+        self.assertIn(b"positive_sum.par1: algebraic result int64", report)
+        self.assertIn(b"scale.par1: algebraic result void", report)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("""
+bad(list(int) data) {
+    mut list(int) result = [0 for x in data]
+    par for (i = 0; i < data.len(); i++) { result[0] = data[i] }
+    return result
+}
+print(bad([1,2,3]))
+""")
+        self.assertIn(b"parallel write is not disjoint", self.command("check", "--require-algebraic-result", status=1).stderr)
+
+    def test_linked_pointer_projections_preserve_nullability_constness_and_liveness(self):
+        node = """
+struct Node {
+    int value
+    Node *? next
+    Node *? prev
+    links next <-> prev
+}
+"""
+        self.source(node + """
+total(const Node *? head) {
+    mut const Node *? cursor = head
+    mut int sum = 0
+    while cursor != none {
+        sum += cursor->value
+        cursor = cursor->next
+    }
+    return sum
+}
+remove(Node *node) {
+    p = node->prev
+    q = node->next
+    if p != none { p->next = q }
+    free(node)
+}
+a = new Node{5}
+b = new Node{7}
+c = new Node{11}
+a->next = b
+b->next = c
+print(total(a))
+remove(b)
+print(total(a))
+free(a)
+free(c)
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"23\n16\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for body, signature, diagnostic in (
+            ("return p->value", "Node *? p", b"must be checked against none"),
+            ("p->value = 7", "const Node *p", b"const pointer"),
+            ("q = p->next; if q != none { q->value = 7 }", "const Node *p", b"const pointer"),
+            ("free(p); return p->value", "Node *p", b"use of moved value"),
+        ):
+            with self.subTest(body=body):
+                self.source(node + f"bad({signature}) {{ {body} }}\na = new Node{{1}}\nbad(a)")
+                self.assertIn(diagnostic, self.command("check", "--require-algebraic-result", status=1).stderr)
+
+    def test_database_transaction_constrains_capability_schema_result_and_outcomes(self):
+        source = """
+#import <db>
+dataclass Item { int count }
+write(tx, int key, int count) { tx.put("items", key, Item(count)) }
+read(tx, int key) { return tx.get(Item, key).count }
+change(store) {
+    return store.transaction(body=tx => {
+        old = read(tx, 1)
+        if old >= 6 { return none }
+        write(tx, 1, old + 1)
+        return old + 1
+    }, isolation=serializable)
+}
+store = db.memory()
+store.put("items", 1, Item(5))
+print(change(store), change(store) ?? -1, store.get(Item, 1).count)
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"6 -1 6\n")
+        report = self.command("lower", "--inference-all").stdout
+        for name in (b"change", b"body", b"read"):
+            self.assertIn(name + b": algebraic result int", report)
+        self.assertIn(b"write: algebraic result void", report)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        declarations = """
+#import <db>
+dataclass Item { int count }
+dataclass Other { int count }
+store = db.memory()
+store.put("items", 1, Item(5))
+"""
+        for body, diagnostic in (
+            ('return tx.get(Other, 1).count', b"row type mismatch"),
+            ('print(1); return 2', b"irreversible effect"),
+            ('return tx', b"cannot escape"),
+        ):
+            with self.subTest(body=body):
+                self.source(declarations + f"store.transaction(isolation=serializable, body=tx=>{{ {body} }})")
+                self.assertIn(diagnostic, self.command("check", "--require-algebraic-result", status=1).stderr)
+
+    def test_database_syntax_does_not_steal_ordinary_put_methods(self):
+        self.source("""
+class Writer {
+    put(str name, int key, int count) { return key + count + name.len() }
+}
+relay(writer) { return writer.put("items", 1, 2) }
+print(relay(Writer()))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"8\n")
+
     def test_principal_dynamic_methods_check_arguments_and_declared_defaults(self):
         source = """
 interface Price { int cost(int units = 7) }
@@ -2019,7 +3424,7 @@ print(reduce(9, 2, 1), reduce(0, 1, 0))
 """)
         self.assertEqual(self.command("run", "--check-principal", "reduce").stdout, b"1 0\n")
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"reduce: seedable result int", report)
+        self.assertIn(b"reduce: algebraic result int", report)
 
     def test_generic_record_projections_keep_concrete_field_types(self):
         self.source("""
@@ -2679,6 +4084,71 @@ print(replace("apple", 8))
         self.source(self.path.read_text().replace('replace("apple", 8)', 'replace("apple", false)'))
         self.assertIn(b"incompatible store type", self.command("check", "--check-principal", "replace", status=1).stderr)
 
+    def test_generic_borrowed_pointer_patterns_constrain_the_pointee(self):
+        source = '''generic T
+update(T *p, T v) { *p=v; return *p }
+generic T
+put(T v, T *p) { *p=v; return *p }
+generic T
+next(T *p) { T *q=p; *q+=1; return *q }
+generic T
+swap(restrict T *a,T *b) { tmp=*a; *a=*b; *b=tmp; return *a }
+int8 x=2
+xs=[10,20]
+print(update(&x,3),put(4,&x),next(&x),next(&xs[0]))
+y=8
+print(swap(&y,&xs[0]),swap(&xs[0],&xs[1]),y,xs)
+'''
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"3 4 5 11\n11 20 11 [20, 8]\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.assertIn(b"pointer(",self.report(source,"next").stdout)
+        self.assertIn(b"cannot write through a const pointer",self.report(
+            "generic T\nbad(const T *p) { *p=1; return *p }","bad",1).stderr)
+        self.source("generic T\nput(T *p,T v) { *p=v; return *p }\nint8 x=1\nprint(put(&x,256))")
+        self.command("check","--require-algebraic-result",status=1)
+        self.source("generic T\nswap(restrict T *a,T *b) { tmp=*a; *a=*b; *b=tmp; return *a }\nx=1\nprint(swap(&x,&x))")
+        self.assertIn(b"disjoint",self.command("check","--require-algebraic-result",status=1).stderr)
+
+    def test_generic_record_pointer_patterns_project_invariant_arguments(self):
+        source = '''generic T
+struct Box { T x }
+generic T
+read(const Box(T) *p) { return p->x }
+generic T
+write(Box(T) *p,T v) { p->x=v; return p->x }
+generic T
+part(Box(T) *p) { return &p->x }
+generic T
+leaf(Box(Box(T)) *p) { return &p->x.x }
+caller(b) { return write(&b,4) }
+generic T
+pass(T *p) { return p }
+b=Box((int8)3)
+xs=[Box((int8)5)]
+print(caller(b), read(&b), write(&xs[0],6))
+r=pass(part(&b))
+q=pass(part(&xs[0]))
+*r+=7
+*q+=9
+nested=Box(Box(3))
+*leaf(&nested)*=2
+print(b.x,xs[0].x,nested.x.x)
+'''
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"4 3 6\n10 15 6\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        bad="generic T\nstruct Box { T x }\ngeneric T\nbad(const Box(T) *p) { p->x=1; return p->x }"
+        self.assertIn(b"cannot write through a const pointer", self.report(bad,"bad",1).stderr)
+        self.source("generic T\npass(T *p){return p}\nxs=[1,2]\np=pass(&xs[0])\nxs.append(3)\nprint(*p)")
+        self.assertIn(b"borrowed element may have moved",self.command("check","--require-algebraic-result",status=1).stderr)
+
     def test_principal_borrowed_writes_keep_the_pointee_type(self):
         source = """
 put(int *p, int replacement) { *p = replacement; return *p }
@@ -2858,7 +4328,8 @@ int err(str | WriteFailed) produce(int n) {
 }
 collect(int limit) { return {x: x for x in (produce(n) for n in 1..limit) if x > 2} }
 """
-        self.assertIn(b"reasons err(str)", self.report(source, "collect").stdout)
+        report = self.report(source, "collect").stdout
+        self.assertIn(b"reasons err(WriteFailed) err(str)", report)
         self.source(source + "match collect(3) { ok(d) => print(d.len()), err(e) => print(e) }")
         self.assertEqual(self.command("run", "--check-principal", "collect").stdout,
                          b"item 1\nproducer\n")
@@ -3086,11 +4557,11 @@ forward() { return increment() }
 
     def test_slice_shape_is_polymorphic_over_sequence_layouts(self):
         source = """
-sample(xs, start, step) { return xs[start::step][0] }
-print(sample([10, 20, 30, 40], 1, 2), sample("abcdef", 2, 2))
+sample(xs, start, stop) { return xs[start:stop][0] }
+print(sample([10, 20, 30, 40], 1, 2), sample("abcdef", 2, 4))
 """
         out = self.report(source, "sample").stdout
-        self.assertIn(b"t0 <: slice[t1::t2] -> ", out)
+        self.assertIn(b"t0 <: slice[t1:t2] -> ", out)
         self.assertIn(b"readable[", out)
         self.assertEqual(self.command("lower", "--principal", "sample", "--no-cache", "-j4").stdout, out)
         self.assertEqual(self.command("run", "--check-principal", "sample").stdout, b"20 99\n")
@@ -3108,11 +4579,11 @@ print(window(text, 1, 2), head(text))
 
     def test_slice_checks_bounds_zero_steps_and_unsupported_receiver_layouts(self):
         for source, diagnostic in (
-            ("bad(xs) { return xs[::0] }", b"step cannot be zero"),
+            ("bad(xs) { return xs[::0] }", b"slice steps are not supported"),
             ("bad(xs) { return xs[-0:] }", b"negative zero"),
             ("bad(xs) { return xs[true:] }", b"integer with checked arithmetic"),
-            ("bad(utf8 xs) { return xs[::-1] }", b"require a step of one"),
-            ("bad(utf16 xs) { return xs[::2] }", b"require a step of one"),
+            ("bad(utf8 xs) { return xs[::-1] }", b"slice steps are not supported"),
+            ("bad(utf16 xs) { return xs[::2] }", b"slice steps are not supported"),
             ("bad() { return {1: 2}[:] }", b"this sliced sequence"),
         ):
             with self.subTest(source=source):
@@ -3783,11 +5254,49 @@ match deny(original) {
         self.assertEqual(self.command("run", "--check-principal", "copy_sorted").stdout,
                          b"-1 [-1, 2, 4, 4] [4, -1, 4, 2]\nno memory [4, -1, 4, 2]\n")
 
-    def test_sorted_does_not_drop_allocation_or_claim_options(self):
+    def test_fixed_rows_keep_principal_types_independent_of_physical_layout(self):
+        for layout in ("aos", "soa", "aosoa(8)"):
+            with self.subTest(layout=layout):
+                self.source(f"""
+dataclass R {{ int xs[3]; str[5] id; int z }}
+work() heap(0, static) {{
+    {layout} R rows[2] = [R([1,2,3], "a", 8), R([3,4,5], "b", 11)]
+    rows[0].xs[1] = 7
+    return rows[0].xs[1] + rows[1].z
+}}
+print(work())
+""")
+                self.assertEqual(self.command("run", "--check-principal", "work").stdout, b"18\n")
+        bad = self.report("bad() { soa int xs[2] = [1,2]; return xs[0] }", "bad", 1)
+        self.assertIn(b"layout annotation requires a list of records or tuples", bad.stderr)
+        bad = self.report("dataclass R { int x }; bad() { soa R xs[2] = [R(1)]; return xs[0].x }", "bad", 1)
+        self.assertIn(b"incompatible generic sizes", bad.stderr)
+
+    def test_principal_sort_reverse_option_preserves_layout_and_effects(self):
+        source = """
+descending(list(int8) values) { return values.sorted(reverse=true) }
+mutate(list(int8) values) {
+    mut data = copy(values)
+    data.sort(reverse=true)
+    return data
+}
+list(int8) values = [3,1,2]
+print(descending(values), mutate(values), values)
+"""
+        for name in ("descending", "mutate"):
+            report = self.report(source, name).stdout
+            self.assertIn(b"effects alloc", report)
+            self.assertIn(b"reasons err(OutOfMemory)", report)
+            self.assertEqual(self.command("run", "--check-principal", name).stdout,
+                             b"[3, 2, 1] [3, 2, 1] [3, 1, 2]\n")
+        self.source("bad(list(int) values, bool direction) { return values.sorted(reverse=direction) }\nprint(bad([1,2],true))")
+        self.assertIn(b"reverse must be true or false at compile time", self.command("check", status=1).stderr)
+
+    def test_sorted_preserves_allocations_and_checks_ordering(self):
         bad = self.report("list(int) bad(list(int) values) { return values.sorted() }", "bad", 1)
         self.assertIn(b"an outcome exceeds the principal outcome bound", bad.stderr)
-        source = "bad(list(int) values) { return values.sorted(reverse = true) }"
-        self.assertIn(b"unsupported feature", self.report(source, "bad", 1).stderr)
+        source = "bad(list(int) values) { return values.sorted(reverse = 7) }"
+        self.assertIn(b"incompatible types", self.report(source, "bad", 1).stderr)
         source = "bad(list(list(int)) rows) { return rows.sorted() }\nprint(bad([[2], [1]]))"
         self.source(source)
         rejected = self.command("check", "--check-principal", "bad", status=1)
@@ -3874,6 +5383,23 @@ print(total([0, 3, -2, 2]), attempts.load())
 """
         self.assertIn(b"thread.atomic", self.report(source, "total").stdout)
         self.assertEqual(self.command("run", "--check-principal", "total").stdout, b"7 2\n")
+
+    def test_stored_multiple_iteration_clauses_preserve_dependent_bounds_and_outcomes(self):
+        source = """
+pairs(int sides, int target) heap(0, static) {
+    let rolls = ((a,b) for a in 1..sides for b in a..sides if a+b == target)
+    print(rolls.next() ?? (0,0))
+    for roll in rolls { print(roll) }
+}
+pairs(6,7)
+pairs(0,7)
+"""
+        report = self.report(source, "pairs").stdout
+        self.assertNotIn(b"effects alloc", report)
+        self.assertEqual(self.command("run", "--check-principal", "pairs").stdout,
+                         b"(1, 6)\n(2, 5)\n(3, 4)\n(0, 0)\n")
+        bad = self.report("bad() { let rolls = (y for x in 1..3 if y > 0 for y in 1..x); return rolls.next() }", "bad", 1)
+        self.assertIn(b"unknown parameter", bad.stderr)
 
     def test_multiple_iteration_clauses_require_valid_scope_and_consumers(self):
         for source, diagnostic in (

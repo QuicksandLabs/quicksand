@@ -295,7 +295,7 @@ static bool matches(const Record *pattern, const Record *actual) {
         Function *other = callable_shape(actual);
         if (!other || other->count != shape->count || other->outcomes != shape->outcomes ||
             other->reason_mask != shape->reason_mask || other->result_access != shape->result_access ||
-            memcmp(other->reason_order, shape->reason_order, sizeof(other->reason_order)))
+            !outcome_row_same(other->outcome_row, shape->outcome_row))
             return false;
         for (int j = 0; j < shape->count; ++j)
             if (other->params[j].text_access != shape->params[j].text_access) return false;

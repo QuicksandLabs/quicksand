@@ -42,27 +42,41 @@ static inline uint64_t scalar_cell_bits(const unsigned char *p, Type type) {
 }
 
 
+static inline void store_scalar_cell(unsigned char *p, uint64_t bits, Type type) {
+    switch (unqualified(type) & ~WRAP) {
+    case BOOL: case I8: case U8: *p = (unsigned char)bits; break;
+    case I16: case U16: __builtin_memcpy(p, &bits, 2); break;
+    case I32: case U32: __builtin_memcpy(p, &bits, 4); break;
+    case I64: case U64: case F64: __builtin_memcpy(p, &bits, 8); break;
+    case F32: {
+        float n = (float)real_bits(bits);
+        __builtin_memcpy(p, &n, sizeof(n));
+        break;
+    }
+    }
+}
+
 static inline __attribute__((always_inline)) int64_t scalar_index(const unsigned char *p, size_t length,
-                                                           uint64_t needle, int32_t stride, Type item) {
+                                                           uint64_t needle, Type item) {
     for (size_t i = 0; i < length; ++i)
-        if (!compare_numbers(item, scalar_cell_bits(p + (int64_t)i * stride, item), needle)) return (int64_t)i;
+        if (!compare_numbers(item, scalar_cell_bits(p + i * element_bytes(item), item), needle)) return (int64_t)i;
     return -1;
 }
 
 static inline __attribute__((always_inline)) uint64_t scalar_count(const unsigned char *p, size_t length,
-                                                             uint64_t needle, int32_t stride, Type item) {
+                                                             uint64_t needle, Type item) {
     uint64_t count = 0;
     for (size_t i = 0; i < length; ++i)
-        count += !compare_numbers(item, scalar_cell_bits(p + (int64_t)i * stride, item), needle);
+        count += !compare_numbers(item, scalar_cell_bits(p + i * element_bytes(item), item), needle);
     return count;
 }
 
 static inline __attribute__((always_inline)) uint64_t scalar_extreme(const unsigned char *p, size_t length,
-                                                               int32_t stride, Type item, bool maximum) {
+                                                               Type item, bool maximum) {
     int order = maximum ? -1 : 1;
     uint64_t result = scalar_cell_bits(p, item);
     for (size_t i = 1; i < length; ++i) {
-        uint64_t next = scalar_cell_bits(p + (int64_t)i * stride, item);
+        uint64_t next = scalar_cell_bits(p + i * element_bytes(item), item);
         if (compare_numbers(item, result, next) == order) result = next;
     }
     return result;
@@ -80,12 +94,12 @@ static inline bool scalar_mutation_index(uint32_t length, uint64_t bits, bool re
     return true;
 }
 
-static inline __attribute__((always_inline)) int scalar_span_order(const unsigned char *a, size_t na, int32_t sa,
-                                                        const unsigned char *b, size_t nb, int32_t sb, Type item) {
+static inline __attribute__((always_inline)) int scalar_span_order(const unsigned char *a, size_t na,
+                                                        const unsigned char *b, size_t nb, Type item) {
     size_t length = na < nb ? na : nb;
     for (size_t i = 0; i < length; ++i) {
-        int order = compare_numbers(item, scalar_cell_bits(a + (int64_t)i * sa, item),
-                                     scalar_cell_bits(b + (int64_t)i * sb, item));
+        int order = compare_numbers(item, scalar_cell_bits(a + i * element_bytes(item), item),
+                                     scalar_cell_bits(b + i * element_bytes(item), item));
         if (order) return order;
     }
     return (na > nb) - (na < nb);

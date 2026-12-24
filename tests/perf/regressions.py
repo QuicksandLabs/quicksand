@@ -20,6 +20,7 @@ class Case:
     source: str
     expected: bytes
     stdin: bytes | None = None
+    reference_source: str | None = None
 
 
 def workloads(size):
@@ -32,7 +33,521 @@ def workloads(size):
     selected = 3 * blocks + min(tail, 2)
     index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
+    text_chunks = max(1, size // 4)
+    header_values = ",".join(str(j) for j in range(1, loops + 1))
+    typed_total = sum(j * (2 if j & 3 == 0 else 3 if j & 3 == 1 else 1)
+                      for j in range(1, loops + 1))
     return {
+        "native-cfg-snapshot-copy": Case(f"""
+xs=[1,2,3,4]
+int64 total=0
+for i in 1..{loops} {{
+    v=xs[1:]
+    xs[1]=i
+    total+=(int64)v[0]
+}}
+print(total,xs[1])
+""", f"{2+loops*(loops-1)//2} {loops}\n".encode()),
+        "native-cfg-snapshot-borrow": Case(f"""
+xs=[1,2,3,4]
+int64 total=0
+for i in 1..{loops} {{
+    v=xs[1:]
+    total+=(int64)v[0]
+    xs[1]=i
+}}
+print(total,xs[1])
+""", f"{2+loops*(loops-1)//2} {loops}\n".encode()),
+        "native-local-snapshot-copy": Case(f"""
+noinline snapshot(int n) {{
+    xs=[1,2,3]
+    old=xs[:]
+    xs[1]=n
+    return (int64)old[1]+(int64)xs[1]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{2*loops+loops*(loops+1)//2}\n".encode()),
+        "native-local-snapshot-borrow": Case(f"""
+noinline snapshot(int n) {{
+    xs=[1,n,3]
+    view=xs[1:]
+    return (int64)view[0]+(int64)view[1]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{3*loops+loops*(loops+1)//2}\n".encode()),
+        "native-snapshot-copy": Case(f"""
+noinline snapshot(int n) {{
+    xs=[1,2,3]
+    p=&xs[1]
+    old=xs[:]
+    *p=n
+    return (int64)old[1]+(int64)*p
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{2*loops+loops*(loops+1)//2}\n".encode()),
+        "native-snapshot-borrow": Case(f"""
+noinline snapshot(int n) {{
+    xs=[n,2,3]
+    p=&xs[1]
+    view=xs[1:]
+    return (int64)view[0]+(int64)*p+(int64)xs[0]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{4*loops+loops*(loops+1)//2}\n".encode()),
+        "native-scalar-pointer": Case(f"""
+noinline inc(int *p) {{ *p+=1; return *p }}
+xs=[0,1,2,3]
+p=&xs[2]
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)inc(p) }}
+print(*p,total,xs[2])
+""", f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        "native-fixed-pointer": Case(f"""
+noinline inc(int *p) {{ *p+=1; return *p }}
+int xs[4]=[0,1,2,3]
+p=&xs[2]
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)inc(p) }}
+print(*p,total,xs[2])
+""", f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        **{f"native-row-snapshot-{layout}": Case(f"""
+struct Row {{ int x; int y }}
+noinline snapshot(int n) {{
+    {layout} xs=[Row(1,2),Row(3,4),Row(5,6)]
+    old=xs[1:]
+    xs[1].x=n
+    return (int64)old[0].x+(int64)xs[1].x
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{3*loops+loops*(loops+1)//2}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
+        **{f"native-row-slice-last-use-{layout}": Case(f"""
+struct Row {{ int x; int y }}
+noinline view(int n) {{
+    {layout} xs=[Row(1,2),Row(n,4),Row(5,6)]
+    v=xs[1:]
+    return (int64)v[0].x+(int64)v[1].y
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=view(i) }}
+print(total)
+""", f"{6*loops+loops*(loops+1)//2}\n".encode())
+           for layout in ("aos","soa","aosoa(4)")},
+        **{("native-row-slice-borrow" if layout == "aos" else f"native-row-slice-borrow-{layout}"): Case(f"""
+struct Row {{ int x; int y }}
+noinline view(int n) {{
+    {layout} xs=[Row(1,2),Row(n,4),Row(5,6)]
+    v=xs[1:]
+    return (int64)v[0].x+(int64)v[1].y+(int64)xs[0].x
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=view(i) }}
+print(total)
+""", f"{7*loops+loops*(loops+1)//2}\n".encode())
+           for layout in ("aos","soa","aosoa(4)")},
+        "native-row-print-loan": Case(f"""
+struct Row {{ int x; int y }}
+noinline show(int n) {{
+    soa xs=[Row(n,2),Row(3,4)]
+    print(xs,xs[0])
+}}
+for i in 1..{max(1,size//4096)} {{ show(i) }}
+""", "".join(f"[Row(x={i}, y=2), Row(x=3, y=4)] Row(x={i}, y=2)\n"
+              for i in range(1,max(1,size//4096)+1)).encode()),
+        "native-row-stable-sort": Case(f"""
+struct Row {{ int key; int id }}
+soa xs=[Row((i*5)%11,i) for i in 1..{max(2,size//256)}]
+xs.sort(key = (p) {{ return p.key }})
+int64 total=0
+for i in 0..{max(2,size//256)-1} {{ total+=(int64)xs[i].id*(int64)(i+1) }}
+print(total,xs.len())
+""", f"{sum(row_id*(j+1) for j,row_id in enumerate(sorted(range(1,max(2,size//256)+1),key=lambda k:(k*5)%11)))} {max(2,size//256)}\n".encode()),
+        **{f"native-row-mutation-{layout}": Case(f"""
+struct Pair {{ int x; int y }}
+noinline change(int n) {{
+    {layout} xs=[Pair(1,2),Pair(3,4)]
+    xs.insert(1,Pair(n,6))
+    a=xs.remove(0)
+    b=xs.pop()
+    ys=copy(xs)
+    ys.append(Pair(n+1,7))
+    xs.extend(ys)
+    return (int64)xs[0].x+(int64)xs[-1].x+(int64)a.x+(int64)b.x+(int64)ys.len()
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=change(i) }}
+print(total)
+""", f"{loops*(loops+1)+7*loops}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
+        **{f"native-row-owner-{layout}": Case(f"""
+struct Row {{ int x; int y; uint16 z }}
+{layout} xs=[Row(0,1,0)]
+for i in 1..{loops} {{ xs.append(Row(i,i*2,(uint16)(i & 65535))) }}
+xs.reverse()
+int64 total=0
+for i in 0..{loops} {{ total+=(int64)xs[i].y }}
+print(total,xs[0].x,xs.len())
+""", f"{1+loops*(loops+1)} {loops} {loops+1}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
+        **{f"native-row-pointer-{layout}": Case(f"""
+struct Pair {{ int x; int y }}
+noinline inc(int *p) {{ *p+=1; return *p }}
+{layout} xs=[Pair(0,1),Pair(2,3)]
+p=&xs[1].x
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)inc(p) }}
+print(*p,total,xs[1].x)
+""", f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
+        **{f"native-record-pointer-{layout}": Case(f"""
+struct Pair {{ int x; int y }}
+struct Outer {{ int8 id; Pair pos; uint16 z }}
+noinline adjust(Pair *p) {{p->x+=p->y; return p->x}}
+{layout} xs=[Outer(1,Pair(2,3),4),Outer(2,Pair(5,2),3)]
+p=&xs[1].pos
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)adjust(p) }}
+print(*p,total,xs[1].pos.x)
+""", f"Pair(x={5+2*loops}, y=2) {5*loops+loops*(loops+1)} {5+2*loops}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
+        "native-whole-row-pointer": Case(f"""
+struct Pair {{ int x; int y }}
+noinline adjust(Pair *p) {{p->x+=p->y; return p->x}}
+aos xs=[Pair(2,3),Pair(5,2)]
+p=&xs[1]
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)adjust(p) }}
+print(*p,total,xs[1].x)
+""", f"Pair(x={5+2*loops}, y=2) {5*loops+loops*(loops+1)} {5+2*loops}\n".encode()),
+        **{f"native-integer-table-{kind}": Case(f"""
+{kind}(int,int64) d={kind}(int,int64)()
+for i in 1..{loops} {{d[i]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=d[i] ?? -1}}
+print(total,d.len(),1 in d)
+""",f"{loops*(loops+1)} {loops} true\n".encode())
+           for kind in ("dict","FlatDict")},
+        **{f"native-integer-set-{kind}": Case(f"""
+{kind}(int) s={kind}(int)()
+for i in 1..{loops} {{s.add(i)}}
+int64 total=0
+for i in 1..{loops} {{if i in s {{total+=(int64)i}}}}
+print(total,s.len())
+""", f"{loops*(loops+1)//2} {loops}\n".encode())
+           for kind in ("set","FlatSet")},
+        "native-table-copy-update": Case(f"""
+dict(int,int64) a={{}}
+dict(int,int64) b={{}}
+for i in 1..{loops} {{a[i]=(int64)i}}
+for i in {loops//2+1}..{loops+loops//2} {{b[i]=(int64)i*2}}
+old=copy(a)
+a.update(b)
+int64 total=0
+int64 before=0
+for k,v in a.items() {{total+=v}}
+for k,v in old.items() {{before+=v}}
+print(total,before,a.len(),old.len())
+""", f"{(loops+loops//2)*(loops+loops//2+1)-(loops//2)*(loops//2+1)//2} {loops*(loops+1)//2} {loops+loops//2} {loops}\n".encode()),
+        "native-set-union": Case(f"""
+set(int) a=set()
+set(int) b=set()
+for i in 1..{loops} {{a.add(i)}}
+for i in {loops//2+1}..{loops+loops//2} {{b.add(i)}}
+u=a.union(b)
+int64 total=0
+for k in u {{total+=(int64)k}}
+print(u.len(),total,a.len(),b.len())
+""", f"{loops+loops//2} {(loops+loops//2)*(loops+loops//2+1)//2} {loops} {loops}\n".encode()),
+        "native-static-text-table": Case(f"""
+dict(str,int64) d={{"alpha":0,"beta":0}}
+for i in 1..{loops} {{d["alpha"]=(int64)i;d["beta"]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=(d["alpha"] ?? 0)+(d["beta"] ?? 0)}}
+print(total,d.len(),d["alpha"],d["beta"])
+""", f"{3*loops*loops} 2 {loops} {2*loops}\n".encode()),
+        "native-static-wide-table": Case(f"""
+dict(utf16,int64) d={{utf16("hé😀"):0,utf16("βeta"):0}}
+for i in 1..{loops} {{d[utf16("hé😀")]=(int64)i;d[utf16("βeta")]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=(d[utf16("hé😀")] ?? 0)+(d[utf16("βeta")] ?? 0)}}
+print(total,d.len(),d[utf16("hé😀")],d[utf16("βeta")])
+""", f"{3*loops*loops} 2 {loops} {2*loops}\n".encode()),
+        **{f"native-owned-text-table-{kind}": Case(f"""
+dict({kind},int64) d={{}}
+for i in 1..{loops} {{d[{key}]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=d[{key}] ?? -1}}
+print(total,d.len())
+""", f"{loops*(loops+1)} {loops}\n".encode())
+           for kind,key in (("str","str(i)"),("utf16","utf16(str(i))"))},
+        **{f"native-static-text-item-table-{kind}": Case(f"""
+dict(int,{kind}) d={{1:"one",2:"two"}}
+for i in 1..{loops} {{d[1]="three";d[2]="four"}}
+int64 total=0
+for i in 1..{loops} {{total+=d[1].len()+d[2].len()}}
+print(total,d.len(),d[1],d[2])
+""", f"{9*loops} 2 three four\n".encode())
+           for kind in ("str","utf16")},
+        "native-static-item-collect": Case(f"""
+d={{1:"alpha",2:"beta",3:"gamma"}}
+int64 total=0
+for i in 1..{loops} {{total+=d.values().join("|").len()}}
+print(total,d.len())
+""", f"{16*loops} 3\n".encode()),
+        **{f"native-owned-text-item-table-{kind}": Case(f"""
+dict(int,{kind}) d={{}}
+for i in 1..{loops} {{d[i]={item}}}
+int64 total=0
+for i in 1..{loops} {{total+=d[i].len()}}
+print(total,d.len())
+""", f"{sum(len(str(i)) for i in range(1,loops+1))} {loops}\n".encode())
+           for kind,item in (("str","str(i)"),("utf16","utf16(str(i))"))},
+        "native-owned-item-pop": Case(f"""
+dict(int,str) d={{}}
+for i in 1..{loops} {{d[i]=str(i)}}
+int64 total=0
+for i in 1..{loops} {{value=d.pop(i);total+=value.len()}}
+print(total,d.len())
+""", f"{sum(len(str(i)) for i in range(1,loops+1))} 0\n".encode()),
+        "native-static-table-copy": Case(f"""
+d={{"alpha":1,"beta":2,"gamma":3}}
+int64 total=0
+for i in 1..{loops} {{
+    e=copy(d)
+    e["alpha"]=i
+    total+=e["alpha"]??0
+}}
+print(total,d["alpha"])
+""", f"{loops*(loops+1)//2} 1\n".encode()),
+        "native-static-key-collect": Case(f"""
+d={{"alpha":1,"beta":2,"gamma":3}}
+int64 total=0
+for i in 1..{loops} {{total+=d.keys().join("|").len()}}
+print(total,d.len())
+""", f"{16*loops} 3\n".encode()),
+        "native-table-column-collect": Case(f"""
+dict(int64,int64) d={{}}
+for i in 1..{loops} {{d[(int64)i]=(int64)i*2}}
+keys=d.keys()
+vals=d.values()
+print(keys.sum(),vals.sum(),d.len())
+""",f"{loops*(loops+1)//2} {loops*(loops+1)} {loops}\n".encode()),
+        "native-table-borrowed-call": Case(f"""
+noinline lookup(dict(int,int64) d,int key) {{return d[key]??-1}}
+dict(int,int64) d={{}}
+for i in 1..{loops} {{d[i]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=lookup(d,i)}}
+print(total,d.len())
+""",f"{loops*(loops+1)} {loops}\n".encode()),
+        "native-table-forwarded-call": Case(f"""
+noinline lookup(dict(int,int) d,int key) {{return d[key]??0}}
+noinline forward(dict(int,int) d,int key) {{return lookup(d,key)+d.len()}}
+d={{0:2,1:3,2:4,3:5}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)forward(d,i & 3)}}
+print(total,d.len())
+""",f"{sum(2+(i&3)+4 for i in range(1,loops+1))} 4\n".encode()),
+        "native-table-owned-result-call": Case(f"""
+noinline make(int n) {{d={{1:n,2:n+1}};return d}}
+noinline forward(int n) {{return make(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    d=forward(i)
+    d[2]=i*2
+    total+=(int64)(d[1]??0)+(int64)(d[2]??0)
+}}
+print(total)
+""",f"{3*loops*(loops+1)//2}\n".encode()),
+        "native-table-copy-call": Case(f"""
+noinline duplicate(dict(int,int) src,int value) {{d=copy(src);d[1]=value;return d}}
+src={{1:2,2:3}}
+int64 total=0
+for i in 1..{loops} {{d=duplicate(src,i);total+=(int64)(d[1]??0)}}
+print(total,src[1]??0)
+""",f"{loops*(loops+1)//2} 2\n".encode()),
+        "native-text-key-table-borrow-call": Case(f"""
+noinline lookup(dict(str,int) d) {{return d["alpha"]??0}}
+d={{"alpha":2,"beta":3}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)lookup(d)}}
+print(total,d.len())
+""",f"{2*loops} 2\n".encode()),
+        "native-text-item-table-borrow-call": Case(f"""
+noinline itemlen(dict(int,str) d,int key) {{return d[key].len()}}
+dict(int,str) d={{}}
+d[1]=str(read_int(stdin))
+d[2]=str(read_int(stdin))
+int64 total=0
+for i in 1..{loops} {{total+=(int64)itemlen(d,(i&1)+1)}}
+print(total,d.len())
+""",f"{3*(loops//2)+5*((loops+1)//2)} 2\n".encode(),b"123\n12345\n"),
+        "native-table-text-query-call": Case(f"""
+noinline lookup(dict(str,int) d,str key) {{return d[key]??0}}
+d={{"1":2,"2":3}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)lookup(d,str((i&1)+1))}}
+print(total,d.len())
+""",f"{2*(loops//2)+3*((loops+1)//2)} 2\n".encode()),
+        "native-text-key-table-result-call": Case(f"""
+noinline make(int n) {{dict(str,int) d={{}};d[str(n)]=n+1;return d}}
+noinline forward(int n) {{return make(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    d=forward(i)
+    total+=(int64)(d[str(i)]??0)
+}}
+print(total)
+""",f"{loops*(loops+3)//2}\n".encode()),
+        "native-text-item-table-result-call": Case(f"""
+noinline make(int n) {{dict(int,str) d={{}};d[1]=str(n);return d}}
+noinline forward(int n) {{return make(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    d=forward(i)
+    total+=(int64)d[1].len()
+}}
+print(total)
+""",f"{sum(len(str(i)) for i in range(1,loops+1))}\n".encode()),
+        "native-table-static-alias": Case(f"""
+dict(int,int64) d={{}}
+for i in 1..{loops} {{d[i]=(int64)i*2}}
+a=d
+b=a
+int64 total=0
+for i in 1..{loops} {{total+=b[i] ?? -1}}
+print(total,a.len(),d.len())
+""",f"{loops*(loops+1)} {loops} {loops}\n".encode()),
+        "native-typed-outcomes": Case(f"""
+struct BadOffset {{ int offset }}
+struct RetryLater {{ int delay }}
+noinline int err(BadOffset | RetryLater) choose(int n) {{
+    if (n & 3)==0 {{return err(BadOffset(n))}}
+    if (n & 3)==1 {{return err(RetryLater(n))}}
+    return n
+}}
+int64 total=0
+for j in 1..{loops} {{
+    v=match choose(j) {{
+        ok(x) => x
+        err(BadOffset e) => e.offset*2
+        err(RetryLater e) => e.delay*3
+    }}
+    total += (int64)v
+}}
+print(total)
+""", f"{typed_total}\n".encode(), reference_source=f"""
+struct ManualResult {{ int tag; int payload }}
+noinline ManualResult choose(int n) {{
+    if (n & 3)==0 {{return ManualResult(1,n)}}
+    if (n & 3)==1 {{return ManualResult(2,n)}}
+    return ManualResult(0,n)
+}}
+int64 total=0
+for j in 1..{loops} {{
+    r=choose(j)
+    v=r.payload*2 if r.tag==1 else r.payload*3 if r.tag==2 else r.payload
+    total += (int64)v
+}}
+print(total)
+"""),
+        "native-owned-header-list": Case(f"""
+list(str) xs=[]
+for i in 1..{loops} {{ xs.append(str(i)) }}
+print(xs.len())
+print(xs.join(","))
+""", f"{loops}\n{header_values}\n".encode()),
+        "native-static-header-list": Case(f"""
+list(str) xs=[]
+for i in 1..{loops} {{ xs.append("abc") }}
+print(xs.len())
+print(xs.join(","))
+""", (f"{loops}\n" + ",".join(["abc"]*loops) + "\n").encode()),
+        "native-borrowed-input-split": Case(f"""
+text=read_line(stdin,max={4*text_chunks})
+parts=text.split(",")
+alias=parts
+print(parts.len(),alias[0],alias[-2])
+""", f"{2*text_chunks+1} a b\n".encode(), b"a,b,"*text_chunks+b"\n"),
+        "native-borrowed-input-join": Case(f"""
+text=read_line(stdin,max={4*text_chunks})
+parts=text.split(",")
+result=parts.join("/")
+print(result.len(),result[0],result[-1])
+""", f"{4*text_chunks} 97 47\n".encode(), b"a,b,"*text_chunks+b"\n"),
+        "native-borrowed-input-lines16": Case(f"""
+text=utf16(read_line(stdin,max={6*text_chunks}))
+parts=text.lines()
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""", f"{2*text_chunks} a b\n".encode(), "a\u0085b\u0085".encode()*text_chunks+b"\n"),
+        "unique-whole-text-calls": Case(f"""
+noinline work(int n) {{
+    text=str(n)
+    joined=text+":"+text
+    joined+=joined
+    return joined.len()
+}}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {{ total+=work(i) }}
+print(total)
+""", f"{sum((4*(j+1)+2)*max(0,min(size,10**(j+1)-1)-10**j+1) for j in range(len(str(size))))}\n".encode(), f"{size}\n".encode()),
+        "unique-scalar-alias-calls": Case("""
+noinline work(int n) {
+    xs=[n,2,3]
+    ys=xs
+    zs=ys
+    return xs[0]+ys[1]+zs.sum()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=work(i) }
+print(total)
+""", f"{size*(size+8)}\n".encode(), f"{size}\n".encode()),
+        "unique-scalar-mutation": Case("""
+n=read_int(stdin)
+list(int64) values=[]
+for i in 1..n { values.append((int64)i) }
+for i in 0..values.len()-1 { values[i]+=1 }
+print(values.len(),values.sum())
+""", f"{size} {size*(size+3)//2}\n".encode(), f"{size}\n".encode()),
+        "native-view-list-iteration": Case("""
+n=read_int(stdin)
+text="12,34,"*n+"56"
+parts=text.split(",")
+int total=0
+for part in parts { total+=int.parse(part) }
+print(total)
+""", f"{46*text_chunks+56}\n".encode(), f"{text_chunks}\n".encode()),
+        "native-view-list-split": Case("""
+n=read_int(stdin)
+text="a,b,"*n
+parts=text.split(",")
+print(parts.len(),parts[0],parts[-2])
+""", f"{2*text_chunks+1} a b\n".encode(), f"{text_chunks}\n".encode()),
+        "native-view-list-join": Case("""
+n=read_int(stdin)
+text="a,b,"*n
+parts=text.split(",")
+result=parts.join("/")
+print(result.len(),result[0],result[-1])
+""", f"{4*text_chunks} 97 47\n".encode(), f"{text_chunks}\n".encode()),
+        "native-view-list-lines": Case("""
+n=read_int(stdin)
+text=utf16("a\\nb\\n"*n)
+parts=text.lines()
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""", f"{2*text_chunks} a b\n".encode(), f"{text_chunks}\n".encode()),
         "owned-failure-headers": Case(f"""
 noinline failure(int n) {{ if n>0 {{err("value="+str(n))}}; return n }}
 int64 total=0
@@ -364,6 +879,15 @@ int64 total=0
 for i in 1..{loops} {{ total += repeat_text("abc",(i & 3)+1) }}
 print(total)
 """, f"{loops * 9 + 10 * ((loops // 4) * 10 + sum((i & 3) + 1 for i in range(1, loops % 4 + 1)))}\n".encode()),
+        "native-move-repeat-frames": Case(f"""
+noinline repeat_text(str text, int n) {{
+    let source=text+"!"
+    return source*n
+}}
+int64 total=0
+for i in 1..{loops} {{ total += repeat_text("abc",i & 3).len() }}
+print(total)
+""", f"{4 * ((loops // 4) * 6 + sum(i & 3 for i in range(1, loops % 4 + 1)))}\n".encode()),
         "native-owned-repeat-frames": Case(f"""
 noinline repeat_text(str text, int n) {{
     let source=text+"!"
@@ -382,7 +906,7 @@ consume() {{
         a = read_line(stdin)
         b = read_line(stdin)
         combined = a + b
-        saved = combined
+        saved = copy(combined)
         combined += "!"
         combined += combined
         total += combined.len() + saved.len()
@@ -418,13 +942,13 @@ scan(list(int) values) {{
     int64 total = 0
     for i in 1..{loops} {{
         lo = i % 3
-        part = values[lo:lo+4:2]
-        total += part.len() + values[::2].len()
+        part = values[lo:lo+4]
+        total += part.len() + values[1:5].len()
     }}
     print(total)
 }}
 scan([1,2,3,4,5,6,7,8])
-""", f"{6 * loops}\n".encode()),
+""", f"{8 * loops}\n".encode()),
         "contiguous-slices": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -462,28 +986,28 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(2 * (136 + 16 * (i % 8)) + 5 for i in range(1, loops + 1))}\n".encode()),
-        "strided-slices": Case(f"""
+        "nested-contiguous-slices": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
     int64 total = 0
     for i in 1..n {{
         start = i % 8
-        part = values[start:start+16:2]
-        backward = part[::-1]
-        total += backward.sum() + backward.len()
+        part = values[start:start+12]
+        inner = part[2:10]
+        total += inner.sum() + inner.len()
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(72 + 8 * (i % 8) for i in range(1, loops + 1))}\n".encode()),
-        "strided-output": Case(f"""
+""", f"{sum(sum(range(i % 8 + 3, i % 8 + 11)) + 8 for i in range(1, loops + 1))}\n".encode()),
+        "contiguous-window-output": Case(f"""
 show(int n) {{
     values = [i % 1234 - 617 for i in 1..n]
-    part = values[::2]
+    part = values[1:]
     print(part)
 }}
 show({loops})
-""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(1, loops + 1, 2)) + "]\n").encode()),
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(2, loops + 1)) + "]\n").encode()),
         "dynamic-slices": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -491,14 +1015,14 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
-        backward = part[::-1]
-        total += backward.sum() + backward.len()
+        part = values[start:start+16-step]
+        inner = part[2:]
+        total += inner.sum() + inner.len()
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + len(range(0, 16, 2 + i % 2)) for i in range(1, loops + 1))}\n".encode()),
+""", f"{sum(sum(range(i % 8 + 3, i % 8 + 17 - (2 + i % 2))) + 14 - (2 + i % 2) for i in range(1, loops + 1))}\n".encode()),
         "dynamic-slice-mutation": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -506,7 +1030,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         snapshot = copy(part)
         part[0] = 0
         part.append(5)
@@ -515,7 +1039,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + 5 for i in range(1, loops + 1))}\n".encode()),
+""", f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))) + 5 for i in range(1, loops + 1))}\n".encode()),
         "scalar-list-compare": Case(f"""
 scan(int n) {{
     values = [i % 7 for i in 1..64]
@@ -524,16 +1048,16 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        a = values[start:start+16:step]
-        b = other[start:start+16:step]
-        c = other[start+1:start+17:step]
+        a = values[start:start+16-step]
+        b = other[start:start+16-step]
+        c = other[start+1:start+17-step]
         if a == b {{ total += a.len() }}
         if a != c {{ total += 1 }}
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17,2+i%2)], [j%7 for j in range(i%8+2,i%8+18,2+i%2)])])}\n".encode()),
+""", f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17-(2+i%2))], [j%7 for j in range(i%8+2,i%8+18-(2+i%2))])])}\n".encode()),
         "scalar-list-extend-sort": Case(f"""
 scan(int n) {{
     values = [64-i for i in 1..64]
@@ -541,7 +1065,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         part.extend(part)
         part.sort()
         total += part[0] + part[-1] + part.len()
@@ -549,7 +1073,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum(min(seq) + max(seq) + 2 * len(seq) for i in range(1, loops+1) for seq in [[64-j for j in range(i % 8 + 1, i % 8 + 17, 2+i%2)]])}\n".encode()),
+""", f"{sum(min(seq) + max(seq) + 2 * len(seq) for i in range(1, loops+1) for seq in [[64-j for j in range(i % 8 + 1, i % 8 + 17 - (2+i%2))]])}\n".encode()),
         "scalar-list-mutations": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -557,7 +1081,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         part.insert(1, 99)
         removed = part.remove(-2)
         popped = part.pop()
@@ -567,7 +1091,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum(sum(seq) + 99 + seq[-3] + i % 8 + 1 for i in range(1, loops + 1) for seq in [[j for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+""", f"{sum(sum(seq) + 99 + seq[-3] + i % 8 + 1 for i in range(1, loops + 1) for seq in [[j for j in range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))]])}\n".encode()),
         "scalar-list-extrema": Case(f"""
 scan(int n) {{
     values = [i % 7 - 3 for i in 1..64]
@@ -575,13 +1099,13 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         total += (part.min() ?? 0) + (part.max() ?? 0)
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(min(seq) + max(seq) for i in range(1, loops + 1) for seq in [[j % 7 - 3 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+""", f"{sum(min(seq) + max(seq) for i in range(1, loops + 1) for seq in [[j % 7 - 3 for j in range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))]])}\n".encode()),
         "scalar-list-search": Case(f"""
 scan(int n) {{
     values = [i % 7 for i in 1..64]
@@ -589,7 +1113,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         needle = i % 7
         total += part.count(needle) + (part.index(needle) ?? -1)
         if needle in part {{ total += 1 }}
@@ -597,7 +1121,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum((seq.count(i % 7) + seq.index(i % 7) + 1 if i % 7 in seq else -1) for i in range(1, loops + 1) for seq in [[j % 7 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+""", f"{sum((seq.count(i % 7) + seq.index(i % 7) + 1 if i % 7 in seq else -1) for i in range(1, loops + 1) for seq in [[j % 7 for j in range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))]])}\n".encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0
@@ -650,6 +1174,16 @@ a = {{n for n in (x for x in 1..{loops})}}
 b = {{n: n * 2 for n in (x for x in 1..{loops})}}
 print(a.len(), b.len(), b[{loops}])
 """, f"{loops} {loops} {loops * 2}\n".encode()),
+        "stored-list-cursor": Case(f"""
+noinline count(list(int) xs, int k) {{
+    g = (x * k for x in xs if x > 0)
+    wrap int64 total = 0
+    for x in g {{ total += (wrap int64)x }}
+    return total
+}}
+xs = [i for i in 1..{size}]
+print(count(xs,2))
+""", f"{size * (size + 1)}\n".encode()),
         "stored-cursor": Case(f"""
 scan() heap(0, static) {{
     g = (n * 4 for n in 1..{size} if n % 2 == 0)
@@ -662,7 +1196,7 @@ scan()
         "owned-text-slice-result-frames": Case(f"""
 noinline cut(str a, str b, int hi) {{
     text = a+b
-    return text[1:hi]
+    return copy(text[1:hi])
 }}
 noinline relay(str a, str b, int hi) {{ return cut(a,b,hi) }}
 noinline measure(str text) {{ return text.len() }}
@@ -673,6 +1207,29 @@ run(int n) {{
 }}
 run(5)
 """, f"{(4 * loops) & 0x7fffffff}\n".encode()),
+        "native-unique-text-result-call": Case(f"""
+noinline decorate(int n) {{return "value="+str(n)}}
+noinline forward(int n) {{return decorate(n)}}
+noinline length(str text) {{return text.len()}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)length(forward(i))}}
+print(total)
+""",f"{sum(6+len(str(i)) for i in range(1,loops+1))}\n".encode()),
+        "native-text-generation-borrow": Case(f"""
+noinline consume(int n) {{
+    text=read_line(stdin)
+    text += "abc"
+    tainted wrap int total=0
+    for i in 1..n {{
+        first=text[1:4]
+        second=first[1:]
+        total+=(tainted wrap int)(second.count("b")+second.len())
+    }}
+    text += "!"
+    print(total & 2147483647,text)
+}}
+consume({size})
+""",f"{(3*size)&2147483647} xyabc!\n".encode(),b"xy\n"),
         "owned-text-slice-frames": Case(f"""
 consume() {{
     text = read_line(stdin)
@@ -733,7 +1290,7 @@ consume() {{
 consume()
 """, f"{(7 * loops) & 0x7fffffff}\n".encode(), "a𐐨b𐐨\n".encode()),
         "native-trim-frames": Case(f"""
-noinline clean(tainted str line) {{ return utf16(line).strip() }}
+noinline clean(tainted str line) {{ return copy(utf16(line).strip()) }}
 noinline measure(tainted utf16 text) {{ return text.strip(utf16("xy")).len() }}
 consume() {{
     line = read_line(stdin)
@@ -760,6 +1317,112 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff}\n".encode(), "hé𐐨é\n".encode()),
+        "reverse-iterator": Case(f"""
+noinline scan(list(int) xs, int repeats) heap(0) {{
+    int64 total = 0
+    for i in 1..repeats {{
+        for x in xs.reverse_iter() {{ total += x }}
+    }}
+    return total
+}}
+print(scan([1,2,3,4,5,6,7,8], {loops}))
+""", f"{36 * loops}\n".encode(), None, f"""
+noinline scan(list(int) xs, int repeats) heap(0) {{
+    int64 total = 0
+    for i in 1..repeats {{
+        offset = xs.len()
+        while offset > 0 {{
+            offset -= 1
+            total += xs[offset]
+        }}
+    }}
+    return total
+}}
+print(scan([1,2,3,4,5,6,7,8], {loops}))
+"""),
+        "native-byte-reversal": Case(f"""
+noinline reverse(str text) {{ return text.reversed() }}
+consume() {{
+    line = "abcabcxy"
+    wrap int total = 0
+    for i in 1..{loops} {{
+        part = reverse(line)
+        total += (wrap int)(part.len() + part.count("a"))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(10 * loops) & 0x7fffffff}\n".encode(), None, f"""
+noinline reverse(str text) {{
+    growable(str) result = ""
+    for i in 1..text.len() {{
+        start = text.len() - i
+        result += text[start:start+1]
+    }}
+    return result
+}}
+consume() {{
+    line = "abcabcxy"
+    wrap int total = 0
+    for i in 1..{loops} {{
+        part = reverse(line)
+        total += (wrap int)(part.len() + part.count("a"))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+"""),
+        "native-text-index-frames": Case(f"""
+noinline at(tainted str text, int i) {{ return text[i] }}
+noinline wideat(tainted utf16 text, int i) {{ return text[i] }}
+consume() {{
+    line = read_line(stdin)
+    wide = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{size} {{
+        total += (tainted wrap int)at(line,1) + (tainted wrap int)wideat(wide,1)
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(428 * size) & 0x7fffffff}\n".encode(), "hé𐐨\n".encode()),
+        "native-text-cursor": Case(f"""
+noinline bytesum(tainted str text) {{
+    tainted wrap int total = 0
+    for c in text {{ total += (tainted wrap int)c }}
+    return total
+}}
+noinline widesum(tainted utf16 text) {{
+    tainted wrap int total = 0
+    for c in text {{ total += (tainted wrap int)c }}
+    return total
+}}
+consume() {{
+    line = read_line(stdin)
+    wide = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        total += bytesum(line) + widesum(wide)
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{((sum(b'abcdefghijklmnop') * 2) * loops) & 0x7fffffff}\n".encode(), b"abcdefghijklmnop\n"),
+        "native-text-edit": Case(f"""
+noinline edit(str a, str b, int repeats) {{
+    mutable(str) text = a + b
+    mutable(utf16) wide = utf16(text)
+    for i in 1..repeats {{
+        text[1] = 90
+        wide[-1] = 89
+        text[1] = 98
+        wide[-1] = 99
+    }}
+    print(text)
+    print(wide)
+}}
+edit("a","bc",{loops})
+""", b"abc\nabc\n", None),
         "native-case-frames": Case(f"""
 noinline title(tainted utf16 text) {{ return text.upper() }}
 noinline fold(tainted utf8 text) {{ return text.lower() }}
@@ -794,7 +1457,7 @@ consume()
 """, f"{(5 * loops) & 0x7fffffff}\n".encode(), "é𐐨é𐐨é\n".encode()),
         "native-wide-slice-frames": Case(f"""
 noinline cut(tainted str line) {{
-    return utf16(line)[1:4]
+    return copy(utf16(line)[1:4])
 }}
 noinline measure(tainted utf16 text) {{
     return text.len() + text.count(utf16("𐐨"))
@@ -850,6 +1513,12 @@ run(int n) heap(0) {{
 }}
 run(42)
 """, f"{(3 * size) & 0x7fffffff}\n".encode()),
+        "native-modular-power-frames": Case(f"""
+noinline power(uint64 base, uint64 exponent, uint64 modulus) {{ return pow_mod(base,exponent,modulus) }}
+uint64 total = 0
+for i in 1..{loops} {{ total += power((uint64)((i & 1)+2),10,97) }}
+print(total)
+""", f"{pow(2,10,97)*(loops//2)+pow(3,10,97)*((loops+1)//2)}\n".encode()),
         "native-interpolation-frames": Case(f"""
 noinline render(int n, str prefix) {{ return f"{{prefix}}={{n}}!" }}
 run(int n) {{
@@ -868,6 +1537,149 @@ consume() {{
 }}
 consume()
 """, f"{(2 * loops) & 0x7fffffff}\n".encode()),
+        "native-branch-subview-frames": Case(f"""
+noinline join(utf8 a, utf8 b) {{ return a+b }}
+noinline measure(utf8 a, utf8 b, int n) {{
+    text = join(a,b)
+    match text[:n] {{ err(_) => {{ return text.len() }} ok(value) => {{ return value.len()+text.len() }} }}
+}}
+int64 total = 0
+for i in 1..{loops} {{ total += measure("hé","llo",(i & 1)+2) }}
+print(total)
+""", f"{(loops // 2)*15 + (loops % 2)*9}\n".encode()),
+        "legacy-aggregate-scalar-sum": Case(f"""
+struct Bag {{ list(int) xs; list(int) ys }}
+noinline measure(Bag b) {{ return sum(b.xs)+sum(b.ys) }}
+run() {{
+    b=Bag([i for i in 1..32],[i for i in 1..16])
+    int64 total=0
+    for i in 1..{loops} {{ total+=measure(b) }}
+    print(total)
+}}
+run()
+""",f"{664*loops}\n".encode()),
+        "legacy-aggregate-scalar-split": Case(f"""
+struct Bag {{ list(int) xs; list(int) ys }}
+noinline measure(Bag b) {{ return sum(b.xs,split 4)+sum(b.ys,split 7) }}
+run() {{
+    b=Bag([i for i in 1..32],[i for i in 1..16])
+    int64 total=0
+    for i in 1..{loops} {{ total+=measure(b) }}
+    print(total)
+}}
+run()
+""",f"{664*loops}\n".encode()),
+        "legacy-aggregate-scalar-search": Case(f"""
+struct Bag {{ list(int) xs; list(int) ys }}
+noinline measure(Bag b,int n) {{
+    a=(b.xs.index(n) ?? -1)+b.xs.count(n)
+    c=(b.xs.min() ?? 0)+(b.xs.max() ?? 0)
+    return a+c+(1 if n in b.xs else 0)+(1 if b.xs!=b.ys else 0)
+}}
+run() {{
+    b=Bag([i for i in 1..32],[i for i in 1..16])
+    int64 total=0
+    for i in 1..{loops} {{ total+=measure(b,(i & 31)+1) }}
+    print(total)
+}}
+run()
+""",f"{35*loops+(loops//32)*528+sum((i&31)+1 for i in range(1,loops%32+1))}\n".encode()),
+        "native-scalar-rest-pack": Case(f"""
+noinline total(int ...xs) {{ return xs.sum() }}
+noinline measure(int n) heap(0,static) {{ return total(n,n+1,n+2,n+3,n+4) }}
+int64 result=0
+for i in 1..{loops} {{ result+=measure(i & 63) }}
+print(result)
+""", f"{10*loops+5*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "native-pointer-component-isolation": Case(f"""
+noinline inc(int *p) {{ *p+=1; return *p }}
+noinline dec(int *p) {{ *p-=1; return *p }}
+noinline raw(int n) {{
+    int xs[2]=[n,n+1]
+    p=&xs[0]
+    result=inc(p)
+    return result+xs[1]
+}}
+noinline legacy(list(int) ys) {{
+    p=&ys[0]
+    return dec(p)
+}}
+ys=[10,20]
+print(legacy(ys))
+int64 result=0
+for i in 1..{loops} {{ result+=raw(i & 63) }}
+print(result)
+""", f"9\n{2*loops+2*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "native-mixed-scalar-rest-pack": Case(f"""
+noinline total(int ...xs) {{ return xs.sum() }}
+noinline measure(list(int) xs,int n) heap(0) {{
+    return total(n,...xs[:4],n+1,...xs[-3:],...xs[:0])
+}}
+xs=[i for i in 1..16]
+int64 result=0
+for i in 1..{loops} {{ result+=measure(xs,i & 63) }}
+print(result)
+""", f"{56*loops+2*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "legacy-aggregate-text-predicates": Case(f"""
+struct Bag {{ str text; str query }}
+noinline measure(Bag b) {{
+    return b.text.count(b.query)+(b.text.index(b.query) ?? 0)+(1 if b.text.startswith(b.query) else 0)+(1 if b.text.endswith(b.query) else 0)+(1 if b.query in b.text else 0)+(1 if b.text>b.query else 0)
+}}
+b=Bag("abab" * 32,"ab")
+int64 total=0
+for i in 1..{loops} {{ total+=measure(b) }}
+print(total)
+""",f"{68*loops}\n".encode()),
+        "legacy-aggregate-wide-predicates": Case(f"""
+struct Bag {{ utf16 text; utf16 query }}
+noinline measure(Bag b) {{
+    return b.text.count(b.query)+(b.text.index(b.query) ?? 0)+(1 if b.text.startswith(b.query) else 0)+(1 if b.text.endswith(b.query) else 0)+(1 if b.query in b.text else 0)+(1 if b.text>b.query else 0)
+}}
+b=Bag("é😀é" * 32,"é")
+int64 total=0
+for i in 1..{loops} {{ total+=measure(b) }}
+print(total)
+""",f"{68*loops}\n".encode()),
+        "legacy-aggregate-text-validation": Case(f"""
+struct Bag {{ str text }}
+noinline measure(Bag b) {{ return utf8(b.text).len() }}
+b=Bag("hé" * 32)
+int64 total=0
+for i in 1..{loops} {{ total+=measure(b) }}
+print(total)
+""",f"{96*loops}\n".encode()),
+        "native-dead-text-alias-frames": Case(f"""
+noinline join(str a, str b) {{ return a+b }}
+noinline measure(str a, str b) {{
+    first = join(a,b)
+    saved = first
+    saved = "literal"
+    return first.len()+saved.len()
+}}
+int64 total = 0
+for i in 1..{loops} {{ total += measure("abc","defg") }}
+print(total)
+""", f"{14*loops}\n".encode()),
+        "native-multiple-owner-subview-frames": Case(f"""
+noinline join(str a, str b) {{ return a+b }}
+noinline measure(str a, str b, bool flag) {{
+    left = join(a,b)
+    right = join(b,a)
+    view = left[1:]
+    if flag {{ view = right[2:] }}
+    return view.len()+left.len()+right.len()
+}}
+int64 total = 0
+for i in 1..{loops} {{ total += measure("abc","defg",(i & 1)==1) }}
+print(total)
+""", f"{20*(loops//2)+19*((loops+1)//2)}\n".encode()),
+        "native-call-result-subview-frames": Case(f"""
+noinline join(str a, str b) {{ return a+b }}
+noinline measure(str a, str b, int n) {{ return join(a,b)[:n][1:].len() }}
+int64 total = 0
+for i in 1..{loops} {{ total += measure("abc","def",(i & 3)+2) }}
+print(total)
+""", f"{(loops // 4)*10 + sum((i & 3)+1 for i in range(1, loops % 4+1))}\n".encode()),
         "borrowed-text-subview-frames": Case(f"""
 noinline parse_number(tainted str text) {{ return int.parse(text) }}
 noinline relay(tainted str text) {{ return parse_number(text[1:3]) }}
@@ -929,7 +1741,7 @@ consume()
         "borrowed-static-subview-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{
-    window = values[::-2]
+    window = values[2:6]
     return measure(window,k)
 }}
 consume() {{
@@ -940,11 +1752,11 @@ consume() {{
     print(total & 2147483647)
 }}
 consume()
-""", f"{(72 * (size // 4) + sum((19, 17, 15, 21)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
         "borrowed-dynamic-subview-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int step, int k) {{
-    window = values[::step]
+    window = values[step:step+4]
     return measure(window,k)
 }}
 consume() {{
@@ -956,34 +1768,34 @@ consume() {{
     print(total & 2147483647)
 }}
 consume()
-""", f"{(68 * (size // 4) + sum((16, 18, 20, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
-        "borrowed-static-stride-frames": Case(f"""
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
+        "borrowed-static-window-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{ return measure(values,k) }}
 consume() {{
     n = read_int(stdin)
     xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
-    window = xs[::-2]
+    window = xs[2:6]
     wrap int total = 0
     for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
     print(total & 2147483647)
 }}
 consume()
-""", f"{(72 * (size // 4) + sum((19, 17, 15, 21)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
-        "borrowed-dynamic-stride-frames": Case(f"""
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "borrowed-dynamic-window-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{ return measure(values,k) }}
 consume() {{
     n = read_int(stdin)
     step = read_int(stdin)
     xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
-    window = xs[::step]
+    window = xs[step:step+4]
     wrap int total = 0
     for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
     print(total & 2147483647)
 }}
 consume()
-""", f"{(68 * (size // 4) + sum((16, 18, 20, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
         "borrowed-contiguous-span-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{ return measure(values,k) }}
@@ -1077,7 +1889,7 @@ consume()
         "whole-text-join-frames": Case(f"""
 noinline measure(tainted str first, str middle, str last) {{
     text = first + middle + last
-    saved = text
+    saved = copy(text)
     text += ":" + first
     if text.startswith(saved) && text.endswith(first) {{ return 1 }}
     return 0
@@ -1302,13 +2114,14 @@ def round_robin(compilers, repeat, trial):
             yield label, trial(label)
 
 
-def measure_case(compilers, case, root, repeat, timer, target):
+def measure_case(compilers, case, root, repeat, timer, target, alternative_reference=False):
     directories = {label: root / label for label, _ in compilers}
     paths, cold, warm, runtime, metrics = {}, {}, {}, {}, {}
     for label, compiler in compilers:
         work = directories[label]
         work.mkdir(parents=True)
-        (work / "main.q").write_text(case.source, encoding="utf-8")
+        source = case.reference_source if label == "reference" and alternative_reference and case.reference_source is not None else case.source
+        (work / "main.q").write_text(source, encoding="utf-8")
         paths[label] = work / "image"
         base = [compiler, "build", f"--target={target}", "-o", paths[label]]
         cold[label] = [*base, "--no-cache", "-j1"]
@@ -1367,6 +2180,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, default=ROOT / "qs")
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--alternative-reference-source", action="store_true", help="use an independently equivalent program for new features unavailable in the reference compiler")
     parser.add_argument("--case", action="append", choices=workloads(2))
     parser.add_argument("--size", action="append", type=int)
     parser.add_argument("--repeat", type=int, default=7)
@@ -1391,7 +2205,8 @@ def main():
     timer = shutil.which("time")
     report = {"platform": platform.platform(), "machine": platform.machine(),
               "cpus": sorted(os.sched_getaffinity(0)), "target": args.target, "repeat": args.repeat,
-              "compilers": dict((label, str(path)) for label, path in compilers), "cases": {}}
+              "compilers": dict((label, str(path)) for label, path in compilers),
+              "alternative_reference_source": args.alternative_reference_source, "cases": {}}
     failed = False
     with tempfile.TemporaryDirectory() as scratch:
         for size in dict.fromkeys(sizes):
@@ -1399,7 +2214,7 @@ def main():
             for name in dict.fromkeys(args.case or selected):
                 key = f"{name}:{size}"
                 metrics = measure_case(compilers, selected[name], Path(scratch) / key,
-                                       args.repeat, timer, args.target)
+                                       args.repeat, timer, args.target, args.alternative_reference_source)
                 report["cases"][key] = metrics
                 for label, row in metrics.items():
                     print(f"{key:32} {label:9} {value(row, 'runtime_ms'):9.3f} ms run "

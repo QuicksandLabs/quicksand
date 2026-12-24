@@ -117,7 +117,7 @@ static unsigned quotas(unsigned limit, char *info) {
     return limit;
 }
 
-void rt_available(State *s, Value *dst) {
+uint64_t rt_available_native(State *s) {
     (void)s;
     union {
         uint64_t cpus[THREAD_CORES / 64];
@@ -129,5 +129,5 @@ void rt_available(State *s, Value *dst) {
         for (long i = 0; i < bytes / 8; ++i)
             for (uint64_t bits = scratch.cpus[i]; bits; bits &= bits - 1) ++count;
     }
-    replace(dst, number(count > 1 ? quotas(count, scratch.info) : 1));
+    return count > 1 ? quotas(count, scratch.info) : 1;
 }

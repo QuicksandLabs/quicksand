@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import inspect
 from pathlib import Path
 import re
+import socket
+import tempfile
 import subprocess
 import sys
 
@@ -18,21 +20,23 @@ RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
-    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, outcome forwarding/replacement bits and quantity point-operation rules, Lean ordered tuple-label compatibility, continuing-branch definite assignment and latent task outcomes; Lean borrow qualifier preservation and bounded C shared pointer-type projection; copy snapshot frontier arithmetic", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
+    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, outcome forwarding/replacement bits and quantity point-operation rules, Lean ordered tuple-label compatibility, continuing-branch definite assignment, latent task outcomes, and contravariant callable-field application within homogeneous records; Lean borrow qualifier preservation and bounded C shared pointer-type projection; copy snapshot frontier arithmetic", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
-    ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
+    ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP checks of three byte-pointer/direct-call relocation functions",
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
-    ("Independent final x86-64 image", "Optional pinned Rattle ELF parser and decoder; kernel-checked exact canonical literal, closed checked arithmetic and positive-int noinline identity, checked increment, binary sum and conditional minimum source/image certificates and conditional total model execution theorem; portable decoding, movable loaded mapping, one or three mapped stack words, actual nested CALL/RET, ADD/MOVSXD, CMP/JGE/JMP and Linux exit syscall; malformed and wrong-result rejection",
+    ("Independent final x86-64 image", "Optional pinned Rattle ELF parser and decoder; kernel-checked exact canonical literal, closed checked arithmetic and positive-int noinline identity, checked increment, binary addition, subtraction, multiplication and conditional minimum source/image certificates and conditional total model execution theorem; portable decoding, movable loaded mapping, one or three mapped stack words, actual nested CALL/RET, ADD/SUB/IMUL/MOVSXD, CMP/JGE/JMP and Linux exit syscall; malformed and wrong-result rejection",
      "Discharge initial stack growth and environmental assumptions, extend beyond these restricted source and control-flow fragments, and prove compiler correctness; C16 remains open"),
-    ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, direct fixed-array payload, scalar access bounds and bounded live-interval branch-entry checks, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
+    ("Typed native frame storage", "Lean slot-boundary, packed-list and variable-length slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, direct fixed-array payload, scalar access bounds and bounded live-interval branch-entry checks, packed-list and contiguous slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
-    ("Typed text repetition", "Lean ownership-origin soundness and retain arithmetic; bounded C ownership-edge closure over all two/three-node graphs, checked multiplication and doubling-copy progress; runtime alias, empty, unit-growth and allocation failure tests; Frama-C EVA length boundaries",
+    ("Typed text repetition", "Lean ownership-origin soundness and retain arithmetic; bounded C ownership-edge closure over all two/three-node graphs, checked multiplication and doubling-copy progress; runtime unique-owner repetition and last-use transfer tests, legacy alias, empty, unit-growth and allocation failure tests; Frama-C EVA length boundaries",
      "Prove complete pointer ownership, calling contract and exact byte copies"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C checked accumulation and span alias rebasing; native tests of growth, aliases and failure",
      "Prove pointer ownership and actual byte copies end to end"),
-    ("Typed variable-width argument packets", "Bounded C packet-offset, alignment, stride join and packed stride-word checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access and borrowed subview projection; owned result transfer and absence tests",
+    ("Typed variable-width argument packets", "Bounded C packet-offset, alignment and mixed-rest payload/register-save extent checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access and borrowed subview projection; owned result transfer and absence tests",
      "Prove caller/callee native packet ownership and byte correspondence"),
+    ("Flat typed record outcomes", "Production declared-row tag ordinals/remapping, register payload packing and aligned caller scratch are bounded C checks; native root diagnostics, typed error and panic matching/forwarding, C declaration-order and register/indirect ABI tests", "Prove whole-language alternative inference, managed payload lifetimes, all targets and source-to-emitted outcome correctness"),
+    ("Native scalar element addresses and static snapshots", "Bounded C equivalence of unsigned native bounds test with scalar index semantics and cell byte extents; explicit bounded local snapshot interval conflict and production CFG owner-move/invalidation worklist equivalence to fixed relation closure with symbolic events; direct C native borrowed/copy span, unchanged owner metadata and allocation-failure tests; emitted scalar and whole/projected record pointer widths, byte-range disjointness and bounded representation-component closure models, native call and repeated snapshot regressions", "Prove complete CFG source provenance, alias and lifetime decisions, generalized row addresses, all target ABIs and every emitted instruction"),
     ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned/owned-slice classification; native ownership-transfer, caller slice ABI and absence tests",
      "Prove selected result source lifetime and caller storage transfer end to end"),
     ("Whole-text argument provenance", "Bounded C checks of production origin, layout-group and call-dependency closure against independent graph reachability; native tests of whole and view callers",
@@ -41,7 +45,7 @@ INVENTORY = (
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C width-aware text allocation/terminator size and native transcode parity, bounded Unicode scalar encode/decode, arbitrary UTF-8 prefix canonical validation, bounded two-scalar Unicode trim semantics and windows and case expansion arithmetic, span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, owned byte-text nested window and reference transfer arithmetic, UTF-16 contiguous window and surrogate boundary model, native format packet and capacity checks, bounded backward-control-flow closure for local text loans, dynamic stride composition with representative source strides, bounded signed-stride quantity suffix comparison and symbolic 64-bit quotient rounding bounds and short-pattern byte/UTF-16 search and nonoverlapping counts, wide affix byte bounds and checked nonoverlapping replacement lengths; Frama-C EVA on fourteen length boundary/failure cases, ACSL replacement-length contract with WP pending; scalar-cell index, count and extrema with signed stride and mutation index/span bounds, extension span model, bounded lexicographic scalar comparison with signed strides",
+    ("Runtime text, collections and I/O", "C and executable regression tests, native scalar Swiss table cell layout and bounded preflight capacity and static loan region control models, 400,000-operation differential checks; Lean output-buffer arithmetic and bounded C width-aware text allocation/terminator size and native transcode parity, bounded Unicode scalar encode/decode, scalar-preserving reversal/involution for two scalars, encoding-preserving unit edits for two scalars, and compile-time text view tag erasure preserving encoding width, taint and list depth, bounded C native text view list payload, source span and cell-offset bounds, Lean shared-owner reference ledger and bounded use of production reference-count helpers for list alias, transfer and escaped-view transitions, arbitrary UTF-8 prefix canonical validation, bounded two-scalar Unicode trim semantics and windows and case expansion arithmetic, span-fit, scalar cell decoding and contiguous slice-layout checks, owned byte-text nested window and reference transfer arithmetic, UTF-16 contiguous window and surrogate boundary model, native format packet and capacity checks, bounded backward-control-flow closure and forward definite-owner liveness for local text loans, contiguous borrowed-span pointer and length bounds, bounded contiguous quantity suffix comparison and symbolic 64-bit quotient rounding bounds and short-pattern byte/UTF-16 search and nonoverlapping counts, wide affix byte bounds and checked nonoverlapping replacement lengths; Frama-C EVA on fourteen length boundary/failure cases, ACSL replacement-length contract with WP pending; contiguous scalar-cell index, count and extrema and mutation index/span bounds, extension span model, bounded lexicographic contiguous scalar comparison",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests; Lean scalar packet size and result offset arithmetic; bounded C production packed argument offsets, result count and 8-byte scalar payload bounds; direct mixed native and managed task tests, one-word handle canaries, scope-preserving failed await, compact reason code layout and optional custom payload bounds",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -85,18 +89,15 @@ def commands(tool, large):
                str(18 if large else 10), "--quiet", "--multi-property", "-D",
                f"PACKET_SLOTS={16 if large else 8}", "tests/verification/argument_packets.c"]
         yield [*checked, "tests/verification/scalar_cells.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "4",
+               "--quiet", "tests/verification/layout_components.c"]
         yield [*checked, "--multi-property", "-D", f"WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_windows.c"]
         yield [*checked, "--multi-property", "-D", f"TEXT_WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_text_windows.c"]
         yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_loans.c"]
+        yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_owner_flow.c"]
         yield [*checked, "--multi-property", "-D", f"FORMAT_PART_LIMIT={16 if large else 8}", "tests/verification/formats.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]
-        for step in (-8, -3, -2, -1, 1, 2, 3, 8):
-            yield [*checked, "--multi-property", "-D", f"SLICE_STEP={step}", "tests/verification/strided_slices.c"]
-        for stride in (-16, -8, -3, -1, 1, 3, 8, 16):
-            yield [*checked, "--multi-property", "-D", f"SLICE_STRIDE={stride}", "tests/verification/strided_offsets.c"]
-        for stride in (-16, -8, -3, -1, 0, 1, 3, 8, 16):
-            yield [*checked, "--multi-property", "-D", f"SLICE_STRIDE={stride}", "tests/verification/dynamic_stride.c"]
         search_bytes = 8 if large else 4
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", str(search_bytes + 2), "--quiet", "-D", f"SEARCH_BYTES={search_bytes}",
@@ -111,9 +112,37 @@ def commands(tool, large):
                "--unwind", str(search_bytes + 2), "--quiet", "-D", f"COMPARE_CELLS={search_bytes}",
                "tests/verification/scalar_compare.c"]
         yield [*checked, "tests/verification/scalar_mutation.c"]
+        yield [*checked, "tests/verification/snapshot_lifetime.c"]
+        yield [*checked, "tests/verification/pointer_ranges.c"]
+        yield [*checked, "tests/verification/native_table_layout.c"]
+        yield [*checked, "tests/verification/native_table_update.c"]
+        yield [*checked, "tests/verification/native_table_loan.c"]
+        yield [*checked, "tests/verification/native_table_result_mode.c"]
+        yield [*checked, "tests/verification/native_text_header_transfer.c"]
+        yield [*checked, "tests/verification/table_origin_mask.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", "16", "--quiet", "tests/verification/snapshot_graph.c"]
         yield [*common, "tests/verification/floordiv.c"]
         yield [*checked, "tests/verification/type_relation.c"]
         yield [*checked, "--multi-property", "tests/verification/unicode_encoding.c"]
+        for encoding in (8, 16):
+            yield [*checked, f"-D REVERSE_ENCODING={encoding}", "tests/verification/text_reverse.c"]
+        for encoding in (8, 16):
+            yield [*checked, "--multi-property", "-D", f"EDIT_ENCODING={encoding}", "tests/verification/text_edit.c"]
+        yield [*checked, "tests/verification/text_view_types.c"]
+        yield [*checked, "tests/verification/text_view_list_layout.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(10 if large else 8), "--quiet",
+               "-D", f"VIEW_OWNERSHIP_STEPS={8 if large else 6}", "tests/verification/text_view_list_ownership.c"]
+        yield [*checked, "tests/verification/unique_packed_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
+               "--quiet", "tests/verification/unique_text_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
+               "--quiet", "tests/verification/work_budget.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
+               "--quiet", "tests/verification/header_list_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
+               "--quiet", "tests/verification/outcome_layout.c"]
         yield [*checked, "tests/verification/principal_spread.c"]
         yield [*checked, "tests/verification/principal_outputs.c"]
         yield [*checked, "tests/verification/principal_effects.c"]
@@ -148,7 +177,8 @@ def commands(tool, large):
         yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",
                "-warn-unsigned-overflow", "tests/verification/text_repeat_contract.c"]
     elif tool == "wp":
-        yield [*FRAMAC, "-wp", "-wp-rte", "-wp-split", "-wp-par", "2", "-wp-fct",
+        yield [*FRAMAC, "-wp", "-wp-rte", "-rte-no-pointer-call", "-no-warn-unaligned-pointer",
+               "-wp-split", "-wp-par", "2", "-wp-fct",
                "write_encoded32,put_displacement32,put_relative32", "-wp-prover", "qed,z3",
                "-wp-timeout", "20", "-wp-cache", "update", "-wp-cache-dir", "build/wp-cache", RELOCATION]
 
@@ -197,6 +227,24 @@ def run_command(work, cache=None):
         if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
             log.append(line.strip())
     return True, log
+
+
+def run_checked_command(work, cache=None):
+    tool, command, _ = work
+    if tool == "wp":
+        try:
+            with tempfile.TemporaryDirectory(prefix="qs-wp-") as folder:
+                address = str(Path(folder) / "socket")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server, \
+                     socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    server.bind(address)
+                    server.listen(1)
+                    client.connect(address)
+                    connection, _ = server.accept()
+                    connection.close()
+        except (AttributeError, OSError) as error:
+            return False, [" ".join(command), f"Verification incomplete for wp: Why3 local socket unavailable: {error}"]
+    return run_command(work, cache)
 
 
 def claim_cache_command(command, directory, audit=False):
@@ -249,14 +297,14 @@ def main():
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(work))) as pool:
         if args.progress:
             results = [None] * len(work)
-            pending = {pool.submit(run_command, item, cache): index for index, item in enumerate(work)}
+            pending = {pool.submit(run_checked_command, item, cache): index for index, item in enumerate(work)}
             for future in as_completed(pending):
                 index = pending[future]
                 ok, log = results[index] = future.result()
                 print(f"proof {index + 1}/{len(work)} {'PASS' if ok else 'FAIL'}: {log[0]}",
                       file=sys.stderr, flush=True)
         else:
-            results = list(pool.map(lambda item: run_command(item, cache), work))
+            results = list(pool.map(lambda item: run_checked_command(item, cache), work))
     for ok, log in results:
         print("\n".join(log), file=sys.stdout if ok else sys.stderr, flush=True)
     return int(not all(ok for ok, _ in results))

@@ -211,7 +211,7 @@ static void failures(Risc *e) {
         r_move(e, RR_A1, RR_A5);
         r_move(e, RR_A2, RR_A4);
         r_load(e, RR_A0, 2);
-        r_call(e, e->strided ? &e->span_writer : &e->writer);
+        r_call(e, &e->writer);
         size_t first = e->data.size;
         message(e, 2, "\n", 1);
         list_data(e->program, first, e->data.size, "newline", NULL);
@@ -226,8 +226,7 @@ void r_runtime(Risc *e) {
     if (e->failures || e->recover) failures(e);
     if (e->prints) decimal_output(e);
     if (e->prints_real) r_real_output(e);
-    if (e->strided && (e->writes || e->recover)) r_span_output(e, false);
-    if (e->prints_wide) r_span_output(e, true);
+    if (e->prints_wide) r_wide_output(e);
     for (unsigned j = 0; j < 2; ++j)
         if (e->searches[j]) r_search_helper(e, j + 1);
     if (e->powers) r_product(e);

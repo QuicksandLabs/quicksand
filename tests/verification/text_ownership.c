@@ -8,12 +8,35 @@
 #define EDGES (OWNERSHIP_NODES * OWNERSHIP_NODES)
 
 extern bool nondet_bool(void);
+extern unsigned nondet_uint(void);
 
 static int edge_id(int source, int target) {
     return (source - 1) * OWNERSHIP_NODES + target;
 }
 
+/* Model the local copy/drop elimination on a reference count vector:
+ * acquire the copied source, clear the previous destination, clear the
+ * dead copy. A direct clear of the previous destination has the same
+ * final counts, including same-owner aliases and static/empty text.
+ * This checks the accounting identity, not the compiler's IR traversal. */
+static void dead_copy_accounting(void) {
+    unsigned source = nondet_uint(), old = nondet_uint();
+    if (source > 2 || old > 2) return;
+    unsigned before[3] = {0, nondet_uint(), nondet_uint()};
+    for (unsigned j = 1; j <= 2; ++j)
+        if (before[j] > 1024 || before[j] < (unsigned)(source == j) + (unsigned)(old == j))
+            return;
+    unsigned retained[3] = {0, before[1], before[2]};
+    unsigned direct[3] = {0, before[1], before[2]};
+    if (source) ++retained[source];
+    if (old) { --retained[old]; --direct[old]; }
+    if (source) --retained[source];
+    assert(retained[1] == direct[1]);
+    assert(retained[2] == direct[2]);
+}
+
 int main(void) {
+    dead_copy_accounting();
     TextOrigin origins[SLOTS] = {0};
     unsigned pending[SLOTS] = {0};
     int heads[SLOTS] = {0}, queue[SLOTS] = {0};

@@ -165,7 +165,7 @@ bool scalar_program(Program *p) {
     if (!p->main || p->testing || p->library || p->main->stack_bound > 16384) return false;
     bool input = false;
     for (Instance *i = p->instances; i; i = i->next)
-        if (i->retained && !eligible(i, &input)) return false;
+        if (i->retained && (typed_outcome_body(i) || !eligible(i, &input))) return false;
     if (input) {
         if (p->threaded || p->numa || p->has_context || p->has_tasks || p->trials ||
             p->allocator_mode || p->global_bytes > (128u << 20) - sizeof(ScalarInput) - 24) return false;
@@ -286,7 +286,7 @@ unsigned scalar_call_stack(Instance *i) {
 }
 
 bool scalar_export(Instance *i) {
-    if (i->entry_dispatch || i->external_variant || i->reads_cpu ||
+    if (typed_outcome_body(i) || i->entry_dispatch || i->external_variant || i->reads_cpu ||
         i->tail_slots || i->thread_entry || !eligible(i, NULL)) return false;
     Function *f = i->function;
     bool tagged = i->exported && f->outcomes;
@@ -892,7 +892,7 @@ static void failed(Encoder *e, Token *site, Reason reason, ScalarFrame layout) {
         else if (wide) encode(e, 0x31, 0xd2);
         load_constant(e, AX, f->outcomes == NONE ? 1 : 0x4000);
     } else {
-        unsigned tag = (reason < P_COUNT ? 0xc000 : 0x8000) | f->reason_order[reason];
+        unsigned tag = function_reason_tag(f, reason);
         if (wide) {
             load_constant(e, AX, tag);
             load_constant(e, DX, site->line);

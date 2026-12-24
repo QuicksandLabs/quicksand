@@ -1,6 +1,7 @@
 #include "task_layout.h"
 #include "unit.h"
 #include "text_repeat_layout.h"
+#include "repeat_owner.h"
 #include "argument_layout.h"
 #include "amd64.h"
 #include "runtime_specialization.h"
@@ -8,6 +9,7 @@
 #include "relocation.h"
 #include "coverage.h"
 #include "foreign.h"
+#include "outcome_root.h"
 #include "trial.h"
 #include "context.h"
 #include "listing.h"
@@ -23,6 +25,7 @@
 #include "image.h"
 #include <elf.h>
 #include "scalar_input.h"
+#include "sample_layout.h"
 #include <limits.h>
 #include <string.h>
 
@@ -189,7 +192,7 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     for (Instance *i = program->instances; i && !outside; i = i->next)
         outside |= i->retained && (i->external_imports || i->external_variant || i->exported);
     bool generic = live[image->helpers[rt_fail]], static_header = live[image->helpers[rt_fail_static_header]],
-         owned_header = live[image->helpers[rt_fail_owned_header]];
+         owned_header = live[image->helpers[rt_fail_owned_header]] || live[image->helpers[rt_fail_move_header]];
     if (!runtime_reason_headers_only(outside, generic)) return NULL;
     bool codes = runtime_reason_codes_only(outside, generic, static_header, owned_header);
     const unsigned pairs[][2] = {
@@ -365,7 +368,7 @@ static void literal_units(Encoder *e, unsigned reg, const char *text, size_t n, 
     text_reference(e, reg, text_data(e, text, n, width));
 }
 
-static void whole_text_address(Encoder *e, unsigned reg, int slot) {
+static void literal_text_address(Encoder *e, unsigned reg, int slot, bool header) {
     if (!e->literal_offsets)
         e->literal_offsets = allocate((size_t)e->function->slots * sizeof(*e->literal_offsets));
     size_t *offset = e->literal_offsets + slot;
@@ -373,7 +376,11 @@ static void whole_text_address(Encoder *e, unsigned reg, int slot) {
         Instruction *literal = e->function->storage[slot].literal;
         *offset = text_data(e, literal->text, literal->imm, literal->op == TEXT16 ? 2 : 1);
     }
-    text_reference(e, reg, *offset - sizeof(uint64_t));
+    text_reference(e, reg, *offset - (header ? sizeof(uint64_t) : 0));
+}
+
+static void whole_text_address(Encoder *e, unsigned reg, int slot) {
+    literal_text_address(e, reg, slot, true);
 }
 
 static bool text_range_home(Storage slot) {
@@ -386,7 +393,7 @@ static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
     else load_scalar(e, reg, slot);
 }
 
-static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length) {
+void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length) {
     Storage source = e->function->storage[slot];
     if (source.text_home == TEXT_HOME_LITERAL) {
         literal_units(e, pointer, source.literal->text, source.literal->imm, source.literal->op == TEXT16 ? 2 : 1);
@@ -427,6 +434,13 @@ static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned len
     }
 }
 
+void text_cursor_words(Encoder *e, int slot) {
+    if (e->function->storage[slot].text_home == TEXT_HOME_LITERAL) {
+        literal_text_address(e, DX, slot, false);
+        load_constant(e, CX, e->function->storage[slot].literal->imm);
+    } else text_span_words(e, slot, DX, CX);
+}
+
 static void borrowed_span_pointer(Encoder *e, int slot) {
     Storage source = e->function->storage[slot];
     if (source.fixed_array) {
@@ -444,45 +458,27 @@ static void borrowed_span_pointer(Encoder *e, int slot) {
     }
 }
 
-static void borrowed_span_words(Encoder *e, int slot, int32_t stride, unsigned width) {
+static void borrowed_span_words(Encoder *e, int slot, unsigned width) {
     Storage source = e->function->storage[slot];
     borrowed_span_pointer(e, slot);
     if (source.fixed_array) {
         const Instruction *origin = source.fixed_origin;
         size_t count = origin->imm >> 32;
         unsigned actual_width = element_bytes(element(instruction_type(origin->imm)));
-        if (width != actual_width || (stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)width))
-            fatal("incompatible direct fixed-array argument span");
-        load_constant(e, DX, stride == DYNAMIC_BYTE_STRIDE ? ((uint64_t)width << 32) | count : count);
+        if (width != actual_width) fatal("incompatible direct fixed-array argument span");
+        load_constant(e, DX, count);
         return;
     }
     if (borrowed_fixed_count(source)) {
-        if (stride != DYNAMIC_BYTE_STRIDE && stride != source.slice_stride)
-            fatal("incompatible fixed borrowed-array argument span");
-        load_constant(e, DX, stride == DYNAMIC_BYTE_STRIDE ?
-                      ((uint64_t)(uint32_t)source.slice_stride << 32) | source.fixed_count : source.fixed_count);
+        if (width != source.slice_width) fatal("incompatible fixed borrowed-array argument span");
+        load_constant(e, DX, source.fixed_count);
         return;
     }
     unsigned base = displacement(e, slot);
-    if (source.borrowed_list && source.dynamic_slice && stride == DYNAMIC_BYTE_STRIDE) {
-        frame_access(e, 0x8b, DX, base + 8);
-        return;
-    }
-    if (source.slice_home || (source.borrowed_list && source.dynamic_slice)) {
+    if (source.slice_home) {
         byte(e, 0x8b);
         frame_bytes(e, DX, base + 8);
     } else frame_access(e, 0x8b, DX, base + (source.list_home ? 8 : 16));
-    if (stride != DYNAMIC_BYTE_STRIDE) return;
-    if (source.dynamic_slice) {
-        byte(e, 0x8b);
-        frame_bytes(e, CX, base + (source.borrowed_list ? 12 : 16));
-    } else if (source.slice_home || source.borrowed_list) load_constant(e, CX, (uint32_t)source.slice_stride);
-    else if (source.list_home) load_constant(e, CX, width);
-    else {
-        byte(e, 0x8b);
-        frame_bytes(e, CX, base + 24);
-    }
-    encode(e, 0x48, 0xc1, 0xe1, 32, 0x48, 0x09, 0xca);
 }
 
 static void packed_span(Encoder *e, int slot) {
@@ -492,6 +488,7 @@ static void packed_span(Encoder *e, int slot) {
         load_constant(e, DX, origin->imm >> 32);
         return;
     }
+    if (!e->function->storage[slot].packed) fatal("noncontiguous packed span");
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, SI, base);
     if (!e->function->storage[slot].borrowed_list) encode(e, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
@@ -503,38 +500,30 @@ static void packed_span(Encoder *e, int slot) {
         encode(e, 0x48, 0x01, 0xc6);
         byte(e, 0x8b);
         frame_bytes(e, DX, base + 8);
-    } else if (e->function->storage[slot].borrowed_list && e->function->storage[slot].dynamic_slice) {
-        byte(e, 0x8b);
-        frame_bytes(e, DX, base + 8);
     } else frame_access(e, 0x8b, DX, base + 8);
-}
-
-static void load_slice_stride(Encoder *e, unsigned reg, int slot) {
-    Storage source = e->function->storage[slot];
-    if (source.dynamic_slice) {
-        if (reg >= 8) byte(e, 0x44);
-        byte(e, 0x8b);
-        frame_bytes(e, reg, displacement(e, slot) + (source.borrowed_list ? 12 : 16));
-    } else load_constant(e, reg, (uint32_t)source.slice_stride);
 }
 
 static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n) {
     literal_units(e, reg, text, n, 1);
 }
 
-static void row_literal(Encoder *e, Instruction *op) {
-    char *layout = row_bytes(op);
+static void row_literal_data(Encoder *e, const char *layout) {
     RowLiteral *literal = e->rows;
     while (literal && literal->layout != layout) literal = literal->next;
     if (!literal) {
         padding(&e->data, _Alignof(RowLayout));
         literal = allocate(sizeof(*literal));
-        *literal = (RowLiteral){layout, e->data.size, e->rows};
+        *literal = (RowLiteral){(char *)layout, e->data.size, e->rows};
         e->rows = literal;
-        append(&e->data, layout, row_metadata(op));
+        const RowLayout *row = (const RowLayout *)layout;
+        append(&e->data, layout, row_layout_size(row->count, row->slots));
     }
     encode(e, 0x48, 0x8d, 0x15);
     patch(e)->data = literal->offset;
+}
+
+static void row_literal(Encoder *e, Instruction *op) {
+    row_literal_data(e, row_bytes(op));
 }
 
 unsigned displacement(Encoder *e, int slot) {
@@ -560,10 +549,16 @@ void jump_instance(Encoder *e, Instance *i) {
 }
 
 static void address(Encoder *e, unsigned reg, int slot) {
-    frame_access(e, 0x8d, reg, displacement(e, slot));
+    frame_access(e, indirect_table_home(e->function, slot) ? 0x8b : 0x8d, reg, displacement(e, slot));
+}
+
+static bool leaf_state_in_di(const Instance *i) {
+    // Legacy argument packets use REP MOVSQ, which overwrites DI.
+    return i->outcome_leaf && (!i->arguments || i->typed_arguments);
 }
 
 static void context(Encoder *e) {
+    if (leaf_state_in_di(e->function)) return;
     if (uses_pin(e->function, PIN_STATE)) frame_access(e, 0x8b, DI, e->function->frame_bytes - 16);
     else encode(e, 0x4c, 0x89, 0xe7);
 }
@@ -581,7 +576,8 @@ static void store_view(Encoder *e, int slot) {
 
 static void state_operand(Encoder *e, unsigned opcode, unsigned field, unsigned offset) {
     unsigned mode = offset ? 0x40 : 0;
-    if (uses_pin(e->function, PIN_STATE)) {
+    if (leaf_state_in_di(e->function)) encode(e, opcode, mode | (field << 3) | DI);
+    else if (uses_pin(e->function, PIN_STATE)) {
         frame_access(e, 0x8b, AX, e->function->frame_bytes - 16);
         encode(e, opcode, mode | (field << 3) | AX);
     } else encode(e, 0x41, opcode, mode | (field << 3) | SP, 0x24);
@@ -598,17 +594,29 @@ static void check(Encoder *e, Label *target) {
     branch(e, 0x85, target);
 }
 
+static bool register_cell_leaf(const Instance *i) {
+    return i->native_cell_pointers && i->typed_register_result && i->typed_register_arguments &&
+           !i->frame_bytes && !i->pin_slots && !i->directives;
+}
+
 static unsigned frame_header(Instance *i, bool leaf) {
-    return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result) +
-           (i->tail_slots ? 16 : 0);
+    if (i->outcome_leaf || (leaf && register_cell_leaf(i))) return 0; // no calls or alignment-sensitive spills
+    return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result || i->outcome_leaf) +
+           (i->tail_slots ? 16 : 0) + (typed_outcome_indirect(i) ? 16 : 0);
+}
+
+static bool saved_frame_base(const Instance *i) {
+    if (register_cell_leaf(i)) return false;
+    return !i->outcome_leaf || i->frame_bytes || (i->arguments && !i->typed_register_arguments);
 }
 
 static void restore_registers(Encoder *e, Instance *i) {
     if (i->saved >= 3) encode(e, 0x41, 0x5f);
     if (i->saved >= 2) encode(e, 0x41, 0x5e);
     if (i->saved >= 1) byte(e, 0x5d);
-    if (!i->typed_register_result) encode(e, 0x41, 0x5d);
-    encode(e, 0x41, 0x5c, 0x5b);
+    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x41, 0x5d);
+    if (!leaf_state_in_di(i)) encode(e, 0x41, 0x5c);
+    if (saved_frame_base(i)) byte(e, 0x5b);
 }
 
 static void leaf_guard(Encoder *e, unsigned budget) {
@@ -718,30 +726,22 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
     if (kernel) {
 #define SEARCH_ENTRY(name) {name, name##_target, name##_auto}
         static const size_t routines[][3] = {
-            [TEXT_FIND] = SEARCH_ENTRY(rt_find_text),
-            [TEXT_COUNT] = SEARCH_ENTRY(rt_count_text),
-            [TEXT_CONTAINS] = SEARCH_ENTRY(rt_substring),
-            [TEXT_COMPARE] = SEARCH_ENTRY(rt_compare_text),
-            [TEXT_AFFIX] = SEARCH_ENTRY(rt_affix),
             [TEXT_SPLIT] = SEARCH_ENTRY(rt_split),
-            [TEXT_REPLACE] = SEARCH_ENTRY(rt_replace),
-            [TEXT_VALIDATE] = SEARCH_ENTRY(rt_validate)
+            [TEXT_REPLACE] = SEARCH_ENTRY(rt_replace)
         };
 #undef SEARCH_ENTRY
         unsigned variant = text_variant(e, narrow);
+        if (kernel != TEXT_SPLIT && kernel != TEXT_REPLACE)
+            fatal("text predicate must use native spans or whole headers");
         return routines[kernel][variant];
     }
     Type type = instruction_type(op->imm);
     Type item = element(type);
-    bool numeric = (type & LIST) && !sequence(item);
     switch (op->op) {
-    case COMPARE:
-        if (numeric || (string(type) && ((op->imm >> 8) & 255) == CONTAINS))
-            return rt_compare_numbers;
-        return rt_compare;
-    case FIND: return wide_string(type) ? rt_find_text16 : numeric ? rt_find_number : rt_find;
-    case COUNT: return wide_string(type) ? rt_count_text16 : numeric ? rt_count_number : rt_count;
-    case SUBSTRING: return rt_substring16;
+    case COMPARE: return rt_compare;
+    case FIND: return rt_find;
+    case COUNT: return rt_count;
+    case SUBSTRING: fatal("substring predicate must use a native span");
     case APPEND: return op->contract ? rt_view_append : fallback;
     case SET:
         if (op->contract) return rt_view_set;
@@ -776,38 +776,8 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         fatal("invalid native print type");
     case TEXT_EXTEND: return op->imm & WIDE_TEXT ? rt_extend16 : fallback;
     case REDUCE: {
-        if (op->imm >> 16) {
-#define SPLIT_ENTRY(name) {rt_split4_##name, rt_split_##name}
-            static const size_t split[][2] = {
-                [I8] = SPLIT_ENTRY(i8), [U8] = SPLIT_ENTRY(u8),
-                [I16] = SPLIT_ENTRY(i16), [U16] = SPLIT_ENTRY(u16),
-                [I32] = SPLIT_ENTRY(i32), [U32] = SPLIT_ENTRY(u32),
-                [I64] = SPLIT_ENTRY(i64), [U64] = SPLIT_ENTRY(u64),
-                [WRAP | I8] = SPLIT_ENTRY(wrap8), [WRAP | U8] = SPLIT_ENTRY(wrap8),
-                [WRAP | I16] = SPLIT_ENTRY(wrap16), [WRAP | U16] = SPLIT_ENTRY(wrap16),
-                [WRAP | I32] = SPLIT_ENTRY(wrap32), [WRAP | U32] = SPLIT_ENTRY(wrap32),
-                [WRAP | I64] = SPLIT_ENTRY(wrap64), [WRAP | U64] = SPLIT_ENTRY(wrap64),
-                [F32] = SPLIT_ENTRY(f32), [F64] = SPLIT_ENTRY(f64)
-            };
-#undef SPLIT_ENTRY
-            Type index = unqualified(item);
-            if (index >= sizeof(split) / sizeof(*split) || !split[index][0]) fatal("invalid split type");
-            return split[index][(op->imm >> 16) != 4];
-        }
-        if ((op->imm >> 8) != SUM) return numeric ? rt_extreme : rt_extreme_text;
-        if (item & WRAP) {
-            static const size_t wide[] = {rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64};
-            static const size_t small[] = {rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64};
-            unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
-            if (lane >= 4) fatal("invalid wrapping reduction");
-            return narrow ? small[lane] : wide[lane];
-        }
-        static const size_t sums[] = {
-            rt_sum_i8, rt_sum_u8, rt_sum_i16, rt_sum_u16, rt_sum_i32, rt_sum_u32,
-            rt_sum_i64, rt_sum_u64, rt_sum_f32, rt_sum_f64
-        };
-        if (!integer(item) && !floating(item)) fatal("invalid sum type");
-        return sums[unqualified(item) - I8];
+        if (((op->imm >> 8) & 255) != SUM && string(item)) return rt_extreme_text;
+        fatal("scalar reduction must use a native contiguous packet");
     }
     case SORT:
         switch (element_bytes(item)) {
@@ -818,6 +788,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         default: return wide_string(item) ? rt_sort_wide : rt_sort_text;
         }
     case STRING_OP: {
+        if (type == TEXT_REVERSED) return rt_reversed;
         if (type >= STRIP && type <= RSTRIP) {
             if (op->b) return rt_strip_set;
             Type text = unqualified(op->imm >> 8);
@@ -825,7 +796,6 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         }
         if (wide_string((op->imm >> 8) & ~LIST)) {
             switch (type) {
-            case STARTS: case ENDS: return rt_affix16;
             case SPLIT: return rt_split16;
             case REPLACE: return rt_replace16;
             case JOIN: return rt_join16;
@@ -884,10 +854,15 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
     if (typed_list_argument(callee, index)) {
         if (!typed_fixed_argument(callee, index)) fatal("multiword borrowed list argument");
         borrowed_span_pointer(e, slot);
+    } else if (typed_table_argument(callee, index)) {
+        if (!native_table_home(e->function->storage[slot]))
+            fatal("table argument escaped its native home");
+        address(e, AX, slot);
     } else if (typed_text_argument(callee, index)) {
         if (typed_text_span_argument(callee, index)) fatal("multiword borrowed text argument");
         if (e->function->storage[slot].text_home) whole_text_pointer(e, AX, slot);
         else {
+            if (callee->typed_table_arguments) fatal("native table query escaped its proven whole-text header");
             frame_access(e, 0x8b, AX, displacement(e, slot) + 16);
             Label *empty = allocate(sizeof(Label));
             encode(e, 0x48, 0x85, 0xc0);
@@ -910,7 +885,7 @@ static bool typed_register_packet(Encoder *e, Instruction *op) {
     if (callee->arguments == 1) {
         if (words == 2) {
             if (typed_list_argument(callee, 0))
-                borrowed_span_words(e, slot, callee->typed_list_strides[0], typed_list_width(callee, 0));
+                borrowed_span_words(e, slot, typed_list_width(callee, 0));
             else if (typed_text_span_argument(callee, 0)) text_span_words(e, slot, AX, DX);
             else fatal("invalid typed span packet");
             move_scalar(e, CX, DX, false);
@@ -925,7 +900,8 @@ static bool typed_register_packet(Encoder *e, Instruction *op) {
         // Two scalar sources may live in each other's destination registers.
         // Whole-text header sources retain the ordinary packet staging path.
         if (callee->typed_text_arguments) return false;
-        bool first = typed_list_argument(callee, 0), second = typed_list_argument(callee, 1);
+        bool first = typed_list_argument(callee, 0) || typed_table_argument(callee, 0),
+             second = typed_list_argument(callee, 1) || typed_table_argument(callee, 1);
         if (!first && !second) {
             runtime_scalar_context(e, op, slot, slot + 1);
             return true;
@@ -1098,6 +1074,468 @@ static void finish_typed_call(Encoder *e, Instruction *op) {
     }
 }
 
+/* Typed failure payloads have native field widths at their actual byte
+ * offsets. The caller owns the destination; the current frame has one
+ * aligned scratch union for the alternatives its operations may produce.
+ * The tag is a 16-bit row-local index, not a runtime type or ownership tag. */
+static OutcomeRow native_outcome_result(Instance *i) {
+    return i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
+}
+
+static uint16_t active_outcome_tag(Encoder *e, unsigned family, Type payload) {
+    uint16_t tag;
+    OutcomeAlternative item = {.payload = payload, .family = family};
+    if (!outcome_row_tag(e->function->outcome_active, item, &tag))
+        fatal("typed outcome absent from active native row");
+    return tag;
+}
+
+static void store_outcome_tag(Encoder *e, unsigned tag) {
+    encode(e, 0x66, 0xc7);
+    frame_bytes(e, 0, e->function->outcome_tag_offset);
+    byte(e, tag);
+    byte(e, tag >> 8);
+}
+
+static void load_outcome_tag(Encoder *e, unsigned reg) {
+    encode(e, reg >= 8 ? 0x4c : 0x48, 0x0f, 0xb7);
+    frame_bytes(e, reg, e->function->outcome_tag_offset);
+}
+
+static void frame_payload_store(Encoder *e, unsigned width, unsigned offset) {
+    if (width == 2) byte(e, 0x66);
+    if (width == 8) byte(e, 0x48);
+    byte(e, width == 1 ? 0x88 : 0x89);
+    frame_bytes(e, AX, offset);
+}
+
+static void frame_payload_load(Encoder *e, unsigned width, unsigned offset) {
+    if (width == 1 || width == 2) encode(e, 0x0f, width == 1 ? 0xb6 : 0xb7);
+    else {
+        if (width == 8) byte(e, 0x48);
+        byte(e, 0x8b);
+    }
+    frame_bytes(e, AX, offset);
+}
+
+static void caller_payload_store(Encoder *e, unsigned width, unsigned offset) {
+    if (width == 2) byte(e, 0x66);
+    if (width == 8) byte(e, 0x48);
+    byte(e, width == 1 ? 0x88 : 0x89);
+    address_bytes(e, DI, AX, offset);
+}
+
+typedef enum {
+    PAYLOAD_FROM_SLOTS, PAYLOAD_TO_SLOTS, PAYLOAD_TO_CALLER,
+    PAYLOAD_PACK_RETURN, PAYLOAD_UNPACK_RETURN, PAYLOAD_PACK_SLOTS
+} PayloadMove;
+
+static void raw_payload_to_slot(Encoder *e, Type scalar, int slot) {
+    unsigned width = (unsigned)layout_size(scalar, false);
+    if (unqualified(scalar) == F32)
+        encode(e, 0x66, 0x0f, 0x6e, 0xc0, 0xf3, 0x0f, 0x5a, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc0);
+    else if (integer(scalar) && !unsigned_type(scalar)) {
+        if (width == 1 || width == 2) encode(e, 0x48, 0x0f, width == 1 ? 0xbe : 0xbf, 0xc0);
+        else if (width == 4) encode(e, 0x48, 0x63, 0xc0);
+    }
+    store_scalar(e, slot, AX);
+}
+
+static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode) {
+    Type scalar = unit_storage(type);
+    if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) {
+        unsigned width = (unsigned)layout_size(scalar, false);
+        unsigned offset = e->function->outcome_payload_offset + relative;
+        if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_PACK_SLOTS) {
+            load_scalar(e, AX, slot);
+            if (unqualified(scalar) == F32) // internal scalar real bits are binary64
+                encode(e, 0x66, 0x48, 0x0f, 0x6e, 0xc0, 0xf2, 0x0f, 0x5a, 0xc0, 0x66, 0x0f, 0x7e, 0xc0);
+            if (mode == PAYLOAD_FROM_SLOTS) frame_payload_store(e, width, offset);
+            else {
+                if (!outcome_register_cell(width, relative)) fatal("typed register payload overflow");
+                if (width == 1 || width == 2) {
+                    byte(e, 0x25); word(e, width == 1 ? UINT8_MAX : UINT16_MAX);
+                } else if (width == 4) encode(e, 0x89, 0xc0);
+                if (relative) encode(e, 0x48, 0xc1, 0xe0, relative * 8);
+                encode(e, 0x48, 0x09, 0xc2);
+            }
+        } else if (mode == PAYLOAD_PACK_RETURN) {
+            if (!outcome_register_cell(width, relative)) fatal("typed register payload overflow");
+            frame_payload_load(e, width, offset);
+            if (relative) encode(e, 0x48, 0xc1, 0xe0, relative * 8);
+            encode(e, 0x48, 0x09, 0xc2); // OR into the zeroed RDX payload word.
+        } else if (mode == PAYLOAD_UNPACK_RETURN) {
+            if (!outcome_register_cell(width, relative)) fatal("typed register payload overflow");
+            move_scalar(e, AX, DX, false);
+            if (relative) encode(e, 0x48, 0xc1, 0xe8, relative * 8);
+            frame_payload_store(e, width, offset);
+        } else {
+            frame_payload_load(e, width, offset);
+            if (mode == PAYLOAD_TO_CALLER) caller_payload_store(e, width, relative);
+            else raw_payload_to_slot(e, scalar, slot);
+        }
+        return;
+    }
+    Record *r = record(type);
+    if (!r) fatal("invalid native typed outcome field");
+    if (!r->count && mode == PAYLOAD_TO_SLOTS) {
+        load_constant(e, AX, 0);
+        store_scalar(e, slot, AX);
+    }
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        move_outcome_fields(e, f.type, slot + f.offset, relative + f.byte_offset, mode);
+    }
+}
+
+static void typed_call_destination(Encoder *e, Instance *callee) {
+    if (!typed_outcome_return(callee)) return;
+    if (!e->function->outcome_active.count) fatal("typed call lacks caller-owned native payload storage");
+    store_outcome_tag(e, 0);
+    if (typed_outcome_indirect(callee)) frame_access(e, 0x8d, 8, e->function->outcome_payload_offset);
+}
+
+static void typed_call_tag(Encoder *e, Instance *callee) {
+    if (!typed_outcome_return(callee)) return;
+    OutcomeRow row = native_outcome_result(callee);
+    Label *done = allocate(sizeof(Label));
+    // Success and legacy builtin outcomes do not run the typed remapping.
+    encode(e, 0x3d);
+    word(e, OUTCOME_ERROR_TAG);
+    branch(e, 0x82, done);
+    // The callee's register already contains the exact native byte layout.
+    // When every typed alternative has the same ordinal at this edge, the
+    // complete packet can be stored once without case-by-case repacking.
+    unsigned family = callee->outcome_register ?
+        outcome_register_passthrough(row, e->function->outcome_active) : 0;
+    if (family && (!callee->outcome_leaf || family == ERROR || family == PANIC)) {
+        unsigned offset = e->function->outcome_payload_offset;
+        // The aligned scratch packet reserves its own 16-byte-rounded
+        // interval, including padding; the selected register union is <=8.
+        if (offset > e->function->frame_bytes || e->function->frame_bytes - offset < 8)
+            fatal("native register payload scratch is too small");
+        frame_access(e, 0x89, DX, offset);
+        encode(e, 0x66, 0x89);
+        frame_bytes(e, AX, e->function->outcome_tag_offset);
+        if (callee->outcome_leaf) {
+            state_operand(e, 0xc7, 0, 0);
+            word(e, family);
+            if (!e->plain_typed_catches) {
+                state_operand(e, 0xc7, 0, 8);
+                word(e, family == PANIC ? P_CUSTOM : E_CUSTOM);
+            }
+        }
+        mark(e, done);
+        return;
+    }
+    for (size_t j = 0; j < row.count; ++j) {
+        OutcomeAlternative item = row.items[j];
+        if (!item.payload) continue;
+        uint16_t tag;
+        if (!outcome_row_tag(row, item, &tag)) fatal("invalid callee outcome row");
+        Label *next = allocate(sizeof(Label));
+        encode(e, 0x3d);
+        word(e, tag);
+        branch(e, 0x85, next);
+        if (callee->outcome_register) {
+            move_outcome_fields(e, item.payload, 0, 0, PAYLOAD_UNPACK_RETURN);
+            load_constant(e, AX, tag);
+        }
+        store_outcome_tag(e, active_outcome_tag(e, item.family, item.payload));
+        if (callee->outcome_leaf) {
+            // The pure leaf returned ordinary outcome registers. Only a
+            // failing call into the remaining legacy handler bridge needs
+            // the family marker; success writes no runtime state.
+            state_operand(e, 0xc7, 0, 0);
+            word(e, item.family);
+            state_operand(e, 0xc7, 0, 8);
+            word(e, item.family == PANIC ? P_CUSTOM : E_CUSTOM);
+        }
+        branch(e, 0, done);
+        mark(e, next);
+    }
+    // A high-bit tag from a typed entry must belong to its declared row.
+    encode(e, 0x0f, 0x0b);
+    mark(e, done);
+}
+
+static void typed_register_success(Encoder *e, Instruction *op) {
+    if (!op->callee->outcome_register || !op->dst || op->callee->result == VOID ||
+        op->callee->result == NEVER) return;
+    move_scalar(e, AX, DX, false);
+    raw_payload_to_slot(e, unit_storage(op->callee->result), op->dst);
+}
+
+static bool single_outcome_cell(Type *type, int *slot) {
+    while (!integer(*type) && !floating(*type) && unqualified(*type) != BOOL) {
+        Record *r = record(*type);
+        if (!r || r->count != 1 || r->fields[0].byte_offset) return false;
+        *slot += r->fields[0].offset;
+        *type = r->fields[0].type;
+    }
+    return true;
+}
+
+static void leaf_outcome_return(Encoder *e, unsigned tag, Type payload, int slot) {
+    if (slot && payload != VOID && payload != NEVER) {
+        Type scalar = payload;
+        int source = slot;
+        if (single_outcome_cell(&scalar, &source)) {
+            scalar = unit_storage(scalar);
+            load_scalar(e, DX, source);
+            unsigned width = (unsigned)layout_size(scalar, false);
+            if (unqualified(scalar) == F32)
+                encode(e, 0x66, 0x48, 0x0f, 0x6e, 0xc2, 0xf2, 0x0f, 0x5a, 0xc0, 0x66, 0x0f, 0x7e, 0xc2);
+            else if (width == 1 || width == 2) encode(e, 0x0f, width == 1 ? 0xb6 : 0xb7, 0xd2);
+            else if (width == 4) encode(e, 0x89, 0xd2);
+        } else {
+            encode(e, 0x31, 0xd2);
+            move_outcome_fields(e, payload, slot, 0, PAYLOAD_PACK_SLOTS);
+        }
+    }
+    load_constant(e, AX, tag);
+    if (!e->status_leave) e->status_leave = allocate(sizeof(Label));
+    branch(e, 0, e->status_leave);
+}
+
+static void typed_outcome_exit(Encoder *e, Instance *i) {
+    if (!typed_outcome_return(i) || !typed_outcome_frame(i)) return;
+    OutcomeRow row = native_outcome_result(i);
+    Label *done = allocate(sizeof(Label));
+    load_outcome_tag(e, CX);
+    encode(e, 0x85, 0xc9);
+    if (i->outcome_register) {
+        Label *failure = allocate(sizeof(Label));
+        branch(e, 0x85, failure);
+        // Legacy builtin failure status remains in AX. A successful scalar
+        // occupies the same RDX payload word as a typed failure.
+        encode(e, 0x85, 0xc0);
+        branch(e, 0x85, done);
+        encode(e, 0x31, 0xd2);
+        if (i->result != VOID && i->result != NEVER)
+            move_outcome_fields(e, i->result, 0, 0, PAYLOAD_PACK_RETURN);
+        encode(e, 0x31, 0xc0);
+        branch(e, 0, done);
+        mark(e, failure);
+    } else branch(e, 0x84, done);
+    for (size_t j = 0; j < row.count; ++j) {
+        OutcomeAlternative item = row.items[j];
+        uint16_t active, result;
+        if (!item.payload || !outcome_row_tag(i->outcome_active, item, &active)) continue;
+        if (!outcome_row_tag(row, item, &result)) fatal("invalid outgoing typed outcome row");
+        Label *next = allocate(sizeof(Label));
+        encode(e, 0x81, 0xf9);
+        word(e, active);
+        branch(e, 0x85, next);
+        if (i->outcome_register) {
+            encode(e, 0x31, 0xd2);
+            move_outcome_fields(e, item.payload, 0, 0, PAYLOAD_PACK_RETURN);
+        } else {
+            // The indirect ABI pointer was saved in the header before frame entry.
+            frame_access(e, 0x8b, DI, i->frame_bytes + FRAME_HEADER);
+            move_outcome_fields(e, item.payload, 0, 0, PAYLOAD_TO_CALLER);
+        }
+        load_constant(e, AX, result);
+        branch(e, 0, done);
+        mark(e, next);
+    }
+    encode(e, 0x0f, 0x0b); // Impossible unhandled alternative.
+    mark(e, done);
+}
+
+static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg, Type type, bool nullable) {
+    unsigned width = table_group(e->cpu, e->profile, op->inactive || op->narrow, capped_vector(op->encoding));
+    bool text_keys = native_text_key_table_type(type);
+    unsigned probe = nullable ?
+        (width == 64 ? rt_native_owned_text_probe64 : width == 32 ? rt_native_owned_text_probe32 :
+         width == 16 ? rt_native_owned_text_probe16 : rt_native_owned_text_probe8) : text_keys ?
+        (width == 64 ? rt_native_text_probe64 : width == 32 ? rt_native_text_probe32 :
+         width == 16 ? rt_native_text_probe16 : rt_native_text_probe8) :
+        (width == 64 ? rt_native_probe64 : width == 32 ? rt_native_probe32 :
+         width == 16 ? rt_native_probe16 : rt_native_probe8);
+    if (width == 64) e->features |= ISA_AVX512F | ISA_AVX512BW;
+    else if (width == 32) e->features |= ISA_AVX2;
+    encode(e, 0x4c, 0x8d, 5 + (reg - 8) * 8);
+    Patch *pointer = patch(e);
+    pointer->helper = true;
+    pointer->data = probe;
+}
+
+static void emit_native_table(Encoder *e, Instruction *op, Type type) {
+    int home = native_table_slot(op);
+    bool text_key = native_text_key_table_type(type);
+    bool text_item = native_text_item_table_type(type);
+    bool owns_keys = native_table_owned_keys(e->function->storage[home]);
+    bool owns_items = native_table_owned_items(e->function->storage[home]);
+    if (op->op == TABLE_COLLECT) {
+        Storage column = e->function->storage[op->dst];
+        bool static_headers = column.header_list_home && column.header_list_static && !column.header_list_alias;
+        if (!(static_headers && (text_key || text_item)) &&
+            (!column.list_home || !column.unique_owner || native_table_home(column)))
+            fatal("native table column escaped packed layout");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        load_constant(e, CX, type);
+        load_constant(e, 8, (op->imm & TABLE_VALUES) != 0);
+        invoke_helper(e, op, text_item ? rt_collect_static_text_items :
+                              static_headers ? rt_collect_static_text_keys : rt_collect_unique_table);
+        check(e, op->target);
+        return;
+    }
+    if (op->op == TABLE_EQUAL) {
+        address(e, DI, op->a);
+        address(e, SI, op->b);
+        load_constant(e, DX, type);
+        load_constant(e, CX, native_table_home(e->function->storage[op->b]));
+        load_constant(e, 8, op->imm);
+        bool nullable = owns_keys || native_table_owned_keys(e->function->storage[op->b]);
+        native_probe_pointer(e, op, 9, type, nullable);
+        invoke_helper(e, op, nullable ? rt_equal_native_owned_text_table :
+                              text_key ? rt_equal_static_text_table : text_item ? rt_equal_static_item_table : rt_equal_unique_table);
+        store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op == TABLE_UPDATE || op->op == TABLE_COMBINE || op->op == CLONE || op->op == PRINT) {
+        if (op->op == TABLE_UPDATE && op->dst == op->a) return;
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, home);
+        if (op->op == PRINT) {
+            load_constant(e, DX, type);
+            bool real = floating(table_key(type)) || floating(table_item(type));
+            size_t helper_id = text_key ?
+                (wide_string(table_key(type)) ? (real ? rt_print_static_wide_real_table : rt_print_static_wide_table) :
+                 (real ? rt_print_static_text_real_table : rt_print_static_text_table)) :
+                text_item ? (wide_string(table_item(type)) ?
+                    (real ? rt_print_static_item_wide_real_table : rt_print_static_item_wide_table) :
+                    (real ? rt_print_static_item_real_table : rt_print_static_item_table)) :
+                (real ? rt_print_native_real_table : rt_print_native_table);
+            invoke_helper(e, op, helper_id);
+        } else {
+            address(e, DX, op->a);
+            if (op->op == TABLE_COMBINE) {
+                address(e, CX, op->b);
+                load_constant(e, 8, (uint64_t)(uint32_t)op->imm << 32 | type);
+                native_probe_pointer(e, op, 9, type, owns_keys);
+                invoke_helper(e, op, text_key ? rt_combine_static_text_table : rt_combine_unique_table);
+            } else {
+                load_constant(e, CX, type);
+                if (op->op == TABLE_UPDATE) {
+                    native_probe_pointer(e, op, 8, type, owns_keys);
+                    invoke_helper(e, op, text_key ? rt_update_static_text_table :
+                                          text_item ? rt_update_static_item_table : rt_update_unique_table);
+                } else invoke_helper(e, op, owns_keys ? rt_clone_native_owned_text_table :
+                                      owns_items ? rt_clone_native_owned_item_table :
+                                      text_key ? rt_clone_static_text_table :
+                                      text_item ? rt_clone_static_item_table : rt_clone_unique_table);
+            }
+        }
+        check(e, op->target);
+        return;
+    }
+    if (op->op == TABLE_CLEAR) {
+        address(e, DI, home);
+        if (owns_keys || owns_items) load_constant(e, SI, type);
+        invoke_helper(e, op, owns_keys ? rt_drop_native_owned_text_table :
+                              owns_items ? rt_drop_native_owned_item_table : rt_drop_unique_packed);
+        return;
+    }
+    if (op->op == TABLE_STEP) {
+        load_scalar(e, SI, op->b);
+        address(e, DI, home);
+        load_constant(e, DX, type);
+        invoke_helper(e, op, text_key ? rt_step_static_text_table : rt_step_unique_table);
+        store_scalar(e, op->b, AX);
+        store_scalar(e, op->dst, DX);
+        return;
+    }
+    if (op->reasons) location(e, op->token);
+    if (home == op->dst) {
+        if (text_key && (op->op == TABLE_NEW || op->op == TABLE_PUT)) {
+            Storage key = e->function->storage[op->a];
+            if (op->b) load_scalar(e, CX, op->b);
+            if (owns_keys) {
+                if (key.text_home != TEXT_HOME_OWNED || !key.unique_owner)
+                    fatal("native owning table key lacks unique header");
+                address(e, DX, op->a);
+            } else {
+                if (key.text_home != TEXT_HOME_LITERAL && key.text_home != TEXT_HOME_STATIC)
+                    fatal("native static table key lacks immutable header");
+                whole_text_pointer(e, DX, op->a);
+            }
+            runtime_context(e, op);
+        } else if (text_item && (op->op == TABLE_NEW || op->op == TABLE_PUT || op->op == TABLE_REPLACE)) {
+            int item = op->op == TABLE_REPLACE ? op->a : op->b;
+            Storage header = e->function->storage[item];
+            if (owns_items ? (header.text_home != TEXT_HOME_OWNED || !header.unique_owner) :
+                (header.text_home != TEXT_HOME_LITERAL && header.text_home != TEXT_HOME_STATIC))
+                fatal("native table item lacks its proven header");
+            if (op->op == TABLE_REPLACE) {
+                if (owns_items) address(e, DX, item);
+                else whole_text_pointer(e, DX, item);
+                load_scalar(e, CX, op->b);
+            } else {
+                load_scalar(e, DX, op->a);
+                if (owns_items) address(e, CX, item);
+                else whole_text_pointer(e, CX, item);
+            }
+            runtime_context(e, op);
+        } else runtime_scalar_context(e, op, op->a, op->b);
+        if (!op->b) load_constant(e, CX, 0);
+        address(e, SI, home);
+        load_constant(e, 8, type);
+        if (op->op == TABLE_NEW) {
+            load_constant(e, 9, (uint32_t)(op->imm >> 32));
+            invoke_helper(e, op, owns_keys ? rt_new_native_owned_text_table :
+                                  owns_items ? rt_new_native_owned_item_table :
+                                  text_key ? rt_new_static_text_table :
+                                  text_item ? rt_new_static_item_table : rt_new_unique_table);
+        } else if (op->op == TABLE_PUT) {
+            native_probe_pointer(e, op, 9, type, owns_keys);
+            invoke_helper(e, op, owns_keys ? rt_put_native_owned_text_table :
+                                  owns_items ? rt_put_native_owned_item_table :
+                                  text_key ? rt_put_static_text_table :
+                                  text_item ? rt_put_static_item_table : rt_put_unique_table);
+        } else if (op->op == TABLE_REPLACE) invoke_helper(e, op, owns_items ? rt_replace_native_owned_item_table :
+                                                          text_key ? rt_replace_static_text_table :
+                                                          text_item ? rt_replace_static_item_table : rt_replace_unique_table);
+        else fatal("invalid native table mutation");
+        check(e, op->target);
+        return;
+    }
+    if (text_key && (op->op == TABLE_GET || op->op == TABLE_REMOVE)) {
+        Storage key = e->function->storage[op->b];
+        if (key.text_home != TEXT_HOME_LITERAL && key.text_home != TEXT_HOME_STATIC &&
+            key.text_home != TEXT_HOME_BORROWED_HEADER &&
+            !(key.text_home == TEXT_HOME_OWNED && key.unique_owner))
+            fatal("native static table lookup lacks a statically live header");
+        whole_text_pointer(e, DX, op->b);
+        runtime_context(e, op);
+    } else runtime_scalar_context(e, op, op->b, 0);
+    address(e, SI, home);
+    load_constant(e, CX, (uint64_t)(uint32_t)op->imm << 32 | type);
+    if (op->op == TABLE_GET || op->op == TABLE_REMOVE) {
+        native_probe_pointer(e, op, 8, type, owns_keys);
+        if (owns_items && op->op == TABLE_REMOVE) address(e, 9, op->dst);
+        unsigned key_home = e->function->storage[op->b].text_home;
+        bool query_owned = text_key && (key_home == TEXT_HOME_OWNED || key_home == TEXT_HOME_BORROWED_HEADER);
+        invoke_helper(e, op, owns_keys ?
+            (op->op == TABLE_GET ? rt_get_native_owned_text_table : rt_remove_native_owned_text_table) :
+            text_key ? (op->op == TABLE_GET ?
+                (query_owned ? rt_get_static_text_table_nullable : rt_get_static_text_table) :
+                (query_owned ? rt_remove_static_text_table_nullable : rt_remove_static_text_table)) :
+            text_item ? (op->op == TABLE_GET ? rt_get_static_item_table :
+                          owns_items ? rt_remove_native_owned_item_table : rt_remove_static_item_table) :
+            (op->op == TABLE_GET ? rt_get_unique_table : rt_remove_unique_table));
+    } else if (op->op == TABLE_READ) invoke_helper(e, op, text_key ? rt_read_static_text_table :
+                                                    text_item ? rt_read_static_item_table : rt_read_unique_table);
+    else fatal("invalid native table read");
+    if (op->op != TABLE_GET || !(uint32_t)op->imm) check(e, op->target);
+    if (!(owns_items && op->op == TABLE_REMOVE)) store_scalar(e, op->dst, DX);
+}
+
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if ((op->op == DROP && e->function->storage[op->dst].fixed_array) ||
@@ -1105,10 +1543,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
          e->function->storage[op->a].fixed_array)) return;
     if (op->op == DROP && (e->frame_mode != FULL_FRAME || e->function->storage[op->dst].borrowed_list)) return;
     unsigned text_home = (op->op == TEXT || op->op == TEXT16 || op->op == DROP || op->op == COPY || op->op == INPUT ||
-                          op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?
+                          op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || op->op == SET) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
+    bool unique_text = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED &&
+                       e->function->storage[op->dst].unique_owner;
     if (((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_LITERAL) ||
-        (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC || text_home == TEXT_HOME_SPAN))) return;
+        (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC ||
+                            text_home == TEXT_HOME_BORROWED_HEADER || text_home == TEXT_HOME_SPAN))) return;
     e->encoding = op->encoding;
     bool boundary = (!op->native && (op->op != LABEL || branch_label(op->target))) ||
                     op->op == APPEND || op->op == SET || op->op == ROW_SET || op->op == IF_TRUE ||
@@ -1119,11 +1560,69 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         e->features |= ISA_AVX;
         zero_upper(e, op, "before boundary");
     }
-    if (op->native) {
+    bool view_span = op->op == GET && !op->pins && e->function->storage[op->a].view_list_home &&
+                     e->function->storage[op->dst].text_home == TEXT_HOME_SPAN;
+    if (op->op == FINISH && e->function->outcome_register && !e->reporting) {
+        if (e->function->outcome_leaf) leaf_outcome_return(e, OUTCOME_OK_TAG, e->function->result, op->a);
+        else {
+            if (op->a) move_outcome_fields(e, e->function->result, op->a, 0, PAYLOAD_FROM_SLOTS);
+            store_outcome_tag(e, 0);
+            branch(e, 0, e->leave);
+        }
+        return;
+    }
+    if (op->native || view_span) {
         machine_op(e, op);
         return;
     }
     if (e->reporting) return;
+    Type native_table = native_table_operation(e->function->storage, op);
+    if (native_table) {
+        emit_native_table(e, op, native_table);
+        return;
+    }
+    if (op->op == COPY && native_table_home(e->function->storage[op->dst]) &&
+        e->function->storage[op->dst].borrowed_list) {
+        if (!native_table_home(e->function->storage[op->a]) ||
+            displacement(e, op->dst) != displacement(e, op->a))
+            fatal("invalid static table loan");
+        return;
+    }
+    if ((op->op == DROP || op->op == COPY) &&
+        native_table_owns_text(e->function->storage[op->dst])) {
+        Storage target = e->function->storage[op->dst];
+        if (target.borrowed_list) {
+            if (op->op == DROP) return;
+            fatal("unresolved native owned table alias");
+        }
+        if (op->op == DROP) {
+            address(e, DI, op->dst);
+            load_constant(e, SI, native_table_home(target));
+            invoke_helper(e, op, native_table_owned_items(target) ?
+                                  rt_drop_native_owned_item_table : rt_drop_native_owned_text_table);
+        } else {
+            if (!native_table_owns_text(e->function->storage[op->a]) ||
+                native_table_home(e->function->storage[op->a]) != native_table_home(target) ||
+                (!transfer && op->a != op->dst && !op->inactive))
+                fatal("native owned table copy must transfer exactly one owner");
+            address(e, DI, op->dst);
+            address(e, SI, op->a);
+            load_constant(e, DX, native_table_home(target));
+            invoke_helper(e, op, native_table_owned_items(target) ?
+                                  rt_move_native_owned_item_table : rt_move_native_owned_text_table);
+        }
+        return;
+    }
+    if (op->op == CLONE && table_type((Type)op->imm)) {
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        load_constant(e, CX, op->imm);
+        invoke_helper(e, op, plain_scalar_table_type((Type)op->imm) ? rt_clone_scalar_table : rt_clone_owned_table);
+        check(e, op->target);
+        return;
+    }
     if (op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
         op->op == ENTER_SCOPE || op->op == OPEN_NODES) e->cleanup = true;
     if (op->op == COPY && e->function->storage[op->dst].raw_task) {
@@ -1148,10 +1647,329 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (op->op == VIEW && op->row_slice_plan) {
+        Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
+        bool copy = op->row_slice_plan == SLICE_COPY, parent_span = row_span_home(source);
+        bool anchored = row_anchor_home(source);
+        unsigned prefix = copy && anchored ? 16 : 0;
+        unsigned reserve = prefix + 16;
+        if (!native_row_home(source) || (copy ? !unique_row_home(destination) : !row_span_home(destination)) ||
+            e->function->call_stack_bytes < reserve || e->temporary_stack)
+            fatal("native row slice escaped its static plan");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (prefix) {
+            unsigned base = displacement(e, op->a);
+            for (unsigned j = 0; j < 2; ++j) {
+                frame_access(e, 0x8b, AX, base + j * sizeof(uint64_t));
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, j * sizeof(uint64_t));
+            }
+        }
+        for (unsigned j = 0; j < 2; ++j) {
+            load_scalar(e, AX, op->b + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, prefix + j * sizeof(uint64_t));
+        }
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        row_literal_data(e, (const char *)native_row_layout(source));
+        move_scalar(e, 9, DX, false);
+        address(e, SI, op->dst);
+        address(e, DX, prefix ? source.row_borrow->owner : op->a);
+        encode(e, 0x48, 0x89, 0xe1);
+        load_constant(e, 8, (unsigned)op->imm);
+        size_t helper;
+        if (copy) helper = parent_span ? (anchored ? rt_snapshot_anchored_rows : rt_snapshot_aos_row_span) :
+                                        rt_snapshot_unique_rows;
+        else if (parent_span) helper = anchored ? rt_subview_anchored_rows : rt_subview_aos_rows;
+        else helper = row_anchor_home(destination) ? rt_view_anchored_rows : rt_view_unique_aos_rows;
+        invoke_helper(e, op, helper);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        if (op->reasons) check(e, op->target);
+        return;
+    }
+    if (op->native_owner_move) {
+        Storage dst = e->function->storage[op->dst], src = e->function->storage[op->a];
+        if (op->op != COPY || !dst.list_home || !src.list_home || !dst.unique_owner || !src.unique_owner ||
+            !dst.packed || !src.packed || op->dst == op->a) fatal("invalid unique order transfer");
+        // Every destination in this compiler-generated exchange is empty:
+        // the temporary starts empty and each prior move clears its source.
+        unsigned from = displacement(e, op->a), to = displacement(e, op->dst);
+        frame_access(e, 0x8b, AX, from);
+        frame_access(e, 0x8b, DX, from + 8);
+        frame_access(e, 0x89, AX, to);
+        frame_access(e, 0x89, DX, to + 8);
+        encode(e, 0x31, 0xc0);
+        frame_access(e, 0x89, AX, from);
+        frame_access(e, 0x89, AX, from + 8);
+        return;
+    }
+    if (op->op == ROW_ORDER && unique_row_home(e->function->storage[op->a]) &&
+        e->function->storage[op->dst].unique_owner) {
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        load_constant(e, CX, (unsigned)op->imm);
+        invoke_helper(e, op, rt_new_unique_order);
+        if (op->reasons) check(e, op->target);
+        return;
+    }
+    if (op->op == ROW_SORT && unique_row_home(e->function->storage[op->dst])) {
+        if (!e->function->storage[op->a].unique_owner) fatal("native rows require native sort order");
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        row_literal_data(e, e->function->storage[op->dst].row_layout);
+        move_scalar(e, CX, DX, false);
+        address(e, DX, op->a);
+        invoke_helper(e, op, rt_sort_unique_rows);
+        if (op->reasons) check(e, op->target);
+        return;
+    }
+    bool row_read = (op->op == ROW_GET || op->op == ROW_REMOVE) && native_row_home(e->function->storage[op->a]);
+    bool row_write = (op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(e->function->storage[op->dst]);
+    if (row_read || row_write) {
+        int owner = row_read ? op->a : op->dst;
+        Storage home = e->function->storage[owner];
+        const char *layout = (const char *)native_row_layout(home);
+        bool anchored = row_read && row_anchor_home(home);
+        unsigned leading = anchored ? 16 : 0;
+        unsigned count = (unsigned)row_slots(op, row_read ? 0 : 1);
+        unsigned reserve = (unsigned)typed_argument_bytes(count) + leading;
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack)
+            fatal("invalid native row field packet");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (row_write) for (unsigned j = 0; j < count; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+        }
+        if (op->b) load_scalar(e, AX, op->b);
+        else encode(e, 0x31, 0xc0);
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        row_literal_data(e, layout);
+        if (anchored) {
+            // Split-row slice stores only logical first/count. The owner
+            // slot is a static compiler fact, not a runtime reference.
+            move_scalar(e, 9, DX, false);
+            move_scalar(e, 8, AX, false);
+            address(e, DX, home.row_borrow->owner);
+            address(e, CX, owner);
+            encode(e, 0x48, 0x8d);
+            address_bytes(e, SP, SI, leading);
+            load_constant(e, AX, (unsigned)op->imm);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, 0);
+            invoke_helper(e, op, rt_read_anchored_row);
+        } else {
+            move_scalar(e, 8, DX, false);
+            move_scalar(e, CX, AX, false);
+            if (row_read) {
+                encode(e, 0x48, 0x89, 0xe6);
+                address(e, DX, owner);
+            } else {
+                address(e, SI, owner);
+                encode(e, 0x48, 0x89, 0xe2);
+            }
+            load_constant(e, 9, (unsigned)op->imm);
+            invoke_helper(e, op, row_read ? (op->op == ROW_REMOVE ? rt_remove_unique_row :
+                                            row_span_home(home) ? rt_read_aos_row_span : rt_read_unique_row) :
+                                           (op->op == ROW_INSERT ? rt_insert_unique_row : rt_write_unique_row));
+        }
+        if (row_read) {
+            if (op->reasons) {
+                Label *ok = allocate(sizeof(Label));
+                encode(e, 0x85, 0xc0);
+                branch(e, 0x84, ok);
+                adjust_frame(e, reserve, false);
+                branch(e, 0, op->target);
+                mark(e, ok);
+            }
+            for (unsigned j = 0; j < count; ++j) {
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, SP, AX, leading + j * sizeof(uint64_t));
+                store_scalar(e, op->dst + (int)j, AX);
+            }
+        }
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        if (row_write && op->reasons) check(e, op->target);
+        return;
+    }
+    if ((op->op == ROW_CLONE || op->op == ROW_EXTEND) && unique_row_home(e->function->storage[op->dst])) {
+        if (!unique_row_home(e->function->storage[op->a])) fatal("mixed native row owner");
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        if (op->op == ROW_EXTEND) {
+            row_literal_data(e, e->function->storage[op->a].row_layout);
+            move_scalar(e, 8, DX, false);
+        }
+        row_literal_data(e, e->function->storage[op->dst].row_layout);
+        move_scalar(e, CX, DX, false);
+        address(e, DX, op->a);
+        invoke_helper(e, op, op->op == ROW_CLONE ? rt_clone_unique_rows : rt_extend_unique_rows);
+        if (op->reasons) check(e, op->target);
+        return;
+    }
+    if (unique_row_home(e->function->storage[op->dst]) &&
+        (op->op == ROW_NEW || op->op == ROW_APPEND || op->op == ROW_CLEAR || op->op == ROW_REVERSE)) {
+        const char *raw = e->function->storage[op->dst].row_layout;
+        const RowLayout *layout = (const RowLayout *)raw;
+        unsigned reserve = op->op == ROW_APPEND ? (unsigned)typed_argument_bytes((unsigned)row_slots(op, 1)) : 0;
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack)
+            fatal("invalid native row argument packet");
+        if (op->op == ROW_CLEAR) {
+            address(e, DI, op->dst);
+            invoke_helper(e, op, rt_drop_unique_packed);
+            return;
+        }
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (op->op == ROW_APPEND) for (unsigned j = 0; j < layout->slots; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+        }
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        row_literal_data(e, raw);
+        if (op->op == ROW_NEW) {
+            load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, rt_new_unique_rows);
+        } else if (op->op == ROW_APPEND) {
+            encode(e, 0x48, 0x89, 0xe1);
+            invoke_helper(e, op, rt_push_unique_rows);
+        } else invoke_helper(e, op, rt_reverse_unique_rows);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        if (op->reasons) check(e, op->target);
+        return;
+    }
+    if (e->function->storage[op->dst].header_list_home) {
+        bool static_cells = e->function->storage[op->dst].header_list_static;
+        if (e->function->storage[op->dst].header_list_alias) {
+            if (op->op == DROP) return;
+            if (op->op != COPY || !e->function->storage[op->a].header_list_home)
+                fatal("invalid borrowed header list packet");
+            unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+            if (static_header_list_alias(e->function->storage[op->dst])) {
+                if (source != destination) fatal("invalid static header list loan");
+                return;
+            }
+            frame_access(e, 0x8b, AX, source);
+            frame_access(e, 0x8b, DX, source + sizeof(uintptr_t));
+            frame_access(e, 0x89, AX, destination);
+            frame_access(e, 0x89, DX, destination + sizeof(uintptr_t));
+            return;
+        }
+        if (op->op == DROP || op->op == COPY) {
+            if (op->pins) preserve_pins(e, op->pins, false);
+            address(e, DI, op->dst);
+            if (op->op == COPY) {
+                if (!e->function->storage[op->a].header_list_home ||
+                    e->function->storage[op->a].header_list_static != static_cells ||
+                    (!transfer && op->a != op->dst && !op->inactive))
+                    fatal("native header list copy must transfer ownership");
+                address(e, SI, op->a);
+            }
+            invoke_helper(e, op, static_cells ? (op->op == COPY ? rt_move_unique_packed : rt_drop_unique_packed) :
+                             (op->op == COPY ? rt_move_header_list : rt_drop_header_list));
+            return;
+        }
+        if (op->op == CLONE && static_cells) {
+            if (!e->function->storage[op->a].header_list_static) fatal("mixed static header copy");
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            load_constant(e, CX, LIST | U64);
+            invoke_helper(e, op, rt_clone_unique_packed);
+            check(e, op->target);
+            return;
+        }
+        if (op->op == NEW_LIST || op->op == APPEND) {
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            if (op->op == NEW_LIST) load_constant(e, DX, list_reserve((unsigned)op->imm));
+            else if (static_cells) whole_text_pointer(e, DX, op->a);
+            else address(e, DX, op->a);
+            invoke_helper(e, op, static_cells ?
+                (op->op == NEW_LIST ? rt_new_static_header_list : rt_push_static_header_list) :
+                (op->op == NEW_LIST ? rt_new_header_list : rt_push_header_list));
+            check(e, op->target);
+            return;
+        }
+        fatal("unsupported native owning header list operation");
+    }
+    if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].header_list_home) {
+        bool wide = wide_string((op->imm >> 8) & ~LIST);
+        bool unique = e->function->storage[op->dst].unique_owner;
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        text_span_words(e, op->b, CX, 8);
+        invoke_helper(e, op, unique ? (wide ? rt_join_unique_header_list16 : rt_join_unique_header_list) :
+                                      (wide ? rt_join_header_list16 : rt_join_header_list));
+        check(e, op->target);
+        return;
+    }
+    if (op->op == DROP && e->function->storage[op->dst].view_list_home) {
+        if (e->function->storage[op->dst].view_list_alias) return;
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        invoke_helper(e, op, e->function->storage[op->dst].view_list_unique ? rt_drop_unique_packed :
+                             e->function->storage[op->dst].view_list_borrowed_source ? rt_drop_packed : rt_drop_view_list);
+        return;
+    }
+    if (op->op == COPY && e->function->storage[op->dst].view_list_home) {
+        if (!e->function->storage[op->a].view_list_home) fatal("mixed view list copy");
+        if (e->function->storage[op->dst].view_list_alias) {
+            if (!e->function->storage[op->a].view_list_unique && !e->function->storage[op->a].view_list_alias)
+                fatal("view list alias requires a proven owner");
+            unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+            frame_access(e, 0x8b, AX, source);
+            frame_access(e, 0x8b, DX, source + sizeof(uintptr_t));
+            frame_access(e, 0x89, AX, destination);
+            frame_access(e, 0x89, DX, destination + sizeof(uintptr_t));
+            return;
+        }
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        address(e, SI, op->a);
+        bool borrowed = e->function->storage[op->dst].view_list_borrowed_source;
+        if (borrowed != e->function->storage[op->a].view_list_borrowed_source) fatal("mixed view list source ownership");
+        bool unique = e->function->storage[op->dst].view_list_unique;
+        if (unique != e->function->storage[op->a].view_list_unique || (unique && !transfer && op->a != op->dst && !op->inactive))
+            fatal("unique view list copy must transfer ownership");
+        invoke_helper(e, op, unique ? rt_move_unique_packed : borrowed ? (transfer ? rt_move_packed : rt_copy_packed) :
+                                       (transfer ? rt_move_view_list : rt_copy_view_list));
+        return;
+    }
     if (op->op == DROP && e->function->storage[op->dst].slice_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, e->function->storage[op->dst].dynamic_slice ? rt_drop_dynamic_slice : rt_drop_slice);
+        invoke_helper(e, op, rt_drop_slice);
+        return;
+    }
+    if (op->op == COPY && e->function->storage[op->dst].borrowed_list &&
+        native_row_home(e->function->storage[op->dst])) {
+        if (!unique_row_home(e->function->storage[op->a]) &&
+            !(row_span_home(e->function->storage[op->a]) && row_span_home(e->function->storage[op->dst])))
+            fatal("row loan requires proven local owner or stable span");
+        unsigned src = displacement(e, op->a), dst = displacement(e, op->dst);
+        frame_access(e, 0x8b, AX, src);
+        frame_access(e, 0x8b, DX, src + 8);
+        frame_access(e, 0x89, AX, dst);
+        frame_access(e, 0x89, DX, dst + 8);
         return;
     }
     if (op->op == COPY && e->function->storage[op->dst].borrowed_list) {
@@ -1164,7 +1982,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             frame_access(e, 0x89, AX, dst);
             return;
         }
-        borrowed_span_words(e, op->a, destination.slice_stride, element_bytes(element(op->imm)));
+        borrowed_span_words(e, op->a, element_bytes(element(op->imm)));
         frame_access(e, 0x89, AX, dst);
         frame_access(e, 0x89, DX, dst + sizeof(uint64_t));
         if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
@@ -1180,19 +1998,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == COPY && (e->function->storage[op->dst].slice_home || e->function->storage[op->a].slice_home)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
-        if (!destination.slice_home || !source.slice_home || destination.dynamic_slice != source.dynamic_slice)
+        if (!destination.slice_home || !source.slice_home)
             fatal("invalid compact slice copy");
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        invoke_helper(e, op, destination.dynamic_slice ? (transfer ? rt_move_dynamic_slice : rt_copy_dynamic_slice) :
-                                  (transfer ? rt_move_slice : rt_copy_slice));
+        invoke_helper(e, op, transfer ? rt_move_slice : rt_copy_slice);
         return;
     }
     if (op->op == DROP && e->function->storage[op->dst].list_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, rt_drop_packed);
+        invoke_helper(e, op, e->function->storage[op->dst].unique_owner ? rt_drop_unique_packed : rt_drop_packed);
         return;
     }
     if (op->op == COPY && (e->function->storage[op->dst].list_home || e->function->storage[op->a].list_home)) {
@@ -1202,23 +2019,46 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        invoke_helper(e, op, transfer ? rt_move_packed : rt_copy_packed);
+        if (destination.unique_owner != source.unique_owner || (destination.unique_owner && !transfer && op->a != op->dst && !op->inactive))
+            fatal("unique scalar list copy must transfer ownership");
+        invoke_helper(e, op, destination.unique_owner ? rt_move_unique_packed : (transfer ? rt_move_packed : rt_copy_packed));
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
         return;
     }
+    if (op->op == SET && string(instruction_type(op->imm)) && text_home == TEXT_HOME_OWNED) {
+        location(e, op->token);
+        runtime_scalar_context(e, op, op->a, op->b);
+        address(e, SI, op->dst);
+        load_constant(e, 8, (unsigned)op->imm & RELATIVE);
+        Type type = unqualified(instruction_type(op->imm));
+        invoke_helper(e, op, type == UTF16 ? rt_set_whole_text16 : type == UTF8 ? rt_set_whole_utf8 :
+                             type == ASCII ? rt_set_whole_ascii : rt_set_whole_text);
+        check(e, op->target);
+        return;
+    }
+    if (op->op == CLONE && string((Type)op->imm) && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->a].text_home) fatal("invalid native text copy source");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        invoke_helper(e, op, wide_string((Type)op->imm) ?
+                      (unique_text ? rt_unique_clone_native_text16 : rt_clone_native_text16) :
+                      (unique_text ? rt_unique_clone_native_text : rt_clone_native_text));
+        check(e, op->target);
+        return;
+    }
     if (op->op == CLONE && (e->function->storage[op->dst].list_home || e->function->storage[op->dst].slice_home)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
-        if (destination.list_home != source.list_home || destination.slice_home != source.slice_home ||
-            destination.dynamic_slice != source.dynamic_slice)
+        if (destination.list_home != source.list_home || destination.slice_home != source.slice_home)
             fatal("invalid compact collection clone");
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
         load_constant(e, CX, (unsigned)op->imm);
-        invoke_helper(e, op, destination.dynamic_slice ? rt_clone_dynamic_slice :
-                                  destination.slice_home ? rt_clone_slice : rt_clone_packed);
+        invoke_helper(e, op, destination.slice_home ? rt_clone_slice : destination.unique_owner ? rt_clone_unique_packed : rt_clone_packed);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -1230,8 +2070,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         load_constant(e, DX, (unsigned)op->imm);
-        invoke_helper(e, op, destination.dynamic_slice ? rt_new_dynamic_slice :
-                                  destination.slice_home ? rt_new_slice : rt_new_packed);
+        invoke_helper(e, op, destination.slice_home ? rt_new_slice : destination.unique_owner ? rt_new_unique_packed : rt_new_packed);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -1240,7 +2079,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == DROP && text_home == TEXT_HOME_OWNED) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, rt_drop_whole_text);
+        invoke_helper(e, op, unique_text ? rt_drop_unique_whole_text : rt_drop_whole_text);
         return;
     }
     if ((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_SPAN) {
@@ -1258,7 +2097,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == COPY && (text_home || e->function->storage[op->a].text_home)) {
         unsigned source_home = e->function->storage[op->a].text_home;
-        if (text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) {
+        if ((text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) ||
+            (text_home == TEXT_HOME_BORROWED_HEADER &&
+             (source_home == TEXT_HOME_BORROWED_HEADER ||
+              (source_home == TEXT_HOME_OWNED && e->function->whole_text_borrows &&
+               e->function->whole_text_borrows[op->dst] && e->function->storage[op->a].unique_owner)))) {
             whole_text_pointer(e, AX, op->a);
             store_scalar(e, op->dst, AX);
             return;
@@ -1268,7 +2111,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        invoke_helper(e, op, transfer ? rt_move_whole_text : rt_copy_whole_text);
+        if (unique_text != e->function->storage[op->a].unique_owner ||
+            (unique_text && !transfer && op->a != op->dst && !op->inactive))
+            fatal("unique whole text copy must transfer ownership");
+        invoke_helper(e, op, unique_text ? rt_move_unique_whole_text :
+                                       transfer ? rt_move_whole_text : rt_copy_whole_text);
         return;
     }
     if (op->op == COPY || op->op == DROP) {
@@ -1282,8 +2129,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == STRING_OP && (op->imm & 255) == REPLACE &&
         e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
-        static const size_t whole[] = {rt_replace_whole, rt_replace_whole_target, rt_replace_whole_auto};
-        static const size_t spans[] = {rt_replace_spans, rt_replace_spans_target, rt_replace_spans_auto};
+        static const size_t whole[2][4] = {
+            {rt_replace_whole, rt_replace_whole_target, rt_replace_whole_auto, rt_replace_whole16},
+            {rt_unique_replace_whole, rt_unique_replace_whole_target, rt_unique_replace_whole_auto, rt_unique_replace_whole16}
+        };
+        static const size_t spans[2][4] = {
+            {rt_replace_spans, rt_replace_spans_target, rt_replace_spans_auto, rt_replace_spans16},
+            {rt_unique_replace_spans, rt_unique_replace_spans_target, rt_unique_replace_spans_auto, rt_unique_replace_spans16}
+        };
         int sources[] = {op->a, op->b, op->c};
         bool span = false;
         for (unsigned j = 0; j < 3; ++j) {
@@ -1310,7 +2163,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             runtime_context(e, op);
             address(e, SI, op->dst);
             encode(e, 0x48, 0x89, 0xe2);
-            invoke_helper(e, op, wide ? rt_replace_spans16 : spans[variant]);
+            invoke_helper(e, op, spans[unique_text][wide ? 3 : variant]);
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         } else {
@@ -1319,7 +2172,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             whole_text_pointer(e, DX, op->a);
             whole_text_pointer(e, CX, op->b);
             whole_text_pointer(e, 8, op->c);
-            invoke_helper(e, op, wide ? rt_replace_whole16 : whole[variant]);
+            invoke_helper(e, op, whole[unique_text][wide ? 3 : variant]);
         }
         check(e, op->target);
         return;
@@ -1363,8 +2216,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     }
-    if (text_kernel(op) == TEXT_VALIDATE && e->function->storage[op->dst].text_home) {
-        if (!e->function->storage[op->a].text_home) fatal("invalid native validation source");
+    if (text_kernel(op) == TEXT_VALIDATE) {
+        // Legacy homes, too, contain contiguous byte text. The validator
+        // needs only data/count; the existing typed/legacy copy publishes
+        // the result after successful validation.
+        if (!!e->function->storage[op->a].text_home != !!e->function->storage[op->dst].text_home)
+            fatal("incompatible text validation homes");
         static const size_t routines[] = {rt_validate_span, rt_validate_span_target, rt_validate_span_auto};
         location(e, op->token);
         runtime_context(e, op);
@@ -1383,6 +2240,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         emit_operation(e, &copy, false);
         return;
     }
+    if (op->op == STRING_OP && (op->imm & 255) == TEXT_REVERSED && !op->b && !op->c &&
+        e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->a].text_home) fatal("invalid native reverse source");
+        Type type = unqualified((Type)(op->imm >> 8));
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        invoke_helper(e, op, type == UTF16 ? (unique_text ? rt_unique_reverse_native16 : rt_reverse_native16) :
+                            type == UTF8 ? (unique_text ? rt_unique_reverse_native8 : rt_reverse_native8) :
+                                           (unique_text ? rt_unique_reverse_native_byte : rt_reverse_native_byte));
+        check(e, op->target);
+        return;
+    }
     if (op->op == STRING_OP && (op->imm & 255) <= LOWER && !op->b && !op->c &&
         e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         if (!e->function->storage[op->a].text_home) fatal("invalid native case source");
@@ -1392,7 +2263,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 8, (op->imm & 255) == UPPER);
-        invoke_helper(e, op, type == UTF16 ? rt_case_native16 : type == UTF8 ? rt_case_native8 : rt_case_native_byte);
+        invoke_helper(e, op, type == UTF16 ? (unique_text ? rt_unique_case_native16 : rt_case_native16) :
+                            type == UTF8 ? (unique_text ? rt_unique_case_native8 : rt_case_native8) :
+                                           (unique_text ? rt_unique_case_native_byte : rt_case_native_byte));
         check(e, op->target);
         return;
     }
@@ -1403,13 +2276,28 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             ((op->imm & REPEAT_OWNED_SOURCE) && e->function->storage[op->a].text_home != TEXT_HOME_OWNED))
             fatal("invalid native repeat source");
         if (op->pins) preserve_pins(e, op->pins, false);
+        if (transfer) {
+            if (!unique_text || !e->function->storage[op->a].unique_owner ||
+                !repeat_last_use_shape(op)) fatal("invalid unique repeat transfer");
+            load_scalar(e, CX, op->b);
+            location(e, op->token);
+            context(e);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, rt_move_repeat_native);
+            check(e, op->target);
+            return;
+        }
         load_scalar(e, 8, op->b);
         location(e, op->token);
         context(e);
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 9, (unsigned)op->imm | (grow ? GROW_TEXT : 0));
-        invoke_helper(e, op, op->imm & REPEAT_OWNED_SOURCE ? rt_repeat_owned_native : rt_repeat_native);
+        if (unique_text && (op->imm & REPEAT_OWNED_SOURCE)) fatal("unit-repeat requires explicit ownership transfer");
+        invoke_helper(e, op, unique_text ? rt_unique_repeat_native :
+                            op->imm & REPEAT_OWNED_SOURCE ? rt_repeat_owned_native : rt_repeat_native);
         check(e, op->target);
         return;
     }
@@ -1420,7 +2308,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 8, (unsigned)op->imm);
-        invoke_helper(e, op, rt_transcode_native);
+        invoke_helper(e, op, unique_text ? rt_unique_transcode_native : rt_transcode_native);
         check(e, op->target);
         return;
     }
@@ -1431,9 +2319,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         context(e);
         address(e, SI, op->dst);
         Type type = unqualified((Type)op->imm);
-        size_t routine = rt_format_whole_flag;
+        size_t routine = unique_text ? rt_unique_format_whole_flag : rt_format_whole_flag;
         if (integer(type) || floating(type)) {
-            routine = floating(type) ? rt_format_whole_float : rt_format_whole_integer;
+            routine = floating(type) ? (unique_text ? rt_unique_format_whole_float : rt_format_whole_float) :
+                                       (unique_text ? rt_unique_format_whole_integer : rt_format_whole_integer);
             load_constant(e, CX, floating(type) ? type == F32 : !unsigned_type(type));
         }
         invoke_helper(e, op, routine);
@@ -1445,7 +2334,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         load_constant(e, DX, (unsigned)op->imm);
-        invoke_helper(e, op, rt_input_whole);
+        invoke_helper(e, op, unique_text ? rt_unique_input_whole : rt_input_whole);
         check(e, op->target);
         return;
     }
@@ -1489,7 +2378,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         } else {
             load_constant(e, CX, count);
             literal_address(e, 8, op->text, count);
-            invoke_helper(e, op, real ? rt_format_native_parts : rt_format_native_parts_plain);
+            invoke_helper(e, op, real ? (unique_text ? rt_unique_format_native_parts : rt_format_native_parts) :
+                                        (unique_text ? rt_unique_format_native_parts_plain : rt_format_native_parts_plain));
         }
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
@@ -1516,8 +2406,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x48, 0x89, 0xe2);
         bool grow = op->op == TEXT_EXTEND || (op->op == TEXT_JOIN && (op->imm & GROW_TEXT));
         load_constant(e, CX, span_parts);
-        invoke_helper(e, op, op->imm & WIDE_TEXT ? (grow ? rt_extend_wide_spans : rt_concat_wide_spans) :
-                                                     (grow ? rt_extend_text_spans : rt_concat_text_spans));
+        static const size_t span_joins[2][2][2] = {
+            {{rt_concat_text_spans, rt_extend_text_spans}, {rt_concat_wide_spans, rt_extend_wide_spans}},
+            {{rt_unique_concat_text_spans, rt_unique_extend_text_spans}, {rt_unique_concat_wide_spans, rt_unique_extend_wide_spans}}
+        };
+        invoke_helper(e, op, span_joins[unique_text][!!(op->imm & WIDE_TEXT)][grow]);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
@@ -1536,8 +2429,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->dst);
             whole_text_pointer(e, DX, op->a);
             if (!grow) whole_text_pointer(e, CX, op->a + 1);
-            invoke_helper(e, op, grow ? (wide ? rt_extend_whole16 : rt_extend_whole) :
-                                      (wide ? rt_concat_whole16 : rt_concat_whole));
+            static const size_t joins[2][2][2] = {
+                {{rt_concat_whole, rt_extend_whole}, {rt_concat_whole16, rt_extend_whole16}},
+                {{rt_unique_concat_whole, rt_unique_extend_whole}, {rt_unique_concat_whole16, rt_unique_extend_whole16}}
+            };
+            invoke_helper(e, op, joins[unique_text][wide][grow]);
         } else {
             bool direct = whole_join_direct(e->function, op);
             unsigned reserve = direct ? 0 : (unsigned)typed_argument_bytes(count);
@@ -1556,7 +2452,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
             load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, wide ? rt_join_whole16 : rt_join_whole);
+            invoke_helper(e, op, wide ? (unique_text ? rt_unique_join_whole16 : rt_join_whole16) :
+                                       (unique_text ? rt_unique_join_whole : rt_join_whole));
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         }
@@ -1572,17 +2469,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->op == CONCAT) {
             whole_text_pointer(e, DX, op->a);
             whole_text_pointer(e, CX, op->b);
-            invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_concat_whole16 : rt_concat_whole);
+            invoke_helper(e, op, op->imm & WIDE_TEXT ? (unique_text ? rt_unique_concat_whole16 : rt_concat_whole16) :
+                                                      (unique_text ? rt_unique_concat_whole : rt_concat_whole));
         } else {
             whole_text_pointer(e, DX, op->b);
-            invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_extend_whole16 : rt_extend_whole);
+            invoke_helper(e, op, op->imm & WIDE_TEXT ? (unique_text ? rt_unique_extend_whole16 : rt_extend_whole16) :
+                                                      (unique_text ? rt_unique_extend_whole : rt_extend_whole));
         }
         check(e, op->target);
         return;
     }
     TextKernel wide_kernel = wide_text_kernel(op);
-    if (wide_kernel && e->function->storage[op->a].text_home &&
-        e->function->storage[op->b].text_home) {
+    if (wide_kernel) {
         static const size_t wide_routines[] = {
             [TEXT_COMPARE] = rt_compare_whole16,
             [TEXT_AFFIX] = rt_affix_whole16,
@@ -1592,7 +2490,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         };
         if (wide_kernel == TEXT_FIND) location(e, op->token);
         runtime_context(e, op);
-        if (text_range_home(e->function->storage[op->a]) || text_range_home(e->function->storage[op->b])) {
+        if (!e->function->storage[op->a].text_home || !e->function->storage[op->b].text_home ||
+            text_range_home(e->function->storage[op->a]) || text_range_home(e->function->storage[op->b])) {
             static const size_t wide_spans[] = {
                 [TEXT_COMPARE] = rt_compare_wide_span,
                 [TEXT_AFFIX] = rt_affix_wide_span,
@@ -1622,8 +2521,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     TextKernel kernel = text_kernel(op);
     if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_FIND ||
          kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
-        (text_range_home(e->function->storage[op->a]) ||
-         text_range_home(e->function->storage[op->b]))) {
+        (!e->function->storage[op->a].text_home || !e->function->storage[op->b].text_home ||
+         text_range_home(e->function->storage[op->a]) || text_range_home(e->function->storage[op->b]))) {
 #define SPAN_ROUTINES(name) {name, name##_target, name##_auto}
         static const size_t routines[][3] = {
             [TEXT_COMPARE] = SPAN_ROUTINES(rt_compare_text_span),
@@ -1674,17 +2573,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     int mutated = packed_mutation_list(op);
     if (mutated && (e->function->storage[mutated].list_home || e->function->storage[mutated].slice_home)) {
         Storage home = e->function->storage[mutated];
-        unsigned layout = home.dynamic_slice ? 2 : home.slice_home ? 1 : 0;
-        if (home.slice_home && !home.dynamic_slice && !home.packed) fatal("invalid static slice mutation");
-        static const size_t inserts[] = {rt_insert_packed, rt_insert_slice, rt_insert_dynamic_slice};
-        static const size_t removes[] = {rt_remove_packed, rt_remove_slice, rt_remove_dynamic_slice};
-        static const size_t pops[] = {rt_pop_packed, rt_pop_slice, rt_pop_dynamic_slice};
-        static const size_t reverses[] = {rt_reverse_packed, rt_reverse_slice, rt_reverse_dynamic_slice};
+        unsigned layout = home.slice_home ? 1 : home.unique_owner ? 2 : 0;
+        if (home.slice_home && !home.packed) fatal("invalid static slice mutation");
+        static const size_t inserts[] = {rt_insert_packed, rt_insert_slice, rt_insert_unique_packed};
+        static const size_t removes[] = {rt_remove_packed, rt_remove_slice, rt_remove_unique_packed};
+        static const size_t pops[] = {rt_pop_packed, rt_pop_slice, rt_pop_unique_packed};
+        static const size_t reverses[] = {rt_reverse_packed, rt_reverse_slice, rt_reverse_unique_packed};
         static const size_t sorts[][3] = {
-            {rt_sort_packed8, rt_sort_slice8, rt_sort_dynamic_slice8},
-            {rt_sort_packed16, rt_sort_slice16, rt_sort_dynamic_slice16},
-            {rt_sort_packed32, rt_sort_slice32, rt_sort_dynamic_slice32},
-            {rt_sort_packed64, rt_sort_slice64, rt_sort_dynamic_slice64}
+            {rt_sort_packed8, rt_sort_slice8, rt_sort_unique_packed8},
+            {rt_sort_packed16, rt_sort_slice16, rt_sort_unique_packed16},
+            {rt_sort_packed32, rt_sort_slice32, rt_sort_unique_packed32},
+            {rt_sort_packed64, rt_sort_slice64, rt_sort_unique_packed64}
         };
         if (op->op == INSERT) runtime_scalar_context(e, op, op->a, op->b);
         else if (op->op == REMOVE) runtime_scalar_context(e, op, op->b, 0);
@@ -1717,17 +2616,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (packed_extension(op)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
         if ((destination.list_home || destination.slice_home) && (source.list_home || source.slice_home)) {
-            unsigned layout = destination.dynamic_slice ? 2 : destination.slice_home ? 1 : 0;
-            if (destination.slice_home && !destination.dynamic_slice && !destination.packed)
+            unsigned layout = destination.slice_home ? 1 : destination.unique_owner ? 2 : 0;
+            if (destination.slice_home && !destination.packed)
                 fatal("invalid static slice extension");
-            static const size_t lists[] = {rt_extend_packed_list, rt_extend_slice_list, rt_extend_dynamic_slice_list};
-            static const size_t views[] = {rt_extend_packed_view, rt_extend_slice_view, rt_extend_dynamic_slice_view};
+            static const size_t lists[] = {rt_extend_packed_list, rt_extend_slice_list, rt_extend_unique_packed_list};
+            static const size_t views[] = {rt_extend_packed_view, rt_extend_slice_view};
             location(e, op->token);
             runtime_context(e, op);
             address(e, SI, op->dst);
             address(e, DX, op->a);
             load_constant(e, CX, (unsigned)op->imm);
-            if (source.slice_home) load_slice_stride(e, 8, op->a);
+            if (source.slice_home) {
+                if (destination.unique_owner) fatal("unique list extension from an unresolved slice");
+            }
             invoke_helper(e, op, source.slice_home ? views[layout] : lists[layout]);
             check(e, op->target);
             return;
@@ -1735,18 +2636,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (packed_comparison(op)) {
         Storage left = e->function->storage[op->a], right = e->function->storage[op->b];
-        bool raw = (left.fixed_array || left.borrowed_list || right.fixed_array || right.borrowed_list) &&
-                   (left.fixed_array || left.list_home || left.slice_home) &&
-                   (right.fixed_array || right.list_home || right.slice_home);
+        bool raw = left.fixed_array || left.borrowed_list || right.fixed_array || right.borrowed_list ||
+                   !(left.list_home || left.slice_home) || !(right.list_home || right.slice_home);
         if (raw) {
             Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
             if (item < BOOL || item > F64) fatal("non-scalar raw span comparison");
             unsigned width = element_bytes(item);
-            bool strided = ((left.borrowed_list || left.slice_home) && !left.packed) ||
-                           ((right.borrowed_list || right.slice_home) && !right.packed);
-            int32_t stride = strided ? DYNAMIC_BYTE_STRIDE : (int32_t)width;
-#define SPAN_COMPARE_ENTRIES(name) {rt_compare_cc_##name, rt_compare_ss_##name}
-            static const size_t routines[][2] = {
+#define SPAN_COMPARE_ENTRIES(name) rt_compare_cc_##name
+            static const size_t routines[] = {
                 SPAN_COMPARE_ENTRIES(bool), SPAN_COMPARE_ENTRIES(i8), SPAN_COMPARE_ENTRIES(u8),
                 SPAN_COMPARE_ENTRIES(i16), SPAN_COMPARE_ENTRIES(u16), SPAN_COMPARE_ENTRIES(i32),
                 SPAN_COMPARE_ENTRIES(u32), SPAN_COMPARE_ENTRIES(i64), SPAN_COMPARE_ENTRIES(u64),
@@ -1754,14 +2651,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             };
 #undef SPAN_COMPARE_ENTRIES
             if (op->pins) preserve_pins(e, op->pins, false);
-            borrowed_span_words(e, op->a, stride, width);
+            borrowed_span_words(e, op->a, width);
             move_scalar(e, DI, AX, false);
             move_scalar(e, SI, DX, false);
-            borrowed_span_words(e, op->b, stride, width);
+            borrowed_span_words(e, op->b, width);
             move_scalar(e, CX, DX, false);
             move_scalar(e, DX, AX, false);
             load_constant(e, 8, (op->imm >> 8) & 255);
-            invoke_helper(e, op, routines[item - BOOL][strided]);
+            invoke_helper(e, op, routines[item - BOOL]);
             store_scalar(e, op->dst, AX);
             return;
         }
@@ -1778,36 +2675,35 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             runtime_context(e, op);
             address(e, SI, op->a);
             address(e, DX, op->b);
-            if (left.slice_home) load_slice_stride(e, CX, op->a);
-            if (right.slice_home) load_slice_stride(e, left.slice_home ? 8 : CX, op->b);
-            unsigned flags = left.slice_home && right.slice_home ? 9 : left.slice_home || right.slice_home ? 8 : CX;
-            load_constant(e, flags, (op->imm >> 8) & 255);
+            load_constant(e, CX, (op->imm >> 8) & 255);
             invoke_helper(e, op, routines[item - BOOL][2 * left.slice_home + right.slice_home]);
             store_scalar(e, op->dst, AX);
             return;
         }
     }
     int searched = packed_search_list(op);
-    if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home ||
-                     e->function->storage[searched].fixed_array)) {
+    if (searched) {
         if (inline_fixed_search(e, op, searched)) return;
-        Storage source = e->function->storage[searched];
-        bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("non-scalar packed search");
 #define SEARCH_ENTRIES(name) { \
-    rt_index_packed_##name, rt_index_strided_##name, rt_count_packed_##name, rt_count_strided_##name \
+    rt_index_packed_##name, rt_count_packed_##name \
 }
-        static const size_t routines[][4] = {
+        static const size_t routines[][2] = {
             SEARCH_ENTRIES(bool), SEARCH_ENTRIES(i8), SEARCH_ENTRIES(u8), SEARCH_ENTRIES(i16),
             SEARCH_ENTRIES(u16), SEARCH_ENTRIES(i32), SEARCH_ENTRIES(u32), SEARCH_ENTRIES(i64),
             SEARCH_ENTRIES(u64), SEARCH_ENTRIES(f32), SEARCH_ENTRIES(f64)
         };
 #undef SEARCH_ENTRIES
         runtime_scalar_context(e, op, 0, packed_search_needle(op));
-        packed_span(e, searched);
-        if (strided) load_slice_stride(e, 8, searched);
-        invoke_helper(e, op, routines[item - BOOL][(op->op == COUNT ? 2 : 0) + strided]);
+        Storage source = e->function->storage[searched];
+        if (source.fixed_array || source.list_home || source.slice_home) packed_span(e, searched);
+        else {
+            unsigned base = displacement(e, searched);
+            frame_access(e, 0x8b, SI, base);
+            frame_access(e, 0x8b, DX, base + 16);
+        }
+        invoke_helper(e, op, routines[item - BOOL][op->op == COUNT]);
         if (op->op == FIND) {
             Label *found = allocate(sizeof(Label));
             encode(e, 0x48, 0x85, 0xc0);
@@ -1821,20 +2717,53 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == REDUCE && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home ||
-                            e->function->storage[op->a].fixed_array)) {
-        unsigned reduction = (unsigned)(op->imm >> 8);
+    bool native_reduction = op->op == REDUCE && !op->b && !op->c &&
+                            (instruction_type(op->imm) & LIST) &&
+                            (integer(element(instruction_type(op->imm))) || floating(element(instruction_type(op->imm))));
+    if (op->op == REDUCE && (native_reduction || e->function->storage[op->a].list_home ||
+                            e->function->storage[op->a].slice_home || e->function->storage[op->a].fixed_array)) {
+        unsigned reduction = (unsigned)(op->imm >> 8) & 255;
         if ((reduction != SUM && reduction != MINIMUM && reduction != MAXIMUM) || op->b || op->c)
             fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
-        if (reduction == SUM && inline_fixed_sum(e, op, item)) return;
-        Storage source = e->function->storage[op->a];
-        bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
+        if (reduction == SUM && !(op->imm >> 16) && inline_fixed_sum(e, op, item)) return;
         runtime_context(e, op);
-        packed_span(e, op->a);
-        if (reduction != SUM) {
-#define EXTREME_ENTRIES(name) {rt_extreme_packed_##name, rt_extreme_strided_##name}
-            static const size_t extremes[][2] = {
+        Storage source = e->function->storage[op->a];
+        if (source.list_home || source.slice_home || source.fixed_array) packed_span(e, op->a);
+        else {
+            // Scalar language slices are contiguous. Legacy container
+            // homes may still carry a descriptor, but the reduction ABI
+            // accepts only its native data pointer and element count.
+            unsigned base = displacement(e, op->a);
+            frame_access(e, 0x8b, SI, base);
+            frame_access(e, 0x8b, DX, base + 16);
+        }
+        if (op->imm >> 16) {
+#define SPLIT_ENTRY(name) {rt_split4_##name, rt_split_##name}
+            static const size_t split[][2] = {
+                [I8] = SPLIT_ENTRY(i8), [U8] = SPLIT_ENTRY(u8),
+                [I16] = SPLIT_ENTRY(i16), [U16] = SPLIT_ENTRY(u16),
+                [I32] = SPLIT_ENTRY(i32), [U32] = SPLIT_ENTRY(u32),
+                [I64] = SPLIT_ENTRY(i64), [U64] = SPLIT_ENTRY(u64),
+                [WRAP | I8] = SPLIT_ENTRY(wrap8), [WRAP | U8] = SPLIT_ENTRY(wrap8),
+                [WRAP | I16] = SPLIT_ENTRY(wrap16), [WRAP | U16] = SPLIT_ENTRY(wrap16),
+                [WRAP | I32] = SPLIT_ENTRY(wrap32), [WRAP | U32] = SPLIT_ENTRY(wrap32),
+                [WRAP | I64] = SPLIT_ENTRY(wrap64), [WRAP | U64] = SPLIT_ENTRY(wrap64),
+                [F32] = SPLIT_ENTRY(f32), [F64] = SPLIT_ENTRY(f64)
+            };
+#undef SPLIT_ENTRY
+            Type index = unqualified(item);
+            if (index >= sizeof(split) / sizeof(*split) || !split[index][0]) fatal("invalid split type");
+            if (op->reasons) location(e, op->token);
+            load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, split[index][(op->imm >> 16) != 4]);
+            if (op->reasons) {
+                encode(e, 0x85, 0xd2);
+                branch(e, 0x85, op->target);
+            }
+        } else if (reduction != SUM) {
+#define EXTREME_ENTRIES(name) rt_extreme_packed_##name
+            static const size_t extremes[] = {
                 EXTREME_ENTRIES(i8), EXTREME_ENTRIES(u8), EXTREME_ENTRIES(i16), EXTREME_ENTRIES(u16),
                 EXTREME_ENTRIES(i32), EXTREME_ENTRIES(u32), EXTREME_ENTRIES(i64), EXTREME_ENTRIES(u64),
                 EXTREME_ENTRIES(f32), EXTREME_ENTRIES(f64)
@@ -1844,8 +2773,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (lane < I8 || lane > F64) fatal("non-numeric packed extrema");
             if (op->reasons) location(e, op->token);
             load_constant(e, CX, reduction == MAXIMUM);
-            if (strided) load_slice_stride(e, 8, op->a);
-            invoke_helper(e, op, extremes[lane - I8][strided]);
+            invoke_helper(e, op, extremes[lane - I8]);
             if (op->reasons) {
                 encode(e, 0x85, 0xd2);
                 branch(e, 0x85, op->target);
@@ -1856,11 +2784,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
             if (lane >= 4) fatal("invalid packed wrapping reduction");
             load_constant(e, CX, (unsigned)op->imm);
-            if (strided) {
-                static const size_t routines[] = {rt_wrap_strided8, rt_wrap_strided16, rt_wrap_strided32, rt_wrap_strided64};
-                load_slice_stride(e, 8, op->a);
-                invoke_helper(e, op, routines[lane]);
-            } else invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
+            invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
         } else {
             static const size_t sums[] = {
                 rt_sum_packed_i8, rt_sum_packed_u8, rt_sum_packed_i16, rt_sum_packed_u16,
@@ -1869,15 +2793,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             };
             if (!integer(item) && !floating(item)) fatal("invalid packed sum");
             if (op->reasons) location(e, op->token);
-            if (strided) {
-                static const size_t routines[] = {
-                    rt_sum_strided_i8, rt_sum_strided_u8, rt_sum_strided_i16, rt_sum_strided_u16,
-                    rt_sum_strided_i32, rt_sum_strided_u32, rt_sum_strided_i64, rt_sum_strided_u64,
-                    rt_sum_strided_f32, rt_sum_strided_f64
-                };
-                load_slice_stride(e, CX, op->a);
-                invoke_helper(e, op, routines[unqualified(item) - I8]);
-            } else invoke_helper(e, op, sums[unqualified(item) - I8]);
+            invoke_helper(e, op, sums[unqualified(item) - I8]);
             if (op->reasons) {
                 encode(e, 0x85, 0xd2);
                 branch(e, 0x85, op->target);
@@ -1890,19 +2806,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         Storage source = e->function->storage[op->a];
         if ((source.text_home != TEXT_HOME_OWNED && source.text_home != TEXT_HOME_SLICE) || e->coverage)
             fatal("invalid owned text slice");
-        unsigned reserve = op->scratch ? 0 : 32;
+        unsigned reserve = op->scratch ? 0 : 16;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid owned text slice bounds");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (reserve)
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) {
                 load_scalar(e, AX, op->b + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * 8);
             }
         else {
             unsigned first = displacement(e, op->b);
-            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+            if (displacement(e, op->b + 1) != first + 8)
                 fatal("noncontiguous owned text bounds");
         }
         location(e, op->token);
@@ -1935,19 +2851,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             frame_access(e, 0x89, DX, dst + 8);
             return;
         }
-        unsigned reserve = op->scratch ? 0 : 32;
+        unsigned reserve = op->scratch ? 0 : 16;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid borrowed text slice bounds");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (reserve)
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) {
                 load_scalar(e, AX, op->b + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * 8);
             }
         else {
             unsigned first = displacement(e, op->b);
-            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+            if (displacement(e, op->b + 1) != first + 8)
                 fatal("noncontiguous borrowed text bounds");
         }
         location(e, op->token);
@@ -1963,32 +2879,76 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
-    if (op->op == VIEW && e->function->storage[op->dst].borrowed_list) {
-        Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
-        if (!source.borrowed_list || borrowed_fixed_count(source) || e->coverage) fatal("invalid borrowed scalar subview");
-        bool unit_step = !source.dynamic_slice && !destination.dynamic_slice &&
-                         source.slice_stride == destination.slice_stride;
-        if (unit_step && (op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
+    if (op->op == VIEW && op->slice_plan) {
+        Storage destination = e->function->storage[op->dst];
+        if (e->coverage || (op->slice_plan == SLICE_BORROW ? !destination.borrowed_list :
+            !destination.list_home || !destination.unique_owner))
+            fatal("static scalar snapshot escaped its native layout");
+        unsigned width = element_bytes(element(instruction_type(op->imm)));
+        if (op->slice_plan == SLICE_BORROW &&
+            (op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
             unsigned dst = displacement(e, op->dst);
-            borrowed_span_words(e, op->a, destination.slice_stride, element_bytes(element(instruction_type(op->imm))));
+            borrowed_span_words(e, op->a, width);
             frame_access(e, 0x89, AX, dst);
             frame_access(e, 0x89, DX, dst + 8);
             if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
             return;
         }
-        unsigned reserve = op->scratch ? 0 : 32;
+        unsigned reserve = op->scratch ? 0 : 16;
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid local scalar snapshot bounds");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (reserve)
+            for (int j = 0; j < 2; ++j) {
+                load_scalar(e, AX, op->b + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, (unsigned)j * 8);
+            }
+        else if (displacement(e, op->b + 1) != displacement(e, op->b) + 8)
+            fatal("noncontiguous local scalar snapshot bounds");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        borrowed_span_words(e, op->a, width);
+        move_scalar(e, CX, DX, false);
+        move_scalar(e, DX, AX, false);
+        if (reserve) encode(e, 0x49, 0x89, 0xe0);
+        else address(e, 8, op->b);
+        load_constant(e, 9, (unsigned)op->imm);
+        invoke_helper(e, op, op->slice_plan == SLICE_COPY ? rt_snapshot_unique_span : rt_view_borrowed_words);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        check(e, op->target);
+        if (destination.length_reg)
+            frame_access(e, 0x8b, destination.length_reg, displacement(e, op->dst) + 8);
+        return;
+    }
+    if (op->op == VIEW && e->function->storage[op->dst].borrowed_list) {
+        Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
+        if (!source.borrowed_list || borrowed_fixed_count(source) || e->coverage) fatal("invalid borrowed scalar subview");
+        if (!source.packed || !destination.packed)
+            fatal("noncontiguous borrowed list layout");
+        if ((op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
+            unsigned dst = displacement(e, op->dst);
+            borrowed_span_words(e, op->a, element_bytes(element(instruction_type(op->imm))));
+            frame_access(e, 0x89, AX, dst);
+            frame_access(e, 0x89, DX, dst + 8);
+            if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
+            return;
+        }
+        unsigned reserve = op->scratch ? 0 : 16;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid borrowed slice bounds");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (reserve)
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) {
                 load_scalar(e, AX, op->b + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * 8);
             }
         else {
             unsigned first = displacement(e, op->b);
-            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+            if (displacement(e, op->b + 1) != first + 8)
                 fatal("noncontiguous borrowed slice bounds");
         }
         location(e, op->token);
@@ -1998,9 +2958,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (reserve) encode(e, 0x48, 0x89, 0xe1);
         else address(e, CX, op->b);
         load_constant(e, 8, (unsigned)op->imm);
-        load_slice_stride(e, 9, op->a);
-        invoke_helper(e, op, destination.dynamic_slice ? rt_view_borrowed_dynamic :
-                                  unit_step ? rt_view_borrowed_unit_step : rt_view_borrowed);
+        unsigned width = source.slice_width;
+        size_t routine = width == 1 ? rt_view_borrowed_contiguous8 :
+                         width == 2 ? rt_view_borrowed_contiguous16 :
+                         width == 4 ? rt_view_borrowed_contiguous32 :
+                         width == 8 ? rt_view_borrowed_contiguous64 : 0;
+        if (!routine) fatal("invalid static borrowed element width");
+        invoke_helper(e, op, routine);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
@@ -2009,7 +2973,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == VIEW && !e->coverage && op->scratch) {
         unsigned first = displacement(e, op->b);
-        if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+        if (displacement(e, op->b + 1) != first + 8)
             fatal("noncontiguous packed slice bounds");
         location(e, op->token);
         runtime_context(e, op);
@@ -2022,25 +2986,60 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             Storage source = e->function->storage[op->a];
             if (!source.list_home && !source.slice_home) fatal("invalid compact slice source");
             Storage destination = e->function->storage[op->dst];
-            if (destination.dynamic_slice) {
-                if (source.dynamic_slice) routine = transfer ? rt_move_view_dynamic_slice : rt_view_dynamic_slice;
-                else if (source.slice_home) {
-                    load_slice_stride(e, 9, op->a);
-                    routine = transfer ? rt_move_view_dynamic_static : rt_view_dynamic_static;
-                } else routine = transfer ? rt_move_view_dynamic_packed : rt_view_dynamic_packed;
-            } else if (source.dynamic_slice) fatal("static slice from dynamic source");
-            else if (source.packed && destination.packed)
-                routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
-                                              (transfer ? rt_move_view_packed : rt_view_packed);
-            else if (source.slice_home) {
-                load_slice_stride(e, 9, op->a);
-                routine = transfer ? rt_move_view_strided_slice : rt_view_strided_slice;
-            } else routine = transfer ? rt_move_view_strided_packed : rt_view_strided_packed;
+            if (!source.packed || !destination.packed)
+                fatal("noncontiguous scalar slice layout");
+            routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
+                                          (transfer ? rt_move_view_packed : rt_view_packed);
         }
         invoke_helper(e, op, routine);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
+        return;
+    }
+    if (typed_runtime_scalar(op)) {
+        if (op->op == TIME_SLOT) {
+            if (op->a) load_scalar(e, SI, op->a);
+            else load_constant(e, SI, 0);
+        }
+        runtime_context(e, op);
+        size_t routine;
+        switch (op->op) {
+        case CPU_HERE:
+            load_constant(e, SI, (unsigned)op->imm);
+            routine = rt_cpu_here_native;
+            break;
+        case THREAD_AVAILABLE: routine = rt_available_native; break;
+        case RANDOM_VALUE:
+            location(e, op->token);
+            routine = rt_random_native;
+            break;
+        case TIME_SLOT:
+            location(e, op->token);
+            load_constant(e, DX, (unsigned)op->imm);
+            routine = rt_time_native;
+            break;
+        default: fatal("invalid native runtime scalar");
+        }
+        invoke_helper(e, op, routine);
+        if (op->op == RANDOM_VALUE || op->op == TIME_SLOT) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        if (op->dst) store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (typed_scalar_kernel(op)) {
+        load_scalar(e, SI, op->a);
+        runtime_scalar_context(e, op, op->b, op->c);
+        if (op->op == POWER_MOD) location(e, op->token);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, op->op == POWER_MOD ? rt_pow_mod_native : rt_fma_native);
+        if (op->op == POWER_MOD) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        store_scalar(e, op->dst, AX);
         return;
     }
     if (typed_unit_scale(op)) {
@@ -2070,31 +3069,38 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 whole_text_pointer(e, SI, op->a);
                 whole_text_pointer(e, DX, op->b);
                 load_constant(e, CX, (unsigned)op->imm);
-            } else if (whole_suffix || source.text_home) {
-                text_span_words(e, op->a, SI, DX);
-                if (source.text_home) load_constant(e, CX, source.text_wide ? 2 : 1);
-                else frame_access(e, 0x8b, CX, displacement(e, op->a) + 24);
-                if (whole_suffix) {
-                    whole_text_pointer(e, 8, op->b);
-                    routine = rt_unit_parse_native;
-                } else {
-                    if (suffix.text_home) fatal("unit suffix lacks a whole header");
-                    address(e, 8, op->b);
-                    routine = rt_unit_parse_source;
-                }
-                load_constant(e, 9, (unsigned)op->imm);
             } else {
-                routine = rt_unit_parse;
-                address(e, SI, op->a);
-                address(e, DX, op->b);
-                load_constant(e, CX, (unsigned)op->imm);
+                // Even legacy byte-string storage enters the parser as
+                // a typed pointer and count, never a universal slot.
+                if (source.text_wide || suffix.text_wide)
+                    fatal("unit parser requires a byte string");
+                if (source.text_home) text_span_words(e, op->a, SI, DX);
+                else {
+                    unsigned base = displacement(e, op->a);
+                    frame_access(e, 0x8b, SI, base);
+                    frame_access(e, 0x8b, DX, base + 16);
+                }
+                if (whole_suffix) {
+                    whole_text_pointer(e, CX, op->b);
+                    routine = rt_unit_parse_native;
+                    load_constant(e, 8, (unsigned)op->imm);
+                } else {
+                    if (suffix.text_home) text_span_words(e, op->b, CX, 8);
+                    else {
+                        unsigned base = displacement(e, op->b);
+                        frame_access(e, 0x8b, CX, base);
+                        frame_access(e, 0x8b, 8, base + 16);
+                    }
+                    routine = rt_unit_parse_spans;
+                    load_constant(e, 9, (unsigned)op->imm);
+                }
             }
         } else if (text_range_home(e->function->storage[op->a]) ||
                    (e->function->storage[op->a].text_home && e->function->storage[op->a].text_wide)) {
             routine = rt_parse_int;
             text_span_words(e, op->a, SI, DX);
-            load_constant(e, CX, e->function->storage[op->a].text_wide ? 2 : 1);
-            load_constant(e, 8, (unsigned)op->imm);
+            if (e->function->storage[op->a].text_wide) fatal("integer parser requires a byte string");
+            load_constant(e, CX, (unsigned)op->imm);
         } else if (e->function->storage[op->a].text_home) {
             routine = rt_parse_whole_int;
             whole_text_pointer(e, SI, op->a);
@@ -2104,8 +3110,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             unsigned src = displacement(e, op->a);
             frame_access(e, 0x8b, SI, src);
             frame_access(e, 0x8b, DX, src + 16);
-            frame_access(e, 0x8b, CX, src + 24);
-            load_constant(e, 8, (unsigned)op->imm);
+            load_constant(e, CX, (unsigned)op->imm);
         }
         invoke_helper(e, op, routine);
         encode(e, 0x85, 0xd2);
@@ -2137,6 +3142,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    if (op->op == PRINT && e->function->storage[op->a].header_list_home) {
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->a);
+        invoke_helper(e, op, wide_string(element(instruction_type(op->imm))) ? rt_print_header_list16 : rt_print_header_list);
+        check(e, op->target);
+        return;
+    }
     if (op->op == PRINT && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
         if (op->imm & END_PRINT) fatal("invalid packed print");
         location(e, op->token);
@@ -2149,16 +3162,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         };
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("invalid packed print type");
-        Storage source = e->function->storage[op->a];
-        if ((source.slice_home || source.borrowed_list) && !source.packed) {
-            static const size_t routines[] = {
-                rt_print_strided_bool, rt_print_strided_i8, rt_print_strided_u8, rt_print_strided_i16,
-                rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
-                rt_print_strided_u64, rt_print_strided_f32, rt_print_strided_f64
-            };
-            load_slice_stride(e, CX, op->a);
-            invoke_helper(e, op, routines[item - BOOL]);
-        } else invoke_helper(e, op, printers[item - BOOL]);
+        invoke_helper(e, op, printers[item - BOOL]);
         check(e, op->target);
         return;
     }
@@ -2178,7 +3182,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     static const size_t helpers[] = {
-        [TEXT] = rt_text, [CONVERT] = rt_convert, [UNIT_SCALE] = rt_unit_scale,
+        [TEXT] = rt_text, [CONVERT] = rt_convert,
         [MATH] = rt_math, [CONCAT] = rt_concat,
         [TEXT_EXTEND] = rt_text_extend, [TEXT_REPEAT] = rt_text_repeat,
         [TEXT_JOIN] = rt_text_join,
@@ -2195,15 +3199,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [POINTER_GET] = rt_project_get, [POINTER_SET] = rt_project_set,
         [FAIL] = rt_fail, [CATCH] = rt_catch,
         [EXTEND] = rt_extend, [INSERT] = rt_insert, [REMOVE] = rt_remove,
-        [INPUT] = rt_input, [OPEN_VIEW] = rt_open_view, [RANDOM_VALUE] = rt_random, [TIME_SLOT] = rt_time_slot,
+        [INPUT] = rt_input, [OPEN_VIEW] = rt_open_view,
         [VIEW_LIST] = rt_view_list, [VIEW_AT] = rt_view_at,
         [ROW_NEW] = rt_rows_new, [ROW_CLEAR] = rt_rows_clear, [ROW_CLONE] = rt_rows_clone,
         [ROW_GET] = rt_rows_get, [ROW_SET] = rt_rows_set, [ROW_APPEND] = rt_rows_append,
         [ROW_EXTEND] = rt_rows_extend, [ROW_INSERT] = rt_rows_insert, [ROW_REMOVE] = rt_rows_remove,
         [ROW_REVERSE] = rt_rows_reverse, [ROW_ORDER] = rt_rows_order, [ROW_SORT] = rt_rows_sort,
-        [INTRINSIC] = rt_fma, [POWER_MOD] = rt_pow_mod,
         [SCHED_OPEN] = rt_scheduler_open, [SCHED_CLOSE] = rt_scheduler_close, [TASK_AWAIT] = rt_task_await,
-        [CPU_HERE] = rt_cpu_here, [THREAD_AVAILABLE] = rt_available, [PAR_UNIQUE] = rt_parallel_unique,
+        [PAR_UNIQUE] = rt_parallel_unique,
         [ENTER_SCOPE] = rt_enter_scope, [EXIT_SCOPE] = rt_exit_scope, [CHARGE_WORK] = rt_charge_work,
         [TAIL_DEPTH] = rt_tail_depth,
         [DB_NEW] = rt_db_new, [DB_BEGIN] = rt_db_begin, [DB_COMMIT] = rt_db_commit,
@@ -2248,12 +3251,28 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         } else invoke_helper(e, op, site->action == DRAW_SEQUENCE ? rt_trial_sequence : rt_trial_operation);
         return;
     }
-    case COV_SAMPLE:
+    case COV_SAMPLE: {
+        unsigned count = (unsigned)op->imm;
+        unsigned reserve = (unsigned)typed_argument_bytes(count);
+        if (!count || count > SAMPLE_FIELDS || reserve > e->function->call_stack_bytes || e->temporary_stack)
+            fatal("invalid native sample packet: count=%u reserve=%u available=%u temporary=%u", count, reserve, e->function->call_stack_bytes, e->temporary_stack);
+        // All sample components have already been projected to numeric
+        // scalars, lengths or union tag words. Pass only those words.
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        for (unsigned j = 0; j < count; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * 8);
+        }
         runtime_context(e, op);
-        address(e, 6, op->a);
+        encode(e, 0x48, 0x89, 0xe6); // RSI = scalar packet
         cover_sample(e, op);
         invoke_helper(e, op, rt_cover_sample);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
         return;
+    }
     case LABEL: {
         unsigned alignment = e->frame_mode == FULL_FRAME && !e->function->function->optimize_size ?
                              native_loop_alignment(op) : 0;
@@ -2265,14 +3284,35 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         branch(e, 0, op->target);
         return;
     case FAIL:
+        if (typed_outcome_payload(op)) {
+            Type payload = typed_outcome_payload(op);
+            if (e->function->outcome_leaf) {
+                uint16_t tag;
+                if (!outcome_row_tag(native_outcome_result(e->function),
+                    (OutcomeAlternative){.payload = payload, .family = typed_outcome_family(op)}, &tag))
+                    fatal("leaf typed outcome absent from return row");
+                location(e, op->token); // Diagnostic source, only on the failing edge.
+                leaf_outcome_return(e, tag, payload, op->a);
+                return;
+            }
+            move_outcome_fields(e, payload, op->a, 0, PAYLOAD_FROM_SLOTS);
+            store_outcome_tag(e, active_outcome_tag(e, typed_outcome_family(op), payload));
+            signal_failure(e, op, (Reason)(uint32_t)op->imm);
+            return;
+        }
         if (op->a && (op->imm == P_CUSTOM || op->imm == E_CUSTOM)) {
             unsigned home = e->function->storage[op->a].text_home;
             if (home == TEXT_HOME_LITERAL || home == TEXT_HOME_STATIC || home == TEXT_HOME_OWNED) {
                 location(e, op->token);
                 runtime_context(e, op);
-                whole_text_pointer(e, SI, op->a);
+                bool move = home == TEXT_HOME_OWNED && op->a > e->function->arguments && !op->target &&
+                            !op->pins && !e->function->resources && !e->function->pointers &&
+                            !e->function->needs_cleanup;
+                if (move) address(e, SI, op->a);
+                else whole_text_pointer(e, SI, op->a);
                 load_constant(e, DX, op->imm);
-                if (home == TEXT_HOME_OWNED) invoke_helper(e, op, rt_fail_owned_header);
+                if (move) invoke_helper(e, op, rt_fail_move_header);
+                else if (home == TEXT_HOME_OWNED) invoke_helper(e, op, rt_fail_owned_header);
                 else invoke_helper(e, op, rt_fail_static_header);
                 branch(e, 0, op->target);
                 return;
@@ -2282,6 +3322,25 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         signal_failure(e, op, (Reason)op->imm);
         return;
     case CATCH:
+        if (typed_outcome_payload(op)) {
+            store_outcome_tag(e, 0);
+            if (e->plain_typed_catches) {
+                // Closed, non-cleanup program: the dynamic diagnostic
+                // payload and secondary diagnostic have never been written.
+                // Only the ordinary legacy status bridge needs resetting.
+                state_operand(e, 0xc7, 0, 0);
+                word(e, OK);
+                state_operand(e, 0xc7, 0, 8);
+                word(e, R_OK);
+            } else {
+                runtime_context(e, op);
+                invoke_helper(e, op, rt_catch_discard);
+            }
+            // Publish scalar register homes after any helper's clobbers.
+            if (op->dst) move_outcome_fields(e, typed_outcome_payload(op), op->dst, 0, PAYLOAD_TO_SLOTS);
+            return;
+        }
+        if (typed_outcome_frame(e->function)) store_outcome_tag(e, 0);
         if (!op->dst) {
             runtime_context(e, op);
             invoke_helper(e, op, rt_catch_discard);
@@ -2301,14 +3360,33 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         branch(e, 0x84, op->target);
         return;
     case IF_REASON:
-        state_operand(e, 0x83, 7, 8);
-        byte(e, (unsigned char)op->a);
-        branch(e, 0x84, op->target);
+        if (typed_outcome_payload(op)) {
+            load_outcome_tag(e, AX);
+            encode(e, 0x3d);
+            word(e, active_outcome_tag(e, typed_outcome_family(op), typed_outcome_payload(op)));
+            branch(e, 0x84, op->target);
+        } else {
+            Label *skip = NULL;
+            if (e->function->outcome_active.count && (op->a == E_CUSTOM || op->a == P_CUSTOM)) {
+                skip = allocate(sizeof(Label));
+                load_outcome_tag(e, AX);
+                encode(e, 0x85, 0xc0);
+                branch(e, 0x85, skip);
+            }
+            state_operand(e, 0x83, 7, 8);
+            byte(e, (unsigned char)op->a);
+            branch(e, 0x84, op->target);
+            if (skip) mark(e, skip);
+        }
         return;
     case FINISH:
-        if (op->a && e->function->typed_list_result) {
+        if (op->a && (e->function->typed_list_result || e->function->typed_table_result)) {
             Storage source = e->function->storage[op->a];
-            if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed list result");
+            if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed collection result");
+            if (e->function->typed_list_unique_result && !source.unique_owner)
+                fatal("native scalar list result is not a unique owner");
+            if (e->function->typed_table_result && !table_result_matches(e->function, source))
+                fatal("native table result is not a unique owner");
             if (op->pins) preserve_pins(e, op->pins, false);
             result_address(e);
             encode(e, 0x48, 0x85, 0xf6);
@@ -2316,7 +3394,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             branch(e, 0x84, discard);
             encode(e, 0x48, 0x89, 0xf7);
             address(e, SI, op->a);
-            helper(e, rt_move_packed);
+            if (e->function->typed_table_result == TABLE_RESULT_OWNED_TEXT) {
+                load_constant(e, DX, e->function->result);
+                helper(e, native_table_owned_keys(source) ? rt_move_native_owned_text_table :
+                                                          rt_move_native_owned_item_table);
+            } else helper(e, (e->function->typed_table_result || e->function->typed_list_unique_result) ?
+                              rt_move_unique_packed : rt_move_packed);
             mark(e, discard);
             if (op->pins) preserve_pins(e, op->pins, true);
         } else if (op->a && e->function->typed_text_result) {
@@ -2330,7 +3413,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (kind == TEXT_HOME_OWNED || kind == TEXT_HOME_SLICE) {
                 encode(e, 0x48, 0x89, 0xf7);
                 address(e, SI, op->a);
-                helper(e, kind == TEXT_HOME_SLICE ? rt_move_slice : rt_move_whole_text);
+                if (e->function->typed_text_unique_result && !e->function->storage[op->a].unique_owner)
+                    fatal("unique whole-text result escaped its owner layout");
+                helper(e, kind == TEXT_HOME_SLICE ? rt_move_slice :
+                          e->function->typed_text_unique_result ? rt_move_unique_whole_text : rt_move_whole_text);
             } else {
                 whole_text_pointer(e, AX, op->a);
                 encode(e, 0x48, 0x89, 0x06);
@@ -2535,8 +3621,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         if (op->callee->typed_arguments) {
             if (typed_register_packet(e, op)) {
+                typed_call_destination(e, op->callee);
                 call_instance(e, op->callee);
+                typed_call_tag(e, op->callee);
                 finish_typed_call(e, op);
+                typed_register_success(e, op);
                 return;
             }
             bool direct = typed_argument_direct(e->function, op);
@@ -2553,8 +3642,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     if (typed_list_argument(op->callee, j)) {
                         bool fixed = typed_fixed_argument(op->callee, j);
                         if (fixed) borrowed_span_pointer(e, slot);
-                        else borrowed_span_words(e, slot, op->callee->typed_list_strides[j],
-                                                 typed_list_width(op->callee, j));
+                        else borrowed_span_words(e, slot, typed_list_width(op->callee, j));
                         encode(e, 0x48, 0x89);
                         address_bytes(e, SP, AX, offset);
                         if (!fixed) {
@@ -2578,7 +3666,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             runtime_context(e, op);
             if (!op->callee->typed_register_result) {
-                if ((op->callee->typed_text_result || op->callee->typed_list_result) && !op->dst) load_constant(e, SI, 0);
+                if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result) && !op->dst) load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
             if (op->callee->typed_register_arguments) {
@@ -2588,16 +3676,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 if (op->callee->typed_register_arguments == 2) encode(e, 0x48, 0x8b, 0x48, 8);
             } else if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
+            typed_call_destination(e, op->callee);
             call_instance(e, op->callee);
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
             if (op->pins) preserve_pins(e, op->pins, true);
+            typed_call_tag(e, op->callee);
             finish_typed_call(e, op);
+            typed_register_success(e, op);
             return;
         }
         runtime_context(e, op);
         address(e, 6, op->dst);
         address(e, 2, op->a);
+        typed_call_destination(e, op->callee);
         if (op->dispatch && !op->dispatch->base && op->dispatch->index != UINT32_MAX) {
             encode(e, 0x48, 0x8b, 0x47, TARGETS_OFFSET, 0xff, 0x90);
             word(e, op->dispatch->index * 8);
@@ -2607,20 +3699,64 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x48, 0x01, 0xc8, 0xff, 0xd0);
         } else call_instance(e, op->callee);
         if (op->pins) preserve_pins(e, op->pins, true);
+        typed_call_tag(e, op->callee);
         check(e, op->target);
+        typed_register_success(e, op);
         return;
     case DB_CAP: case DB_ONLY: case EXIT_SCOPE: case OPEN_VIEW: case LENGTH:
     case TABLE_STEP: case TABLE_CLEAR: case TABLE_EQUAL:
     case TEXT: case TEXT16: case COMPARE: case SUBSTRING: case POINTER_EQUAL:
     case OPEN_NODES: case CLOSE_NODES: case NODE_FREE: case ARENA_RESET:
     case NODE_READ_VALUE: case NODE_WRITE_VALUE:
-    case INTRINSIC: case CPU_HERE: case THREAD_AVAILABLE:
         status = false;
         break;
     default: break;
     }
     if (op->op >= sizeof(helpers) / sizeof(*helpers)) fatal("no native lowering");
-    size_t selected = select_helper(e, op, helpers[op->op]);
+    size_t selected;
+    if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home) {
+        Type text = unqualified(op->imm >> 8);
+        unsigned source = e->function->storage[op->a].text_home;
+        if (source == TEXT_HOME_SPAN || source == TEXT_HOME_SLICE)
+            fatal("view list source needs an owning or static header");
+        unsigned group = e->function->storage[op->dst].view_list_unique ? 4 :
+                         e->function->storage[op->dst].view_list_borrowed_source ? 3 :
+                         source == TEXT_HOME_OWNED ? 1 : source ? 2 : 0;
+        unsigned encoding = wide_string(text) ? 2 : text == UTF8 ? 1 : 0;
+        if ((op->imm & 255) == SPLIT) {
+            static const size_t splits[][4] = {
+                {rt_split_view_list, rt_split_view_list_target, rt_split_view_list_auto, rt_split_view_list16},
+                {rt_split_view_list_header_owned, rt_split_view_list_header_owned_target, rt_split_view_list_header_owned_auto, rt_split_view_list_header16_owned},
+                {rt_split_view_list_header_static, rt_split_view_list_header_static_target, rt_split_view_list_header_static_auto, rt_split_view_list_header16_static},
+                {rt_split_borrowed_view_list_header, rt_split_borrowed_view_list_header_target, rt_split_borrowed_view_list_header_auto, rt_split_borrowed_view_list_header16},
+                {rt_split_unique_view_list_header, rt_split_unique_view_list_header_target, rt_split_unique_view_list_header_auto, rt_split_unique_view_list_header16}
+            };
+            selected = splits[group][encoding == 2 ? 3 : text_variant(e, narrow_helper(e, op))];
+        } else {
+            static const size_t lines[][3] = {
+                {rt_lines_view_list, rt_lines_view_list8, rt_lines_view_list16},
+                {rt_lines_view_list_header_owned, rt_lines_view_list_header8_owned, rt_lines_view_list_header16_owned},
+                {rt_lines_view_list_header_static, rt_lines_view_list_header8_static, rt_lines_view_list_header16_static},
+                {rt_lines_borrowed_view_list_header, rt_lines_borrowed_view_list_header8, rt_lines_borrowed_view_list_header16},
+                {rt_lines_unique_view_list_header, rt_lines_unique_view_list_header8, rt_lines_unique_view_list_header16}
+            };
+            selected = lines[group][encoding];
+        }
+    } else if (op->op == GET && e->function->storage[op->a].view_list_home) {
+        unsigned home = e->function->storage[op->dst].text_home;
+        if (e->function->storage[op->a].view_list_borrowed_source) {
+            if (home != TEXT_HOME_SPAN) fatal("borrowed view element escaped its native span");
+            selected = rt_get_borrowed_view_span;
+        } else selected = home == TEXT_HOME_SPAN ? rt_get_view_span : rt_get_view_list;
+    } else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home) {
+        bool wide = wide_string((op->imm >> 8) & ~LIST);
+        bool header = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED;
+        if (e->function->storage[op->a].view_list_borrowed_source) {
+            if (!header) fatal("borrowed view join escaped its native header");
+            selected = wide ? rt_join_borrowed_view_list_header16 : rt_join_borrowed_view_list_header;
+        } else selected = header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
+                            (wide ? rt_join_view_list16 : rt_join_view_list);
+    } else selected = select_helper(e, op, helpers[op->op]);
     if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;
     if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
@@ -2639,6 +3775,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == STRING_OP || op->op == REDUCE || op->op == COUNT || op->op == TABLE_GET || row_operation(op))
         status = op->reasons != 0;
     if (status) location(e, op->token);
+    if (op->op == GET && e->function->storage[op->a].view_list_home) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, AX, op->b);
+        context(e);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        move_scalar(e, CX, AX, false);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, selected);
+        check(e, op->target);
+        return;
+    }
     unsigned depth = path_indices(op);
     bool output = op->op == POP || op->op == REMOVE;
     if (depth) {
@@ -2651,7 +3799,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x48, 0x85, 0xc0);
         branch(e, 0x84, op->target);
     }
-    runtime_context(e, op);
+    bool split_view = op->op == STRING_OP && (op->imm & 255) == SPLIT && e->function->storage[op->dst].view_list_home;
+    if (split_view) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, AX, op->c);
+        context(e);
+    } else runtime_context(e, op);
     if (depth && !output) encode(e, 0x48, 0x89, 0xc6);
     else address(e, 6, op->dst);
     if (op->op == TEXT || op->op == TEXT16)
@@ -2667,7 +3820,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         frame_access(e, 0x89, DX, op->scratch);
         address(e, 2, op->a);
     } else if (depth && output) encode(e, 0x48, 0x89, 0xc2);
+    else if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home && e->function->storage[op->a].text_home)
+        whole_text_pointer(e, DX, op->a);
     else address(e, 2, op->a);
+    bool join_view = op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home;
+    if (split_view || join_view || (op->op == STRING_OP && (op->imm & 255) == LINES && e->function->storage[op->dst].view_list_home)) {
+        if (split_view || join_view) text_span_words(e, op->b, CX, 8);
+        if (split_view) {
+            move_scalar(e, 9, AX, false);
+        }
+        invoke_helper(e, op, selected);
+        check(e, op->target);
+        return;
+    }
     if ((op->op == NODE_NEW || op->op == POOL_NEW) && op->node_layout) {
         literal_address(e, CX, (const char *)op->node_layout, node_layout_bytes(op->node_layout->count));
     } else if (op->op == TEXT_FORMAT) {
@@ -2709,6 +3874,7 @@ static bool last_copy(Encoder *e, Instruction *op) {
     Instruction *drop = op->next;
     return op->op == COPY && !op->native && drop && drop->op == DROP &&
            op->a && op->a == drop->dst && op->a != op->dst && owned_type(op->imm) &&
+           (!e->function->storage[op->dst].view_list_home || !e->function->storage[op->dst].view_list_alias) &&
            (!e->function->storage[op->dst].borrowed_list || e->function->storage[op->a].borrowed_list) &&
            (e->function->storage[op->dst].text_home != TEXT_HOME_SPAN ||
             (e->function->storage[op->a].text_home != TEXT_HOME_OWNED &&
@@ -2730,10 +3896,17 @@ static bool last_slice(Encoder *e, Instruction *op) {
            !drop->target && !drop->reasons && !op->inactive && !drop->inactive && !op->pins && !drop->pins;
 }
 
+static bool last_repeat(Encoder *e, Instruction *op) {
+    if (e->frame_mode != FULL_FRAME || e->reporting || !repeat_last_use_shape(op)) return false;
+    Storage src = e->function->storage[op->a], dst = e->function->storage[op->dst];
+    return src.text_home == TEXT_HOME_OWNED && src.unique_owner &&
+           dst.text_home == TEXT_HOME_OWNED && dst.unique_owner;
+}
+
 static Instruction *operation(Encoder *e, Instruction *op) {
     if (!e->coverage) {
         Instruction *forward = forwarded_register_finish(e, op);
-        bool transfer = last_copy(e, op) || last_slice(e, op);
+        bool transfer = last_copy(e, op) || last_slice(e, op) || last_repeat(e, op);
         emit_operation(e, op, transfer);
         return forward ? forward : transfer ? op->next : op;
     }
@@ -2758,16 +3931,15 @@ static void cold_paths(Encoder *e) {
                 load_scalar(e, CX, op->b);
                 runtime_context(e, op);
                 load_constant(e, 8, (unsigned)op->imm);
-                invoke_helper(e, op, e->function->storage[op->dst].dynamic_slice ? rt_set_dynamic_slice :
-                                      e->function->storage[op->dst].slice_home ? rt_set_slice :
+                invoke_helper(e, op, e->function->storage[op->dst].slice_home ? rt_set_slice :
                                       e->function->storage[op->dst].list_home ? rt_set_packed :
                                      op->op == ROW_SET ? rt_rows_set_bits :
                                      op->imm & STREAM_STORE ? rt_stream_bits : rt_set_bits);
             } else {
                 runtime_context(e, op);
                 load_constant(e, CX, (unsigned)op->imm);
-                invoke_helper(e, op, e->function->storage[op->dst].dynamic_slice ? rt_push_dynamic_slice :
-                                      e->function->storage[op->dst].slice_home ? rt_push_slice :
+                invoke_helper(e, op, e->function->storage[op->dst].slice_home ? rt_push_slice :
+                                      e->function->storage[op->dst].unique_owner ? rt_push_unique_packed :
                                       e->function->storage[op->dst].list_home ? rt_push_packed : rt_push_bits);
             }
             check(e, op->target);
@@ -2907,19 +4079,25 @@ static void function(Encoder *e, Instance *i) {
         runtime_reference(e, rt_tail_begin);
         if (e->code.size - first != TAIL_PREFIX) fatal("invalid tail entry offset");
     }
-    encode(e, 0x53, 0x41, 0x54);
-    if (!i->typed_register_result) encode(e, 0x41, 0x55);
+    if (saved_frame_base(i)) byte(e, 0x53);
+    if (!leaf_state_in_di(i)) encode(e, 0x41, 0x54);
+    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x41, 0x55);
     if (i->saved >= 1) byte(e, 0x55);
     if (i->saved >= 2) encode(e, 0x41, 0x56);
     if (i->saved >= 3) encode(e, 0x41, 0x57);
     unsigned header = e->frame_mode == BORROWED_ARGUMENTS ? 0 : frame_header(i, leaf);
-    encode(e, 0x49, 0x89, 0xfc);
-    if (!i->typed_register_result) encode(e, 0x49, 0x89, 0xf5);
+    if (!leaf_state_in_di(i)) encode(e, 0x49, 0x89, 0xfc);
+    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x49, 0x89, 0xf5);
     if (i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xd3);
     if (accounted) account_stack(e, budget, true);
     if (!leaf) {
         load_constant(e, SI, budget);
         adjust_frame(e, header, true);
+        if (typed_outcome_indirect(i)) {
+            if (i->tail_slots) fatal("typed outcome cannot use a tail frame");
+            encode(e, 0x4c, 0x89);
+            address_bytes(e, SP, 8, FRAME_HEADER);
+        }
         if (i->tail_slots) encode(e, 0x48, 0x89, 0x4c, 0x24, FRAME_HEADER);
         encode(e, 0x48, 0x89, 0xe2);
         if (f->heap || f->stack || f->recursion) {
@@ -2934,8 +4112,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots + i->borrowed_span_words +
-                          3 * i->dynamic_slice_slots;
+    unsigned text_slots = i->whole_slots + i->unique_whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots + i->owned_text_table_slots) + i->borrowed_span_words;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -3009,30 +4186,69 @@ static void function(Encoder *e, Instance *i) {
             frame_access(e, 0x8b, reg, displacement(e, j));
         }
     }
+    if (typed_outcome_frame(i)) store_outcome_tag(e, 0);
     if (e->coverage) cover_entry(e);
     operations(e, i);
     mark(e, e->leave);
     if (leaf) {
-        state_operand(e, 0x8b, AX, 0);
+        if (!i->outcome_leaf) state_operand(e, 0x8b, AX, 0);
         if (e->status_leave) mark(e, e->status_leave);
         if (accounted) account_stack(e, budget, false);
     } else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
-        if (i->dynamic_slice_slots) {
+        if (i->unique_packed_slots) {
+            unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots, i->packed_slots + i->view_list_slots);
+            frame_access(e, 0x8d, DI, offset);
+            load_constant(e, SI, i->unique_packed_slots);
+            helper(e, rt_release_unique_packed_frame);
+            context(e);
+        }
+        if (i->header_list_slots) {
+            unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots,
+                i->packed_slots + i->view_list_slots + i->unique_packed_slots);
+            frame_access(e, 0x8d, DI, offset);
+            load_constant(e, SI, i->header_list_slots);
+            helper(e, rt_release_header_list_frame);
+            context(e);
+        }
+        if (i->owned_text_table_slots) {
+            for (int j = i->arguments + 1; j < i->slots; ++j) {
+                Storage slot = i->storage[j];
+                if (!native_table_owns_text(slot) || slot.borrowed_list) continue;
+                frame_access(e, 0x8d, DI, displacement(e, j));
+                load_constant(e, SI, native_table_home(slot));
+                helper(e, native_table_owned_items(slot) ? rt_drop_native_owned_item_table : rt_drop_native_owned_text_table);
+            }
+            context(e);
+        }
+        bool unique_only = i->unique_whole_slots && !i->full_slots && !i->whole_slots &&
+                           !i->packed_slots && !i->view_list_slots;
+        unsigned unique_offset = (unsigned)whole_slot_offset(i->full_slots,
+            i->whole_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots + i->owned_text_table_slots));
+        if (i->unique_whole_slots && !unique_only) {
+            frame_access(e, 0x8d, DI, unique_offset);
+            load_constant(e, SI, i->unique_whole_slots);
+            helper(e, rt_release_unique_whole_frame);
+            context(e);
+        }
+        if (i->view_list_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
-            if (!i->full_slots) {
-                if (e->cleanup || (i->arguments && !i->typed_arguments)) fatal("invalid descriptor-free dynamic slice frame");
-                load_constant(e, DX, i->whole_slots);
-                load_constant(e, CX, i->packed_slots);
-                load_constant(e, 8, i->dynamic_slice_slots);
-                helper(e, rt_leave_dynamic_only);
+            load_constant(e, DX, i->full_slots);
+            if (!e->cleanup && !i->packed_slots) {
+                if (i->whole_slots) {
+                    load_constant(e, CX, i->whole_slots);
+                    load_constant(e, 8, i->view_list_slots);
+                    helper(e, rt_leave_view_lists_whole);
+                } else {
+                    load_constant(e, CX, i->view_list_slots);
+                    helper(e, rt_leave_view_lists_plain);
+                }
             } else {
-                load_constant(e, DX, i->full_slots);
                 load_constant(e, CX, i->whole_slots);
                 load_constant(e, 8, i->packed_slots);
-                load_constant(e, 9, i->dynamic_slice_slots);
-                helper(e, e->cleanup ? rt_leave_dynamic : rt_leave_dynamic_plain);
+                load_constant(e, 9, i->view_list_slots);
+                helper(e, rt_leave_view_lists);
             }
         } else if (i->packed_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
@@ -3049,7 +4265,11 @@ static void function(Encoder *e, Instance *i) {
             }
         } else if (!i->full_slots) {
             if (e->cleanup || (i->arguments && !i->typed_arguments)) fatal("invalid descriptor-free frame");
-            if (i->whole_slots) {
+            if (unique_only) {
+                frame_access(e, 0x8d, SI, unique_offset);
+                load_constant(e, DX, i->unique_whole_slots);
+                helper(e, rt_leave_unique_owned);
+            } else if (i->whole_slots) {
                 encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
                 load_constant(e, DX, i->whole_slots);
                 helper(e, rt_leave_owned);
@@ -3062,6 +4282,7 @@ static void function(Encoder *e, Instance *i) {
                 helper(e, e->cleanup ? rt_leave_whole : rt_leave_whole_plain);
             } else helper(e, e->cleanup ? rt_leave : rt_leave_plain);
         }
+        typed_outcome_exit(e, i);
     }
     adjust_frame(e, leaf ? frame + header : frame, false);
     if (!leaf) {
@@ -3170,6 +4391,7 @@ static void encode_instance(Program *p, Instance *i) {
     part->threaded = p->threaded;
     part->word_tasks = p->task_word_packets;
     part->numa = p->numa;
+    part->plain_typed_catches = p->plain_typed_catches;
     part->auto_text = !p->explicit_target && part->cpu >= 3;
     Instance *body = native_body(i);
     if (part->auto_text) {
@@ -3343,7 +4565,30 @@ static void link_instance(Program *p, Encoder *e, Instance **entries, size_t mas
     }
 }
 
+static bool plain_typed_catches(Program *p) {
+    if (p->library || p->coverage || p->testing || p->trials || p->contexts ||
+        p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return false;
+    bool typed = false;
+    for (Instance *i = p->instances; i && !typed; i = i->next)
+        typed = i->retained && typed_outcome_body(native_body(i));
+    if (!typed) return false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained) continue;
+        Instance *body = native_body(i);
+        if (i->external_imports || i->external_variant || i->exported || body->resources ||
+            body->needs_cleanup || body->legacy_custom_mask) return false;
+        for (Instruction *op = body->first; op; op = op->next)
+            if ((op->op == FAIL && !typed_outcome_payload(op) &&
+                 (op->imm == E_CUSTOM || op->imm == P_CUSTOM)) ||
+                op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+                op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES)
+                return false;
+    }
+    return true;
+}
+
 static Encoder emit_program(Program *p) {
+    p->plain_typed_catches = plain_typed_catches(p);
     parallel(p, encode_instance);
     Encoder e = {.dispatches = p->dispatches, .cpu = p->library ? 1 : p->cpu, .footprint = &p->footprint,
                  .threaded = p->threaded, .numa = p->numa, .global_bytes = p->global_bytes, .word_tasks = p->task_word_packets};
@@ -3374,6 +4619,91 @@ static Encoder emit_program(Program *p) {
     return e;
 }
 
+typedef struct {
+    const char *name;
+    Type type;
+    unsigned offset;
+} RootField;
+
+static void root_fields(Buffer *fields, Type type, unsigned offset, const char *name) {
+    if (type & TAINT) return;
+    Type scalar = unit_storage(type);
+    if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) {
+        RootField field = {name, scalar, offset};
+        append(fields, &field, sizeof(field));
+        return;
+    }
+    Record *r = record(type);
+    if (!r) fatal("invalid root outcome field");
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        if (f.name && private_name(f.name)) continue;
+        const char *part = f.name ? f.name->text : format("out%d", j);
+        root_fields(fields, f.type, offset + f.byte_offset,
+                    name ? format("%s.%s", name, part) : part);
+    }
+}
+
+static unsigned root_payload_bytes(Instance *i) {
+    unsigned bytes = 0;
+    if (!typed_outcome_return(i)) return 0;
+    OutcomeRow row = native_outcome_result(i);
+    for (size_t j = 0; j < row.count; ++j) {
+        if (!row.items[j].payload) continue;
+        unsigned size = native_outcome_payload_layout(row.items[j].payload).bytes;
+        if (size > bytes) bytes = size;
+    }
+    return bytes;
+}
+
+static unsigned root_stack_extra(Instance *i) {
+    if (!typed_outcome_indirect(i)) return 0;
+    return (root_payload_bytes(i) + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
+}
+
+static Buffer root_outcome_plan(Instance *i) {
+    OutcomeRow row = native_outcome_result(i);
+    size_t count = 0;
+    for (size_t j = 0; j < row.count; ++j) count += row.items[j].payload != 0;
+    NativeRootPlan plan = {.payload_bytes = root_payload_bytes(i), .stack_extra = root_stack_extra(i),
+                           .count = (uint16_t)count, .register_result = i->outcome_register};
+    Buffer blob = {0};
+    append(&blob, &plan, sizeof(plan));
+    NativeRootAlternative *entries = allocate(count * sizeof(*entries));
+    append(&blob, entries, count * sizeof(*entries));
+    size_t index = 0;
+    for (size_t j = 0; j < row.count; ++j) {
+        OutcomeAlternative item = row.items[j];
+        if (!item.payload) continue;
+        NativeRootAlternative *entry = &entries[index++];
+        if (!outcome_row_tag(row, item, &entry->tag)) fatal("invalid root typed outcome tag");
+        const char *name = type_string(item.payload);
+        entry->name_offset = (uint32_t)blob.size;
+        entry->name_length = (uint32_t)strlen(name);
+        append(&blob, name, entry->name_length);
+        Buffer fields = {0};
+        root_fields(&fields, item.payload, 0, NULL);
+        size_t n = fields.size / sizeof(RootField);
+        if (n > UINT16_MAX) error(i->function->name, "too many root diagnostic fields");
+        entry->fields = (uint16_t)n;
+        NativeRootField *wire = allocate(n * sizeof(*wire));
+        const RootField *source = (const RootField *)(const void *)fields.data;
+        for (size_t k = 0; k < n; ++k) {
+            size_t length = strlen(source[k].name);
+            if (length > UINT16_MAX) error(i->function->name, "root diagnostic field name too long");
+            wire[k] = (NativeRootField){.offset = source[k].offset, .name_offset = (uint32_t)blob.size,
+                .name_length = (uint16_t)length, .type = (uint8_t)(unqualified(source[k].type) & ~WRAP)};
+            append(&blob, source[k].name, length);
+        }
+        padding(&blob, _Alignof(NativeRootField));
+        entry->fields_offset = (uint32_t)blob.size;
+        if (n) append(&blob, wire, n * sizeof(*wire));
+        if (blob.size > UINT32_MAX) error(i->function->name, "root outcome diagnostic table too large");
+    }
+    memcpy(blob.data + sizeof(plan), entries, count * sizeof(*entries));
+    return blob;
+}
+
 static unsigned launch_profile(Program *p) {
     _Static_assert(MAX_STACK % STACK_GRANULE == 0 && (START_CPU_MASK | START_READER) < STACK_GRANULE,
                    "startup flags fit in stack alignment bits");
@@ -3387,6 +4717,12 @@ static unsigned launch_profile(Program *p) {
         if (i->stack_bound > peak) peak = i->stack_bound;
     }
     unsigned size = ((unsigned)peak + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
+    if (p->main && typed_outcome_return(p->main)) {
+        unsigned extra = root_stack_extra(p->main);
+        if (extra > MAX_STACK || size > MAX_STACK - extra)
+            error(p->main->function->name, "root typed outcome and native frames exceed the stack ceiling");
+        size += extra;
+    }
     return size | p->cpu | (p->reads_input ? START_READER : 0);
 }
 
@@ -3433,7 +4769,13 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         entry_address(e, i);
     }
     bool controlled = p->trials && f->test;
-    if (controlled) {
+    bool typed_root = typed_outcome_return(i);
+    if (typed_root) {
+        if (i != p->main || controlled || e->reads_cpu)
+            unsupported(f->name, "typed outcome in this test or CPU-dispatched launcher");
+        Buffer plan = root_outcome_plan(i);
+        literal_address(e, SI, (const char *)plan.data, plan.size);
+    } else if (controlled) {
         TrialHeader header = trial_header(p, i);
         literal_address(e, 6, (const char *)&header, sizeof(header));
     } else if (f->all_variants) {
@@ -3448,7 +4790,7 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         encode(e, 0x4c, 0x8d, 0x0d);
         patch(e)->label = e->resolve_cpu;
     } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);
-    helper(e, controlled ? trial_helper(e) : launch_helper(e));
+    helper(e, typed_root ? rt_typed_launch : controlled ? trial_helper(e) : launch_helper(e));
     encode(e, 0x09, 0xc3);
     if (!controlled && cover_detailed(p)) {
         cover_record(e, p, i);
@@ -3703,7 +5045,8 @@ Buffer executable(Program *p) {
     }
     const RuntimeImage *image = runtime_image(&e);
     if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
-    unsigned entry_helper = p->trials ? trial_helper(&e) : launch_helper(&e);
+    unsigned entry_helper = p->main && typed_outcome_return(p->main) ? rt_typed_launch :
+                            p->trials ? trial_helper(&e) : launch_helper(&e);
     unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
     unsigned start_helper = slots ? rt_target_startup : rt_startup;
     if (e.cpu >= 3 && (image->avx2[start_helper] || image->avx2[entry_helper]))
@@ -3818,7 +5161,7 @@ static void foreign_wrapper(Encoder *e, Instance *i, ForeignExport *code, Buffer
     if (i->function->single_thread) encode(e, 0x31, 0xd2, 0x84, 0xc0, 0x48, 0x0f, 0x44, 0xfa);
     encode(e, 0x48, 0x89, 0xe6, 0x48, 0x8d);
     address_bytes(e, SP, DX, code->reserve + 8);
-    literal_address(e, CX, (const char *)code->plan, code->bytes);
+    literal_address(e, CX, code->typed_plan ? (const char *)code->typed_plan : (const char *)code->plan, code->bytes);
     if (i->reads_cpu) {
         encode(e, 0x4c, 0x8d, 0x0d);
         append(machine_slots, &e->code.size, sizeof(size_t));
@@ -3830,9 +5173,9 @@ static void foreign_wrapper(Encoder *e, Instance *i, ForeignExport *code, Buffer
     }
     unsigned detect = e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_foreign :
                       e->reads_cpu & DETECT_PROCESSOR ? rt_processor_foreign : rt_dispatch_foreign;
-    helper(e, i->reads_cpu ? detect : rt_foreign);
+    helper(e, code->typed_plan ? rt_typed_foreign : i->reads_cpu ? detect : rt_foreign);
     if (code->floating) floating_mode(e, true, 0);
-    if (code->plan->memory) {
+    if (code->typed_plan ? code->typed_plan->memory : code->plan->memory) {
         encode(e, 0x48, 0x8b);
         address_bytes(e, SP, AX, offsetof(ForeignFrame, words));
     } else {
@@ -3844,7 +5187,7 @@ static void foreign_wrapper(Encoder *e, Instance *i, ForeignExport *code, Buffer
                 address_bytes(e, SP, real_reg++, offset);
             } else {
                 Type type = unqualified(i->result) & ~WRAP;
-                if (!code->plan->outcomes && (type == I8 || type == I16)) {
+                if (!code->typed_plan && !code->plan->outcomes && (type == I8 || type == I16)) {
                     encode(e, 0x0f, type == I8 ? 0xbe : 0xbf);
                 } else encode(e, 0x48, 0x8b);
                 address_bytes(e, SP, integer_reg, offset);
@@ -3860,7 +5203,7 @@ static void wrapper(Encoder *e, Instance *instance, ForeignExport *code, Buffer 
     Function *f = instance->function;
     padding(&e->code, 16);
     instance->wrapper = e->code.size;
-    if (code->plan) {
+    if (code->plan || code->typed_plan) {
         foreign_wrapper(e, instance, code, machine_slots);
         return;
     }
@@ -3886,7 +5229,9 @@ static void wrapper(Encoder *e, Instance *instance, ForeignExport *code, Buffer 
     if (instance->reads_cpu) encode(e, 0x48, 0x8d, 0x74, 0x24, 8, 0xba);
     else encode(e, 0x48, 0x89, 0xe6, 0xba);
     word(e, (unsigned)f->count);
-    literal_address(e, 1, (const char *)f->reason_order, P_COUNT);
+    uint8_t order[R_COUNT];
+    function_reason_order(f, order);
+    literal_address(e, 1, (const char *)order, P_COUNT);
     encode(e, 0x41, 0xb8);
     word(e, export_outcomes(f));
     if (instance->reads_cpu) {

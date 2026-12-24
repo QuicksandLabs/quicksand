@@ -13,6 +13,29 @@ def Satisfies {α : Type} (sub : α → α → Prop) (value : Nat → α)
     (edges : List Edge) : Prop :=
   ∀ e, e ∈ edges → sub (value e.lower) (value e.upper)
 
+/-- Flattening a private accumulator of return alternatives eliminates an
+intermediate existential variable without changing its possible upper bounds.
+This model uses only reflexivity and transitivity, not a concrete layout. -/
+def UpperBound {α : Type} (sub : α → α → Prop) (alternatives : List α) (result : α) : Prop :=
+  ∀ a, a ∈ alternatives → sub a result
+
+theorem flatReturnJoin {α : Type} {sub : α → α → Prop}
+    (refl : ∀ a, sub a a) (trans : ∀ a b c, sub a b → sub b c → sub a c)
+    (left right : List α) (result : α) :
+    (∃ intermediate, UpperBound sub left intermediate ∧ sub intermediate result ∧
+       UpperBound sub right result) ↔ UpperBound sub (left ++ right) result := by
+  constructor
+  · rintro ⟨intermediate, before, through, after⟩ a ha
+    rcases List.mem_append.mp ha with h | h
+    · exact trans a intermediate result (before a h) through
+    · exact after a h
+  · intro flat
+    refine ⟨result, ?_, refl result, ?_⟩
+    · intro a ha
+      exact flat a (List.mem_append.mpr (Or.inl ha))
+    · intro a ha
+      exact flat a (List.mem_append.mpr (Or.inr ha))
+
 /-- The two worklist propagation directions in solve_type_edges compose
 an incoming and outgoing edge only through a variable. -/
 inductive Derived (isVariable : Nat → Prop) (original : List Edge) : Edge → Prop
@@ -385,6 +408,20 @@ theorem callableApplicationSound {α : Type} {sub : α → α → Prop}
     sub argument actual.1 ∧ sub actual.2 expected.2 :=
   ⟨transitive _ _ _ supplied view.1, view.2⟩
 
+def CallableFieldBound {α κ : Type} (sub : α → α → Prop)
+    (label : κ) (signature : α × α) (fields : List (κ × (α × α))) : Prop :=
+  ∀ actual, (label, actual) ∈ fields → ArrowSub sub actual signature
+
+theorem callableFieldApplicationFromRow {α κ : Type} {sub : α → α → Prop}
+    {label : κ} {signature actual : α × α} {argument : α}
+    {rows : List (List (κ × (α × α)))} {fields : List (κ × (α × α))}
+    (transitive : ∀ a b c, sub a b → sub b c → sub a c)
+    (homogeneous : ∀ row, row ∈ rows → CallableFieldBound sub label signature row)
+    (row : fields ∈ rows) (field : (label, actual) ∈ fields)
+    (supplied : sub argument signature.1) :
+    sub argument actual.1 ∧ sub actual.2 signature.2 :=
+  callableApplicationSound transitive (homogeneous fields row actual field) supplied
+
 theorem exactGenericCallableResult {α : Type} {sub : α → α → Prop}
     (antisymmetric : ∀ a b, sub a b → sub b a → a = b)
     (actual expected : α) (covariant : sub actual expected) (exact : sub expected actual) :
@@ -437,5 +474,24 @@ theorem establishedTableLayoutRejectsUnknownBound (bounds : List (Option Nat)) (
   intro stable
   have impossible := stable.2.2 none (by simp)
   contradiction
+
+/-- The two-point integrity qualifier lattice. A clean value may enter a
+tainted context, but a tainted value may not enter a clean context. -/
+def IntegritySub (source target : Bool) : Prop :=
+  source = true → target = true
+
+/-- Selection is a computed value: its qualifier is the least upper bound
+of both alternative values and the predicate. This is a lattice lemma,
+not a refinement proof of the C solver or a rule for statement control flow. -/
+theorem conditionalIntegrityJoin (predicate yes no result : Bool) :
+    IntegritySub (predicate || yes || no) result ↔
+      IntegritySub predicate result ∧ IntegritySub yes result ∧ IntegritySub no result := by
+  cases predicate <;> cases yes <;> cases no <;> cases result <;> simp [IntegritySub]
+
+theorem conditionalIntegrityDoesNotEraseTaint (predicate yes no : Bool) :
+    IntegritySub predicate (predicate || yes || no) ∧
+      IntegritySub yes (predicate || yes || no) ∧
+      IntegritySub no (predicate || yes || no) := by
+  exact (conditionalIntegrityJoin predicate yes no (predicate || yes || no)).mp (fun h => h)
 
 end Quicksand.PrincipalConstraints

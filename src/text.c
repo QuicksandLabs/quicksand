@@ -45,6 +45,7 @@ static void allocation(Check *s, Token *t) {
 Ref transcode(Check *s, Token *t, Ref v, Type type) {
     type |= v.type & TAINT;
     if (type == v.type) return v;
+    if (wide_string(type) && wide_string(v.type)) return convert(s, t, v, type, false);
     bool wide = wide_string(type);
     bool ascii = unqualified(type) == ASCII;
     if (v.known && !s->unevaluated) {
@@ -100,6 +101,7 @@ static Ref concatenate(Check *s, Token *t, Ref *parts, int count, Type type, boo
     int base = arguments(s, t, parts + grow, count - grow);
     unsigned info = (unsigned)(count - grow) | (grow ? GROW_TEXT : 0);
     if (width == 2) info |= WIDE_TEXT;
+    if (grow) emit(s, t, MUTATE_BINDING, dst, 0, 0, 0);
     fallible(s, emit(s, t, TEXT_JOIN, dst, base, grow ? dst : 0, info), ERROR);
     return reference(dst, type);
 }
@@ -118,7 +120,7 @@ Ref text_addition(Check *s, Node *n, Type expected) {
     chain->operator = parent;
     s->chain = prev;
     if (nested || !chain->count) return result;
-    return concatenate(s, n->token, chain->values, (int)chain->count, result.type, s->growing == n);
+    return concatenate(s, n->token, chain->values, (int)chain->count, whole_text_type(result.type), s->growing == n);
 }
 
 Ref materialize_text(Check *s, Token *t, Ref a) {
@@ -302,7 +304,7 @@ Ref interpolate(Check *s, Node *n) {
     int count = (int)parts.count;
     int base = arguments(s, n->token, parts.values, count);
     char *types = allocate(parts.count);
-    for (int j = 0; j < count; ++j) types[j] = (char)parts.values[j].type;
+    for (int j = 0; j < count; ++j) types[j] = (char)physical_text_leaf(parts.values[j].type);
     int dst = slots(s, n->token, 1);
     size_t blocks = fixed ? (capacity + 15) / 16 : 0;
     Instruction *op = emit(s, n->token, TEXT_FORMAT, dst, base, 0, parts.count | (blocks << 16));
@@ -318,6 +320,7 @@ Ref interpolate(Check *s, Node *n) {
 }
 
 Ref text_sum(Check *s, Token *t, Ref a, Ref b, Type type) {
+    type = whole_text_type(type);
     if (s->chain && s->chain->operator == t) {
         if (!s->chain->count) add_part(s->chain, a);
         add_part(s->chain, b);
@@ -349,7 +352,9 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
             if (grow) return reference(text.slot, type);
             int dst = slots(s, t, 1);
             emit(s, t, COPY, dst, text.slot, 0, type);
-            return reference(dst, type);
+            Ref result = reference(dst, type);
+            inherit_text_view_origins(&result, text);
+            return result;
         }
     }
     if (text.known && count.known && !s->unevaluated) {
@@ -376,8 +381,50 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
     return reference(dst, type);
 }
 
+static void add_text_origin(Ref *result, uint16_t owner, unsigned epoch) {
+    if (!owner) return;
+    if (!result->text_owner) {
+        result->text_owner = owner;
+        result->text_epoch = epoch;
+        return;
+    }
+    if (result->text_owner == owner) {
+        if (result->text_epoch > epoch) result->text_epoch = epoch;
+        return;
+    }
+    for (TextViewOrigin *at = result->text_origins; at; at = at->next)
+        if (at->owner == owner && at->epoch <= epoch) return;
+    TextViewOrigin *origin = allocate(sizeof(*origin));
+    *origin = (TextViewOrigin){result->text_origins, owner, epoch};
+    result->text_origins = origin;
+}
+
+void inherit_text_view_origins(Ref *result, Ref source) {
+    if (!source.text_view && !source.contains_views) return;
+    if (!result->text_view) result->contains_views = true;
+    result->text_local_borrow |= source.text_local_borrow;
+    add_text_origin(result, source.text_owner, source.text_epoch);
+    for (TextViewOrigin *at = source.text_origins; at; at = at->next)
+        add_text_origin(result, at->owner, at->epoch);
+}
+
+Ref immutable_text_view(Check *s, Ref result, Ref source) {
+    if (!string(result.type)) return result;
+    result.type = immutable_text_type(result.type);
+    result.text_view = true;
+    result.access = TEXT_READ;
+    if (source.text_view) inherit_text_view_origins(&result, source);
+    else {
+        result.text_local_borrow = !source.text_persistent;
+        add_text_origin(&result, (uint16_t)source.slot, s->write_clock);
+        add_text_origin(&result, source.text_owner, s->write_clock);
+    }
+    return result;
+}
+
 void require_text_access(Check *s, Token *at, Ref text, unsigned access) {
     if (s->unevaluated) return;
+    if (text.text_view && access) error(at, "string views are immutable; use copy(view)");
     if (text.access >= TEXT_FORWARD) {
         uint8_t *need = s->instance->text_access + (text.access - TEXT_FORWARD);
         if (*need < access) *need = (uint8_t)access;
@@ -419,10 +466,13 @@ bool text_update(Check *s, Node *n, Variable *var) {
         if (v.type == NEVER) error(op->token, "compound assignment has no success value");
         v = convert(s, op->token, v, base.type, false);
         emit(s, op->token, COPY, base.slot, v.slot, 0, base.type);
-    } else if (op->mode == MUL) text_product(s, op->token, base, suffix, true);
-    else {
+    } else if (op->mode == MUL) {
+        emit(s, op->token, MUTATE_BINDING, base.slot, 0, 0, 0);
+        text_product(s, op->token, base, suffix, true);
+    } else {
         suffix = convert(s, op->token, suffix, base.type, false);
         unsigned info = wide_string(base.type) ? WIDE_TEXT : 0;
+        emit(s, op->token, MUTATE_BINDING, base.slot, 0, 0, 0);
         fallible(s, emit(s, op->token, TEXT_EXTEND, base.slot, base.slot, suffix.slot, info), ERROR);
     }
     emit(s, n->a->token, WRITE_BINDING, base.slot, 0, 0, 0);

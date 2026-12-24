@@ -8,8 +8,10 @@ enum { R_REAL_FRAME = 496, R_TEXT_FRAME = 304, R_SEARCH_FRAME = 48 };
 typedef struct {
     uint64_t bits;
     unsigned offset, uses;
-    uint8_t reg, fp, real;
-    bool constant, written, pair, addressed;
+    uint32_t array_count, array_root, span_root;
+    Type array_type, span_type;
+    uint8_t reg, fp, real, definitions, packet_reads;
+    bool constant, written, pair, addressed, array_indirect, array_packet;
 } RSlot;
 
 typedef struct {
@@ -24,7 +26,7 @@ typedef struct RFunction {
     RSlot *slots;
     RArgument *args;
     unsigned incoming, outgoing, saved, frame;
-    bool calls, decimal, shows_real, shows_text, shows_wide, searches, views, handlers, uses_real;
+    bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
 } RFunction;
 
 typedef struct RFailure {
@@ -39,6 +41,15 @@ static inline RFunction *r_callee(Risc *e, Instance *instance) {
     if (!instance || !instance->retained || instance->ordinal >= (unsigned)e->program->instance_count)
         fatal("invalid native call target");
     return e->functions + instance->ordinal;
+}
+
+/* Fixed scalar arrays occupy their payload directly in this native frame.
+ * Array slots are compiler layout facts, not runtime pointer/count cells. */
+static inline bool r_fixed_array_type(Type type) {
+    Type item = element(type);
+    return (type & LIST) && list_depth(type) == 1 &&
+           (integer(item) || floating(item) || unqualified(item) == BOOL) &&
+           element_bytes(item) <= 8;
 }
 
 static inline RRegister r_reg(RSlot slot, unsigned part) {
@@ -78,14 +89,13 @@ void r_power(Risc *e, RFunction *f, Instruction *op);
 void r_scale(Risc *e, RFunction *f, Instruction *op);
 void r_product(Risc *e);
 void r_real_output(Risc *e);
-void r_span_output(Risc *e, bool wide);
+void r_wide_output(Risc *e);
 void r_view(Risc *e, RFunction *f, Instruction *op);
 void r_search(Risc *e, RFunction *f, Instruction *op);
 void r_search_helper(Risc *e, unsigned width);
 void r_text_compare(Risc *e, RFunction *f, Instruction *op);
 void r_text_method(Risc *e, RFunction *f, Instruction *op);
 RRegister r_length(Risc *e, RFunction *f, int slot, RRegister scratch);
-void r_stride(Risc *e, RFunction *f, int slot, RRegister dst);
 void r_function(Risc *e, RFunction *f);
 void r_startup(Risc *e);
 void r_runtime(Risc *e);

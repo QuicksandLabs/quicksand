@@ -159,6 +159,81 @@ unnamed_value u = unnamed(7, -2.5f);
 assert(u.out0 == 7 && u.out1 == -2.5f);
 """, both=True)
 
+    def test_typed_outcomes_declared_order_and_native_c_layout(self):
+        source = """
+struct BadOffset { int offset }
+struct RetryLater { int delay }
+struct EmptyError {}
+struct BigError { int64 offset; double value; int flag }
+struct RealError { double value }
+struct FloatError { float value }
+int? err(BadOffset | RetryLater) produce(int n) {
+    if n<0 {return err(BadOffset(n))}
+    if n==0 {return err(RetryLater(12))}
+    if n==2 {return none}
+    return n
+}
+int? err(RetryLater | BadOffset) relay(int n) { return produce(n) }
+int err(BigError | EmptyError) big(int n,double v) {
+    if n<0 {return err(BigError((int64)n,v,17))}
+    if n==0 {return err(EmptyError())}
+    return n
+}
+double err(RealError) real_result(double x,bool fail) {
+    if fail { return err(RealError(x)) }
+    return x
+}
+float err(FloatError) float_result(float x,bool fail) {
+    if fail { return err(FloatError(x)) }
+    return x
+}
+int panic(BadOffset | IntegerOverflow) checked(int n,bool fail) {
+    if fail {return panic(BadOffset(n))}
+    return n+1
+}
+"""
+        for mode in ("shared", "archive"):
+            with self.subTest(mode=mode):
+                library, header, listing = self.library(source, mode, check_cache=True)
+                self.assertIn("BadOffset bad_offset;", header)
+                self.assertIn("RetryLater retry_later;", header)
+                self.assertIn("BIG_ERR_EMPTY_ERROR 0x8001", header)
+                self.assertIn(b"<rt_typed_foreign>", listing)
+                self.assertNotIn(b"<rt_foreign>", listing)
+                self.host(library, """
+_Static_assert(sizeof(produce_result)==8, "small combined outcome");
+_Static_assert(offsetof(produce_result,value)==4, "small payload");
+_Static_assert(sizeof(big_result)==32, "large combined outcome");
+_Static_assert(offsetof(big_result,value)==8, "large payload");
+_Static_assert(sizeof(real_result_result)==16, "SSE payload");
+_Static_assert(sizeof(float_result_result)==8, "float payload");
+assert(PRODUCE_ERR_BAD_OFFSET==0x8000 && RELAY_ERR_BAD_OFFSET==0x8001);
+assert(PRODUCE_ERR_RETRY_LATER==0x8001 && RELAY_ERR_RETRY_LATER==0x8000);
+produce_result a=produce(-44);
+assert(a.tag==PRODUCE_ERR_BAD_OFFSET && a.value.bad_offset.offset==-44);
+relay_result b=relay(-55);
+assert(b.tag==RELAY_ERR_BAD_OFFSET && b.value.bad_offset.offset==-55);
+b=relay(0);
+assert(b.tag==RELAY_ERR_RETRY_LATER && b.value.retry_later.delay==12);
+b=relay(2); assert(b.tag==RELAY_NONE);
+b=relay(9); assert(b.tag==RELAY_OK && b.value.ok==9);
+big_result c=big(-9,2.5);
+assert(c.tag==BIG_ERR_BIG_ERROR && c.value.big_error.offset==-9 && c.value.big_error.value==2.5 && c.value.big_error.flag==17);
+c=big(0,4.0); assert(c.tag==BIG_ERR_EMPTY_ERROR);
+c=big(7,1.0); assert(c.tag==BIG_OK && c.value.ok==7);
+real_result_result r=real_result(-2.25,1);
+assert(r.tag==REAL_RESULT_ERR_REAL_ERROR && r.value.real_error.value==-2.25);
+r=real_result(3.5,0); assert(r.tag==REAL_RESULT_OK && r.value.ok==3.5);
+float_result_result f=float_result(-1.75f,1);
+assert(f.tag==FLOAT_RESULT_ERR_FLOAT_ERROR && f.value.float_error.value==-1.75f);
+f=float_result(0.125f,0); assert(f.tag==FLOAT_RESULT_OK && f.value.ok==0.125f);
+checked_result p=checked(-24,1);
+assert(p.tag==CHECKED_PANIC_BAD_OFFSET && p.value.bad_offset.offset==-24);
+p=checked(INT_MAX,0);
+assert(p.tag==CHECKED_PANIC_INTEGER_OVERFLOW && p.value.integer_overflow.line>0);
+p=checked(9,0); assert(p.tag==CHECKED_OK && p.value.ok==10);
+""", definitions="#include <stddef.h>", both=True)
+
     def test_split_tuples_large_records_and_failure_buffer(self):
         declarations = """struct Point { int x; double y }
 struct Cube { Point pt; float v }

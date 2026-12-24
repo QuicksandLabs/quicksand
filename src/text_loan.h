@@ -3,6 +3,12 @@
 
 #include <stdbool.h>
 
+/* Definite owner liveness across a forward control-flow join.
+ * 0 is unreachable, 1 may be dead, 2 is definitely live. */
+static inline void text_owner_flow_merge(unsigned char *state, unsigned char incoming) {
+    if (incoming && (!*state || incoming < *state)) *state = incoming;
+}
+
 static inline void text_loan_rewinds(int *rewind, int operations) {
     for (int j = 1; j <= operations; ++j)
         if (rewind[j - 1] > rewind[j]) rewind[j] = rewind[j - 1];
@@ -15,6 +21,23 @@ static inline bool text_loan_interval(int first, int last, int write, int drop,
     return write > 0 && write < first && first <= last &&
            (!drop || drop > last) && rewind_write < first &&
            (!drop || rewind_use < drop);
+}
+
+/* Select the exact lexical owner generation that covers a loan. A write
+ * before formation may replace an earlier generation; after the last
+ * use, either replacement or destruction closes the generation. No
+ * owner event is allowed in the loan's closed use interval. */
+static inline void text_loan_owner_event(int first, int last, int position, bool destruction,
+                                         int *write, int *end, bool *blocked) {
+    if (position < first) *write = destruction ? 0 : position;
+    else if (position <= last) *blocked = true;
+    else if (!*end) *end = position;
+}
+
+/* A packed scalar alias also rules out backing-store mutation, including
+ * operations that may reallocate the cells, while its address is live. */
+static inline bool packed_loan_interval(int first, int last, int write, int drop, int mutation) {
+    return text_loan_interval(first, last, write, drop, 0, 0) && mutation < first;
 }
 
 #endif

@@ -88,8 +88,8 @@ utf8 s = "é日"
 print(s.len(), s[0], s[1], s[2:])
 match s[0:1] { ok(x) => print(x) err(e) => print(e) }
 """, "5 195 169 日\nInvalidEncoding\n")
-        self.reject('utf8 s = "é"\nprint(s[::-1])', "step of one")
-        self.reject('utf8 s = "é"\ni = 1\nprint(s[::i])', "step of one")
+        self.reject('utf8 s = "é"\nprint(s[::-1])', "slice steps are not supported")
+        self.reject('utf8 s = "é"\ni = 1\nprint(s[::i])', "slice steps are not supported")
         self.reject(r'utf8 x = "\xff"', "not valid utf8")
         self.reject('ascii x = "ç"', "not valid ascii")
 
@@ -98,7 +98,8 @@ match s[0:1] { ok(x) => print(x) err(e) => print(e) }
 a = [1, 2]
 b = a[:]
 b[0] = 9
-c = a[::-1]
+c = a[:]
+c.reverse()
 a[-1] += 3
 print(a, b, c)
 """, "[1, 5] [9, 2] [2, 1]\n")
@@ -474,17 +475,19 @@ for i in 1..3 { print(parent()) }
     def test_range_and_slices(self):
         self.output("""
 a = [2, 3, 4, 5, 6]
-print(a[-1], a[-3:-1], a[-50:50:2], a[2:2], a[::-1][1:4])
-print("hello"[::-2], "abc"[-999:999])
+print(a[-1], a[-3:-1], a[-50:50], a[2:2], a[1:4])
+print("hello"[1:4], "abc"[-999:999])
 print([x * 2 for x in a if x > 3])
 print([x if x % 2 == 0 else 0 for x in 0..4])
-""", "6 [4, 5] [2, 4, 6] [] [5, 4, 3]\nolh abc\n[8, 10, 12]\n[0, 0, 2, 0, 4]\n")
+""", "6 [4, 5] [2, 3, 4, 5, 6] [] [3, 4, 5]\nell abc\n[8, 10, 12]\n[0, 0, 2, 0, 4]\n")
         for index in ["-6", "5", "k", "NEG", "k:2", ":k"]:
             self.fails(f"a = [2,3,4,5,6]\nk = -1\nNEG = -2\nprint(a[{index}])", "OutOfBounds")
-        for step in [-2, 0]:
-            self.fails(f'k = {step}\nprint("abc"[::k])', "InvalidStride")
         self.reject("a = [1]\nprint(a[-0])", "negative zero")
-        self.reject("a = [1]\nprint(a[::0])", "step cannot be zero")
+        for suffix in ("[::]", "[::0]", "[::1]", "[::2]", "[::-1]", "[1:2:3]", "[::k]"):
+            for value in ('[1,2,3]', '"abc"', 'utf8("abc")', 'utf16("abc")'):
+                with self.subTest(suffix=suffix, value=value):
+                    self.reject(f"a = {value}\nk = 2\nprint(a{suffix})", "slice steps are not supported")
+        self.reject("int values[4] = [1,2,3,4]\nprint(values[::2])", "slice steps are not supported")
 
     def test_sum_generator_streams_without_allocating(self):
         source = """
@@ -1074,10 +1077,9 @@ match collect() { ok(xs) => print(xs) err(e) => print(e) }
             expected = []
             for _ in range(60):
                 lo, hi = [rng.choice([None, rng.randint(-40, 40)]) for _ in range(2)]
-                step = rng.choice([None, 1, 2, 5, -1, -2, -7, 2**63 - 1, -(2**63)])
-                expr = ":".join("" if x is None else str(x) for x in [lo, hi, step])
+                expr = ":".join("" if x is None else str(x) for x in [lo, hi])
                 lines.append(f"print(a[{expr}])")
-                expected.append(str(original[lo:hi:step]))
+                expected.append(str(original[lo:hi]))
             self.output("\n".join(lines), "\n".join(expected) + "\n")
 
     def test_lists(self):
@@ -1164,7 +1166,7 @@ print(" ab ".lstrip(), " ab ".rstrip(), sep="-", end="!")
                             f"{low} {high}\n")
                 for invalid in [str(low - 1), str(high + 1), "3.14", "1e2", "0xF", "+", "-", "", " 1", "２"]:
                     self.fails(f'print({type_name}.parse("{invalid}"))', "InvalidInteger", "err")
-        self.output('print(int.parse("123"[::-1]))', "321\n")
+        self.output('print(int.parse("x321x"[1:-1]))', "321\n")
 
     def test_list_operations(self):
         self.output("""
@@ -1206,22 +1208,23 @@ print("aaa" in "aa", "b" not in "abc", "é" in "hé", "" in "")
 print("abc\r\n\r\nhello\n".lines().join(":"))
 print("".lines().len(), "\r".lines().len(), "a\rb".lines().len())
 print("a,b,c".split(",", maxsplit=1).join(":"))
-print("bc" in "dcba"[::-1], 'a' in "cat")
+print("bc" in "xabcx"[1:-1], 'a' in "cat")
 ''', "false false true true\nabc::hello\n0 1 2\na:b,c\ntrue true\n")
 
     def test_storage_and_failures(self):
         self.output("""
 make(int n) {
     a = [str(i) for i in 1..n]
-    return a[::-1]
+    a.reverse()
+    return a[:]
 }
 fail(n) {
     msg = make(n).join("/")
-    return err(msg[::2])
+    return err(copy(msg[2:]))
 }
 for i in 1..1000 {
     match fail(10) {
-        err(e) => assert e == "1/////////"
+        err(e) => assert e == "/9/8/7/6/5/4/3/2/1"
     }
 }
 print(make(5).join("-"))
@@ -1487,7 +1490,7 @@ print(some x in [1, 0]: 1 / x > 0, every y in [-1, 0]: 1 / y > 0)
             'print(f"{{ {1+2} }}")',
             'print("""multi\n  line\n""")',
             'f(x){if x< 0{return -x}else{return x}}\nprint(f(-3))',
-            'a=[1, 2, 3]\nprint(a[:: -1],a[-2:])',
+            'a=[1, 2, 3]\nprint(a[: 2],a[-2:])',
             'print(3 - -2, - -2, 4 - +1)',
             'print(1/*\n*/+2)',
             'for(i=0;i<4;i++){print(i)}',

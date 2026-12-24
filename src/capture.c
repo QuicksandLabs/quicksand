@@ -64,7 +64,7 @@ static bool observe(Capture *g, Instruction *op, int depth) {
         switch (op->imm & 255) {
         case STRIP: case RSTRIP: case LSTRIP: case VALIDATE: return alias(g, op->dst, op->a, 1);
         case SPLIT: case LINES: escape(g, op->a, 1); break;
-        case UPPER: case LOWER: case STARTS: case ENDS: case JOIN: case REPLACE: break;
+        case UPPER: case LOWER: case TEXT_REVERSED: case STARTS: case ENDS: case JOIN: case REPLACE: break;
         default: return false;
         }
         break;

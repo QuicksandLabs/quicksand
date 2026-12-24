@@ -42,6 +42,8 @@ static inline ScalarNumber find_wide_span(State *s, TextSpan text, TextSpan need
 }
 
 static inline uint64_t count_wide_span(TextSpan text, TextSpan needle) {
+    if (needle.length == 1)
+        return count_unit16(text.base, (size_t)text.length, read_unit16(needle.base));
     Pattern pattern = prepare_pattern(needle, NULL, true);
     return (uint64_t)span_occurrences(text, &pattern);
 }

@@ -24,7 +24,7 @@ int rt_transcode(State *s, Value *dst, Value *src, Value *unused, Type type) {
 
 /* Header length is in code units; physical width is selected by the
    statically typed operation, not stored in a runtime Value. */
-int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type) {
+static inline __attribute__((always_inline)) int transcode_native_selected(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type, bool unique) {
     if (n > MAX_LENGTH) return failure(s, E_MEMORY);
     bool wide = wide_string(type);
     bool ascii = unqualified(type) == ASCII;
@@ -32,7 +32,7 @@ int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src,
     if (length == SIZE_MAX) return failure(s, E_ENCODING);
     size_t bytes;
     if (!checked_text_storage(length, wide ? 2 : 1, &bytes)) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, bytes);
+    Allocation *fresh = unique ? acquire_unique(s, bytes) : acquire(s, bytes);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *out = fresh->data + TEXT_PREFIX;
     __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
@@ -43,9 +43,17 @@ int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src,
         from_utf16(out, src, n, ascii);
         out[length] = 0;
     }
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = fresh->data;
     return OK;
+}
+
+int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type) {
+    return transcode_native_selected(s, dst, src, n, type, false);
+}
+
+int rt_unique_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type) {
+    return transcode_native_selected(s, dst, src, n, type, true);
 }
 
 int rt_extend16(State *s, Value *dst, Value *src, Value *suffix) {
@@ -82,6 +90,25 @@ int rt_print_native16(State *s, const unsigned char *text, size_t length) {
     return print_result(s, print_text16_span(text, length));
 #else
     return print_text16_span(text, length) ? OK : failure(s, E_WRITE);
+#endif
+}
+
+int rt_print_header_list16(State *s, const PackedList *list) {
+#ifdef QS_THREADS
+    start_output(s);
+#endif
+    bool ok = rt_output_zf(1, (const unsigned char *)"[", 1) > 0;
+    for (size_t j = 0; ok && j < list->length; ++j) {
+        if (j && rt_output_zf(1, (const unsigned char *)", ", 2) <= 0) { ok = false; break; }
+        unsigned char *header;
+        __builtin_memcpy(&header, list->allocation->data + j * sizeof(header), sizeof(header));
+        ok = print_text16_span(whole_text_chars(header), whole_text_length(header));
+    }
+    ok = ok && rt_output_zf(1, (const unsigned char *)"]", 1) > 0;
+#ifdef QS_THREADS
+    return print_result(s, ok);
+#else
+    return ok ? OK : failure(s, E_WRITE);
 #endif
 }
 

@@ -1,9 +1,9 @@
 // TARGETS: x86-64
-// CHECK: rt_view_dynamic_packed
-// CHECK: rt_set_dynamic_slice
-scan(int n, int step) {
+// CHECK: rt_view_packed
+// CHECK: rt_set_slice
+scan(int n, int start) {
     values = [i for i in 1..n]
-    selected = values[::step]
+    selected = values[start:]
     snapshot = copy(selected)
     selected[0] = 0
     selected.append(5)

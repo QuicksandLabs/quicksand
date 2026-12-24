@@ -97,7 +97,10 @@ Ref disjoint_pointers(Check *s, Node *call) {
     unsigned flags = (UINT32_C(1) << 31) | (left << 15) | right;
     if (a.type & INDEX_POINTER) flags |= 1u << 30;
     int dst = slots(s, t, 1);
-    emit(s, t, POINTER_EQUAL, dst, a.slot, b.slot, flags);
+    Instruction *compare = emit(s, t, POINTER_EQUAL, dst, a.slot, b.slot, flags);
+    if (a.type & INDEX_POINTER)
+        compare->divisor = (uint64_t)pointer_target_bytes(pointee(a.type)) << 32 |
+                           pointer_target_bytes(pointee(b.type));
     return reference(dst, BOOL);
 }
 

@@ -15,6 +15,12 @@ int main(void) {
     int64_t old = signed_bits((uint64_t)raw);
     bool valid = old >= 0 && (uint64_t)old <= length && (insertion || (uint64_t)old < length);
     assert(accepted == valid);
+    if (!insertion) {
+        // The native address formation uses unsigned CMP/JAE after the
+        // compile-time-selected relative addition. A negative value is
+        // above the length in this ordering, so no second check is needed.
+        assert(accepted == ((uint64_t)raw < length));
+    }
     if (accepted) {
         assert(at == (uint32_t)old);
         const uint64_t width = 1u << (nondet_uint32_t() % 4);

@@ -42,7 +42,7 @@ const char *machine_hint(Program *p, uint64_t value) {
     return NULL;
 }
 
-static MachineField identifier(Token **path, unsigned count) {
+static MachineField identifier(Token *const *path, unsigned count) {
     if (count == 3 && is(path[2], "cache")) {
         unsigned base = is(path[1], "l1d") ? L1_DATA_SIZE : is(path[1], "l2") ? L2_SIZE :
                         is(path[1], "l3") ? L3_SIZE : MACHINE_FIELDS;
@@ -63,27 +63,53 @@ static MachineField identifier(Token **path, unsigned count) {
     return MACHINE_FIELDS;
 }
 
-Ref machine_field(Check *s, Node *n) {
-    Token *path[4];
-    unsigned count = 0;
-    while (n->kind == FIELD && count < 4) {
-        path[count++] = n->name;
+typedef struct {
+    Token *path[4], *root;
+    unsigned count;
+    bool target, here;
+} MachinePath;
+
+static bool parse_machine_path(Node *n, MachinePath *path) {
+    while (n->kind == FIELD && path->count < 4) {
+        path->path[path->count++] = n->name;
         n = n->a;
     }
-    if (n->kind != IDENT || !count) return (Ref){0};
-    bool target = is(n->token, "target");
-    if ((!target && !is(n->token, "cpu")) || lookup(s, n->token, false)) return (Ref){0};
-    if (count == 1 && target) {
-        if (is(path[0], "arch")) {
-            const char *name = arch_name(s->program->arch);
-            size_t length = strlen(name);
-            return text_value(s, path[0], STR, slice(name, length), length);
-        }
-        if (is(path[0], "os")) return text_value(s, path[0], STR, "linux", 5);
+    if (n->kind != IDENT || !path->count) return false;
+    path->root = n->token;
+    path->target = is(n->token, "target");
+    if (!path->target && !is(n->token, "cpu")) return false;
+    path->here = !path->target && is(path->path[path->count - 1], "here");
+    return true;
+}
+
+static Type machine_path_type(const MachinePath *path, MachineField *field) {
+    if (path->count == 1 && path->target &&
+        (is(path->path[0], "arch") || is(path->path[0], "os"))) return STR;
+    *field = identifier(path->path, path->count - path->here);
+    if (*field == MACHINE_FIELDS)
+        error(path->path[0], "unknown %s machine field '%s'", path->root->text, path->path[0]->text);
+    return U64;
+}
+
+Type machine_field_type(Node *n) {
+    MachinePath path = {0};
+    MachineField field;
+    if (!parse_machine_path(n, &path)) return UNKNOWN;
+    return machine_path_type(&path, &field);
+}
+
+Ref machine_field(Check *s, Node *n) {
+    MachinePath decoded = {0};
+    if (!parse_machine_path(n, &decoded) || lookup(s, decoded.root, false)) return (Ref){0};
+    MachineField field;
+    Type type = machine_path_type(&decoded, &field);
+    Token **path = decoded.path;
+    bool target = decoded.target, here = decoded.here;
+    if (type == STR) {
+        const char *name = is(path[0], "arch") ? arch_name(s->program->arch) : "linux";
+        size_t length = strlen(name);
+        return text_value(s, path[0], STR, slice(name, length), length);
     }
-    bool here = !target && is(path[count - 1], "here");
-    MachineField field = identifier(path, count - here);
-    if (field == MACHINE_FIELDS) error(path[0], "unknown %s machine field '%s'", n->token->text, path[0]->text);
     if (target) {
         if (field == VECTOR_BYTES && s->program->arch != ARCH_AMD64)
             return constant(s, path[0], U64, target_width(s->program));
@@ -94,7 +120,7 @@ Ref machine_field(Check *s, Node *n) {
         return constant(s, path[0], U64, result);
     }
     if (s->comptime_budget && !s->unevaluated)
-        error(n->token, "comptime cannot read the running CPU, use target instead");
+        error(decoded.root, "comptime cannot read the running CPU, use target instead");
     int dst = slots(s, path[0], 1);
     emit(s, path[0], here ? CPU_HERE : CPU_VALUE, dst, 0, 0, field);
     if (field == VECTOR_BYTES && s->ceiling && s->ceiling < PROFILE_V4) {
@@ -113,6 +139,16 @@ static const char *system_name(Check *s, Node *n) {
     return is(n->name, "arch") ? arch_name(s->program->arch) : is(n->name, "os") ? "linux" : NULL;
 }
 
+static bool machine_system_label(Token *token) {
+    static const char *const choices[] = {
+        "linux", "windows", "macos", "ios", "android",
+        "x86_64", "riscv64", "aarch64", "x86", "arm", "riscv32"
+    };
+    for (unsigned j = 0; j < sizeof(choices) / sizeof(*choices); ++j)
+        if (is(token, choices[j])) return true;
+    return false;
+}
+
 Ref system_comparison(Check *s, Node *n) {
     if (n->kind != CHAIN || n->b->next || (n->b->mode != EQ && n->b->mode != NE)) return (Ref){0};
     const char *value = system_name(s, n->a);
@@ -125,14 +161,7 @@ Ref system_comparison(Check *s, Node *n) {
     Token *token = label->token;
     if (label->kind == IDENT) {
         if (lookup(s, token, false)) return (Ref){0};
-        static const char *const choices[] = {
-            "linux", "windows", "macos", "ios", "android",
-            "x86_64", "riscv64", "aarch64", "x86", "arm", "riscv32"
-        };
-        bool valid = false;
-        for (unsigned j = 0; j < sizeof(choices) / sizeof(*choices); ++j)
-            valid |= is(token, choices[j]);
-        if (!valid) error(token, "unknown target name '%s'", token->text);
+        if (!machine_system_label(token)) error(token, "unknown target name '%s'", token->text);
     } else if (label->kind != LITERAL || token->kind != STRING) return (Ref){0};
     bool equal = token->length == strlen(value) && !memcmp(token->text, value, token->length);
     return constant(s, n->token, BOOL, equal == (n->b->mode == EQ));
