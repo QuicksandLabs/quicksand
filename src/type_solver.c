@@ -2098,14 +2098,15 @@ static void solve_slice(TypeSolver *s, TypeTermId source, TypeTermId target, Tok
 
 static bool solve_pointer_access(TypeSolver *s, const TypeTerm *from, TypeTermId target, Token *site) {
     TypeTerm *request = &s->nodes[target].term;
-    Type type = from->kind == ATOM_SHAPE ? from->atom : UNKNOWN;
-    if (!pointer_type(type) || (type & OPTIONAL_POINTER) || pool_pointer(type) || linked_pointer(type))
+    Type type = (from->kind == ATOM_SHAPE || from->kind == POINTER_PATTERN_SHAPE) ? from->atom : UNKNOWN;
+    if (!pointer_type(type) || (type & OPTIONAL_POINTER) ||
+        (from->kind == ATOM_SHAPE && (pool_pointer(type) || linked_pointer(type))))
         return false;
     if (request->writable && (type & CONST_POINTER))
         error(site, "cannot write through a const pointer in principal inference");
     request->indexed = true;
     unsigned result = request->result;
-    unsigned item = type_atom(s, pointee(type), site);
+    unsigned item = from->kind == POINTER_PATTERN_SHAPE ? from->result : type_atom(s, pointee(type), site);
     type_require_subtype(s, item, result, site);
     return true;
 }
@@ -2141,7 +2142,16 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
 static void solve_pointer_field(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
     TypeTerm request = *type_term(s, target);
     const TypeTerm *from = type_term(s, source);
-    Type pointer = from->kind == ATOM_SHAPE ? from->atom : UNKNOWN;
+    Type pointer = (from->kind == ATOM_SHAPE || from->kind == POINTER_PATTERN_SHAPE) ? from->atom : UNKNOWN;
+    if (from->kind == POINTER_PATTERN_SHAPE) {
+        if (request.writable && (pointer & CONST_POINTER))
+            error(site, "cannot write through a const pointer in principal inference");
+        TypeTermId item = from->result;
+        TypeTermId field = type_field(s, request.field, request.scope, request.result, request.writable);
+        type_require_subtype(s, item, field, site);
+        s->nodes[target].term.indexed = true;
+        return;
+    }
     Record *node = linked_pointer(pointer);
     if (!node) {
         // Ordinary borrowed pointers project the pointee directly into the
@@ -2559,6 +2569,29 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (b->term.kind == REST_SPREAD_SHAPE) {
             solve_rest_spread(s, bound.lower, &b->term, bound.site);
+            continue;
+        }
+        if (b->term.kind == POINTER_PATTERN_SHAPE) {
+            Type pointer = a->term.atom, expected = b->term.atom;
+            if ((a->term.kind != ATOM_SHAPE && a->term.kind != POINTER_PATTERN_SHAPE) ||
+                !pointer_type(pointer) || (pointer & OPTIONAL_POINTER) ||
+                (a->term.kind == ATOM_SHAPE && (pool_pointer(pointer) || linked_pointer(pointer))))
+                error(bound.site, "expected an ordinary borrowed pointer in principal inference");
+            if (pointer & ~expected & CONST_POINTER)
+                error(bound.site, "cannot use a const pointer as a writable pointer in principal inference");
+            TypeTermId target = b->term.result;
+            TypeTermId item = a->term.kind == POINTER_PATTERN_SHAPE ? a->term.result :
+                type_atom(s, pointee(pointer), bound.site);
+            type_require_same(s, item, target, bound.site);
+            continue;
+        }
+        if (a->term.kind == POINTER_PATTERN_SHAPE && b->term.kind == ATOM_SHAPE && pointer_type(b->term.atom)) {
+            Type expected = b->term.atom;
+            if (a->term.atom & ~expected & CONST_POINTER || pool_pointer(expected) || linked_pointer(expected))
+                error(bound.site, "incompatible borrowed pointer rights in principal inference");
+            TypeTermId item = a->term.result;
+            TypeTermId target = type_atom(s, pointee(expected), bound.site);
+            type_require_same(s, item, target, bound.site);
             continue;
         }
         if (b->term.kind == THREAD_SHAPE) {
@@ -3231,6 +3264,13 @@ TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool
     return id;
 }
 
+TypeTermId type_pointer_pattern(TypeSolver *s, Type pattern, TypeTermId item, Token *site) {
+    TypeTermId id = shape(s, POINTER_PATTERN_SHAPE, site);
+    s->nodes[id].term.atom = POINTER_TYPE | (pattern & (CONST_POINTER | RESTRICT_POINTER));
+    s->nodes[id].term.result = item;
+    return id;
+}
+
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site) {
     TypeTermId id = shape(s, DEREF_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
@@ -3548,6 +3588,29 @@ Type type_atom_singleton(TypeAtomSet atoms) {
     return (Type)__builtin_ctz(atoms) + BOOL;
 }
 
+// Inspect only pointer-ABI evidence, not the pointee types. Generic
+// constraints may make cycles; those are not independent layout evidence.
+static unsigned pointer_pattern_layout(const TypeSolver *s, TypeTermId id, TypeTermId *path,
+                                       unsigned depth, unsigned *budget) {
+    if (!*budget || depth == 64) return 3; // unresolved/mixed is conservative
+    --*budget;
+    for (unsigned j = 0; j < depth; ++j)
+        if (path[j] == id) return 0;
+    path[depth] = id;
+    const TypeSlot *slot = &s->nodes[id];
+    unsigned layout = 0;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        const TypeTerm *actual = &s->nodes[lower].term;
+        if (actual->kind == ATOM_SHAPE && pointer_type(actual->atom))
+            layout |= actual->atom & INDEX_POINTER ? 2u : 1u;
+        else if (actual->kind == POINTER_PATTERN_SHAPE)
+            layout |= pointer_pattern_layout(s, lower, path, depth + 1, budget);
+        if (layout == 3) break;
+    }
+    return layout;
+}
+
 static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned depth) {
     if (depth == 64) return UNKNOWN;
     const TypeSlot *slot = &s->nodes[id];
@@ -3555,6 +3618,17 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
         slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE ||
         slot->term.kind == TEXT_CAPACITY_SHAPE || slot->term.kind == FUNCTION_SHAPE)
         return slot->term.atom;
+    if (slot->term.kind == POINTER_PATTERN_SHAPE) {
+        Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
+        if (!item || item == VOID || item == NEVER || item >= POINTER_TYPE || open_type(item)) return UNKNOWN;
+        // The pattern supplies the static rights and element type; only an
+        // actual argument or initializer supplies the direct/projected ABI.
+        TypeTermId path[64];
+        unsigned budget = 4096;
+        unsigned layout = pointer_pattern_layout(s, id, path, 0, &budget);
+        if (layout != 1 && layout != 2) return UNKNOWN;
+        return slot->term.atom | item | (layout == 2 ? INDEX_POINTER : 0);
+    }
     if (slot->term.kind == APPLICATION_SHAPE) {
         Type args[MAX_ARGS];
         for (unsigned j = 0; j < slot->term.count; ++j) {

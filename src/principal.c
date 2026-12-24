@@ -462,13 +462,40 @@ static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope
 static unsigned principal_stream_store(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 static unsigned principal_output_call(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 
+// A nominal pointee application can bind a type variable through any
+// invariant application argument. No value conversion supplies that binding.
+static bool principal_pointee_anchors(Type type, Type variable, unsigned depth) {
+    if (depth >= PRINCIPAL_DEPTH) return false;
+    if (type == variable) return true;
+    if (list_depth(type)) return principal_pointee_anchors(list_leaf(type), variable, depth + 1);
+    if (pointer_type(type)) return principal_pointee_anchors(pointee(type), variable, depth + 1);
+    if (!open_type(type)) return false;
+    Record *r = record(type);
+    const RecordApplication *app = r ? r->application : NULL;
+    for (unsigned j = 0; app && j < app->count; ++j)
+        if (principal_pointee_anchors(app->arguments[j], variable, depth + 1)) return true;
+    return false;
+}
+
 static TypeTermId principal_argument(Inference *s, Function *f, TypeTermId callee, unsigned index,
                                      TypeTermId value, Token *site) {
     if (f->scheme && f->scheme->parameters[index].variable) {
         const TypeTerm *t = type_term(s->solver, value);
         // A by-type argument uses the representation inferred before conversion.
-        if (t->kind == LITERAL_SHAPE) value = type_atom(s->solver, t->atom, site);
         unsigned formal = type_arguments_of(type_term(s->solver, callee))[index];
+        // A pointer parameter anchors a shared by-type variable before
+        // literal conversion, irrespective of argument order.
+        Type variable = f->scheme->parameters[index].variable;
+        if (t->kind == LITERAL_SHAPE && !list_depth(variable)) {
+            for (int j = 0; j < f->count; ++j) {
+                Type pointer = f->scheme->parameters[j].application;
+                if (pointer_type(pointer) && principal_pointee_anchors(pointee(pointer), variable, 0)) {
+                    type_require_storage(s->solver, value, formal, site, STORE_CONVERTIBLE);
+                    return formal;
+                }
+            }
+        }
+        if (t->kind == LITERAL_SHAPE) value = type_atom(s->solver, t->atom, site);
         type_require_subtype(s->solver, formal, value, site);
     }
     return value;
@@ -2674,6 +2701,11 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("bind %s: ", t->field->text);
         print_shape(s, t->result);
         break;
+    case POINTER_PATTERN_SHAPE:
+        printf("%spointer(", t->atom & CONST_POINTER ? "const " : "");
+        print_shape(s, t->result);
+        printf(")");
+        break;
     case TASK_SHAPE: case THREAD_SHAPE: case GENERATOR_SHAPE: case ITERABLE_SHAPE:
         printf("%s(", t->kind == TASK_SHAPE ? "task" : t->kind == THREAD_SHAPE ? "thread" : t->kind == GENERATOR_SHAPE ? "generator" : "iterable");
         print_shape(s, t->result);
@@ -3722,7 +3754,7 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, No
     TypeTermKind kind = type_term(solver, src)->kind;
     TypeTermKind target = type_term(solver, storage)->kind;
     if ((kind == LIST_SHAPE && (type_plain_list(declared) || target == LIST_SHAPE)) ||
-        (kind == TABLE_SHAPE && table_type(declared)) || target == FUNCTION_SHAPE)
+        (kind == TABLE_SHAPE && table_type(declared)) || target == FUNCTION_SHAPE || target == POINTER_PATTERN_SHAPE)
         type_require_subtype(solver, src, storage, site);
     else
         type_require_storage(solver, src, storage, site, STORE_INITIALIZE);
@@ -4158,6 +4190,10 @@ static bool generic_variable(Type type, unsigned count) {
             list_leaf(type) == variable_type(variable_index(type)) && variable_index(type) < count);
 }
 
+static bool generic_pointer_variable(Type type, unsigned count) {
+    return pointer_type(type) && !(type & OPTIONAL_POINTER) && generic_variable(pointee(type), count);
+}
+
 static bool principal_open_type(Type type, unsigned count, bool *typed, bool *sized, unsigned *budget) {
     if (generic_variable(type, count)) { typed[variable_index(type)] = true; return true; }
     if (open_type(type)) return principal_application(type, count, typed, sized, budget);
@@ -4178,6 +4214,17 @@ static bool principal_callable_pattern(const TypeRule *rule, unsigned count, boo
 }
 
 static bool principal_application(Type type, unsigned count, bool *typed, bool *sized, unsigned *budget) {
+    if (generic_pointer_variable(type, count)) {
+        typed[variable_index(pointee(type))] = true;
+        return true;
+    }
+    if (pointer_type(type)) {
+        // The pointee's generic record arguments are invariant, just like a
+        // direct T pointer. Optional and linked-pool patterns stay separate.
+        if ((type & OPTIONAL_POINTER) || !*budget || !open_type(pointee(type))) return false;
+        --*budget;
+        return principal_application(pointee(type), count, typed, sized, budget);
+    }
     if (open_table(type)) {
         if (!*budget) return false;
         --*budget;
@@ -4288,6 +4335,11 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions) 
 }
 
 static TypeTermId generic_layout(TypeSolver *s, Type pattern, const TypeTermId *formals, Token *site) {
+    if (pointer_type(pattern)) {
+        if (!generic_pointer_variable(pattern, MAX_ARGS))
+            unsupported(site, "this generic pointer layout in principal inference");
+        return type_pointer_pattern(s, pattern, formals[variable_index(pointee(pattern))], site);
+    }
     TypeTermId type = formals[variable_index(pattern)];
     for (unsigned depth = list_depth(pattern); depth; --depth)
         type = type_freeze_shape(s, type_list_shape(s, type, site), site);
@@ -4325,6 +4377,15 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
 static TypeTermId generic_application_rights(Inference *s, Type pattern, const TypeTermId *formals,
                                              Module *module, Token *site, unsigned depth, bool writable) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference type nesting limit reached");
+    if (generic_pointer_variable(pattern, MAX_ARGS))
+        return generic_layout(s->solver, pattern, formals, site);
+    if (pointer_type(pattern)) {
+        if ((pattern & OPTIONAL_POINTER) || !open_type(pointee(pattern)))
+            unsupported(site, "this generic pointer application in principal inference");
+        TypeTermId item = generic_application_rights(s, pointee(pattern), formals, module, site, depth + 1,
+                                                      !(pattern & CONST_POINTER));
+        return type_pointer_pattern(s->solver, pattern, item, site);
+    }
     if (open_table(pattern)) {
         Type item = item_pattern(pattern);
         TypeTermId key = generic_component(s, key_pattern(pattern), module, site, depth + 1, formals);

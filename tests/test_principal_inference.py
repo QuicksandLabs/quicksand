@@ -3984,6 +3984,71 @@ print(replace("apple", 8))
         self.source(self.path.read_text().replace('replace("apple", 8)', 'replace("apple", false)'))
         self.assertIn(b"incompatible store type", self.command("check", "--check-principal", "replace", status=1).stderr)
 
+    def test_generic_borrowed_pointer_patterns_constrain_the_pointee(self):
+        source = '''generic T
+update(T *p, T v) { *p=v; return *p }
+generic T
+put(T v, T *p) { *p=v; return *p }
+generic T
+next(T *p) { T *q=p; *q+=1; return *q }
+generic T
+swap(restrict T *a,T *b) { tmp=*a; *a=*b; *b=tmp; return *a }
+int8 x=2
+xs=[10,20]
+print(update(&x,3),put(4,&x),next(&x),next(&xs[0]))
+y=8
+print(swap(&y,&xs[0]),swap(&xs[0],&xs[1]),y,xs)
+'''
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"3 4 5 11\n11 20 11 [20, 8]\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.assertIn(b"pointer(",self.report(source,"next").stdout)
+        self.assertIn(b"cannot write through a const pointer",self.report(
+            "generic T\nbad(const T *p) { *p=1; return *p }","bad",1).stderr)
+        self.source("generic T\nput(T *p,T v) { *p=v; return *p }\nint8 x=1\nprint(put(&x,256))")
+        self.command("check","--require-algebraic-result",status=1)
+        self.source("generic T\nswap(restrict T *a,T *b) { tmp=*a; *a=*b; *b=tmp; return *a }\nx=1\nprint(swap(&x,&x))")
+        self.assertIn(b"disjoint",self.command("check","--require-algebraic-result",status=1).stderr)
+
+    def test_generic_record_pointer_patterns_project_invariant_arguments(self):
+        source = '''generic T
+struct Box { T x }
+generic T
+read(const Box(T) *p) { return p->x }
+generic T
+write(Box(T) *p,T v) { p->x=v; return p->x }
+generic T
+part(Box(T) *p) { return &p->x }
+generic T
+leaf(Box(Box(T)) *p) { return &p->x.x }
+caller(b) { return write(&b,4) }
+generic T
+pass(T *p) { return p }
+b=Box((int8)3)
+xs=[Box((int8)5)]
+print(caller(b), read(&b), write(&xs[0],6))
+r=pass(part(&b))
+q=pass(part(&xs[0]))
+*r+=7
+*q+=9
+nested=Box(Box(3))
+*leaf(&nested)*=2
+print(b.x,xs[0].x,nested.x.x)
+'''
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"4 3 6\n10 15 6\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        bad="generic T\nstruct Box { T x }\ngeneric T\nbad(const Box(T) *p) { p->x=1; return p->x }"
+        self.assertIn(b"cannot write through a const pointer", self.report(bad,"bad",1).stderr)
+        self.source("generic T\npass(T *p){return p}\nxs=[1,2]\np=pass(&xs[0])\nxs.append(3)\nprint(*p)")
+        self.assertIn(b"borrowed element may have moved",self.command("check","--require-algebraic-result",status=1).stderr)
+
     def test_principal_borrowed_writes_keep_the_pointee_type(self):
         source = """
 put(int *p, int replacement) { *p = replacement; return *p }
