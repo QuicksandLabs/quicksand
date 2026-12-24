@@ -397,8 +397,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case ATOMIC_OP: {
         AtomicAction action = (op->imm >> 8) & 255;
         Type type = op->imm & 255;
-        if (!op->cell || (op->imm & ATOMIC_INDIRECT) || (action != ATOM_LOAD && action != ATOM_STORE) ||
-            (type != BOOL && !integer(type)))
+        (void)action;
+        if (!op->cell || (op->imm & ATOMIC_INDIRECT) || (type != BOOL && !integer(type)))
             r_unsupported(e, op->token, "this atomic operation");
         break;
     }

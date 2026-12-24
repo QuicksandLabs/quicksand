@@ -11,8 +11,8 @@ static void normalize_checked(Risc *e, Type type, RRegister value, Label *fail) 
     } else r_extend(e, value, value, bits, unsigned_type(type));
 }
 
-static void arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister b,
-                       RRegister dst, Label *fail) {
+void r_arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister b,
+                  RRegister dst, Label *fail) {
     bool uns = unsigned_type(type);
     unsigned bits = width(type);
     if (kind == NEG) {
@@ -46,7 +46,7 @@ static void arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister
 
 static void saturation(Risc *e, Type type, Operator kind, RRegister a, RRegister b) {
     Label *limit = r_label(), *done = r_label();
-    arithmetic(e, type, kind, a, b, RR_T2, limit);
+    r_arithmetic(e, type, kind, a, b, RR_T2, limit);
     r_jump(e, done);
     r_bind(e, limit);
     bool uns = unsigned_type(type);
@@ -147,7 +147,7 @@ void r_math(Risc *e, RFunction *f, Instruction *op) {
     } else if (kind >= BIT_AND && kind <= BIT_XOR) r_binary(e, kind, dst, a, b);
     else if (kind <= MUL || kind == NEG) {
         if (overflow && (dst == a || dst == b)) dst = RR_T2;
-        arithmetic(e, type, kind, a, b, dst, overflow);
+        r_arithmetic(e, type, kind, a, b, dst, overflow);
     } else r_unsupported(e, op->token, "this arithmetic operator");
     r_write(e, f, op->dst, 0, dst);
 }
@@ -223,7 +223,7 @@ void r_intrinsic(Risc *e, RFunction *f, Instruction *op) {
         }
     } else if (kind >= CHECKED_ADD && kind <= CHECKED_MUL) {
         Label *fail = op->reasons & ABSENT_MASK ? r_failure(e, op->token, R_ABSENT) : NULL;
-        arithmetic(e, type, (Operator)(kind - CHECKED_ADD), a, b, RR_T2, fail);
+        r_arithmetic(e, type, (Operator)(kind - CHECKED_ADD), a, b, RR_T2, fail);
     } else if (kind >= SATURATING_ADD && kind <= SATURATING_MUL)
         saturation(e, type, (Operator)(kind - SATURATING_ADD), a, b);
     else r_integer(e, op, a, b);
