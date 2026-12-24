@@ -693,14 +693,7 @@ bool iterate_yielding_call(Check *s, Node *n) {
     return true;
 }
 
-void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
-    Token *site = call->token;
-    if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion)
-        unsupported(f->name, "a generic, constrained or limited generator function driven by a for loop");
-    for (YieldLoop *at = s->yielding; at; at = at->outer)
-        if (at->function == f) unsupported(site, "a generator function that drives itself recursively");
-    yielding_body(f->body, 0);
-    f->driven = true;
+static Check generator_call(Check *s, Node *call, Function *f) {
     Ref args[MAX_ARGS];
     int count = 0;
     if (call->kind == METHOD) {
@@ -732,6 +725,9 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
     g.switching = NULL;
     g.virtual_self = 0;
     g.bindings = (TypeBindings){0};
+    g.paused_caller = NULL;
+    g.paused_function = NULL;
+    g.paused_end = NULL;
     for (int i = 0; i < count; ++i) {
         Ref binding = local_slot(&g, f->params[i].name, args[i]);
         Variable *var = declare(&g, f->params[i].name, binding, true);
@@ -742,15 +738,104 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
         g.receiver = lookup(&g, f->params[0].name, false);
         bind_fields(&g, f);
     }
-    y->caller = s;
+    return g;
+}
+
+static void limited_generator(Function *f) {
+    if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion)
+        unsupported(f->name, "a generic, constrained or limited generator function driven by a for loop");
+}
+
+void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
+    Token *site = call->token;
+    limited_generator(f);
+    for (YieldLoop *at = s->yielding; at; at = at->outer)
+        if (at->function == f) unsupported(site, "a generator function that drives itself recursively");
+    yielding_body(f->body, 0);
+    f->driven = true;
+    Check g = generator_call(s, call, f);
+    if (!y->caller) y->caller = s;
     y->function = f;
     y->end = label();
+    if (!y->exit) y->exit = y->end;
     y->outer = s->yielding;
     g.yielding = y;
     statement(&g, f->body);
     leave(&g, NULL);
     s->write_clock = g.write_clock;
     bind_label(s, y->end);
+}
+
+static void paused_body(Node *n, unsigned depth);
+
+static Function *called_generator(Module *m, Function *at, Node *call) {
+    if (call->kind == METHOD && at->receiver && call->a->kind == IDENT && is(call->a->token, "this")) {
+        Function *f = declared_method(at->receiver, call->name);
+        return f && f->receiver == at->receiver ? f : NULL;
+    }
+    if (call->kind != CALL || call->a->kind != IDENT) return NULL;
+    Function *f = resolve(m, call->a->token);
+    for (Import *i = m->imports; !f && i; i = i->next)
+        if (!i->qualified && i->module && is(call->a->token, i->alias->text)) f = resolve_public(i->module, call->a->token);
+    return f && !f->receiver && !f->member && !f->test && !f->implicit ? f : NULL;
+}
+
+static bool calls_generator(Module *m, Function *at, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == EVAL && n->a && (n->a->kind == CALL || n->a->kind == METHOD)) {
+            Function *f = called_generator(m, at, n->a);
+            if (f && f->yields) return true;
+        }
+        if (calls_generator(m, at, n->a, depth + 1) || calls_generator(m, at, n->b, depth + 1) ||
+            calls_generator(m, at, n->c, depth + 1) || calls_generator(m, at, n->d, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+void propagate_yields(Program *program) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (Module *m = program->modules; m; m = m->next)
+            for (Function *f = m->functions; f; f = f->next) {
+                if (f->yields || f->test || f->implicit || !f->body) continue;
+                if (calls_generator(m, f, f->body, 0)) f->yields = changed = true;
+            }
+    }
+}
+
+bool pausable_call(Check *s, Node *call) {
+    if (!s->yielding && !s->resumable) return false;
+    if (call->kind != CALL && call->kind != METHOD) return false;
+    Function *f = yielding_function(s, call);
+    if (!f) return false;
+    if (s->yielding) {
+        YieldLoop *outer = s->yielding, y = *outer;
+        y.end = NULL;
+        drive_generator(s, call, f, &y);
+        outer->item = y.item;
+        outer->typed = y.typed;
+        return true;
+    }
+    Token *site = call->token;
+    limited_generator(f);
+    if (f == s->instance->function->resumable) unsupported(site, "a stored generator that calls itself");
+    for (Check *at = s; at; at = at->paused_caller)
+        if (at->paused_function == f) unsupported(site, "a stored generator that calls itself");
+    paused_body(f->body, 0);
+    f->driven = true;
+    Check g = generator_call(s, call, f);
+    g.resumable = s->resumable;
+    g.paused_caller = s;
+    g.paused_function = f;
+    g.paused_end = label();
+    statement(&g, f->body);
+    leave(&g, NULL);
+    s->write_clock = g.write_clock;
+    bind_label(s, g.paused_end);
+    return true;
 }
 
 Ref yield_to_loop(Check *g, Node *n) {
@@ -770,7 +855,7 @@ Ref yield_to_loop(Check *g, Node *n) {
     Check *s = y->caller;
     Node *each = y->loop;
     if (g->write_clock > s->write_clock) s->write_clock = g->write_clock;
-    Loop loop = {.step = label(), .end = y->end, .node = each, .outer = s->loop,
+    Loop loop = {.step = label(), .end = y->exit, .node = each, .outer = s->loop,
                  .scope = s->vars, .entry_clock = s->write_clock};
     s->loop = &loop;
     if (y->each) {
@@ -955,6 +1040,13 @@ void resumable_finish(Check *s, Function *step) {
 
 bool resumable_return(Check *s, Node *n) {
     if (n->kind == BECOME || n->a) error(n->token, "a stored generator returns no value");
+    if (s->paused_end) {
+        for (Variable *v = s->vars; v; v = v->next)
+            if (linear(v->ref.type)) emit(s, n->token, END_BINDING, v->ref.slot, 0, 0, 0);
+        if (s->guards) leave_context(s, n->token, true);
+        jump(s, n->token, JUMP, 0, s->paused_end);
+        return true;
+    }
     finish_frame(s, n->token);
     s->bare_return = true;
     return true;
@@ -986,24 +1078,26 @@ Ref resumable_yield(Check *s, Node *n) {
     frame_store(s, site, FRAME_ITEM, item);
     int saved[FRAME_FIELDS], fields[FRAME_FIELDS];
     unsigned count = 0;
-    for (Variable *v = s->vars; v; v = v->next) {
-        if (v == r->frame || !v->ref.slot || v->ref.slot <= s->instance->arguments) continue;
-        if (!saved_type(v->ref.type) || value_slots(v->ref.type) != 1)
-            unsupported(v->name, "a stored generator keeping a value other than a number or bool across a yield");
-        saved[count] = v->ref.slot;
-        fields[count] = frame_field(s, v->name, v->ref.slot);
-        ++count;
-    }
-    for (Loop *loop = s->loop; loop; loop = loop->outer) {
-        if (loop->node->kind == EACH &&
-            (!loop->carried[0] || (loop->source >= 0 && (!loop->source || loop->source > s->instance->arguments))))
-            unsupported(loop->node->token, "a loop over something other than a range or a generator parameter, around a yield");
-        for (int j = 0; j < 2; ++j) {
-            int slot = loop->carried[j];
-            if (!slot) continue;
-            saved[count] = slot;
-            fields[count] = frame_field(s, site, slot);
+    for (Check *c = s; c; c = c->paused_caller) {
+        for (Variable *v = c->vars; v; v = v->next) {
+            if (v == r->frame || !v->ref.slot || v->ref.slot <= s->instance->arguments) continue;
+            if (!saved_type(v->ref.type) || value_slots(v->ref.type) != 1)
+                unsupported(v->name, "a stored generator keeping a value other than a number or bool across a yield");
+            saved[count] = v->ref.slot;
+            fields[count] = frame_field(s, v->name, v->ref.slot);
             ++count;
+        }
+        for (Loop *loop = c->loop; loop; loop = loop->outer) {
+            if (loop->node->kind == EACH &&
+                (!loop->carried[0] || (loop->source >= 0 && (!loop->source || loop->source > s->instance->arguments))))
+                unsupported(loop->node->token, "a loop over something other than a range or a generator parameter, around a yield");
+            for (int j = 0; j < 2; ++j) {
+                int slot = loop->carried[j];
+                if (!slot) continue;
+                saved[count] = slot;
+                fields[count] = frame_field(s, site, slot);
+                ++count;
+            }
         }
     }
     for (unsigned j = 0; j < count; ++j) emit(s, site, POINTER_STORE, 0, r->frame->ref.slot, saved[j], (uint64_t)fields[j]);

@@ -823,6 +823,7 @@ static bool lower_statement(Check *s, Node *n) {
         return false;
     case EVAL: {
         if (coverage_statement(s, n->a)) return false;
+        if (pausable_call(s, n->a)) return false;
         Instruction *before = s->instance->last;
         Ref v = expression(s, n->a, UNKNOWN);
         if (linear(v.type)) {

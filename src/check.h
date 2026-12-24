@@ -121,7 +121,7 @@ typedef struct YieldLoop {
     struct Check *caller;
     Node *loop;
     Function *function;
-    Label *end;
+    Label *end, *exit;
     Type item;
     bool typed;
     struct YieldLoop *outer;
@@ -190,6 +190,9 @@ struct Check {
     unsigned handled;
     YieldLoop *yielding;
     struct Resumable *resumable;
+    struct Check *paused_caller;
+    Function *paused_function;
+    Label *paused_end;
     OutcomeRow typed_handled;
     int depth, call_depth;
     unsigned statement_depth;
@@ -534,6 +537,8 @@ void resumable_finish(Check *s, Function *step);
 Ref resumable_yield(Check *s, Node *perform);
 bool resumable_return(Check *s, Node *n);
 Function *yielding_function(Check *s, Node *call);
+bool pausable_call(Check *s, Node *call);
+void propagate_yields(Program *program);
 void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y);
 Ref yield_to_loop(Check *s, Node *perform);
 bool generator_return(Check *s, Node *n);

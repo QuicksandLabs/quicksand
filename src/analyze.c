@@ -559,6 +559,7 @@ static Function *infer_batch(Program *p, Function *first) {
 void analyze(Program *program) {
     group_inputs(program);
     prepare_records(program);
+    propagate_yields(program);
     prepare_atomics(program);
     prepare_lemmas(program);
     resolve_destroyers(program);

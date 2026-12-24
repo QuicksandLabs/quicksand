@@ -246,6 +246,77 @@ let m = marks("abc", 2)
 for b in m { print(b) }
 """, "2\n4\n6\n8\n1.0\n0.5\n0.25\n0.125\nfalse\ntrue\nfalse\n")
 
+    def test_generators_call_helpers_that_yield(self):
+        self.output("""
+upto(int n) {
+    mut k = 0
+    while (k < n) {
+        if (k == 3) { return }
+        perform Yield(k * 100)
+        k += 1
+    }
+}
+mid(int a) {
+    perform Yield(a)
+    upto(a)
+    perform Yield(-a)
+}
+gen(int n) {
+    for i in 1..n {
+        let scale = i * 7
+        mid(i)
+        perform Yield(scale)
+    }
+}
+for x in gen(4) {
+    if (x == 200) { break }
+    print(x)
+}
+print(sum(gen(2)))
+let g = gen(5)
+mut seen = 0
+for x in g {
+    print(x)
+    seen += 1
+    if (seen == 9) { break }
+}
+print("pause")
+for x in g { print(x) }
+""", "1\n0\n-1\n7\n2\n0\n100\n-2\n14\n3\n0\n100\n121\n1\n0\n-1\n7\n2\n0\n100\n-2\n14\npause\n"
+             "3\n0\n100\n200\n-3\n21\n4\n0\n100\n200\n-4\n28\n5\n0\n100\n200\n-5\n35\n")
+
+    def test_a_function_that_only_calls_a_generator_is_one(self):
+        self.output("""
+class Grid {
+    int w
+
+    cells(int row) {
+        for c in 0..w - 1 { perform Yield(row * 10 + c) }
+    }
+
+    all(int rows) {
+        for r in 0..rows - 1 { this.cells(r) }
+    }
+}
+both(int a) {
+    pair(a)
+    pair(a + 1)
+}
+pair(int a) {
+    perform Yield(a)
+    perform Yield(a)
+}
+let grid = Grid(3)
+for x in grid.all(2) { print(x) }
+let g = both(5)
+for x in g { print(x) }
+""", "0\n1\n2\n10\n11\n12\n5\n5\n6\n6\n")
+
+    def test_generator_calls_do_not_recurse(self):
+        source = "down(int a) {\n    perform Yield(a)\n    if (a > 0) { down(a - 1) }\n}\n"
+        self.reject(source + "for x in down(3) { print(x) }\n", "a generator function that drives itself recursively")
+        self.reject(source + "let g = down(3)\nfor x in g { print(x) }\n", "a stored generator that calls itself")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "a stored generator is only consumed by a for loop")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
