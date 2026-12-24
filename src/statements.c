@@ -454,6 +454,7 @@ static void assignment(Check *s, Node *n) {
             bind_range_generator(s, n);
             return;
         }
+        if (!update && bind_paused_generator(s, n, name)) return;
         if (!n->name && !n->row_layout && s->program->has_views && bind_view(s, n, declared)) return;
         if (n->b->kind == CALL && n->b->a->kind == IDENT && bind_pool(s, n, declared)) return;
         if (!declared) declared = collection_hint(s, n);
@@ -545,6 +546,7 @@ static Ref owned_result(Check *s, Token *t, Ref result, Type declared) {
 
 static bool return_statement(Check *s, Node *n) {
     if (s->yielding) return generator_return(s, n);
+    if (s->resumable) return resumable_return(s, n);
     Function *f = s->instance->function;
     if (n->kind == BECOME) tail_position(s, n);
     if (updates_receiver(f)) {
@@ -785,7 +787,8 @@ static bool lower_statement(Check *s, Node *n) {
     }
     case FOR: case WHILE: return loop(s, n);
     case EACH:
-        if (!iterate_stored_generator(s, n) && !iterate_yielding_call(s, n)) each(s, n, UNKNOWN);
+        if (!iterate_stored_generator(s, n) && !iterate_paused_generator(s, n) && !iterate_yielding_call(s, n))
+            each(s, n, UNKNOWN);
         return false;
     case BREAK: case CONTINUE:
         if (!s->loop) error(t, "'%s' outside a loop", t->text);

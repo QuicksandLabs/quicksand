@@ -61,6 +61,7 @@ typedef struct Variable {
     struct ListPlace *path;
     Function *bound;
     struct StoredGenerator *generator;
+    Function *stepper;
 } Variable;
 
 typedef enum { LIST_ITERATE, LIST_ASSIGN, LIST_RESIZE } ListUse;
@@ -101,6 +102,7 @@ typedef struct TextViewRead {
 
 typedef struct Loop {
     Label *step, *end;
+    int carried[2];
     Node *node;
     Variable *scope, *key, *object;
     Node *field;
@@ -186,6 +188,7 @@ struct Check {
     unsigned jump_steps;
     unsigned handled;
     YieldLoop *yielding;
+    struct Resumable *resumable;
     OutcomeRow typed_handled;
     int depth, call_depth;
     unsigned statement_depth;
@@ -523,6 +526,12 @@ void bind_range_generator(Check *s, Node *assignment);
 Ref next_range_generator(Check *s, Node *n, Variable *variable);
 bool iterate_stored_generator(Check *s, Node *loop);
 bool iterate_yielding_call(Check *s, Node *loop);
+bool bind_paused_generator(Check *s, Node *assignment, Token *name);
+bool iterate_paused_generator(Check *s, Node *loop);
+void resumable_start(Check *s, Function *step);
+void resumable_finish(Check *s, Function *step);
+Ref resumable_yield(Check *s, Node *perform);
+bool resumable_return(Check *s, Node *n);
 Function *yielding_function(Check *s, Node *call);
 void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y);
 Ref yield_to_loop(Check *s, Node *perform);

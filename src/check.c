@@ -829,10 +829,11 @@ static Ref lower(Check *s, Node *n, Type expected) {
             if (!units) error(t, "generic size is not yet bound");
             return constant(s, t, I32, units);
         }
-        if (!lookup(s, t, false)) {
+        Variable *named = lookup(s, t, false);
+        if (!named) {
             Function *f = named_function(s, t);
             if (f) return function_value(s, t, f);
-        }
+        } else if (named->stepper) error(t, "a stored generator is only consumed by a for loop");
         Variable *v = lookup(s, t, true);
         if (pool_layout(v->ref.type)) error(t, "a pool owner cannot be copied, borrow its address");
         if (v->ref.merged && s->variant_source != n && record(v->ref.type) && record(v->ref.type)->tag_type)

@@ -152,6 +152,80 @@ print(list(squares(3)), sum(squares(4)))
 print(list(Box(["a", "b"]).loud()))
 """, "[0, 1, 4, 9] 30\n[a!, b!]\n")
 
+    def test_stored_generators_pause_and_resume(self):
+        self.output(COUNTDOWN + """
+grid(int rows, int cols) {
+    for r in 0..rows - 1 {
+        for c in 0..cols - 1 {
+            if (r == 2 && c == 1) { return }
+            perform Yield(r * 10 + c)
+        }
+        perform Yield(-1)
+    }
+}
+let g = countdown(5)
+for x in g {
+    print(x)
+    if (x == 3) { break }
+}
+for x in g { print(x) }
+for x in g { print("never") }
+let cells = grid(3, 3)
+mut seen = 0
+for v in cells {
+    seen += 1
+    if (seen == 4) { break }
+}
+for v in cells { print(v) }
+""", "5\n4\n3\n2\n1\n10\n11\n12\n-1\n20\n")
+
+    def test_stored_generators_nest_and_see_handlers(self):
+        self.output(COUNTDOWN + """
+class Scale {
+    handle { Ask(x), k => k(x * 100) }
+}
+scaled(int n) {
+    for i in 1..n { perform Yield(perform Ask(i)) }
+}
+int panic split(int n) {
+    let g = scaled(n)
+    mut total = 0
+    for v in g {
+        total += v
+        if (v == 200) { break }
+    }
+    for v in g { total += v * 1000 }
+    return total
+}
+apply (s = Scale()) { print(split(4)) }
+let outer = countdown(2)
+let inner = countdown(2)
+for a in outer {
+    for b in inner { print(a, b) }
+    print(a)
+}
+""", "700300\n2 2\n2 1\n2\n1\n")
+
+    def test_stored_generators_compile_to_a_step_function(self):
+        self.source(COUNTDOWN + """
+let g = countdown(3)
+for x in g { print(x) }
+""")
+        self.assertEqual(self.command("run").stdout, b"3\n2\n1\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<countdown.next>", listing)
+
+    def test_stored_generator_limits(self):
+        self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "a stored generator is only consumed by a for loop")
+        self.reject("gen(str s) { perform Yield(1) }\nlet g = gen(\"a\")\nfor x in g { print(x) }\n",
+                    "a stored generator parameter other than a declared integer")
+        self.reject("gen(list(int) xs) {\n    for x in xs { perform Yield(x) }\n}\nlet g = gen([1])\n"
+                    "for x in g { print(x) }\n", "a loop other than a counted range inside a stored generator")
+        self.reject("gen(int n) {\n    let s = str(n)\n    perform Yield(n)\n    print(s)\n}\nlet g = gen(1)\n"
+                    "for x in g { print(x) }\n", "keeping a value other than an integer or bool across a yield")
+        self.reject("gen(int n) { perform Yield(n == 1) }\nlet g = gen(1)\nfor x in g { print(x) }\n",
+                    "a stored generator yielding something other than an integer")
+
     def test_generator_function_errors(self):
         self.reject("gen() {\n    perform Yield(1)\n    perform Yield(\"two\")\n}\nfor x in gen() { print(x) }\n",
                     "cannot convert str to int")
