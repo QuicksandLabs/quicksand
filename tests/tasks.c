@@ -4,6 +4,8 @@
 #include "outcome_entry.h"
 #include "nested_list_api.h"
 #include "nested_list_cells.h"
+#include "header_list_api.h"
+#include "header_list_cells.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -705,6 +707,26 @@ static unsigned native_owned_nested_list_worker(State *s, uint64_t *out, const u
     return OUTCOME_ERROR_TAG;
 }
 
+static unsigned native_owned_header_list_worker(State *s, uint64_t *out, const uint64_t *args,
+                                               uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
+    (void)out;
+    (void)unused;
+    (void)secondary;
+    PackedList list = {0};
+    unsigned char *header = NULL;
+    if (rt_new_header_list(s, &list, 2)) return s->tag;
+    for (unsigned j = 0; j < 2; ++j)
+        if (rt_unique_format_whole_integer(s, &header, args[0] + j, 0) ||
+            rt_push_header_list(s, &list, &header)) {
+            rt_drop_unique_whole_text(&header);
+            rt_drop_header_list(&list);
+            return s->tag;
+        }
+    __builtin_memcpy(payload, &list, sizeof(list));
+    __builtin_memcpy(payload + sizeof(list), args, WHOLE_SLOT_SIZE);
+    return OUTCOME_ERROR_TAG;
+}
+
 static NativeOutcomePair native_nested_worker(State *s, uint64_t *out, const uint64_t *args,
                                                uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
@@ -878,6 +900,36 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
             rt_drop_nested_list(&value);
         } else {
             rt_release_reason_owned_nested_native(&s->reason);
+            s->reason = (ReasonPayload){0};
+        }
+        rt_catch_discard(s);
+    }
+    owned->alternatives[0].payload_type = 262;
+    fields[0].type = LIST | STR;
+    fields[0].drop_kind = NATIVE_DIAGNOSTIC_DROP_HEADER_LIST;
+    for (unsigned j = 0; j < 64; ++j) {
+        uint64_t arg = j + 100;
+        assert(!rt_task_spawn_native_outcome_raw(s, pending + j, &arg, (uintptr_t)native_owned_header_list_worker, layout, owned));
+    }
+    for (unsigned j = 0; j < 64; ++j) {
+        assert(rt_task_await_native_outcome_raw(s, &result, pending + j, &list_output, 1) == ERROR);
+        assert(!pending[j] && native_reason_word(s->reason, 2 * WHOLE_SLOT_SIZE, 262) == j + 100);
+        if (j & 1u) {
+            PackedList value = {0};
+            rt_native_outcome_take_header_list(s, &value, 0);
+            assert(value.allocation && value.length == 2 && !native_reason_word(s->reason, 0, 262) &&
+                   !native_reason_word(s->reason, WHOLE_SLOT_SIZE, 262));
+            for (unsigned k = 0; k < 2; ++k) {
+                unsigned char *header = header_cell(value, k);
+                unsigned v = j + 100 + k;
+                assert(whole_text_length(header) == 3 &&
+                       header[TEXT_PREFIX] == '0' + v / 100 &&
+                       header[TEXT_PREFIX+1] == '0' + v / 10 % 10 &&
+                       header[TEXT_PREFIX+2] == '0' + v % 10);
+            }
+            rt_drop_header_list(&value);
+        } else {
+            rt_release_reason_owned_header_native(&s->reason);
             s->reason = (ReasonPayload){0};
         }
         rt_catch_discard(s);

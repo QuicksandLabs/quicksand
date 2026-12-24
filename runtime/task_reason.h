@@ -120,7 +120,8 @@ static inline void drop_native_text_fields(ReasonPayload reason, void (*drop)(un
 }
 
 static inline __attribute__((always_inline)) void drop_native_outcome_fields_ex(ReasonPayload reason, void (*drop_text)(unsigned char *),
-                                               void (*drop_list)(PackedList), void (*drop_nested)(PackedList)) {
+                                               void (*drop_list)(PackedList), void (*drop_nested)(PackedList),
+                                               void (*drop_headers)(PackedList)) {
     const NativeDiagnosticPacket *packet = native_reason_packet(reason);
     const NativeDiagnosticAlternative *item = packet->alternative;
     const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
@@ -133,13 +134,15 @@ static inline __attribute__((always_inline)) void drop_native_outcome_fields_ex(
             drop_list(native_outcome_list_field(packet, f.offset));
         } else if (drop_nested && f.drop_kind == NATIVE_DIAGNOSTIC_DROP_NESTED_LIST) {
             drop_nested(native_outcome_list_field(packet, f.offset));
+        } else if (drop_headers && f.drop_kind == NATIVE_DIAGNOSTIC_DROP_HEADER_LIST) {
+            drop_headers(native_outcome_list_field(packet, f.offset));
         }
     }
 }
 
 static inline __attribute__((always_inline)) void drop_native_outcome_fields(ReasonPayload reason,
                                                void (*drop_text)(unsigned char *), void (*drop_list)(PackedList)) {
-    drop_native_outcome_fields_ex(reason, drop_text, drop_list, NULL);
+    drop_native_outcome_fields_ex(reason, drop_text, drop_list, NULL, NULL);
 }
 
 static inline NativeDiagnosticTarget native_diagnostic_target(unsigned char *storage, size_t stride,

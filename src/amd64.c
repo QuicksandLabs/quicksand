@@ -198,6 +198,26 @@ static unsigned runtime_closure(const RuntimeImage *image, const Encoder *e, con
     return count;
 }
 
+static unsigned native_outcome_release_helper(Program *p, bool native_only) {
+    if (p->has_native_owned_header_outcomes) {
+        if (p->has_native_nested_outcomes)
+            return native_only ? rt_release_reason_nested_header_native_only : rt_release_reason_owned_nested_header_native;
+        return native_only ? rt_release_reason_header_native_only : rt_release_reason_owned_header_native;
+    }
+    if (p->has_native_nested_outcomes)
+        return native_only ? rt_release_reason_nested_native_only : rt_release_reason_owned_nested_native;
+    if (p->has_native_list_outcomes)
+        return native_only ? rt_release_reason_list_native_only : rt_release_reason_owned_list_native;
+    return native_only ? rt_release_reason_native_only : rt_release_reason_owned_native;
+}
+
+static unsigned native_outcome_launch_helper(Program *p) {
+    if (p->has_native_header_outcomes)
+        return p->has_native_nested_outcomes ? rt_typed_collection_launch : rt_typed_header_launch;
+    return p->has_native_nested_outcomes ? rt_typed_nested_launch :
+           p->has_native_list_outcomes ? rt_typed_list_launch : rt_typed_launch;
+}
+
 static unsigned *reason_redirects(Program *program, const RuntimeImage *image, const bool *live, ImageKind kind) {
     bool external = kind == LIBRARY_IMAGE || program->library;
     for (Instance *i = program->instances; i && !external; i = i->next)
@@ -215,11 +235,7 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     const unsigned pairs[][2] = {
         {rt_fail_code, !native && codes ? rt_fail_code_only : rt_fail_code},
         {rt_release_reason_payload, program->has_owned_native_outcomes ?
-            (!external && !generic && !owned_header ?
-                (program->has_native_nested_outcomes ? rt_release_reason_nested_native_only :
-                 program->has_native_list_outcomes ? rt_release_reason_list_native_only : rt_release_reason_native_only) :
-                (program->has_native_nested_outcomes ? rt_release_reason_owned_nested_native :
-                 program->has_native_list_outcomes ? rt_release_reason_owned_list_native : rt_release_reason_owned_native)) :
+            native_outcome_release_helper(program, !external && !generic && !owned_header) :
             native && (external || generic) ? rt_release_reason_payload :
             owned_header ? rt_release_reason_header : rt_release_reason_code},
         {rt_reason_view, native ? rt_reason_view_native_checked : codes ? rt_reason_view_code : rt_reason_view_header},
@@ -1243,7 +1259,9 @@ static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relati
         unsigned offset = e->function->outcome_payload_offset + relative;
         if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS) {
             Storage home = e->function->storage[slot];
-            if (!home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home ||
+            bool headers = native_header_list_type(type);
+            if (headers ? !home.header_list_home || home.header_list_alias :
+                !home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home ||
                 (nested_scalar_list_type(type) != (native_nested_list_home(home) != UNKNOWN)))
                 fatal("typed outcome field lacks native unique list storage");
             if (mode == PAYLOAD_FROM_SLOTS) {
@@ -1259,7 +1277,8 @@ static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relati
                 context(e);
                 address(e, SI, slot);
                 load_constant(e, DX, relative);
-                helper(e, nested_scalar_list_type(type) ? rt_native_outcome_take_nested_list : rt_native_outcome_take_list);
+                helper(e, headers && !home.header_list_static ? rt_native_outcome_take_header_list :
+                           nested_scalar_list_type(type) ? rt_native_outcome_take_nested_list : rt_native_outcome_take_list);
             }
         } else if (mode == PAYLOAD_TO_CALLER) {
             for (unsigned j = 0; j < 2; ++j) {
@@ -2243,7 +2262,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         machine_op(e, op);
         return;
     }
-    if (e->function->storage[op->dst].header_list_home) {
+    if (e->function->storage[op->dst].header_list_home && op->op != CATCH) {
         bool static_cells = e->function->storage[op->dst].header_list_static;
         if (e->function->storage[op->dst].header_list_alias) {
             if (op->op == DROP) return;
@@ -4819,8 +4838,9 @@ static Instruction *operation(Encoder *e, Instruction *op) {
     if ((op->op == COPY || op->op == TEXT_REPEAT || op->op == STRING_OP) &&
         op->dst > 0 && op->dst < e->function->slots && op->a > 0 && op->a < e->function->slots) {
         Storage home = e->function->storage[op->dst];
-        unique = home.unique_owner && (home.text_home == TEXT_HOME_OWNED ||
-                 (op->op == COPY && home.list_home && !home.borrowed_list && !home.slice_home));
+        unique = (home.unique_owner && (home.text_home == TEXT_HOME_OWNED ||
+                 (op->op == COPY && home.list_home && !home.borrowed_list && !home.slice_home))) ||
+                 (op->op == COPY && home.header_list_home && !home.header_list_alias);
     }
     bool transfer = unique && (last_copy(e, op) || last_repeat(e, op) || last_validation(e, op));
     Instruction *active = cover_before(e, op);
@@ -5588,7 +5608,9 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
     hidden |= (type & TAINT) != 0;
     if (native_outcome_list_payload(type)) {
         RootField field = {.name = hidden ? "" : name, .type = type, .offset = offset,
-                           .drop_kind = nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST : NATIVE_DIAGNOSTIC_DROP_LIST};
+                           .drop_kind = nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST :
+                (native_header_list_type(type) && native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED) ?
+                    NATIVE_DIAGNOSTIC_DROP_HEADER_LIST : NATIVE_DIAGNOSTIC_DROP_LIST};
         append(fields, &field, sizeof(field));
         return;
     }
@@ -5680,7 +5702,7 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
             size_t length = strlen(source[k].name);
             if (length > UINT16_MAX) error(i->function->name, "root diagnostic field name too long");
             wire[k] = (NativeDiagnosticField){.offset = source[k].offset, .name_offset = (uint32_t)blob.size,
-                .name_length = (uint16_t)length, .type = (uint8_t)(string(source[k].type) ?
+                .name_length = (uint16_t)length, .type = (uint8_t)((string(source[k].type) || native_header_list_type(source[k].type)) ?
                 unqualified(source[k].type) : unqualified(source[k].type) & ~WRAP), .drop_kind = source[k].drop_kind};
             append(&blob, source[k].name, length);
         }
@@ -5789,7 +5811,7 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         encode(e, 0x4c, 0x8d, 0x0d);
         patch(e)->label = e->resolve_cpu;
     } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);
-    helper(e, controlled ? trial_helper(e) : typed_root ? (p->has_native_nested_outcomes ? rt_typed_nested_launch : p->has_native_list_outcomes ? rt_typed_list_launch : rt_typed_launch) :
+    helper(e, controlled ? trial_helper(e) : typed_root ? native_outcome_launch_helper(p) :
               launch_helper(e, i == p->main && i->typed_plain_packet));
     encode(e, 0x09, 0xc3);
     if (!controlled && cover_detailed(p)) {
@@ -6046,7 +6068,7 @@ Buffer executable(Program *p) {
     const RuntimeImage *image = runtime_image(&e);
     if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
     unsigned entry_helper = p->main && (typed_outcome_return(p->main) || p->main->diagnostic_result_stride) ?
-                            (p->has_native_nested_outcomes ? rt_typed_nested_launch : p->has_native_list_outcomes ? rt_typed_list_launch : rt_typed_launch) :
+                            native_outcome_launch_helper(p) :
                             p->trials ? trial_helper(&e) : launch_helper(&e, p->main && p->main->typed_plain_packet);
     unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
     unsigned start_helper = slots ? rt_target_startup : rt_startup;

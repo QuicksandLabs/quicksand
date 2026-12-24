@@ -209,6 +209,10 @@ def commands(tool, large):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "10", "--quiet", "--multi-property", "-D", f"NESTED_OUTCOME_TAKE={take}",
                    "tests/verification/native_outcome_nested_ownership.c"]
+        for mode in range(3):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+                   "--unwind", "10", "--quiet", "--multi-property", "-D", f"HEADER_OUTCOME_MODE={mode}",
+                   "tests/verification/native_outcome_header_ownership.c"]
         for mode in range(4):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "8", "--quiet", "--multi-property", "-D", f"CLONE_FAILURE={mode}",

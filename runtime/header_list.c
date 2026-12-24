@@ -8,27 +8,27 @@
  * descriptor, length, width or ownership tag. No element is shared. */
 #include "header_list_cells.h"
 
-static void release_headers(PackedList list) {
+void release_unique_header_list(PackedList list) {
     for (size_t j = 0; j < list.length; ++j)
         release_unique_whole_text(header_cell(list, j));
     release_unique_packed(list);
 }
 
 void rt_drop_header_list(PackedList *list) {
-    release_headers(*list);
+    release_unique_header_list(*list);
     *list = (PackedList){0};
 }
 
 void rt_move_header_list(PackedList *dst, PackedList *src) {
     if (dst == src) return;
-    release_headers(*dst);
+    release_unique_header_list(*dst);
     *dst = *src;
     *src = (PackedList){0};
 }
 
 void rt_release_header_list_frame(const void *slots, size_t count) {
     const PackedList *lists = slots;
-    for (size_t j = 0; j < count; ++j) release_headers(lists[j]);
+    for (size_t j = 0; j < count; ++j) release_unique_header_list(lists[j]);
 }
 
 static inline __attribute__((always_inline)) int new_header_list(State *s, PackedList *dst, unsigned capacity, bool static_cells) {
@@ -36,7 +36,7 @@ static inline __attribute__((always_inline)) int new_header_list(State *s, Packe
     Allocation *array = capacity ? acquire_unique(s, capacity * sizeof(unsigned char *)) : NULL;
     if (capacity && !array) return failure(s, E_MEMORY);
     if (static_cells) release_unique_packed(*dst);
-    else release_headers(*dst);
+    else release_unique_header_list(*dst);
     *dst = (PackedList){.allocation = array};
     return OK;
 }

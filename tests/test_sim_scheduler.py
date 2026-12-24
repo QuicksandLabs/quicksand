@@ -332,6 +332,29 @@ sim "owned messages" (runs=10,sched=Sim(threads=3)) {
         self.assertEqual(detail["scheduling"]["status"], "matched")
         self.assertEqual(detail["clock"]["status"], "matched")
 
+    def test_native_header_list_outcomes_in_deterministic_simulation(self):
+        self.source("""struct Bad {list(str) names;int code}
+noinline worker(int n) {
+    sleep(1ms)
+    if n<0 {return err(Bad([str(n),str(n+1)],n))}
+    return n
+}
+sim "owned names" (runs=5,sched=Sim(threads=3)) {
+    for n in [-3,9] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>{assert v==9}
+            err(Bad b)=>{assert b.names.len()==2 && b.code==-3}
+            err(_)=>{assert false}
+        }
+    }
+}
+""")
+        data,_=self.report("--seed=1","--no-cache")
+        detail=data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"],5)
+        self.assertEqual(detail["scheduling"]["status"],"matched")
+
     def test_native_typed_failure_destroyer_inside_simulated_worker(self):
         self.source("""linear(close,fail=rollback) struct Ticket {int id}
 close(Ticket t) { _=destruct t }

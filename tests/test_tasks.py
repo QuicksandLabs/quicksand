@@ -983,6 +983,84 @@ apply(sched=Scheduler(threads=WORKERS)) {
         failure = self.command("run", stdin=b"-3\n", status=1)
         self.assertEqual(failure.stderr, b"err at line 3: Bad {data=[-3, -2, -1], code=-3}\n")
 
+    def test_native_string_list_outcomes_move_and_borrow_headers(self):
+        source = """struct Bad {list(str) names;int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([str(n),str(n+1)],n))}
+    return n
+}
+noinline forward(int n) {
+    match worker(n) {ok(v)=>return v err(Bad b)=>return err(b) err(_)=>return 0}
+}
+apply(sched=Scheduler(threads=WORKERS)) {
+    for n in [-3,9] {
+        let a=spawn forward(n)
+        match await a {
+            ok(v)=>print(v)
+            err(Bad b)=>{let code=b.code;mut xs=b.names;xs.append(str(code+2));print(xs[0],xs[1],xs[2],xs.len(),code)}
+            err(_)=>print("other")
+        }
+    }
+}
+"""
+        for workers in (1,3):
+            self.source(source.replace("WORKERS",str(workers)))
+            self.assertEqual(self.command("run").stdout,b"-3 -2 -1 3 -3\n9\n")
+            asm=self.command("build","--asm","--no-cache").stdout
+            for helper in (b"<rt_new_header_list>",b"<rt_push_header_list>",b"<rt_native_outcome_take_header_list>",
+                           b"<rt_move_header_list>",b"<rt_release_reason_header_native_only>"):
+                self.assertIn(helper,asm)
+        self.source(source[:source.index("noinline forward")]+"print(worker(-3))\n")
+        self.assertEqual(self.command("run",status=1).stderr,b"err at line 3: Bad {names=[-3, -2], code=-3}\n")
+
+    def test_native_static_wide_string_list_outcome(self):
+        source = """struct Bad {list(utf16) names;int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([utf16("😀"),utf16("é𐐨")],n))}
+    return n
+}
+apply(sched=Scheduler(threads=3)) {
+    a=spawn worker(-3)
+    match await a {ok(v)=>print(v) err(Bad b)=>print(b.names[0],b.names[1],b.names.len(),b.code) err(_)=>print("other")}
+}
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,"😀 é𐐨 2 -3\n".encode())
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_native_outcome_take_list>",asm)
+        self.assertNotIn(b"<rt_native_outcome_take_header_list>",asm)
+        self.source(source[:source.index("apply(sched=")]+"print(worker(-3))\n")
+        self.assertEqual(self.command("run",status=1).stderr,"err at line 3: Bad {names=[😀, é𐐨], code=-3}\n".encode())
+
+    def test_native_string_list_secondary_and_discard(self):
+        self.source("""struct Bad {list(str) names;int code}
+struct Panic {list(utf16) names;int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([str(n),str(n+1)],n))}
+    return panic(Panic([utf16("é"),utf16("😀")],42))
+}
+apply(sched=Scheduler(threads=3)) {
+    spawn worker(-3)
+    spawn worker(-4)
+    spawn worker(0)
+}
+""")
+        result=self.command("run",status=1)
+        self.assertEqual(result.stderr,"panic at line 5: Panic {names=[é, 😀], code=42}\n"
+                         "secondary err at line 4: Bad {names=[-3, -2], code=-3}\n"
+                         "additional cleanup failures\n".encode())
+
+    def test_native_string_list_outcome_does_not_hide_mixed_lifetimes(self):
+        self.source("""struct Bad {list(str) names;int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([str(n)],n))}
+    if n==0 {return err(Bad(["static"],n))}
+    return n
+}
+print(worker(read_int(stdin)))
+""")
+        self.assertIn(b"incompatible or unproven string lifetimes",self.command("build",status=1).stderr)
+
     def test_native_nested_list_failure_moves_and_drops_inner_cells(self):
         source = """struct Bad {list(list(int)) numbers;int code}
 noinline worker(int n) {

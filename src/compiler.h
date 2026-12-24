@@ -644,8 +644,12 @@ static inline bool nested_scalar_list_type(Type type) {
            (integer(leaf) || floating(leaf) || unqualified(leaf) == BOOL);
 }
 
+static inline bool native_header_list_type(Type type) {
+    return list_depth(type) == 1 && !pointer_type(type) && !table_type(type) && string(element(type)) && !text_view_type(element(type));
+}
+
 static inline bool native_outcome_list_payload(Type type) {
-    return native_outcome_scalar_list(type) || nested_scalar_list_type(type);
+    return native_outcome_scalar_list(type) || nested_scalar_list_type(type) || native_header_list_type(type);
 }
 
 static inline int nested_list_store_operand(Instruction *op) {
@@ -810,7 +814,7 @@ struct Instance {
     int *whole_text_borrows;
     struct WholeTextLoanPlan *whole_text_plan;
     bool *worker_owned_text_slots;
-    uint8_t *outcome_text_slots, *outcome_list_slots;
+    uint8_t *outcome_text_slots, *outcome_list_slots, *outcome_header_slots;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, nested_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
@@ -998,7 +1002,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset;
     int module_count, instance_count, analysis_depth, record_depth;

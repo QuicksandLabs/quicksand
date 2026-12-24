@@ -13,6 +13,12 @@
 #if QS_DIAGNOSTIC_NESTED_LISTS
 #include "nested_list_cells.h"
 #endif
+#ifndef QS_DIAGNOSTIC_HEADER_LISTS
+#define QS_DIAGNOSTIC_HEADER_LISTS QS_DIAGNOSTIC_LISTS
+#endif
+#if QS_DIAGNOSTIC_HEADER_LISTS
+#include "header_list_cells.h"
+#endif
 
 typedef struct {
     unsigned char *data;
@@ -55,6 +61,25 @@ static inline void native_diagnostic_scalar_list(NativeDiagnosticText *out, Pack
 
 #endif
 
+static inline void native_diagnostic_header_text(NativeDiagnosticText *out, const unsigned char *header, bool wide) {
+    if (!header) return;
+    size_t length = whole_text_length(header);
+    const unsigned char *chars = header + TEXT_PREFIX;
+    if (!wide) {
+        native_diagnostic_piece(out, chars, length);
+        return;
+    }
+    for (size_t pos = 0; pos < length;) {
+        uint32_t scalar;
+        size_t count = decode_utf16(chars + 2 * pos, length - pos, &scalar);
+        if (!count) __builtin_trap();
+        unsigned char utf8[4];
+        size_t bytes = encode_utf8(utf8, scalar);
+        native_diagnostic_piece(out, utf8, bytes);
+        pos += count;
+    }
+}
+
 static inline void native_diagnostic_text(NativeDiagnosticText *out, const NativeDiagnosticPacket *packet) {
     const NativeDiagnosticAlternative *item = packet->alternative;
     const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
@@ -70,6 +95,19 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         shown = true;
         native_diagnostic_piece(out, base + f.name_offset, f.name_length);
         native_diagnostic_piece(out, "=", 1);
+        #if QS_DIAGNOSTIC_HEADER_LISTS
+        if ((f.type & LIST) && string(element(f.type)) &&
+            (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST || f.drop_kind == NATIVE_DIAGNOSTIC_DROP_HEADER_LIST)) {
+            PackedList list = native_outcome_list_field(packet, f.offset);
+            native_diagnostic_piece(out, "[", 1);
+            for (size_t j = 0; j < list.length; ++j) {
+                if (j) native_diagnostic_piece(out, ", ", 2);
+                native_diagnostic_header_text(out, header_cell(list, j), wide_string(element(f.type)));
+            }
+            native_diagnostic_piece(out, "]", 1);
+            continue;
+        }
+        #endif
         #if QS_DIAGNOSTIC_LISTS
         if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST) {
             PackedList list = native_outcome_list_field(packet, f.offset);
@@ -92,22 +130,7 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         #endif
         #endif
         if (string(f.type)) {
-            const unsigned char *header = native_outcome_text_field(packet, f.offset);
-            if (header) {
-                size_t length = whole_text_length(header);
-                const unsigned char *chars = header + TEXT_PREFIX;
-                if (wide_string(f.type)) {
-                    for (size_t pos = 0; pos < length;) {
-                        uint32_t scalar;
-                        size_t units = decode_utf16(chars + 2 * pos, length - pos, &scalar);
-                        if (!units) __builtin_trap();
-                        unsigned char utf8[4];
-                        size_t bytes = encode_utf8(utf8, scalar);
-                        native_diagnostic_piece(out, utf8, bytes);
-                        pos += units;
-                    }
-                } else native_diagnostic_piece(out, chars, length);
-            }
+            native_diagnostic_header_text(out, native_outcome_text_field(packet, f.offset), wide_string(f.type));
             continue;
         }
         uint64_t bits = scalar_cell_bits(payload + f.offset, f.type);

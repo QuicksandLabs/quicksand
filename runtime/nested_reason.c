@@ -5,10 +5,10 @@ void rt_release_reason_owned_nested_native(const ReasonPayload *reason) {
         release_legacy_reason(reason);
         return;
     }
-    drop_native_outcome_fields_ex(*reason, release_unique_whole_text, release_unique_packed, release_unique_nested_list);
+    drop_native_outcome_fields_ex(*reason, release_unique_whole_text, release_unique_packed, release_unique_nested_list, NULL);
 }
 
 void rt_release_reason_nested_native_only(const ReasonPayload *reason) {
     if (reason->form == REASON_NATIVE)
-        drop_native_outcome_fields_ex(*reason, release_unique_whole_text, release_unique_packed, release_unique_nested_list);
+        drop_native_outcome_fields_ex(*reason, release_unique_whole_text, release_unique_packed, release_unique_nested_list, NULL);
 }

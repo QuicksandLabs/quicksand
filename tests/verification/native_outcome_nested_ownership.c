@@ -53,13 +53,13 @@ int main(void) {
         PackedList moved = {0};
         assert(take_native_outcome_list_field(reason, 0, &moved));
         assert(moved.allocation == outer.allocation && moved.length == outer.length);
-        drop_native_outcome_fields_ex(reason, wrong_text, wrong_scalar, release_unique_nested_list);
+        drop_native_outcome_fields_ex(reason, wrong_text, wrong_scalar, release_unique_nested_list, NULL);
         assert(!outer_drops && !inner_drops[0] && !inner_drops[1]);
         rt_drop_nested_list(&moved);
         assert(!moved.allocation && !moved.length);
     }
     #else
-    drop_native_outcome_fields_ex(reason, wrong_text, wrong_scalar, release_unique_nested_list);
+    drop_native_outcome_fields_ex(reason, wrong_text, wrong_scalar, release_unique_nested_list, NULL);
     #endif
     assert(outer_drops == 1 && inner_drops[0] == 1 && inner_drops[1] == 1);
 }

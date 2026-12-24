@@ -173,6 +173,38 @@ apply(sched=Scheduler()) {
 }
 print(total)
 """),
+        "native-owned-header-list-outcome": Case("""
+struct Bad { list(str) names; int code }
+noinline worker(int n) {
+    if n%2==0 {return err(Bad([str(n),str(n+1)],n))}
+    return n
+}
+int64 total=0
+n=read_int(stdin)
+apply(sched=Scheduler()) {
+    for i in 1..n {
+        a=spawn worker(i)
+        match await a {ok(v)=>total+=(int64)v err(Bad b)=>total+=(int64)b.code+(int64)b.names[0].len()+(int64)b.names[1].len() err(_)=>total-=1}
+    }
+}
+print(total)
+""", f"{loops*(loops+1)//2+sum(len(str(j))+len(str(j+1)) for j in range(2,loops+1,2))}\n".encode(),
+             f"{loops}\n".encode(), reference_source="""
+struct Bad { int code }
+noinline worker(int n) {
+    if n%2==0 {return err(Bad(n))}
+    return n
+}
+int64 total=0
+n=read_int(stdin)
+apply(sched=Scheduler()) {
+    for i in 1..n {
+        a=spawn worker(i)
+        match await a {ok(v)=>total+=(int64)v err(Bad b)=>{names=[str(b.code),str(b.code+1)];total+=(int64)b.code+(int64)names[0].len()+(int64)names[1].len()} err(_)=>total-=1}
+    }
+}
+print(total)
+"""),
         "native-owned-nested-outcome": Case("""
 struct Bad { list(list(int)) numbers; int code }
 noinline worker(int n) {
