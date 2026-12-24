@@ -1591,6 +1591,25 @@ int64 result=0
 for i in 1..{loops} {{ result+=measure(i & 63) }}
 print(result)
 """, f"{10*loops+5*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "native-pointer-component-isolation": Case(f"""
+noinline inc(int *p) {{ *p+=1; return *p }}
+noinline dec(int *p) {{ *p-=1; return *p }}
+noinline raw(int n) {{
+    int xs[2]=[n,n+1]
+    p=&xs[0]
+    result=inc(p)
+    return result+xs[1]
+}}
+noinline legacy(list(int) ys) {{
+    p=&ys[0]
+    return dec(p)
+}}
+ys=[10,20]
+print(legacy(ys))
+int64 result=0
+for i in 1..{loops} {{ result+=raw(i & 63) }}
+print(result)
+""", f"9\n{2*loops+2*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
         "native-mixed-scalar-rest-pack": Case(f"""
 noinline total(int ...xs) {{ return xs.sum() }}
 noinline measure(list(int) xs,int n) heap(0) {{

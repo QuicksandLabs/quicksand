@@ -18,6 +18,7 @@
 #include "snapshot_graph.h"
 #include "static_loan_region.h"
 #include "argument_layout.h"
+#include "layout_components.h"
 #include "text_result.h"
 #include "direct_array_layout.h"
 #include "rest_pack_layout.h"
@@ -2050,24 +2051,6 @@ static bool slice_candidate(Instance *fn, Range *ranges, Instruction *op) {
 static void mark_list_width(Range *r, unsigned width) {
     if (r->list_width && r->list_width != width) r->list_blocked = true;
     else r->list_width = (uint8_t)width;
-}
-
-static int dependency_root(int *parents, int slot) {
-    int root = slot;
-    if (!parents[root]) parents[root] = root;
-    while (parents[root] != root) root = parents[root];
-    while (slot != root) {
-        int next = parents[slot];
-        parents[slot] = root;
-        slot = next;
-    }
-    return root;
-}
-
-static void link_dependency(int *parents, int first, int second) {
-    int a = dependency_root(parents, first), b = dependency_root(parents, second);
-    if (a < b) parents[b] = a;
-    else parents[a] = b;
 }
 
 static bool compact_list_storage(const Storage *slot) {
@@ -4953,25 +4936,82 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
     return true;
 }
 
-static void select_pointer_cells(Program *p) {
-    bool found = false;
-    for (Instance *i = p->instances; i; i = i->next) {
-        if (i->pointers && (i->external_imports || i->external_variant || i->exported)) goto reject;
-        for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == POINTER_VIEW && projected_width(op->imm)) { plan_rows(i); break; }
-        if (!cell_sources_stable(i, false, p->proof_budget)) goto reject;
-        for (Instruction *op = i->first; op; op = op->next) {
-            if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||
-                op->op == ARENA_RESET || (op->op >= NODE_NEW && op->op <= NODE_WRITE_VALUE)) goto reject;
-            if (op->op == POINTER_VIEW) found = true;
-            if ((op->op == POINTER_GET || op->op == POINTER_SET) && !op->cell_type) goto reject;
-            if (op->op == POINTER_EQUAL && (op->imm >> 31) && (op->imm & (1u << 30)) &&
-                (!(op->divisor >> 32) || !(uint32_t)op->divisor)) goto reject;
-            if (op->op == POINTER_OFFSET && op->cell_extent == UINT32_MAX) goto reject;
-        }
+static bool pointer_packet_type(Type type) {
+    return pointer_type(type) || borrowed_record(type);
+}
+
+static bool pointer_packet(Instance *i) {
+    if (pointer_packet_type(i->result) || (i->function->captures && i->pointers)) return true;
+    for (int j = 0; j < i->function->count; ++j)
+        if (pointer_packet_type(i->args[j])) return true;
+    OutcomeRow rows[] = {i->function->outcome_row, i->outcome_result};
+    for (unsigned k = 0; k < sizeof(rows) / sizeof(rows[0]); ++k)
+        for (size_t j = 0; j < rows[k].count; ++j)
+            if (pointer_packet_type(rows[k].items[j].payload)) return true;
+    return false;
+}
+
+static bool pointer_cells_eligible(Program *p, Instance *i) {
+    if (i->pointers && (i->external_imports || i->external_variant || i->exported)) return false;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == POINTER_VIEW && projected_width(op->imm)) { plan_rows(i); break; }
+    if (!cell_sources_stable(i, false, p->proof_budget)) return false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||
+            op->op == ARENA_RESET || (op->op >= NODE_NEW && op->op <= NODE_WRITE_VALUE)) return false;
+        if ((op->op == POINTER_GET || op->op == POINTER_SET) && !op->cell_type) return false;
+        if (op->op == POINTER_EQUAL && (op->imm >> 31) && (op->imm & (1u << 30)) &&
+            (!(op->divisor >> 32) || !(uint32_t)op->divisor)) return false;
+        if (op->op == POINTER_OFFSET && op->cell_extent == UINT32_MAX) return false;
     }
-    if (!found) goto reject;
+    return true;
+}
+
+static void select_pointer_cells(Program *p) {
+    size_t capacity = (size_t)p->instance_count + 1;
+    Instance **instances = allocate(capacity * sizeof(*instances));
+    unsigned *ordinals = allocate(capacity * sizeof(*ordinals));
+    int *parents = allocate(capacity * sizeof(*parents));
+    bool *blocked = allocate(capacity * sizeof(*blocked));
+    bool *eligible = allocate(capacity * sizeof(*eligible));
+    unsigned count = 0;
+    // Decide local addressability before temporarily assigning component
+    // indices; the analysis may itself inspect stable instance ordinals.
     for (Instance *i = p->instances; i; i = i->next) {
+        if (++count >= capacity) fatal("invalid native pointer instance count");
+        instances[count] = i;
+        ordinals[count] = i->ordinal;
+        eligible[count] = pointer_cells_eligible(p, i);
+    }
+    for (unsigned j = 1; j <= count; ++j) instances[j]->ordinal = j;
+    // A raw pointer and a legacy projected pointer are different ABIs.
+    // Every direct, virtual or worker edge carrying a pointer (including
+    // a borrowed aggregate) forces both endpoints to make the same
+    // selection. Scalar-only calls do not couple unrelated lifetimes.
+    for (unsigned j = 1; j <= count; ++j)
+        for (Instruction *op = instances[j]->first; op; op = op->next)
+            for (size_t k = 0; k < target_count(op); ++k) {
+                Instance *target = target_at(op, k);
+                if (!pointer_packet(target)) continue;
+                unsigned n = target->ordinal;
+                if (!n || n > count || instances[n] != target) eligible[j] = false;
+                else link_dependency(parents, (int)j, (int)n);
+            }
+    for (unsigned j = 1; j <= count; ++j) {
+        instances[j]->ordinal = ordinals[j];
+        blocked[dependency_root(parents, (int)j)] |= !eligible[j];
+    }
+    for (unsigned j = 1; j <= count; ++j) {
+        Instance *i = instances[j];
+        if (blocked[dependency_root(parents, (int)j)]) {
+            // No speculative local lifetime or ownership decision survives
+            // a rejected component.
+            for (Instruction *op = i->first; op; op = op->next) {
+                op->slice_plan = SLICE_LEGACY;
+                op->cell_read_alias = false;
+            }
+            continue;
+        }
         // Forwarding a pointer is also one native word, even when the
         // function does not itself form or dereference that pointer.
         i->native_cell_pointers = i->pointers != NULL;
@@ -5025,13 +5065,6 @@ static void select_pointer_cells(Program *p) {
                 Instance *target = target_at(op, j);
                 if (target->native_cell_pointers) target->typed_arguments = false;
             }
-        }
-    return;
-reject:
-    for (Instance *i = p->instances; i; i = i->next)
-        for (Instruction *op = i->first; op; op = op->next) {
-            op->slice_plan = SLICE_LEGACY;
-            op->cell_read_alias = false;
         }
 }
 

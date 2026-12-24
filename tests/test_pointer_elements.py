@@ -358,6 +358,41 @@ print(*p,xs[0].x,xs[0].y,xs[0].z)
                     self.assertIn(b"16-byte statically owned row list, no managed prefix", report)
                     self.assertIn(b"native indexed field store, statically unique row owner", report)
 
+    def test_pointer_representation_follows_only_pointer_carrying_call_edges(self):
+        source = """
+noinline inc(int *p) { *p+=1; return *p }
+noinline dec(int *p) { *p-=1; return *p }
+noinline int *forward(int *p) { return p }
+noinline raw(int n) {
+    xs=[n,n+1]
+    p=forward(&xs[0])
+    result=inc(p)
+    return result+xs[1]
+}
+noinline legacy(list(int) ys) {
+    p=&ys[0]
+    return dec(p)
+}
+xs=[10,20]
+print(legacy(xs),raw(6),xs)
+"""
+        self.source(source)
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,b"9 14 [10, 20]\n")
+            lower=self.command("lower","--target="+target).stdout.decode()
+            self.assertIn("form native cell address",lower)
+            self.assertIn("load native cell",lower)
+            self.assertIn("borrow indexed storage",lower)
+            self.assertIn("read borrowed element",lower)
+        # Forwarding the same projected pointer through a shared callee
+        # couples the component: mixing raw and descriptor ABI is invalid.
+        shared=source.replace("return dec(p)","return inc(forward(p))").replace(
+            "noinline dec(int *p) { *p-=1; return *p }\n","")
+        self.source(shared)
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,b"11 14 [10, 20]\n")
+            self.assertNotIn(b"form native cell address",self.command("lower","--target="+target).stdout)
+
     def test_native_whole_row_pointer_uses_physical_offsets(self):
         self.source("""
 reorder struct _Row { int8 small; int64 big; uint16 tail }
