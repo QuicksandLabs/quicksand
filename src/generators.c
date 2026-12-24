@@ -1199,12 +1199,10 @@ static void paused_body(Node *n, unsigned depth) {
         case GOTO: case GOTO_LABEL: case BECOME: case ATOMIC_DECL: case HOIST:
             unsupported(n->token, "this statement inside a stored generator");
         case EACH:
-            if (n->bound || (n->b->kind != RANGE && n->b->kind != IDENT) || n->a)
+            if ((n->b->kind != RANGE && n->b->kind != IDENT) || n->a)
                 unsupported(n->token, "a loop other than a counted range or a named list inside a stored generator");
             break;
-        case WHILE: case FOR:
-            if (n->bound) unsupported(n->token, "a bounded loop inside a stored generator");
-            break;
+        case WHILE: case FOR: break;
         case LAMBDA: continue;
         default: break;
         }
@@ -1348,8 +1346,8 @@ Ref resumable_yield(Check *s, Node *n) {
             if (loop->node->kind == EACH &&
                 (!loop->carried[0] || (loop->source >= 0 && (!loop->source || loop->source > s->instance->arguments))))
                 unsupported(loop->node->token, "a loop over something other than a range or a generator parameter, around a yield");
-            for (int j = 0; j < 2; ++j) {
-                int slot = loop->carried[j];
+            for (int j = 0; j < 3; ++j) {
+                int slot = j < 2 ? loop->carried[j] : loop->remaining;
                 if (!slot) continue;
                 if (count == FRAME_FIELDS) unsupported(site, "more live locals in a stored generator than its frame holds");
                 saved[count] = slot;
