@@ -1678,6 +1678,21 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "principal-default-context-closure": Case(f"""
+fixed() {{return 7}}
+noinline make(int base) {{
+    return (int x=rand()+base) {{return x}}
+}}
+noinline measure(int n) {{
+    f=make(2)
+    wrap int total=0
+    apply (rand=fixed) {{
+        for i in 1..n {{total+=(wrap int)f()}}
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{9*loops}\n".encode()),
         "principal-nested-closure-capture": Case(f"""
 noinline make(int offset) {{
     inner=(int x){{return x+offset}}

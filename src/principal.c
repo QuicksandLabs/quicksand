@@ -79,7 +79,7 @@ typedef struct PrincipalCallable {
     const TypeTermId *captures;
     const bool *writable;
     Module *output_scope;
-    bool called, output;
+    bool called, output, contextual, root_context;
     struct PrincipalCallable *next;
 } PrincipalCallable;
 
@@ -106,6 +106,7 @@ typedef struct PrincipalKeywordFallback PrincipalKeywordFallback;
 typedef struct {
     TypeSolver *solver;
     Program *program;
+    Function *root;
     OperatorSpecialization *operators;
     PrincipalMethod *methods;
     PrincipalCallable *callables;
@@ -132,7 +133,7 @@ typedef struct PrincipalScope {
     uint64_t dimensions, all_outputs, assigned_outputs;
     Reason contract;
     int default_before;
-    bool in_default, in_loop;
+    bool in_default, in_loop, contextual;
     TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
 
@@ -270,10 +271,17 @@ static PrincipalCallable *known_callable(const Inference *s, TypeTermId arrow) {
 }
 
 static TypeTermId remember_callable(Inference *s, TypeTermId arrow, Function *f,
-                                    const TypeTermId *captures, const bool *writable) {
-    if (known_callable(s, arrow) || (f->captures && !captures)) return arrow;
+                                    const TypeTermId *captures, const bool *writable, bool contextual, bool root_context) {
+    PrincipalCallable *known = known_callable(s, arrow);
+    if (known) {
+        known->contextual |= contextual;
+        known->root_context &= root_context;
+        return arrow;
+    }
+    if (f->captures && !captures) return arrow;
     PrincipalCallable *entry = allocate(sizeof(*entry));
-    *entry = (PrincipalCallable){.arrow = arrow, .function = f, .next = s->callables};
+    *entry = (PrincipalCallable){.arrow = arrow, .function = f, .contextual = contextual,
+                                 .root_context = root_context, .next = s->callables};
     if (f->captures) {
         TypeTermId *terms = allocate((size_t)f->captures * sizeof(*terms));
         memcpy(terms, captures, (size_t)f->captures * sizeof(*terms));
@@ -742,7 +750,8 @@ static bool anchored_default_literal(Inference *s, Function *f, const PrincipalA
 static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                                       PrincipalArguments *actual, Token *site, TypeTermId *args,
                                       unsigned depth, const PrincipalCallable *closure) {
-    PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = actual->effects};
+    PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = actual->effects,
+                               .contextual = scope ? scope->contextual : s->program->contexts != NULL};
     bool default_dimensions = false;
     int visible = f->count - f->captures;
     if (closure)
@@ -1422,12 +1431,12 @@ static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node
             captures[j] = value;
         }
         return remember_callable(s, infer_function(s, original, scope, depth + 1, captures, NULL),
-                                 original, captures, NULL);
+                                 original, captures, NULL, scope->contextual, scope->function == s->root && !scope->contextual);
     }
     Token *names[MAX_ARGS];
     int count = lambda_capture_names(original, principal_capture_visible, (void *)scope, names);
     if (!count) return remember_callable(s, infer_function(s, original, scope, depth + 1, NULL, NULL),
-                                        original, NULL, NULL);
+                                        original, NULL, NULL, scope->contextual, scope->function == s->root && !scope->contextual);
     Function *f = allocate(sizeof(*f));
     *f = *original;
     int visible = f->count;
@@ -1459,7 +1468,7 @@ static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node
     f->count += count;
     f->captures = count;
     f->captures_resolved = true;
-    return remember_callable(s, infer_function(s, f, scope, depth + 1, captures, writable), f, captures, writable);
+    return remember_callable(s, infer_function(s, f, scope, depth + 1, captures, writable), f, captures, writable, scope->contextual, scope->function == s->root && !scope->contextual);
 }
 
 static void add_application_argument(TypeTermId *arguments, TypeCallArgument *metadata,
@@ -1824,7 +1833,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             error(n->token, "unknown parameter or local-module function in principal inference");
         for (int j = 0; j < f->count; ++j)
             if (f->params[j].atomic) unsupported(n->token, "an atomic borrower as a first-class callable");
-        return remember_callable(s, named_type(s, scope, f, n->token, depth), f, NULL, NULL);
+        return remember_callable(s, named_type(s, scope, f, n->token, depth), f, NULL, NULL, scope->contextual, scope->function == s->root && !scope->contextual);
     }
     case LITERAL:
         if (is(n->token, "true") || is(n->token, "false")) return type_boolean();
@@ -2529,7 +2538,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             count = named_arguments(s, scope, named, callee, n, args, depth, closure);
         } else if (deferred || n->kind != METHOD) {
             if (deferred)
-                remember_callable(s, callee, named, closure ? closure->captures : NULL, closure ? closure->writable : NULL);
+                remember_callable(s, callee, named, closure ? closure->captures : NULL,
+                                  closure ? closure->writable : NULL, closure ? closure->contextual : scope->contextual,
+                                  closure ? closure->root_context : scope->function == s->root && !scope->contextual);
             count = application_arguments(s, scope, n, args, metadata, depth);
         } else {
             bool list_order = (is(n->name, "sort") || is(n->name, "sorted")) &&
@@ -4165,8 +4176,12 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
     if (n->kind == THREAD_SCOPE) {
         type_effect_add(s->solver, driver->scope.effects, 0, true);
         type_reason_defer(s->solver, driver->scope.effects, (1u << E_PANICKED) | (1u << E_MEMORY));
-        return collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
-                            n->a->a, depth + 1, loops);
+        bool contextual = driver->scope.contextual;
+        driver->scope.contextual = true;
+        ResultFlow flow = collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
+                                       n->a->a, depth + 1, loops);
+        driver->scope.contextual = contextual;
+        return flow;
     }
     // The installed handlers still have open effect rows, but the work
     // allowance's credit and lexical linear capability are constrained
@@ -4190,8 +4205,11 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
         type_reason_defer(s->solver, driver->scope.effects, 1u << E_BUDGET);
     }
     type_effect_add(s->solver, driver->scope.effects, 0, true);
+    bool contextual = driver->scope.contextual;
+    driver->scope.contextual = true;
     ResultFlow flow = collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
                                    n->a->a, depth + 1, loops);
+    driver->scope.contextual = contextual;
     driver->fuel_uses = outer;
     return flow;
 }
@@ -4644,6 +4662,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         unsupported(f->name, "this declaration in principal inference");
     TypeTermId *cycle = allocate(sizeof(*cycle));
     PrincipalScope scope = {.function = f, .parent = parent, .cycle = cycle, .dimensions = dimensions,
+                            .contextual = parent ? parent->contextual : s->program->contexts && f != s->root,
                             .effects = type_effect_row(s->solver, f->name)};
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
@@ -4869,13 +4888,17 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     Record *r = record(type);
     if (r && r->type == type && (r->tag_type || r->tuple || r->refinement) && !r->capability && !r->view_of && !r->active)
         return type_atom(s->solver, type, site);
-    if (r && r->type == type && r->callable && !r->callable_context && r->count == r->callable->captures &&
-        r->count <= MAX_ARGS) {
+    if (r && r->type == type && r->callable && !context_has_mocks(r->callable_context) &&
+        r->count == r->callable->captures && r->count <= MAX_ARGS) {
         TypeTermId captures[MAX_ARGS];
         for (int j = 0; j < r->count; ++j)
             captures[j] = concrete_shape(s, r->fields[j].type, scope, site, depth + 1);
-        return remember_callable(s, infer_function(s, r->callable, NULL, depth + 1, captures, NULL),
-                                 r->callable, captures, NULL);
+        // This is an existing checked closure record with a known
+        // capture layout and creation context. Preserve that nominal
+        // witness; never synthesize it using the caller's current context.
+        TypeTermId arrow = infer_function(s, r->callable, NULL, depth + 1, captures, NULL);
+        type_function_nominal(s->solver, arrow, r->type);
+        return remember_callable(s, arrow, r->callable, captures, NULL, r->callable_context != NULL, false);
     }
     if (!r || r->type != type || !r->module || r->count > MAX_ARGS || r->tuple ||
         r->properties || r->inherited || r->base || r->dynamic ||
@@ -5128,13 +5151,14 @@ typedef struct ClosureSeed {
  * the complete nested layout tree first, without creating nominal records
  * for constraints that may still be rejected. */
 static bool principal_closure_plan(Inference *s, TypeTermId result, ClosureSeed *seed,
-                                   ClosureSeed *parent, unsigned depth) {
+                                   ClosureSeed *parent, unsigned depth, Context *context) {
     TypeTermId arrow;
     if (depth >= PRINCIPAL_DEPTH || !type_unique_function_lower(s->solver, result, &arrow)) return false;
     for (ClosureSeed *at = parent; at; at = at->parent)
         if (at->arrow == arrow) return false;
     PrincipalCallable *entry = known_callable(s, arrow);
-    if (!entry || entry->output || (!parent && entry->called) || !entry->function) return false;
+    if (!entry || entry->output || entry->contextual || (context && !entry->root_context) ||
+        (!parent && entry->called) || !entry->function) return false;
     Function *f = entry->function;
     Function *original = f->owner ? lambda_function(f->module, f->start) : f;
     int count = f->captures;
@@ -5156,7 +5180,7 @@ static bool principal_closure_plan(Inference *s, TypeTermId result, ClosureSeed 
         if (!type) {
             if (seed->params[j].reference) return false;
             ClosureSeed *nested = allocate(sizeof(*nested));
-            if (!principal_closure_plan(s, capture, nested, seed, depth + 1)) return false;
+            if (!principal_closure_plan(s, capture, nested, seed, depth + 1, context)) return false;
             seed->nested[j] = nested;
             continue;
         }
@@ -5171,8 +5195,10 @@ static bool principal_closure_plan(Inference *s, TypeTermId result, ClosureSeed 
 }
 
 static bool principal_closure_seed(Inference *s, TypeTermId result, Context *context, ClosureSeed *seed) {
-    if (s->program->contexts || context) return false;
-    return principal_closure_plan(s, result, seed, NULL, 0);
+    // Within the root specialization the actual creation context is
+    // known. A nested call may receive a trimmed or replaced context,
+    // so a non-null context is materialized only for root-created values.
+    return principal_closure_plan(s, result, seed, NULL, 0, context);
 }
 
 static Type materialize_closure_plan(Inference *s, ClosureSeed *seed, Context *context) {
@@ -5185,7 +5211,7 @@ static Type materialize_closure_plan(Inference *s, ClosureSeed *seed, Context *c
 
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
                        Context *context, TypeSolver *solver, bool *recursive) {
-    Inference s = {.solver = solver, .program = p, .concrete = true};
+    Inference s = {.solver = solver, .program = p, .root = f, .concrete = true};
     TypeTermId captures[MAX_ARGS];
     int visible = f->count - f->captures;
     for (int j = 0; j < f->captures; ++j) {

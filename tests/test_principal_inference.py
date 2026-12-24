@@ -1096,6 +1096,56 @@ print(ignore("abc"),consume([1,2,3]))
         ):
             self.assertIn(b"cannot discard a linear value",self.report(invalid,"bad",1).stderr)
 
+    def test_closure_created_outside_apply_keeps_its_solved_nominal_layout(self):
+        source="""
+supply(int value){print(value);return value}
+fixed(){return 7}
+make(int base) {
+    return (int x=supply(base),int y=supply(x+base),int z=supply(rand()+base)) {return x,y,z}
+}
+f=make(3)
+apply (rand=fixed) {
+    print(f(z=supply(20)))
+    print(f(5))
+    print(f(6,7,8))
+}
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"make: algebraic result lambda",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"20\n3\n6\n(3, 6, 20)\n8\n10\n(5, 8, 10)\n(6, 7, 8)\n")
+        self.command("build","--no-cache","--no-type-seed")
+        baseline=(self.work/"main").read_bytes()
+        self.command("build","--no-cache","--require-algebraic-result")
+        self.assertEqual((self.work/"main").read_bytes(),baseline)
+        self.source("make(){apply (alloc=arena){return (){xs=[1,2,3];return xs.len()}}}\nprint(make()())")
+        self.assertIn(b"a function value cannot leave the apply block",self.command("check",status=1).stderr)
+        self.source("""
+make() {
+    xs=[1,2,3]
+    return (int x){return xs[0]+x}
+}
+forward(f,int x){return f(x)}
+identity(f){return f}
+apply (alloc=arena) {
+    f=make()
+    g=identity(f)
+    print(forward(g,5))
+}
+""")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"make: algebraic result lambda",report)
+        self.assertIn(b"identity: algebraic result lambda",report)
+        self.assertIn(b"forward: algebraic result int",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"6\n")
+        self.command("build","--no-type-seed","--no-cache")
+        baseline=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),baseline)
+
     def test_returned_closure_materializes_nested_callable_captures(self):
         source="""
 make(int offset) {
