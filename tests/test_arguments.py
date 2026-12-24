@@ -254,7 +254,29 @@ sample(list(int) ys) heap(0) {
 }
 print(sample([1, 2, 3, 4]))
 """, '25\n')
-        self.assertIn(b"rt_stack_args pack int", self.command("lower").stdout)
+        self.assertIn(b"native pointer/count pack int", self.command("lower").stdout)
+
+    def test_native_mixed_scalar_spans_pack_in_order_for_each_width(self):
+        for ty, val, first, last, expected in (
+            ("bool", "true,false,true", "false", "true", "[false, true, false, true, true, true]"),
+            ("int8", "3,-2,7", "9", "-4", "[9, 3, -2, 7, 7, -4]"),
+            ("int16", "300,-257,740", "900", "-400", "[900, 300, -257, 740, 740, -400]"),
+            ("int", "3000,-2570,7400", "9000", "-4000", "[9000, 3000, -2570, 7400, 7400, -4000]"),
+            ("int64", "3000000000,-2570000000,7400000000", "9000000000", "-4000000000",
+             "[9000000000, 3000000000, -2570000000, 7400000000, 7400000000, -4000000000]"),
+            ("float", "1.25,-2.5,0.125", "9.5", "-4.25", "[9.5, 1.25, -2.5, 0.125, 0.125, -4.25]"),
+            ("double", "1.25,-2.5,0.125", "9.5", "-4.25", "[9.5, 1.25, -2.5, 0.125, 0.125, -4.25]"),
+        ):
+            with self.subTest(ty=ty):
+                self.output(f"""
+noinline show({ty} ...xs) {{ print(xs) }}
+measure(list({ty}) values, {ty} first, {ty} last) {{
+    show(first, ...values[:3], ...values[-1:], ...values[:0], last)
+}}
+list({ty}) values=[{val}]
+measure(values,{first},{last})
+""",expected+"\n")
+                self.assertIn(b"native pointer/count pack",self.command("lower").stdout)
 
     def test_unbounded_or_oversized_mixed_spread(self):
         prefix = "count(int ...xs) {return xs.len()}\n"

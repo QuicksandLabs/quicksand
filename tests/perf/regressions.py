@@ -1590,7 +1590,17 @@ noinline measure(int n) heap(0,static) {{ return total(n,n+1,n+2,n+3,n+4) }}
 int64 result=0
 for i in 1..{loops} {{ result+=measure(i & 63) }}
 print(result)
-""", f"{{10*loops+5*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}}\n".encode()),
+""", f"{10*loops+5*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "native-mixed-scalar-rest-pack": Case(f"""
+noinline total(int ...xs) {{ return xs.sum() }}
+noinline measure(list(int) xs,int n) heap(0) {{
+    return total(n,...xs[:4],n+1,...xs[-3:],...xs[:0])
+}}
+xs=[i for i in 1..16]
+int64 result=0
+for i in 1..{loops} {{ result+=measure(xs,i & 63) }}
+print(result)
+""", f"{56*loops+2*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
         "native-dead-text-alias-frames": Case(f"""
 noinline join(str a, str b) {{ return a+b }}
 noinline measure(str a, str b) {{

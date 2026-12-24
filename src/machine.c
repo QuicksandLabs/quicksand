@@ -5,6 +5,7 @@
 #include "native_target.h"
 #include "numeric.h"
 #include "rows.h"
+#include "rest_pack_layout.h"
 #include "text_view_list_layout.h"
 
 static Cold *slow_path(Encoder *e, Instruction *op, Reason reason) {
@@ -1137,6 +1138,66 @@ static void write_numeric(Encoder *e, int source, Type type, int scale, unsigned
     }
 }
 
+// Mixed scalar rest packs copy contiguous typed spans into the
+// caller's own bounded stack storage. The output is a native pointer/count
+// span, and the scalar element width is fixed by the callee's type.
+static void mixed_stack_arguments(Encoder *e, Instruction *op, Type type, unsigned base) {
+    unsigned stride = element_bytes(type), count = stack_count(op->imm);
+    unsigned capacity = (unsigned)(op->imm >> 32), scale = __builtin_ctz(stride);
+    size_t saved_offset, bytes;
+    if (!mixed_rest_pack_bytes(capacity, stride, &saved_offset, &bytes))
+        fatal("invalid native mixed rest stack layout");
+    unsigned saved = op->scratch + (unsigned)saved_offset;
+    memory(e, 0xc7, 0, base + 8);
+    word(e, 0);
+    Label *overflow = op->reasons & (1u << P_STACK) ? &slow_path(e, op, P_STACK)->start : NULL;
+    for (unsigned j = 0; j < count; ++j) {
+        int slot = op->a + (int)j;
+        if (!(op->spreads & (UINT64_C(1) << j))) {
+            memory(e, 0x8b, CX, base + 8);
+            if (overflow) {
+                binary_immediate(e, CX, 7, capacity, true);
+                branch(e, 0x83, overflow);
+            }
+            memory(e, 0x8b, DX, base);
+            write_numeric(e, slot, type, (int)scale, 0, false);
+            binary_immediate(e, CX, 0, 1, true);
+            memory(e, 0x89, CX, base + 8);
+            continue;
+        }
+        sequence_length(e, CX, slot);
+        if (overflow) {
+            load_constant(e, AX, capacity);
+            memory(e, 0x2b, AX, base + 8);
+            encode(e, 0x48, 0x39, 0xc1); // count <= remaining capacity
+            branch(e, 0x87, overflow);
+        }
+        memory(e, 0x89, DI, saved);
+        memory(e, 0x89, SI, saved + 8);
+        memory(e, 0x8b, DX, base);
+        memory(e, 0x8b, AX, base + 8);
+        if (scale) encode(e, 0x48, 0xc1, 0xe0, scale);
+        encode(e, 0x48, 0x01, 0xd0); // scratch base + used bytes
+        copy_register(e, DI, AX, true);
+        memory(e, 0x01, CX, base + 8);
+        if (e->function->storage[slot].fixed_array)
+            frame_access(e, 0x8d, SI, direct_array_offset(e, slot));
+        else {
+            memory(e, 0x8b, SI, displacement(e, slot));
+            slice_offset(e, SI, slot);
+            if (sequence_header(e, slot)) binary_immediate(e, SI, 0, ALLOCATION_HEADER, true);
+        }
+        if (stride == 2) byte(e, 0x66);
+        byte(e, 0xf3);
+        if (stride == 8) byte(e, 0x48);
+        byte(e, stride == 1 ? 0xa4 : 0xa5);
+        memory(e, 0x8b, DI, saved);
+        memory(e, 0x8b, SI, saved + 8);
+    }
+    unsigned length_reg = e->function->storage[op->dst].length_reg;
+    if (length_reg) memory(e, 0x8b, length_reg, base + 8);
+}
+
 static void stack_arguments(Encoder *e, Instruction *op) {
     Type type = element(instruction_type(op->imm));
     unsigned stride = element_bytes(type), count = stack_count(op->imm);
@@ -1144,6 +1205,11 @@ static void stack_arguments(Encoder *e, Instruction *op) {
     frame_access(e, 0x8d, DX, op->scratch);
     memory(e, 0x89, DX, base);
     Storage destination = e->function->storage[op->dst];
+    if (op->spreads) {
+        if (!destination.borrowed_list) fatal("native mixed rest requires a borrowed stack span");
+        mixed_stack_arguments(e, op, type, base);
+        return;
+    }
     if (destination.borrowed_list) {
         memory(e, 0xc7, 0, base + 8);
         word(e, count);

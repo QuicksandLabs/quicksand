@@ -20,6 +20,7 @@
 #include "argument_layout.h"
 #include "text_result.h"
 #include "direct_array_layout.h"
+#include "rest_pack_layout.h"
 #include "fixed_lifetime.h"
 #include "fixed_span_inline.h"
 #include "generic.h"
@@ -973,7 +974,7 @@ static TextOrigin *packed_argument_origins(Instance *i) {
             dst->defined = dst->whole = dst->result = true;
         } else if (list && !op->contract &&
                    (op->op == NEW_LIST || op->op == CLONE ||
-                    (op->op == STACK_ARGS && !op->spreads && !(op->imm & PACK_OWNED)) ||
+                    (op->op == STACK_ARGS && !(op->imm & PACK_OWNED)) ||
                     (op->op == ARRAY_STORAGE && !(op->imm & PACK_LAZY)))) {
             dst->defined = dst->whole = true;
         } else if (list_preserving_mutation(op)) {
@@ -2213,12 +2214,13 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         Type type = instruction_type(op->imm);
         bool numeric_list = scalar_list(type);
         unsigned width = numeric_list ? element_bytes(element(type)) : 0;
-        if (op->op == STACK_ARGS && numeric_list && !op->contract && !op->spreads &&
+        if (op->op == STACK_ARGS && numeric_list && !op->contract &&
             !(op->imm & PACK_OWNED) && op->dst > fn->arguments) {
             // The argument packet is a caller-owned, nonescaping stack
             // array. A typed read-only callee needs only its pointer/count.
-            // Any incompatible consumer below pins this group back to the
-            // old layout until that consumer has a typed ABI.
+            // Keep the input packet homes compatible with all other users;
+            // spread sources are read as contiguous typed spans in place.
+            // Any incompatible consumer pins the output group to legacy.
             Range *r = &ranges[op->dst];
             r->list_create = r->list_borrowed = true;
             mark_list_width(r, width);
@@ -3409,6 +3411,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     if (whole_owner && packed_lists) {
         packed_list_homes(fn, ranges);
         for (Instruction *op = fn->first; op; op = op->next) {
+            if (op->op == STACK_ARGS && fn->storage[op->dst].borrowed_list)
+                op->native = true;
             if (op->op == VIEW && (fn->storage[op->dst].borrowed_list || op->slice_plan == SLICE_COPY) &&
                 !op->scratch && fn->call_stack_bytes < 16)
                 fn->call_stack_bytes = 16;
@@ -3831,6 +3835,13 @@ void argument_storage(Instance *fn) {
             }
         }
         if (!capacity && op->contract) bytes = MANAGED_PREFIX;
+        // A native spread copy saves the two string-instruction registers
+        // in the same accounted stack frame, after its element payload.
+        if (!fixed && op->spreads && fn->storage[op->dst].borrowed_list) {
+            size_t saved;
+            if (!mixed_rest_pack_bytes(capacity, element_bytes(element(stack_type(op))), &saved, &bytes))
+                error(op->token, "argument pack exceeds the stack limit, build a list first");
+        }
         if (bytes <= MAX_STACK) bytes = (bytes + 15) & ~(size_t)15;
         if (bytes > MAX_STACK || fn->frame_bytes > MAX_STACK - bytes) {
             if (fixed) error(op->token, "fixed storage exceeds the stack limit");

@@ -1,5 +1,6 @@
 #include "types.h"
 #include "argument_layout.h"
+#include "rest_pack_layout.h"
 #include <assert.h>
 
 #ifndef PACKET_SLOTS
@@ -13,6 +14,23 @@ static uint64_t scalar_value(unsigned source, uint64_t dx, uint64_t cx, uint64_t
 }
 
 int main(void) {
+    // The allocator and emitter share the same bounded mixed-rest layout.
+    // Model one arbitrary accepted prefix extension, not actual x86 bytes.
+    size_t capacity = nondet_uint64_t(), pack_width = nondet_uint64_t();
+    size_t pack_saved, pack_frame;
+    if (mixed_rest_pack_bytes(capacity, pack_width, &pack_saved, &pack_frame)) {
+        assert(pack_width == 1 || pack_width == 2 || pack_width == 4 || pack_width == 8);
+        assert(capacity * pack_width <= pack_saved && pack_saved % 8 == 0);
+        assert(pack_saved - capacity * pack_width < 8 && pack_saved + 16 <= pack_frame);
+        assert(pack_frame % 16 == 0 && pack_frame <= MAX_STACK);
+        size_t used = nondet_uint64_t(), part = nondet_uint64_t();
+        if (used <= capacity && part <= capacity - used) {
+            assert(used + part <= capacity);
+            assert(used * pack_width <= pack_saved);
+            assert((used + part) * pack_width <= pack_saved);
+            assert(part * pack_width <= pack_saved - used * pack_width);
+        }
+    }
     uint64_t mask = nondet_uint64_t() & ((UINT64_C(1) << PACKET_SLOTS) - 1);
     uint64_t fixed = nondet_uint64_t() & mask;
     uint64_t text = nondet_uint64_t() & ~mask & ((UINT64_C(1) << PACKET_SLOTS) - 1);
