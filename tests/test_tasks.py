@@ -367,6 +367,31 @@ apply (sched=Scheduler(threads=3)) {
         self.assertIn(b"join OS thread, native handle, native word packet",report)
         self.assertEqual(self.command("run").stdout,expected)
 
+    def test_direct_task_and_thread_share_scalar_worker_packet(self):
+        self.source("""
+noinline worker(int n) {
+    if n<0 {panic("bad")}
+    return n*n
+}
+apply (sched=Scheduler(threads=3)) {
+    t=spawn worker(7)
+    h=thread.start(worker,9)
+    print(worker(5),await t,join(h))
+    match worker(-1) {panic(reason)=>print(reason)}
+    t2=spawn worker(-2)
+    match await t2 {panic(reason)=>print(reason)}
+    h2=thread.start(worker,-3)
+    match join(h2) {err(reason)=>print(reason)}
+}
+""")
+        expected=b"25 49 81\nbad\nbad\nPanicked\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"spawn task, scalar word packet",report)
+        self.assertIn(b"start OS thread, native handle, native word packet",report)
+        self.assertIn(b"noinline worker, typed argument frame ABI",report)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

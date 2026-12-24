@@ -2241,6 +2241,18 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-direct-worker-packets": Case(f"""
+noinline worker(int n) {{return n*n}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for i in 1..{min(64,loops)} {{
+        a=spawn worker(i)
+        b=thread.start(worker,i+1)
+        total+=(int64)worker(i+2)+await a+join(b)
+    }}
+}}
+print(total)
+""", f"{sum(i*i+(i+1)**2+(i+2)**2 for i in range(1,min(64,loops)+1))}\n".encode()),
         "native-shared-worker-packets": Case(f"""
 struct Pair {{ int a; int b }}
 noinline worker(Pair p,int n) {{ return p.a+n,p.b+n }}

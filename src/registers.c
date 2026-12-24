@@ -2193,7 +2193,7 @@ static void select_worker_word_packets(Program *p) {
         for (Instruction *op = i->first; op; op = op->next)
             if ((op->op == TASK_SPAWN || op->op == THREAD_START) && (!simulation_only || sim_threads(i))) any = true;
     if (!any) return;
-    enum { PACKET_CANDIDATE = 1, PACKET_TASK = 2, PACKET_THREAD = 4 };
+    enum { PACKET_CANDIDATE = 1, PACKET_TASK = 2, PACKET_THREAD = 4, PACKET_DIRECT = 8 };
     for (Instance *i = p->instances; i; i = i->next)
         i->compact_visit = (!simulation_only || sim_threads(i)) && !i->typed_register_result &&
                            !typed_outcome_return(i) && scalar_task_worker(i, simulation_only) ? PACKET_CANDIDATE : 0;
@@ -2207,6 +2207,9 @@ static void select_worker_word_packets(Program *p) {
                 if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch &&
                     (op->op == TASK_SPAWN || op->op == THREAD_START))
                     target->compact_visit |= op->op == TASK_SPAWN ? PACKET_TASK : PACKET_THREAD;
+                else if ((!simulation_only || sim_threads(i)) && direct_argument_edge(op) &&
+                         !op->pins && !op->resource && !inline_call(op) && !target->compact_call)
+                    target->compact_visit |= PACKET_DIRECT;
                 else if (op->op != SCHED_CLOSE && op->op != GROUP_EXIT &&
                          (op->pins || op->dispatch || (op->op != TASK_AWAIT && op->op != THREAD_JOIN)))
                     target->compact_visit = 0;
@@ -2218,7 +2221,7 @@ static void select_worker_word_packets(Program *p) {
             i->task_word_packet = (i->compact_visit & PACKET_TASK) != 0;
             i->thread_word_packet = (i->compact_visit & PACKET_THREAD) != 0;
             i->typed_arguments = true;
-            if (i->results > 1) i->typed_plain_packet = true;
+            if (i->results > 1 || (i->compact_visit & PACKET_DIRECT)) i->typed_plain_packet = true;
             reset_argument_storage(i);
         }
         i->compact_visit = 0;
@@ -2250,6 +2253,7 @@ static void select_worker_word_packets(Program *p) {
                 typed |= op->callee->thread_word_packet;
                 continue;
             }
+            if (direct_argument_edge(op) && (op->callee->task_word_packet || op->callee->thread_word_packet)) typed = true;
             if (op->op != TASK_SPAWN && op->op != TASK_AWAIT) continue;
             if (op->callee->task_word_packet) typed = true;
             else if (p->task_word_packets && real) p->task_word_packets = TASK_RUNTIME_MIXED;
