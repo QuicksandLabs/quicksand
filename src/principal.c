@@ -4294,6 +4294,12 @@ static bool principal_application(Type type, unsigned count, bool *typed, bool *
     }
     TypeRule *callable = callable_view_rule(list_leaf(type));
     if (callable) return principal_callable_pattern(callable, count, typed, sized, budget);
+    unsigned levels = list_depth(type);
+    if (levels) {
+        if (levels > *budget) return false;
+        *budget -= levels;
+        return principal_application(list_leaf(type), count, typed, sized, budget);
+    }
     if (!*budget) return false;
     --*budget;
     Record *r = record(type);
@@ -4457,6 +4463,13 @@ static TypeTermId generic_application_rights(Inference *s, Type pattern, const T
     if (view) {
         TypeTermId value = callable_shape_formals(s, view, module, site, depth + 1, formals);
         for (unsigned levels = list_depth(pattern); levels; --levels)
+            value = type_freeze_shape(s->solver, type_list_shape(s->solver, value, site), site);
+        return value;
+    }
+    unsigned levels = list_depth(pattern);
+    if (levels) {
+        TypeTermId value = generic_application_rights(s, list_leaf(pattern), formals, module, site, depth + 1, writable);
+        for (unsigned j = 0; j < levels; ++j)
             value = type_freeze_shape(s->solver, type_list_shape(s->solver, value, site), site);
         return value;
     }

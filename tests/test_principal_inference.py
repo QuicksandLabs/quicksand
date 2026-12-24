@@ -5254,6 +5254,29 @@ match deny(original) {
         self.assertEqual(self.command("run", "--check-principal", "copy_sorted").stdout,
                          b"-1 [-1, 2, 4, 4] [4, -1, 4, 2]\nno memory [4, -1, 4, 2]\n")
 
+    def test_generic_record_collections_preserve_invariant_arguments(self):
+        source = """
+generic T
+dataclass Box { T item }
+generic T
+first(list(Box(T)) boxes) { return boxes[0].item }
+generic T
+nested(list(list(Box(T))) boxes) { return boxes[0][0].item }
+print(first([Box(7)]), first([Box("hello")]), nested([[Box(9)]]))
+"""
+        for name in ("first", "nested"):
+            self.assertIn(b"Box", self.report(source,name).stdout)
+            self.assertEqual(self.command("run", "--check-principal", name).stdout,b"7 hello 9\n")
+        self.source("""
+generic T
+dataclass Box { T item }
+generic T
+bad(list(Box(T)) boxes, T item) { return boxes[0].item + item }
+print(bad([Box(1)], "text"))
+""")
+        bad = self.command("check", "--check-principal", "bad", status=1)
+        self.assertIn(b"cannot convert str to int", bad.stderr)
+
     def test_fixed_rows_keep_principal_types_independent_of_physical_layout(self):
         for layout in ("aos", "soa", "aosoa(8)"):
             with self.subTest(layout=layout):

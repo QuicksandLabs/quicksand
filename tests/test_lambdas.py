@@ -2560,6 +2560,8 @@ print(ratio.check(0.25, ratio.limit), ratio.check(0.75, ratio.limit))
 class GenericFunctionFields(CompilerCase):
     def test_generic_records_hold_function_values(self):
         self.output(GENERIC_FUNCTION_FIELDS, "[min] [max] []\ntrue false\n")
+        self.assertEqual(self.command("run", "--check-principal", "failures").stdout,
+                         b"[min] [max] []\ntrue false\n")
 
     def test_rejections(self):
         for source, message in [
