@@ -86,12 +86,16 @@ int rt_new_unique_table(State *, PackedList *, uint64_t, uint64_t, Type, unsigne
 int rt_put_unique_table(State *, PackedList *, uint64_t, uint64_t, Type, NativeProbe);
 NativeTableResult rt_get_unique_table(State *, const PackedList *, uint64_t, uint64_t, NativeProbe);
 NativeTableResult rt_remove_unique_table(State *, PackedList *, uint64_t, uint64_t, NativeProbe);
+#ifndef QS_NATIVE_TEXT_ITEMS
 NativeTableStep rt_step_unique_table(const PackedList *, uint64_t, Type);
+#endif
 NativeTableResult rt_read_unique_table(State *, const PackedList *, uint64_t, uint64_t);
 int rt_replace_unique_table(State *, PackedList *, uint64_t, uint64_t, Type);
 
 int rt_update_unique_table(State *, PackedList *, const PackedList *, Type, NativeProbe);
+#ifndef QS_NATIVE_TEXT_ITEMS
 int rt_combine_unique_table(State *, PackedList *, const PackedList *, const PackedList *, uint64_t, NativeProbe);
+#endif
 uint64_t rt_equal_unique_table(const PackedList *, const PackedList *, Type, Type, unsigned, NativeProbe);
 int rt_clone_unique_table(State *, PackedList *, const PackedList *, Type);
 

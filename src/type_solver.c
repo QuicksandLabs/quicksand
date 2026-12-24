@@ -4348,11 +4348,6 @@ TypeAtomSet type_atom_set(Type atom) {
     return atom >= BOOL && atom <= F64 ? (TypeAtomSet)1 << (atom - BOOL) : 0;
 }
 
-Type type_atom_singleton(TypeAtomSet atoms) {
-    if (!atoms || (atoms & (atoms - 1))) return UNKNOWN;
-    return (Type)__builtin_ctz(atoms) + BOOL;
-}
-
 // Inspect only pointer-ABI evidence, not the pointee types. Generic
 // constraints may make cycles; those are not independent layout evidence.
 static unsigned pointer_pattern_layout(const TypeSolver *s, TypeTermId id, TypeTermId *path,

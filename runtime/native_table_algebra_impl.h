@@ -69,6 +69,7 @@ int rt_update_unique_table(State *s, PackedList *dst, const PackedList *other, T
     return native_add_all(s, dst, other, type, probe);
 }
 
+#ifndef QS_NATIVE_TEXT_ITEMS
 int rt_combine_unique_table(State *s, PackedList *dst, const PackedList *left, const PackedList *right,
                             uint64_t info, NativeProbe probe) {
     Type type = (Type)info;
@@ -101,6 +102,7 @@ fail:
     release_unique_packed(out);
     return ERROR;
 }
+#endif
 
 #ifdef QS_NATIVE_TEXT_ITEMS
 static bool different_native_item(Type type, uint64_t left, uint64_t right) {

@@ -300,7 +300,6 @@ bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId
 Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site);
 Type type_single_atom(const TypeSolver *s, TypeTermId id);
 TypeAtomSet type_atom_set(Type atom);
-Type type_atom_singleton(TypeAtomSet atoms);
 const TypeTerm *type_term(const TypeSolver *s, TypeTermId id);
 unsigned type_edge_count(const TypeSolver *s);
 TypeEdge type_edge(const TypeSolver *s, unsigned index);

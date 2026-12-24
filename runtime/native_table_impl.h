@@ -68,6 +68,7 @@ NativeTableResult rt_remove_unique_table(State *s, PackedList *v, uint64_t key, 
     return (NativeTableResult){OK, result};
 }
 
+#ifndef QS_NATIVE_TEXT_ITEMS
 NativeTableStep rt_step_unique_table(const PackedList *v, uint64_t cursor, Type type) {
     uint32_t pos = 0;
     bool found = false;
@@ -78,6 +79,7 @@ NativeTableStep rt_step_unique_table(const PackedList *v, uint64_t cursor, Type 
     }
     return (NativeTableStep){pos + 1, found};
 }
+#endif
 
 NativeTableResult rt_read_unique_table(State *s, const PackedList *v, uint64_t cursor, uint64_t info) {
     Type type = (Type)info;
