@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "parallel.h"
+#include "task_layout.h"
 
 #ifdef QS_THREADS
 
@@ -79,9 +80,9 @@ static void execute(State *s, Lane *lane) {
     }
 }
 
-static int parallel_worker(State *s, Value *output, Value *input) {
+static int parallel_worker(State *s, uint64_t *output, const uint64_t *input) {
     (void)output;
-    Lane *lane = (Lane *)(uintptr_t)input->bits;
+    Lane *lane = (Lane *)(uintptr_t)*input;
     while (await_change(&lane->command, IDLE) == RUN) {
         execute(s, lane);
         signal_lane(&lane->command, IDLE);
@@ -141,9 +142,10 @@ static int prepare(State *s, unsigned workers, size_t stack, bool pin) {
         if (lane->stack >= stack && (!pin || lane->core == selected)) continue;
         if (lane->stack && retire(s, lane)) return (int)s->tag;
         Value options[3] = {{0}, {0}, number(selected)};
-        Value input = number((uintptr_t)lane);
-        uint64_t layout = (uint64_t)stack << 32 | 1;
-        if (s->spawn(s, &lane->handle, &input, parallel_worker, layout, options)) return (int)s->tag;
+        uint64_t input = (uintptr_t)lane;
+        uint64_t layout = (uint64_t)stack << 32 | TASK_WORDS | 1;
+        if (s->spawn(s, &lane->handle, &input, (ThreadEntry){.word = parallel_worker}, layout, options))
+            return (int)s->tag;
         lane->core = pin ? (unsigned)selected : UINT32_MAX;
         lane->stack = stack;
         if (pool->active <= i) pool->active = i + 1;

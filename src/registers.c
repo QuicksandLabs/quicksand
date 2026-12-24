@@ -2222,7 +2222,7 @@ static void select_word_task_packets(Program *p, bool simulation_only) {
             if (op->op != TASK_SPAWN || !op->callee->task_word_packet) continue;
             Instance *worker = op->callee;
             p->task_word_packets = TASK_RUNTIME_WORDS;
-            product |= task_packet_results(worker) != 1;
+            product |= worker_packet_results(worker) != 1;
             custom |= worker->task_reason_values;
             owned |= worker->task_reason_owned;
             static_reason |= worker->task_reason_values && !worker->task_reason_owned;
@@ -2515,7 +2515,7 @@ static void select_plain_root(Program *p) {
         }
 }
 
-void select_typed_arguments(Program *p) {
+static void select_typed_arguments_inner(Program *p) {
     select_plain_root(p);
     // Typed C adapters send scalar words directly. Do not introduce a
     // generic Value argument packet to transport the new result ABI.
@@ -2618,6 +2618,51 @@ void select_typed_arguments(Program *p) {
         }
     }
     select_plain_call_components(p);
+}
+
+static void select_thread_word_packets(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
+    bool simulation_only = p->coverage || p->testing;
+    bool any = false;
+    for (Instance *i = p->instances; i && !any; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == THREAD_START && (!simulation_only || sim_threads(i))) any = true;
+    if (!any) return;
+    for (Instance *i = p->instances; i; i = i->next)
+        i->compact_visit = !i->task_word_packet && !i->typed_register_result && !typed_outcome_body(i) &&
+                           (!simulation_only || sim_threads(i)) && scalar_task_worker(i, simulation_only);
+    for (Instance *i = p->instances; i; i = i->next) {
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup) r->cleanup->compact_visit = 0;
+        for (Instruction *op = i->first; op; op = op->next)
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *target = target_at(op, j);
+                if (!target->compact_visit) continue;
+                if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch && op->op == THREAD_START)
+                    target->compact_visit = 2;
+                else if (op->op != GROUP_EXIT && (op->pins || op->dispatch || op->op != THREAD_JOIN))
+                    target->compact_visit = 0;
+            }
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i->compact_visit == 2) {
+            i->thread_word_packet = i->typed_arguments = true;
+            if (i->results > 1) i->typed_plain_packet = true;
+            reset_argument_storage(i);
+        }
+        i->compact_visit = 0;
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if ((op->op == THREAD_START || op->op == THREAD_JOIN) && op->callee->thread_word_packet) {
+                reset_argument_storage(i);
+                break;
+            }
+}
+
+void select_typed_arguments(Program *p) {
+    select_typed_arguments_inner(p);
+    select_thread_word_packets(p);
 }
 
 /* Select a closed direct-call component. A whole-text field is a static
@@ -4585,19 +4630,22 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) {
                 ranges[op->dst].pinned = true;
                 if (op->op == SCHED_OPEN) touch(&ranges[op->a], pc, block, weight, false);
-            } else if (op->op == TASK_SPAWN && op->callee->task_word_packet) {
+            } else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) ||
+                       (op->op == THREAD_START && op->callee->thread_word_packet)) {
+                if (op->op == THREAD_START && op->b) pin(ranges, op->b, 3);
                 unsigned outgoing = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
                 for (int j = 0; j < op->callee->arguments; ++j)
                     touch(&ranges[op->a + j], pc, block, weight, false);
                 ranges[op->dst].pinned = true;
-            } else if (op->op == TASK_AWAIT && op->callee->task_word_packet) {
+            } else if ((op->op == TASK_AWAIT && op->callee->task_word_packet) ||
+                       (op->op == THREAD_JOIN && op->callee->thread_word_packet)) {
                 ranges[op->a].pinned = true;
-                if (op->dst && task_packet_results(op->callee)) {
+                if (op->dst && worker_packet_results(op->callee)) {
                     for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
-                    if (op->callee->results > 1) {
-                        unsigned result_bytes = (unsigned)typed_argument_packet_bytes(0, (unsigned)op->callee->results);
+                    if (op->op == THREAD_JOIN || op->callee->results > 1) {
+                        unsigned result_bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
                         if (fn->call_stack_bytes < result_bytes) fn->call_stack_bytes = result_bytes;
                     }
                 }
@@ -6309,10 +6357,12 @@ static void outgoing_frames(Instance *fn) {
         else if ((op->op == ROW_REMOVE || (op->op == ROW_GET && !op->native)) && native_row_home(fn->storage[op->a]))
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0)) +
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
-        else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
+        else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) ||
+                 (op->op == THREAD_START && op->callee->thread_word_packet))
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
-        else if (op->op == TASK_AWAIT && op->callee->task_word_packet && op->dst && op->callee->results > 1)
-            bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->results);
+        else if (op->dst && ((op->op == TASK_AWAIT && op->callee->task_word_packet && op->callee->results > 1) ||
+                            (op->op == THREAD_JOIN && op->callee->thread_word_packet)))
+            bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
         else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) bytes = 0;
         else if (op->op == INVOKE && op->callee->typed_arguments && !typed_argument_direct(fn, op))

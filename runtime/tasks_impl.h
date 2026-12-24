@@ -439,9 +439,9 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
         linux_call(202, (long)address, 129, 1, 0, 0, 0);
 }
 
-static int task_worker(State *s, Value *out, Value *input) {
+static int task_worker(State *s, uint64_t *out, const uint64_t *input) {
     (void)out;
-    TaskLane *lane = (TaskLane *)(uintptr_t)input->bits;
+    TaskLane *lane = (TaskLane *)(uintptr_t)*input;
     Scheduler *pool = lane->pool;
     for (;;) {
         unsigned epoch = __atomic_load_n(&pool->epoch, __ATOMIC_ACQUIRE);
@@ -481,8 +481,9 @@ static int task_start(State *s, Scheduler *pool, unsigned stack) {
     for (unsigned i = 0; i < pool->workers; ++i) pool->lanes[i] = (TaskLane){.pool = pool, .id = i};
     for (unsigned i = 1; i < pool->workers; ++i) {
         TaskLane *lane = pool->lanes + i;
-        Value input = number((uintptr_t)lane);
-        if (s->spawn(s, &lane->worker, &input, task_worker, ((uint64_t)stack << 32) | 1, NULL)) {
+        uint64_t input = (uintptr_t)lane;
+        if (s->spawn(s, &lane->worker, &input, (ThreadEntry){.word = task_worker},
+                     ((uint64_t)stack << 32) | TASK_WORDS | 1, NULL)) {
             task_stop(s, pool);
             return (int)s->tag;
         }

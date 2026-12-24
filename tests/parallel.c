@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "parallel.h"
+#include "task_layout.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -10,8 +11,8 @@ void task_tests(State *s, unsigned workers);
 
 typedef struct {
     State child;
-    Entry entry;
-    Value arg;
+    WordEntry entry;
+    uint64_t arg;
     pthread_t thread;
 } TestThread;
 
@@ -19,20 +20,18 @@ static unsigned started, joined, limit;
 
 static void *run(void *arg) {
     TestThread *worker = arg;
-    Value result = {0};
-    assert(!worker->entry(&worker->child, &result, &worker->arg));
-    assert(!result.owner);
+    assert(!worker->entry(&worker->child, NULL, &worker->arg));
     return NULL;
 }
 
-static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+static int spawn(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const Value *options) {
     (void)options;
-    assert((unsigned)layout == 1);
+    assert((unsigned)layout == (TASK_WORDS | 1));
     if (started == limit) return failure(s, E_DENIED);
     TestThread *worker = calloc(1, sizeof(*worker));
     assert(worker);
-    worker->arg = *args;
-    worker->entry = entry;
+    worker->arg = *(const uint64_t *)args;
+    worker->entry = entry.word;
     worker->child.root = heap_root(s);
     worker->child.limit = MAX_HEAP;
     worker->child.stack_limit = layout >> 32;
@@ -42,7 +41,7 @@ static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t 
     return OK;
 }
 
-static int join(State *s, Value *result, uint64_t *handle) {
+static int join(State *s, void *result, uint64_t *handle) {
     assert(!result);
     TestThread *worker = (TestThread *)(uintptr_t)*handle;
     assert(!pthread_join(worker->thread, NULL));

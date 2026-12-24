@@ -1123,6 +1123,7 @@ static void instance_shape(Program *p, Instance *i) {
             hash_bytes(&h,&op->dst,sizeof(op->dst));
         }
     if (i->task_word_packet) hash_string(&h, "scalar-task-word-packet");
+    if (i->thread_word_packet) hash_string(&h, "native-thread-word-packet");
     if (i->typed_register_arguments) hash_string(&h, "typed-register-arguments");
     if (i->typed_register_arguments) hash_bytes(&h, &i->typed_register_arguments, sizeof(i->typed_register_arguments));
     hash_bytes(&h, &i->typed_text_borrowed, sizeof(i->typed_text_borrowed));
@@ -1187,6 +1188,7 @@ static void instance_key(Program *p, Instance *i) {
     hash_bytes(&h, &p->threaded, sizeof(p->threaded));
     hash_bytes(&h, &p->numa, sizeof(p->numa));
     hash_bytes(&h, &i->thread_entry, sizeof(i->thread_entry));
+    if (i->thread_entry && p->native_thread_words) hash_string(&h, "native-thread-only-runtime");
     hash_bytes(&h, &p->testing, sizeof(p->testing));
     hash_bytes(&h, &p->examples, sizeof(p->examples));
     hash_bytes(&h, &p->library, sizeof(p->library));

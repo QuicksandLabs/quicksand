@@ -3809,7 +3809,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         bool simulated = sim_threads(e->function) != 0;
         size_t packet = simulated ? rt_sim_await_packet_raw : task->await_packet;
         size_t scalar = simulated ? rt_sim_await_word_raw : task->await_word;
-        unsigned results = task_packet_results(op->callee);
+        unsigned results = worker_packet_results(op->callee);
         if (results != 1) {
             bool save = op->dst && results;
             unsigned reserve = save ? (unsigned)typed_argument_packet_bytes(0, results) : 0;
@@ -3853,7 +3853,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     case TASK_SPAWN: {
         Instance *worker = op->callee;
-        unsigned layout = (unsigned)worker->arguments | (task_packet_results(worker) << 16);
+        unsigned layout = (unsigned)worker->arguments | (worker_packet_results(worker) << 16);
         if (worker->task_word_packet && worker->task_reason_values)
             layout |= worker->task_reason_owned ? TASK_LAYOUT_REASON_VALUES : TASK_LAYOUT_REASON_HEADERS;
         if (owned_type(worker->result) || (record(worker->result) && !worker->task_word_packet) ||
@@ -3901,32 +3901,81 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     case THREAD_START: {
+        Instance *worker = op->callee;
+        unsigned reserve = 0;
+        if (worker->thread_word_packet) {
+            reserve = (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments);
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->pins)
+                fatal("invalid native thread arguments");
+            adjust_frame(e, reserve, true);
+            e->temporary_stack = reserve;
+            for (int j = 0; j < worker->arguments; ++j) {
+                load_scalar(e, AX, op->a + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
+            }
+        }
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
-        address(e, DX, op->a);
+        if (worker->thread_word_packet) encode(e, 0x48, 0x89, 0xe2);
+        else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = op->callee;
         size_t stack = op->callee->stack_bound;
         encode(e, 0x49, 0xb8);
-        word(e, (unsigned)op->callee->arguments | ((unsigned)op->callee->results << 16));
+        word(e, (unsigned)worker->arguments | (worker_packet_results(worker) << 16) |
+                (worker->thread_word_packet ? TASK_WORDS : 0));
         word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
         if (op->b) address(e, 9, op->b);
         else encode(e, 0x45, 0x31, 0xc9);
         encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
+        if (worker->thread_word_packet) {
+            adjust_frame(e, reserve, false);
+            e->temporary_stack = 0;
+        }
         if (op->pins) preserve_pins(e, op->pins, true);
         check(e, op->target);
         return;
     }
-    case THREAD_JOIN:
+    case THREAD_JOIN: {
+        bool words = op->callee->thread_word_packet;
+        unsigned results = worker_packet_results(op->callee);
+        unsigned reserve = words && op->dst ? (unsigned)typed_argument_packet_bytes(0, results) : 0;
+        if (words) {
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->pins)
+                fatal("invalid native thread result");
+            adjust_frame(e, reserve, true);
+            e->temporary_stack = reserve;
+        }
         location(e, op->token);
         runtime_context(e, op);
-        address(e, SI, op->dst);
+        if (words) {
+            if (reserve) encode(e, 0x48, 0x89, 0xe6);
+            else load_constant(e, SI, 0);
+        } else address(e, SI, op->dst);
         address(e, DX, op->a);
         encode(e, 0xff, 0x57, THREAD_JOIN_OFFSET);
+        if (reserve) {
+            Label *failed = allocate(sizeof(Label));
+            encode(e, 0x85, 0xc0);
+            branch(e, 0x85, failed);
+            for (unsigned j = 0; j < results; ++j) {
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, SP, AX, j * WHOLE_SLOT_SIZE);
+                store_scalar(e, op->dst + (int)j, AX);
+            }
+            encode(e, 0x31, 0xc0);
+            mark(e, failed);
+        }
+        if (words) {
+            adjust_frame(e, reserve, false);
+            e->temporary_stack = 0;
+        }
         if (op->pins) preserve_pins(e, op->pins, true);
         check(e, op->target);
         return;
+    }
     case INVOKE:
         location(e, op->token);
         if (op->callee->compact_call) {
@@ -4803,8 +4852,10 @@ static void encode_instance(Program *p, Instance *i) {
     }
     if (i->thread_entry) {
         bool simulated = sim_threads(i) != 0;
-        thread_slot(part, simulated ? rt_sim_start : rt_thread_start, THREAD_SPAWN_OFFSET);
-        thread_slot(part, simulated ? rt_sim_join : rt_thread_join, THREAD_JOIN_OFFSET);
+        thread_slot(part, simulated ? rt_sim_start : p->native_thread_words ? rt_thread_start_words : rt_thread_start,
+                    THREAD_SPAWN_OFFSET);
+        thread_slot(part, simulated ? rt_sim_join : p->native_thread_words ? rt_thread_join_words : rt_thread_join,
+                    THREAD_JOIN_OFFSET);
     }
     if (part->scalar) scalar_function(part, body);
     else function(part, body);

@@ -12,7 +12,7 @@ enum {
 
 typedef struct SimTask SimTask;
 
-typedef union { Entry value; WordEntry word; } SimEntry;
+typedef ThreadEntry SimEntry;
 
 typedef struct {
     size_t stack, limit, stack_limit;
@@ -440,7 +440,7 @@ TaskWord rt_sim_await_word_raw(State *s, uint64_t *handle) {
     return (TaskWord){bits, status};
 }
 
-int rt_sim_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+int rt_sim_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const Value *options) {
     if (!s->simulation) return failure(s, E_DENIED);
     uint64_t limit = layout >> 32;
     if (options) {
@@ -453,12 +453,17 @@ int rt_sim_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t 
         if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) return failure(s, E_DENIED);
     }
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
-    return rt_sim_spawn_raw(s, handle, args, entry, (unsigned)layout, (unsigned)limit);
+    bool words = ((unsigned)layout & TASK_WORDS) != 0;
+    return sim_spawn(s, handle, args, entry, (unsigned)layout & ~TASK_WORDS, (unsigned)limit, words);
 }
 
-int rt_sim_join(State *s, Value *out, uint64_t *handle) {
+int rt_sim_join(State *s, void *out, uint64_t *handle) {
+    Simulation *pool = s->simulation;
+    SimTask *task = (SimTask *)(uintptr_t)*handle;
+    if (!pool || !task || task->parent != pool->current) return failure(s, E_DENIED);
     unsigned line = s->line;
-    int status = rt_sim_await_raw(s, out, handle);
+    int status = sim_await_object(s, out, task);
+    *handle = 0;
     if (status != PANIC) return status;
     s->line = line;
     release_reason_payload(&s->secondary.reason);

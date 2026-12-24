@@ -1,5 +1,6 @@
 #include "pages.h"
 #include "native_machine.h"
+#include "task_layout.h"
 
 #ifdef QS_THREADS
 
@@ -9,11 +10,11 @@ typedef struct {
     uint64_t group_link;
     State local;
     Machine machine;
-    Entry entry;
+    ThreadEntry entry;
     size_t bytes;
     unsigned tid, setup, complete, arguments, results, core;
     char name[NAME_BYTES];
-    Value values[];
+    _Alignas(uint64_t) unsigned char payload[];
 } Worker;
 
 _Static_assert(offsetof(Worker, group_link) == 0, "native thread group link");
@@ -37,16 +38,47 @@ static bool needs_setup(Worker *w) {
     return w->core != UINT32_MAX || w->name[0];
 }
 
-static void run_thread(Worker *w) {
+static unsigned worker_arguments(const Worker *w) {
+    return task_argument_count(w->arguments);
+}
+
+static bool worker_words(const Worker *w) {
+    return (w->arguments & TASK_WORDS) != 0;
+}
+
+static Value *worker_values(Worker *w) {
+    return (Value *)(void *)w->payload;
+}
+
+static uint64_t *worker_word_values(Worker *w) {
+    return (uint64_t *)(void *)w->payload;
+}
+
+static inline __attribute__((always_inline)) void run_worker(Worker *w, bool words) {
     if (needs_setup(w)) {
         int status = configure(w);
         __atomic_store_n(&w->setup, status ? 2 : 1, __ATOMIC_RELEASE);
         linux_call(202, (long)(uintptr_t)&w->setup, 1, 1, 0, 0, 0);
         if (status) return;
     }
-    w->entry(&w->local, w->values + w->arguments, w->values);
+    unsigned count = worker_arguments(w);
+    if (words) {
+        uint64_t *packet = worker_word_values(w);
+        w->entry.word(&w->local, packet + count, packet);
+    } else {
+        Value *packet = worker_values(w);
+        w->entry.value(&w->local, packet + count, packet);
+    }
     if (w->local.parallel) w->local.stop_parallel(&w->local);
     __atomic_store_n(&w->complete, 1, __ATOMIC_RELEASE);
+}
+
+static void run_thread_values(Worker *w) {
+    run_worker(w, false);
+}
+
+static void run_thread_words(Worker *w) {
+    run_worker(w, true);
 }
 
 static void wait_thread(Worker *w) {
@@ -76,8 +108,8 @@ void *worker_map(State *s, size_t bytes) {
     return (void *)(uintptr_t)base;
 }
 
-static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t stack) {
-    size_t data_bytes = sizeof(Worker) + (arguments + results) * sizeof(Value);
+static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t stack, bool words) {
+    size_t data_bytes = sizeof(Worker) + task_payload_bytes(arguments, results, words);
     size_t offset = (data_bytes + GUARD_BYTES - 1) & ~(size_t)(GUARD_BYTES - 1);
     size_t bytes = offset + GUARD_BYTES + STACK_RECOVERY + stack;
     Worker *w = worker_map(s, bytes);
@@ -88,7 +120,7 @@ static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t 
     }
     State *root = heap_root(s);
     w->bytes = bytes;
-    w->arguments = arguments;
+    w->arguments = arguments | (words ? TASK_WORDS : 0);
     w->results = results;
     w->local.root = root;
 #ifdef QS_NUMA
@@ -109,13 +141,18 @@ static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t 
 }
 
 static void drop_arguments(Worker *w) {
-    for (unsigned i = 0; i < w->arguments; ++i) release(w->values[i]);
+    Value *values = worker_values(w);
+    for (unsigned i = 0; i < worker_arguments(w); ++i) release(values[i]);
 }
 
-int rt_thread_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t *handle, const void *input,
+                                                                 ThreadEntry entry, uint64_t layout,
+                                                                 const Value *options, bool words) {
     if (s->region || s->request || s->authority) return failure(s, E_DENIED);
-    unsigned count = layout & UINT16_MAX;
-    unsigned results = (layout >> 16) & UINT16_MAX;
+    unsigned count = task_argument_count((unsigned)layout);
+    unsigned results = ((unsigned)layout & ~TASK_WORDS) >> 16;
+    if (words ? !entry.word || results > TASK_MAX_WORD_CELLS : !entry.value)
+        return failure(s, E_DENIED);
     size_t stack = layout >> 32;
     uint64_t core = UINT64_MAX;
     Value name = {0};
@@ -133,21 +170,30 @@ int rt_thread_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64
     if (!stack || stack > MAX_STACK) return failure(s, E_MEMORY);
     stack = (stack + 15) & ~(size_t)15;
     drain_heap(s);
-    Worker *w = workspace(s, count, results, stack);
+    Worker *w = workspace(s, count, results, stack, words);
     if (!w) return failure(s, E_MEMORY);
-    for (unsigned i = 0; i < count; ++i) {
-        if (!publish_value(args[i])) {
-            worker_unmap(s, w, w->bytes);
-            return failure(s, E_DENIED);
+    if (words) {
+        const uint64_t *args = input;
+        uint64_t *packet = worker_word_values(w);
+        for (unsigned i = 0; i < count; ++i) packet[i] = args[i];
+    } else {
+        const Value *args = input;
+        Value *packet = worker_values(w);
+        for (unsigned i = 0; i < count; ++i) {
+            if (!publish_value(args[i])) {
+                worker_unmap(s, w, w->bytes);
+                return failure(s, E_DENIED);
+            }
         }
+        for (unsigned i = 0; i < count; ++i) packet[i] = retain(args[i]);
     }
-    for (unsigned i = 0; i < count; ++i) w->values[i] = retain(args[i]);
     for (int64_t i = 0; i < name.length; ++i) w->name[i] = (char)data(name)[name.stride * i];
     w->core = (unsigned)core;
     w->entry = entry;
-    long status = start_thread(w, (unsigned char *)(void *)w + w->bytes, &w->tid, run_thread);
+    long status = start_thread(w, (unsigned char *)(void *)w + w->bytes, &w->tid,
+                               words ? run_thread_words : run_thread_values);
     if (status < 0) {
-        drop_arguments(w);
+        if (!words) drop_arguments(w);
         worker_unmap(s, w, w->bytes);
         return failure(s, status == -1 || status == -13 ? E_DENIED : E_MEMORY);
     }
@@ -157,7 +203,7 @@ int rt_thread_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64
             linux_call(202, (long)(uintptr_t)&w->setup, 0, 0, 0, 0, 0);
         if (setup != 1) {
             wait_thread(w);
-            drop_arguments(w);
+            if (!words) drop_arguments(w);
             worker_unmap(s, w, w->bytes);
             return failure(s, E_DENIED);
         }
@@ -166,19 +212,38 @@ int rt_thread_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64
     return OK;
 }
 
-static int collect(State *s, Worker *w, Value *out) {
+int rt_thread_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
+                    const Value *options) {
+    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0);
+}
+
+int rt_thread_start_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
+                          const Value *options) {
+    return start_worker(s, handle, args, entry, layout, options, true);
+}
+
+static inline __attribute__((always_inline)) int collect(State *s, Worker *w, void *out, bool words) {
     State *child = &w->local;
-    drop_arguments(w);
+    unsigned count = worker_arguments(w);
+    if (!words) drop_arguments(w);
     bool panicked = child->tag == PANIC;
-    if (!out) {
-        for (unsigned i = 0; i < w->results; ++i) release(w->values[w->arguments + i]);
+    if (!words && !out) {
+        Value *values = worker_values(w);
+        for (unsigned i = 0; i < w->results; ++i) release(values[count + i]);
         w->results = 0;
     }
     bool taken = !panicked && adopt_heap(s, child);
-    for (unsigned i = 0; i < w->results; ++i) {
-        Value result = w->values[w->arguments + i];
-        if (taken && !child->tag && out) replace(out + i, result);
-        else release(result);
+    if (words) {
+        if (taken && !child->tag && out) {
+            uint64_t *values = worker_word_values(w), *result = out;
+            for (unsigned i = 0; i < w->results; ++i) result[i] = values[count + i];
+        }
+    } else {
+        Value *values = worker_values(w), *result = out;
+        for (unsigned i = 0; i < w->results; ++i) {
+            if (taken && !child->tag && out) replace(result + i, values[count + i]);
+            else release(values[count + i]);
+        }
     }
     if (!taken || !child->tag) {
         release_reason_payload(&child->reason);
@@ -198,15 +263,25 @@ static int collect(State *s, Worker *w, Value *out) {
     return (int)s->tag;
 }
 
-int rt_thread_join(State *s, Value *out, uint64_t *handle) {
-    Worker *w = (Worker *)(uintptr_t)*handle;
+static inline __attribute__((always_inline)) int join_worker(State *s, void *out, uint64_t *handle,
+                                                               Worker *w, bool words) {
     wait_thread(w);
     int status;
-    if (__atomic_load_n(&w->complete, __ATOMIC_ACQUIRE)) status = collect(s, w, out);
+    if (__atomic_load_n(&w->complete, __ATOMIC_ACQUIRE)) status = collect(s, w, out, words);
     else status = failure(s, E_PANICKED);
     *handle = 0;
     worker_unmap(s, w, w->bytes);
     return status;
+}
+
+int rt_thread_join(State *s, void *out, uint64_t *handle) {
+    Worker *w = (Worker *)(uintptr_t)*handle;
+    return join_worker(s, out, handle, w, worker_words(w));
+}
+
+int rt_thread_join_words(State *s, void *out, uint64_t *handle) {
+    Worker *w = (Worker *)(uintptr_t)*handle;
+    return join_worker(s, out, handle, w, true);
 }
 
 int rt_thread_cleanup(State *s, Value *out, Value *opaque) {

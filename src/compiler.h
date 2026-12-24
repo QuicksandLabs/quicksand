@@ -770,6 +770,7 @@ struct Instance {
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     uint64_t immortal_text_arguments; /* compile-time immortal whole-text argument origins */
+    bool thread_word_packet;
     bool typed_plain_packet; /* direct plain-call arguments and native result words */
     bool native_frame_register_result; /* scalar result saved across full resource frames */
     Dispatch *entry_dispatch;
@@ -797,8 +798,8 @@ static inline bool typed_outcome_row(OutcomeRow row) {
     return false;
 }
 
-static inline unsigned task_packet_results(const Instance *i) {
-    return i->task_word_packet && (i->result == VOID || i->result == NEVER) ? 0 : (unsigned)i->results;
+static inline unsigned worker_packet_results(const Instance *i) {
+    return (i->task_word_packet || i->thread_word_packet) && (i->result == VOID || i->result == NEVER) ? 0 : (unsigned)i->results;
 }
 
 static inline bool typed_outcome_return(const Instance *i) {
@@ -969,7 +970,7 @@ typedef struct {
     unsigned warnings, proof_budget, written_budget, cpu, model;
     Architecture arch;
     unsigned jobs;
-    bool timings, querying, no_cache, scalar_image, threaded, spawns, reads_input, numa_target, numa, placement;
+    bool timings, querying, no_cache, scalar_image, threaded, spawns, native_thread_words, reads_input, numa_target, numa, placement;
     Token *allocator_mode;
     bool cache_hit, recording, proof_report, lean_model;
     struct Conformance *conformance;

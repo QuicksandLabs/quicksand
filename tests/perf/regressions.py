@@ -2241,6 +2241,30 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-thread-products": Case(f"""
+struct Packet {{ int a; int b; int c; int d; int e; int f; int g; int h }}
+noinline worker(Packet p, int n) {{ return p.a+n,p.b+n,p.c+n,p.d+n,p.e+n,p.f+n,p.g+n,p.h+n }}
+int64 total=0
+for i in 1..{min(64,loops)} {{
+    handle=thread.start(worker,Packet(1,2,3,4,5,6,7,8),i)
+    a,b,c,d,e,f,g,h=join(handle)
+    total+=(int64)a+b+c+d+e+f+g+h
+}}
+print(total)
+""", f"{sum(36+8*i for i in range(1,min(64,loops)+1))}\n".encode()),
+        "native-thread-mixed-products": Case(f"""
+struct Pair {{ int a; int b }}
+noinline worker(Pair p,int n) {{ return p.a+n,p.b+n }}
+noinline managed(str s) {{ return s+"!" }}
+int64 total=0
+for i in 1..{min(64,loops)} {{
+    a=thread.start(worker,Pair(1,2),i)
+    b=thread.start(managed,"x")
+    x,y=join(a)
+    total+=(int64)x+y+join(b).len()
+}}
+print(total)
+""", f"{sum(5+2*i for i in range(1,min(64,loops)+1))}\n".encode()),
         "native-thread-local-handles": Case(f"""
 noinline worker(int x) {{return x*x}}
 int total=0

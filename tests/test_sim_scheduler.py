@@ -201,6 +201,28 @@ sim "native packets" (runs=25,sched=Sim(threads=4)) {
         cached, _ = self.report("--seed=1")
         self.assertEqual(data, cached)
 
+    def test_native_thread_worker_packets_in_simulation(self):
+        self.source("""
+struct Pair { int a; float b }
+noinline worker(Pair p,int n) { return p.a+n,p.b*2.0 }
+noinline empty(int n) { assert n==7 }
+noinline managed(str s) { return s+"!" }
+sim "native thread packets" (runs=25,sched=Sim(threads=4)) {
+    a=thread.start(worker,Pair(7,1.5),3,name="native",stack=256KiB)
+    b=thread.start(managed,"x")
+    c=thread.start(empty,7)
+    x,y=join(a)
+    assert x==10 && y==3.0
+    assert join(b)=="x!"
+    join(c)
+    thread.scope { thread.start(empty,7) }
+}
+""")
+        data, _ = self.report("--seed=1","--no-cache")
+        detail=data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"],25)
+        self.assertEqual(detail["scheduling"]["status"],"matched")
+
     def test_worker_handles_share_simulated_time_and_ownership(self):
         self.source("""worker(int i) { sleep(1ms); return clock.now(),str(i) }
 nested(int i) { t=thread.start(worker,i,core=1); return join(t) }

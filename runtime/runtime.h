@@ -153,15 +153,20 @@ typedef struct {
 } Duty;
 _Static_assert(sizeof(Duty) == SLOT_SIZE && offsetof(Duty, reserved) == 8, "duty slot layout");
 typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
-typedef int (*RawThreadJoin)(State *, Value *, uint64_t *);
+typedef union { Entry value; WordEntry word; } ThreadEntry;
+typedef int (*RawThreadJoin)(State *, void *, uint64_t *);
+_Static_assert(sizeof(ThreadEntry) == sizeof(Entry), "thread entry register ABI");
 typedef int (*TailEntry)(State *, Value *, Value *, Value *);
 typedef int (*WordTailEntry)(State *, uint64_t *, const uint64_t *, uint64_t *);
 
 #ifdef QS_THREADS
-typedef int (*ThreadSpawn)(State *, uint64_t *, Value *, Entry, uint64_t, const Value *);
-int rt_thread_start(State *s, uint64_t *handle, Value *args, Entry fn, uint64_t layout, const Value *options)
+typedef int (*ThreadSpawn)(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const Value *);
+int rt_thread_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const Value *)
     __attribute__((visibility("hidden")));
-int rt_thread_join(State *s, Value *out, uint64_t *handle) __attribute__((visibility("hidden")));
+int rt_thread_start_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const Value *)
+    __attribute__((visibility("hidden")));
+int rt_thread_join(State *, void *, uint64_t *) __attribute__((visibility("hidden")));
+int rt_thread_join_words(State *, void *, uint64_t *) __attribute__((visibility("hidden")));
 int rt_thread_cleanup(State *, Value *, Value *) __attribute__((visibility("hidden")));
 #endif
 

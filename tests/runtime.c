@@ -3970,7 +3970,7 @@ typedef struct {
     unsigned *seen;
 } GroupProbe;
 
-static int group_probe_join(State *s, Value *out, uint64_t *handle) {
+static int group_probe_join(State *s, void *out, uint64_t *handle) {
     assert(!out && *handle);
     GroupProbe *probe = (GroupProbe *)(uintptr_t)*handle;
     assert(++*probe->seen == probe->order);

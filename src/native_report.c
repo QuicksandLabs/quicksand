@@ -195,16 +195,16 @@ static const char *instruction(Program *p, Instruction *op) {
     case SCHED_CLOSE: return "finish scheduler";
     case TASK_SPAWN:
         if (!op->callee->task_word_packet) return "spawn task";
-        if (!task_packet_results(op->callee)) return "spawn task, native word packet, no result payload";
+        if (!worker_packet_results(op->callee)) return "spawn task, native word packet, no result payload";
         if (op->callee->results > 1) return "spawn task, native product word packet";
         if (!op->callee->task_reason_values) return "spawn task, scalar word packet, reason codes";
         return op->callee->task_reason_owned ? "spawn task, scalar word packet, custom reason storage, transferable reason" :
                                               "spawn task, scalar word packet, custom reason storage, static reason header";
     case TASK_AWAIT: return !op->callee->task_word_packet ? "await task" :
-                            !task_packet_results(op->callee) ? "await task, no result payload" :
+                            !worker_packet_results(op->callee) ? "await task, no result payload" :
                             op->callee->results > 1 ? "await task, native product word result" : "await task, scalar word result";
-    case THREAD_START: return "start OS thread";
-    case THREAD_JOIN: return "join OS thread";
+    case THREAD_START: return op->callee->thread_word_packet ? "start OS thread, native word packet" : "start OS thread";
+    case THREAD_JOIN: return op->callee->thread_word_packet ? "join OS thread, native word packet" : "join OS thread";
     case IF_CPU: return "CPU dispatch test";
     case INVOKE:
         if (op->tail == TAIL_LOOP) return format("tail loop %s", op->callee->function->name->text);
@@ -477,8 +477,10 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
-        if (i->storage && op->op == THREAD_START && i->storage[op->dst].raw_handle) name = "start OS thread, native handle";
-        if (i->storage && op->op == THREAD_JOIN && i->storage[op->a].raw_handle) name = "join OS thread, native handle";
+        if (i->storage && op->op == THREAD_START && i->storage[op->dst].raw_handle)
+            name = op->callee->thread_word_packet ? "start OS thread, native handle, native word packet" : "start OS thread, native handle";
+        if (i->storage && op->op == THREAD_JOIN && i->storage[op->a].raw_handle)
+            name = op->callee->thread_word_packet ? "join OS thread, native handle, native word packet" : "join OS thread, native handle";
         if (op->op == STACK_ARGS && i->storage && i->storage[op->dst].borrowed_list)
             name = format("native pointer/count pack %s arguments on stack, at most %u elements",
                           type_string(element(stack_type(op))), (unsigned)(op->imm >> 32));

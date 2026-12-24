@@ -63,6 +63,40 @@ print(join(h))
 """)
         self.assertEqual(self.command("run","--no-cache").stdout,b"64\n")
 
+    def test_native_thread_worker_packets(self):
+        source = """
+struct Pair { int a; float b }
+noinline work(Pair p,int d) { return p.a+d,p.b*2.0,true }
+noinline scalar(int n) { return n*n }
+noinline empty(int n) { assert n==7 }
+a=thread.start(work,Pair(3,1.25),4,name="native",stack=256KiB)
+b=thread.start(scalar,9)
+c=thread.start(empty,7)
+print(join(a),join(b))
+join(c)
+thread.scope { thread.start(empty,7) }
+"""
+        self.source(source)
+        expected=b"(7, 2.5, true) 81\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"start OS thread, native handle, native word packet",report)
+        self.assertIn(b"join OS thread, native handle, native word packet",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"rt_thread_start_words:",listing)
+        self.assertIn(b"rt_thread_join_words:",listing)
+        self.assertNotIn(b"rt_thread_start:",listing)
+        self.assertNotIn(b"rt_thread_join:",listing)
+        mixed=source+'\nnoinline managed(str s) {return s+"!"}\nt=thread.start(managed,"x")\nprint(join(t))'
+        self.source(mixed)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected+b"x!\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"rt_thread_start:",listing)
+        self.assertIn(b"rt_thread_join:",listing)
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"native word packet",report)
+
     def test_native_linear_thread_call_packets(self):
         self.source("""
 noinline square(int x) {return x*x}
@@ -321,8 +355,10 @@ effects(alloc, io.write) main() {
                 report = self.command("hints", "mem").stdout
                 self.assertEqual(b"lwmalloc multithreaded" in report, threaded)
                 self.assertEqual(b"lwmalloc single-threaded" in report, not threaded)
-                self.assertEqual(b"\nrt_thread_start:" in asm, threaded)
-                self.assertEqual(b"\nrt_thread_join:" in asm, threaded)
+                self.assertEqual(b"\nrt_thread_start_words:" in asm, threaded)
+                self.assertNotIn(b"\nrt_thread_start:",asm)
+                self.assertEqual(b"\nrt_thread_join_words:" in asm, threaded)
+                self.assertNotIn(b"\nrt_thread_join:",asm)
                 self.assertEqual(b"lock " in asm, threaded)
                 self.assertNotIn(b"cpuid", asm)
                 self.assertNotIn(b"xgetbv", asm)
@@ -618,6 +654,8 @@ print(a)
                 asm = self.command("build", "--asm").stdout
                 self.assertNotIn(b"\nrt_thread_start:", asm)
                 self.assertNotIn(b"\nrt_thread_join:", asm)
+                self.assertNotIn(b"\nrt_thread_start_words:", asm)
+                self.assertNotIn(b"\nrt_thread_join_words:", asm)
                 self.assertEqual(b"lock " in asm, setting == "true")
                 self.assertNotIn(b"cpuid", asm)
 
