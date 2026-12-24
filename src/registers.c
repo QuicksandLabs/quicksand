@@ -601,6 +601,11 @@ static bool borrowed_argument_result(Instance *i, TextOrigin *origins, int root)
     return true;
 }
 
+static bool immortal_text_argument(Instance *i, int slot);
+static bool whole_text_return(Instance *i) {
+    return text_result_signature(i) && !i->result_text_view && !text_view_type(i->result);
+}
+
 static unsigned text_result_kind(Instance *i, unsigned depth) {
     if (i->compact_visit == 2) return i->typed_text_result;
     if (i->compact_visit == 1 || depth > MAX_DEPTH || !text_result_signature(i)) return TEXT_HOME_VALUE;
@@ -608,7 +613,12 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     unsigned char *kinds = allocate((size_t)i->slots);
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
-    for (int j = 1; j <= i->arguments; ++j) origins[j].blocked = true;
+    for (int j=1;j<=i->arguments;++j) {
+        if (whole_text_return(i) && immortal_text_argument(i,j)) {
+            origins[j].defined=true;
+            kinds[j]=RESULT_STATIC;
+        } else origins[j].blocked=true;
+    }
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
         TextOrigin *dst = origins + op->dst;
@@ -660,8 +670,8 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
 
 /* A whole string passed by reference may originate in immortal literal
  * storage at every closed direct caller. Unlike an ordinary borrowed
- * argument, that header may safely escape in a returned product. This
- * proof also permits a static diagnostic header. It is independent
+ * argument, that header may safely escape in a whole-text result, a
+ * returned product, or a static diagnostic. It is independent
  * of physical argument homes: it
  * classifies flattened source definitions, not a runtime owner flag. */
 static bool immortal_text_argument(Instance *i, int slot) {
@@ -712,12 +722,13 @@ static void prove_immortal_text_arguments(Program *p) {
         bool reason=false;
         for (Instruction *op=i->first;op && !reason;op=op->next)
             reason=op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) && !typed_outcome_payload(op);
-        if ((!i->typed_product_text && !reason) || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
+        bool whole=whole_text_return(i);
+        if ((!i->typed_product_text && !whole && !reason) || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
             i->entry_dispatch || i->thread_entry || i->recursive || i->tail_slots || i->tail_loop || i->function->receiver ||
             i->function->captures || i->function->test || i->function->inlining == INLINE_CALL || p->threaded) continue;
         for (int j=0;j<i->arguments;++j) {
             Type type=packet_argument_type(i,j);
-            if (!text_view_type(type) && (i->typed_product_text ? string(type) : byte_string(type))) i->immortal_text_arguments |= UINT64_C(1) << j;
+            if (!text_view_type(type) && (i->typed_product_text || whole ? string(type) : byte_string(type))) i->immortal_text_arguments |= UINT64_C(1) << j;
         }
         any |= i->immortal_text_arguments != 0;
     }
@@ -1343,7 +1354,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             bool argument = root > 0 && root <= i->arguments && root <= 64 &&
                             i->typed_text_result == TEXT_HOME_SPAN &&
                             (text_result_loan_arguments(i) & (UINT64_C(1) << (root - 1)));
-            if ((root <= i->arguments && !argument) ||
+            bool immortal=root > 0 && root <= i->arguments && i->typed_text_result == TEXT_HOME_STATIC &&
+                          immortal_text_argument_group(i,aliases,root);
+            if ((root <= i->arguments && !argument && !immortal) ||
                 kinds[root] != ((i->typed_text_result == TEXT_HOME_STATIC || i->typed_text_result == TEXT_HOME_SPAN) ? 1 :
                                 i->typed_text_result == TEXT_HOME_SLICE ? 3 : 2)) return false;
             returned = true;
@@ -2174,10 +2187,12 @@ bool typed_argument_flow_candidates(Program *p) {
             if (managed_packet_record(native_packet_record(i->args[j]))) return true;
             text |= string(i->args[j]);
         }
-        if (text)
+        if (text) {
+            if (whole_text_return(i)) return true;
             for (Instruction *op = i->first; op; op = op->next)
                 if (view_list_producer(i, op) || (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) &&
                     !typed_outcome_payload(op))) return true;
+        }
     }
     return false;
 }

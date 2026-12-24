@@ -2757,6 +2757,12 @@ consume() {{
 }}
 consume()
 """, f"{size}\n".encode(), b"42\n"),
+        "whole-text-static-argument-result-frames": Case(f"""
+noinline str choose(str a,str b,bool first) {{ if first {{return a}}; return b }}
+int64 total=0
+for i in 1..{loops} {{ total+=choose("alpha","beta",(i & 1)==0).len() }}
+print(total)
+""",f"{5*(loops//2)+4*(loops-loops//2)}\n".encode()),
         "whole-text-static-result-frames": Case(f"""
 noinline choose(bool first) {{ if first {{ return "alpha" }} return "beta" }}
 noinline relay(bool first) {{ return choose(first) }}
