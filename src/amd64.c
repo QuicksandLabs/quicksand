@@ -216,7 +216,8 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
         {rt_fail_code, !native && codes ? rt_fail_code_only : rt_fail_code},
         {rt_release_reason_payload, program->has_owned_native_outcomes ?
             (!external && !generic && !owned_header ? rt_release_reason_native_only : rt_release_reason_owned_native) :
-            native ? rt_release_reason_payload : owned_header ? rt_release_reason_header : rt_release_reason_code},
+            native && (external || generic) ? rt_release_reason_payload :
+            owned_header ? rt_release_reason_header : rt_release_reason_code},
         {rt_reason_view, native ? rt_reason_view_native_checked : codes ? rt_reason_view_code : rt_reason_view_header},
         {rt_report_reason, native ? rt_report_reason_native_checked : codes ? rt_report_code : rt_report_header},
         {rt_sim_point, program->has_native_task_outcomes ? rt_sim_native_point : rt_sim_point},
@@ -1236,25 +1237,45 @@ static void raw_payload_to_slot(Encoder *e, Type scalar, int slot) {
 static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode) {
     if (string(type)) {
         unsigned offset = e->function->outcome_payload_offset + relative;
-        if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS) {
+        if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS || mode == PAYLOAD_TO_SLOTS) {
             Storage home = e->function->storage[slot];
-            if (home.text_home != TEXT_HOME_OWNED || !home.unique_owner)
-                fatal("typed outcome field lacks unique string storage");
+            bool owned = home.text_home == TEXT_HOME_OWNED && home.unique_owner;
+            bool immutable = home.text_home == TEXT_HOME_LITERAL || home.text_home == TEXT_HOME_STATIC;
+            if (!owned && !immutable) fatal("typed outcome field lacks native string storage");
             if (mode == PAYLOAD_FROM_SLOTS) {
                 whole_text_pointer(e, AX, slot);
                 frame_payload_store(e, WHOLE_SLOT_SIZE, offset);
-                load_constant(e, AX, 0);
-                store_scalar(e, slot, AX);
-            } else {
+                if (owned) {
+                    load_constant(e, AX, 0);
+                    store_scalar(e, slot, AX);
+                }
+            } else if (mode == PAYLOAD_TAKE_OWNERS && owned) {
                 context(e);
                 address(e, SI, slot);
                 load_constant(e, DX, relative);
                 helper(e, rt_native_outcome_take_text);
+            } else if (mode == PAYLOAD_TO_SLOTS && immutable) {
+                frame_payload_load(e, WHOLE_SLOT_SIZE, offset);
+                store_scalar(e, slot, AX);
             }
         } else if (mode == PAYLOAD_TO_CALLER) {
             frame_payload_load(e, WHOLE_SLOT_SIZE, offset);
             caller_payload_store(e, WHOLE_SLOT_SIZE, relative);
-        } else if (mode != PAYLOAD_TO_SLOTS) fatal("unique typed outcome field in register payload");
+        } else {
+            if (!outcome_register_cell(WHOLE_SLOT_SIZE, relative)) fatal("static string register payload overflow");
+            if (mode == PAYLOAD_PACK_SLOTS) {
+                Storage home = e->function->storage[slot];
+                if (home.text_home != TEXT_HOME_LITERAL && home.text_home != TEXT_HOME_STATIC)
+                    fatal("owned string outcome in register payload");
+                whole_text_pointer(e, DX, slot);
+            } else if (mode == PAYLOAD_PACK_RETURN) {
+                frame_payload_load(e, WHOLE_SLOT_SIZE, offset);
+                move_scalar(e, DX, AX, false);
+            } else if (mode == PAYLOAD_UNPACK_RETURN) {
+                move_scalar(e, AX, DX, false);
+                frame_payload_store(e, WHOLE_SLOT_SIZE, offset);
+            } else fatal("invalid static string outcome register move");
+        }
         return;
     }
     Type scalar = unit_storage(type);
@@ -5400,7 +5421,7 @@ static void link_instance(Program *p, Encoder *e, Instance **entries, size_t mas
 
 static bool plain_typed_catches(Program *p) {
     if (p->library || p->coverage || p->testing || p->trials || p->contexts ||
-        p->has_context || p->has_tasks || p->threaded || p->cpu_regions || p->has_owned_native_outcomes) return false;
+        p->has_context || p->has_tasks || p->threaded || p->cpu_regions || p->has_native_outcome_text) return false;
     bool typed = false;
     for (Instance *i = p->instances; i && !typed; i = i->next)
         typed = i->retained && typed_outcome_body(native_body(i));
@@ -5456,19 +5477,24 @@ typedef struct {
     const char *name;
     Type type;
     unsigned offset;
+    uint8_t drop_kind;
 } RootField;
 
-static void root_fields(Buffer *fields, Type type, unsigned offset, const char *name, bool hidden) {
+static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset, int logical,
+                        const char *name, bool hidden) {
     hidden |= (type & TAINT) != 0;
     if (string(type)) {
-        RootField field = {hidden ? "" : name, type, offset};
+        bool owned = native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED;
+        if (hidden && !owned) return;
+        RootField field = {.name = hidden ? "" : name, .type = type, .offset = offset,
+                           .drop_kind = owned ? NATIVE_DIAGNOSTIC_DROP_TEXT : NATIVE_DIAGNOSTIC_DROP_NONE};
         append(fields, &field, sizeof(field));
         return;
     }
     Type scalar = unit_storage(type);
     if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) {
         if (hidden) return;
-        RootField field = {name, scalar, offset};
+        RootField field = {.name = name, .type = scalar, .offset = offset};
         append(fields, &field, sizeof(field));
         return;
     }
@@ -5479,7 +5505,7 @@ static void root_fields(Buffer *fields, Type type, unsigned offset, const char *
         bool private = hidden || (f.name && private_name(f.name));
         if (private && !managed_outcome_payload(f.type)) continue;
         const char *part = f.name ? f.name->text : format("out%d", j);
-        root_fields(fields, f.type, offset + native_outcome_field_offset(type, j),
+        root_fields(fields, nominal, f.type, offset + native_outcome_field_offset(type, j), logical + f.offset,
                     name ? format("%s.%s", name, part) : part, private);
     }
 }
@@ -5535,7 +5561,7 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
         entry->name_length = (uint32_t)strlen(name);
         append(&blob, name, entry->name_length);
         Buffer fields = {0};
-        root_fields(&fields, item.payload, 0, NULL, false);
+        root_fields(&fields, item.payload, item.payload, 0, 0, NULL, false);
         size_t n = fields.size / sizeof(RootField);
         if (n > UINT16_MAX) error(i->function->name, "too many root diagnostic fields");
         entry->fields = (uint16_t)n;
@@ -5546,7 +5572,7 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
             if (length > UINT16_MAX) error(i->function->name, "root diagnostic field name too long");
             wire[k] = (NativeDiagnosticField){.offset = source[k].offset, .name_offset = (uint32_t)blob.size,
                 .name_length = (uint16_t)length, .type = (uint8_t)(string(source[k].type) ?
-                unqualified(source[k].type) : unqualified(source[k].type) & ~WRAP)};
+                unqualified(source[k].type) : unqualified(source[k].type) & ~WRAP), .drop_kind = source[k].drop_kind};
             append(&blob, source[k].name, length);
         }
         padding(&blob, _Alignof(NativeDiagnosticField));

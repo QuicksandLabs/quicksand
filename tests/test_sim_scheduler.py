@@ -332,6 +332,20 @@ sim "owned messages" (runs=10,sched=Sim(threads=3)) {
         self.assertEqual(detail["scheduling"]["status"], "matched")
         self.assertEqual(detail["clock"]["status"], "matched")
 
+    def test_native_static_and_owned_fields_in_simulated_outcome(self):
+        self.source("""struct Bad {str label; str message; int code}
+noinline worker(int n) { sleep(1ms);return err(Bad("static",f"error {n}",n)) }
+sim "static and owned fields" (runs=5,sched=Sim(threads=3)) {
+    a=spawn worker(7)
+    match await a {
+        err(Bad b)=>{assert b.label=="static";assert b.message=="error 7";assert b.code==7}
+        err(_)=>{assert false}
+    }
+}
+""")
+        data, _ = self.report("--seed=1", "--no-cache")
+        self.assertEqual(data["search"][0]["determinism"]["outcome"]["matches"], 5)
+
     def test_native_owned_simulated_failure_reports_secondary(self):
         self.source("""struct First { str message; int code }
 struct Second { int code; str message }

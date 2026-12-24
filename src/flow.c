@@ -2050,6 +2050,15 @@ static void text_storage(Instance *fn, Graph *g) {
             case FINISH: case BORROW_VIEW: case KEEP_ALIVE:
                 if (op->a) for (int k = 0; k < value_slots(op->imm); ++k) escape(input + k);
                 break;
+            case FAIL:
+                if (typed_outcome_payload(op))
+                    for (int k = 0; k < value_slots(typed_outcome_payload(op)); ++k) escape(input + k);
+                else escape(input);
+                break;
+            case CATCH:
+                if (op->dst && typed_outcome_payload(op))
+                    for (int k = 0; k < value_slots(typed_outcome_payload(op)); ++k) escape(dst + k);
+                break;
             case DB_WRITE:
                 for (int k = 0; k < (int)op->imm; ++k) escape(slots + op->b + k);
                 escape(input);

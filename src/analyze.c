@@ -554,7 +554,7 @@ static void select_native_diagnostics(Program *program) {
             bool can_secondary = outgoing != 0;
             if (program->has_owned_native_outcomes)
                 for (size_t j = 0; j < i->outcome_active.count; ++j)
-                    if (managed_outcome_payload(i->outcome_active.items[j].payload) && own > stride)
+                    if (native_outcome_has_owned_text(i->outcome_active.items[j].payload) && own > stride)
                         stride = own;
             if (has_pending_tasks(i)) {
                 ThreadGroup *group = inherited_tasks(i);
@@ -637,8 +637,9 @@ static void prepare_outcome_layout(Program *program, Instance *i) {
         for (size_t j = 0; j < row.count; ++j) {
             OutcomeAlternative item = row.items[j];
             if (!item.payload) continue;
-            if (!plain_outcome_payload(item.payload) ||
-                !outcome_payload_union(&failure, native_outcome_payload_layout(item.payload))) {
+            bool packable = plain_outcome_payload(item.payload) ||
+                (program->has_native_outcome_text && managed_outcome_payload(item.payload) && !native_outcome_has_owned_text(item.payload));
+            if (!packable || !outcome_payload_union(&failure, native_outcome_payload_layout(item.payload))) {
                 plain = false;
                 break;
             }
@@ -833,13 +834,16 @@ void analyze(Program *program) {
     if (program->conformance) prepare_conformance(program);
     link_cleanup(program);
     if (program->has_tasks) resolve_tasks(program);
-    for (Instance *i = program->instances; i && !program->has_owned_native_outcomes; i = i->next)
-        for (size_t j = 0; j < i->outcome_active.count; ++j)
-            if (managed_outcome_payload(i->outcome_active.items[j].payload)) {
-                program->has_owned_native_outcomes = true;
-                break;
-            }
-    program->has_native_diagnostics = program->has_native_task_outcomes || program->has_owned_native_outcomes;
+    for (Instance *i = program->instances; i && !program->has_native_outcome_text; i = i->next) {
+        OutcomeRow rows[] = {i->outcome_active, i->outcome_result, i->function->outcome_row};
+        for (unsigned k = 0; k < sizeof(rows) / sizeof(*rows) && !program->has_native_outcome_text; ++k)
+            for (size_t j = 0; j < rows[k].count; ++j)
+                if (managed_outcome_payload(rows[k].items[j].payload)) {
+                    program->has_native_outcome_text = true;
+                    break;
+                }
+    }
+    program->has_native_diagnostics = program->has_native_task_outcomes || program->has_native_outcome_text;
     if (!program->has_native_diagnostics && program->arch == ARCH_AMD64)
         for (Instance *i = program->instances; i && !program->has_native_diagnostics; i = i->next)
             if (i->outcome_active.count)
@@ -868,6 +872,7 @@ void analyze(Program *program) {
                 connect_tasks(program);
                 propagate_task_outcomes(program);
             }
+            select_native_outcome_text_modes(program);
             select_native_diagnostics(program);
             program->has_native_diagnostics = program->has_native_task_outcomes;
             for (Instance *i = program->instances; i && !program->has_native_diagnostics; i = i->next)

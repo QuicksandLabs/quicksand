@@ -880,6 +880,78 @@ apply(sched=Scheduler(threads=3)) {
         failure = self.command("run", stdin=b"-3\n", status=1)
         self.assertEqual(failure.stderr, "err at line 3: Bad {message=😀 -3, code=-3}\n".encode())
 
+    def test_native_static_outcome_fields_survive_nominal_forwarding(self):
+        source = """struct First {str message; int code}
+struct Second {str message; int code}
+noinline worker(int n) {
+    if n<0 {return err(First("negative",n))}
+    if n==0 {return err(Second("zero",42))}
+    return n
+}
+noinline forward(int n) {
+    match worker(n) {ok(v)=>{return v} err(First b)=>{return err(b)} err(Second b)=>{return err(b)}}
+}
+apply(sched=Scheduler(threads=WORKERS)) {
+    for n in [-3,0,9] {
+        a=spawn forward(n)
+        match await a {
+            ok(v)=>print(v)
+            err(First b)=>print(b.message,b.code)
+            err(Second b)=>print(b.message,b.code)
+        }
+    }
+}
+"""
+        for workers in (1, 3):
+            self.source(source.replace("WORKERS", str(workers)))
+            self.assertEqual(self.command("run").stdout, b"negative -3\nzero 42\n9\n")
+            listing = self.command("build", "--asm", "--no-cache").stdout
+            self.assertTrue(b"<rt_release_reason_code>" in listing)
+            self.assertFalse(b"<rt_native_outcome_take_text>" in listing)
+            self.assertFalse(b"<rt_unique_format_whole_integer>" in listing)
+            self.assertFalse(b"<rt_move_unique_whole_text>" in listing)
+
+    def test_native_static_single_string_outcome_uses_register_payload(self):
+        self.source("""struct Bad {str message}
+noinline worker(int n) {
+    if n<0 {return err(Bad("negative"))}
+    return n
+}
+apply(sched=Scheduler(threads=3)) {
+    for n in [-3,9] {
+        a=spawn worker(n)
+        match await a {ok(v)=>print(v) err(Bad b)=>print(b.message)}
+    }
+}
+""")
+        self.assertEqual(self.command("run").stdout, b"negative\n9\n")
+        layout = self.command("layout").stdout
+        self.assertIn(b"native register tag and payload", layout)
+        self.assertIn(b"8 payload bytes", layout)
+
+    def test_native_outcome_static_and_unique_fields_are_independent(self):
+        source = """struct Bad { str label; int code; str message; utf16 wide }
+noinline worker(int n) {
+    if n<0 { return err(Bad("negative",n,str(n),utf16("😀"))) }
+    if n==0 { return err(Bad("zero",42,copy("detail"),utf16("é𐐨"))) }
+    return n
+}
+noinline forward(int n) {
+    match worker(n) {ok(v)=>{return v} err(Bad b)=>{return err(b)}}
+}
+apply(sched=Scheduler(threads=3)) {
+    for n in [-3,0,9] {
+        a=spawn forward(n)
+        match await a {ok(v)=>print(v) err(Bad b)=>print(b.label,b.code,b.message,b.wide) err(_)=>print("other")}
+    }
+}
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, "negative -3 -3 😀\nzero 42 detail é𐐨\n9\n".encode())
+        self.source(source[:source.index("apply(sched=")] + "print(forward(read_int(stdin)))\n")
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, "err at line 8: Bad {label=negative, code=-3, message=-3, wide=😀}\n".encode())
+
     def test_native_owned_outcome_secondary_and_discarded_cleanup(self):
         self.source("""struct First { str message; int code }
 struct Second { int code; str message }

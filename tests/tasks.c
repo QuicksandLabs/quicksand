@@ -755,7 +755,7 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
     owned->alternatives[0] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG, .payload_type = 259,
         .payload_bytes = 16, .plan_offset = sizeof(*owned), .fields_offset = (uint32_t)fields_offset, .fields = 2};
     NativeDiagnosticField *fields = (NativeDiagnosticField *)(void *)(owned_bytes + fields_offset);
-    fields[0] = (NativeDiagnosticField){.type = STR, .offset = 0};
+    fields[0] = (NativeDiagnosticField){.type = STR, .offset = 0, .drop_kind = NATIVE_DIAGNOSTIC_DROP_TEXT};
     fields[1] = (NativeDiagnosticField){.type = U64, .offset = WHOLE_SLOT_SIZE};
     uint64_t pending[128] = {0};
     assert(!rt_scheduler_open_native_outcomes(s, node, workers, MAX_STACK, scope, 24));

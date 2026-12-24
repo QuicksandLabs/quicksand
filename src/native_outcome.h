@@ -6,8 +6,10 @@
 typedef struct {
     uint32_t offset, name_offset;
     uint16_t name_length;
-    uint8_t type;
+    uint8_t type, drop_kind;
 } NativeDiagnosticField;
+
+enum { NATIVE_DIAGNOSTIC_DROP_NONE, NATIVE_DIAGNOSTIC_DROP_TEXT };
 
 typedef struct {
     uint32_t name_offset, name_length, fields_offset, payload_bytes, plan_offset;
