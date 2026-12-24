@@ -491,6 +491,46 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-static-view-result": Case(f"""
+noinline suffix(int n) {{ return "abcdef"[n:] }}
+n=read_int(stdin)
+tainted int64 total=0
+for i in 1..{loops} {{
+    view=suffix(n+(i&1))
+    total+=view.len()+view[0]
+}}
+print(total)
+""",f"{103*loops}\n".encode(),b"1\n"),
+        "native-static-wide-view-result": Case(f"""
+noinline suffix(int n) {{ return utf16("abcdef")[n:] }}
+n=read_int(stdin)
+tainted int64 total=0
+for i in 1..{loops} {{
+    view=suffix(n+(i&1))
+    total+=view.len()+view[0]
+}}
+print(total)
+""",f"{103*loops}\n".encode(),b"1\n"),
+        "native-static-result-split": Case(f"""
+noinline body(int n) {{ return "xa,b,cy"[n:-1] }}
+n=read_int(stdin)
+tainted int total=0
+for i in 1..{loops} {{
+    parts=body(n).split(",")
+    total+=parts.len()+parts[0].len()+parts[-1].len()
+}}
+print(total)
+""",f"{5*loops}\n".encode(),b"1\n"),
+        "native-static-result-lines16": Case(f"""
+noinline body(int n) {{ return utf16("xA\\u{{0085}}B\\u{{2028}}Cy")[n:-1] }}
+n=read_int(stdin)
+tainted int total=0
+for i in 1..{loops} {{
+    parts=body(n).lines()
+    total+=parts.len()+parts[0].len()+parts[-1].len()
+}}
+print(total)
+""",f"{5*loops}\n".encode(),b"1\n"),
         "native-cfg-view-loop": Case(f"""
 n=read_int(stdin)
 text=read_line(stdin)

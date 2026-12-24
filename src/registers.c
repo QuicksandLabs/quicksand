@@ -468,6 +468,39 @@ static void prove_repeat_sources(Instance *i) {
         if (repeat_ownership_edge(op) && edges[++edge].proven) op->imm |= REPEAT_OWNED_SOURCE;
 }
 
+/* A returned view into immutable executable data needs neither a
+ * retained allocation nor an owner in the caller. Link aliases and view
+ * producers, then require every definition in each returned component to
+ * come from a literal or a separately proven static result. */
+static bool static_text_result_span(Instance *i) {
+    if (i->text_result_aliases) return false;
+    size_t slots = (size_t)i->slots;
+    TextOrigin *origins = allocate(slots * sizeof(*origins));
+    unsigned char *kinds = allocate(slots);
+    for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (text_alias_shape(op) || text_view_shape(op)) text_origin_link(origins, op->a, op->dst);
+    for (int j = 1; j <= i->arguments; ++j)
+        text_origin_classify(origins, kinds, j, OTHER_TEXT_ORIGIN);
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!op->dst || op->op == IF_TAG || op->op == IF_REASON || op->op == DROP || op->op >= KEEP_ALIVE ||
+            text_alias_shape(op) || text_view_shape(op)) continue;
+        bool literal = op->op == TEXT || op->op == TEXT16 ||
+            (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_STATIC ||
+                                     op->callee->typed_text_result == TEXT_HOME_SPAN));
+        int outputs = instruction_output_slots(op);
+        for (int j = 0; j < outputs; ++j)
+            text_origin_classify(origins, kinds, op->dst + j, literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
+    }
+    bool returned = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op != FINISH || !op->a) continue;
+        if (!text_origin_literal(origins, kinds, op->a)) return false;
+        returned = true;
+    }
+    return returned;
+}
+
 static unsigned text_result_kind(Instance *i, unsigned depth) {
     if (i->compact_visit == 2) return i->typed_text_result;
     if (i->compact_visit == 1 || depth > MAX_DEPTH || !text_result_signature(i)) return TEXT_HOME_VALUE;
@@ -494,7 +527,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
         } else if (direct_argument_edge(op) && instruction_output_slots(op) == 1) {
             unsigned result = text_result_kind(op->callee, depth + 1);
             kind = result == TEXT_HOME_OWNED ? RESULT_OWNED : result == TEXT_HOME_STATIC ? RESULT_STATIC :
-                   result == TEXT_HOME_SLICE ? RESULT_SLICE : 0;
+                   (result == TEXT_HOME_SLICE || result == TEXT_HOME_SPAN) ? RESULT_SLICE : 0;
         }
         if (kind) {
             dst->defined = true;
@@ -518,7 +551,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
     }
     i->typed_text_result = result == RESULT_OWNED ? TEXT_HOME_OWNED :
                            result == RESULT_STATIC ? TEXT_HOME_STATIC :
-                           result == RESULT_SLICE ? TEXT_HOME_SLICE : TEXT_HOME_VALUE;
+                           result == RESULT_SLICE ? (static_text_result_span(i) ? TEXT_HOME_SPAN : TEXT_HOME_SLICE) : TEXT_HOME_VALUE;
     i->compact_visit = 2;
     return i->typed_text_result;
 }
@@ -612,15 +645,16 @@ static bool candidate_text_view(Instance *i, Instruction *op, bool text_views) {
 static bool whole_reason_slot(Instance *i, Instruction *op, TextOrigin **origins, bool owned);
 static bool view_list_producer(Instance *fn, Instruction *op);
 static bool view_list_copy(Instance *fn, Instruction *op);
+static bool view_list_homes(Instance *fn, Range *ranges, Storage *layout);
 
 /* A literal-derived span has no runtime owner, including after its own
  * pointer/count home is dropped or reused. Classify the full component,
  * not just the last definition before split/lines. Arguments and any
  * nonliteral producer conservatively exclude this proof. */
-static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool text_views) {
+static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool text_views, const Storage *layout) {
     bool pieces = false;
     for (Instruction *op = i->first; op; op = op->next)
-        if (view_list_producer(i, op) && i->storage[op->dst].view_list_home) { pieces = true; break; }
+        if (view_list_producer(i, op) && layout[op->dst].view_list_home) { pieces = true; break; }
     if (!pieces) return NULL;
     unsigned char *origins = allocate((size_t)i->slots);
     for (int j = 1; j <= i->arguments; ++j)
@@ -628,7 +662,10 @@ static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         if (candidate_whole_copy(i, op) || candidate_text_view(i, op, text_views)) continue;
-        unsigned char kind = op->op == TEXT || op->op == TEXT16 ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN;
+        bool literal = op->op == TEXT || op->op == TEXT16 ||
+            (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_STATIC ||
+                                     op->callee->typed_text_result == TEXT_HOME_SPAN));
+        unsigned char kind = literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN;
         int count = instruction_output_slots(op);
         if (op->dst <= 0 || op->dst >= i->slots || count > i->slots - op->dst)
             fatal("invalid literal text origin range");
@@ -693,8 +730,25 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     }
     for (int j = 1; j <= i->arguments; ++j)
         if (text_argument_member(groups, j) && !candidate_text_slot(i, j)) return false;
-    unsigned char *literal_origins = local_views && literal_spans && i->storage ?
-        literal_text_origins(i, groups, text_views) : NULL;
+    const Storage *piece_layout = local_views && literal_spans ? i->storage : NULL;
+    if (graph && results && !piece_layout) {
+        bool span = false, pieces = false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            span |= text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SPAN;
+            pieces |= view_list_producer(i, op);
+        }
+        if (span && pieces) {
+            // The graph precedes frame placement. Reuse the exact closed
+            // view-list use analysis on an empty proposed frame, so a
+            // static return span can feed split/lines without a Value.
+            size_t slots = (size_t)i->slots;
+            Storage *layout = allocate(slots * sizeof(*layout));
+            Range *ranges = allocate(slots * sizeof(*ranges));
+            if (view_list_homes(i, ranges, layout)) piece_layout = layout;
+        }
+    }
+    unsigned char *literal_origins = piece_layout ?
+        literal_text_origins(i, groups, text_views, piece_layout) : NULL;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
         if (text_argument_range(groups, i->slots, op->dst, instruction_output_slots(op))) {
@@ -717,7 +771,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                     kinds[text_origin_root(aliases, op->a)] != 2) return false;
                 unsigned char kind = (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons ? 1 :
                                      whole_owner && text_result_call(op) ?
-                                         (op->callee->typed_text_result == TEXT_HOME_STATIC ? 1 :
+                                         ((op->callee->typed_text_result == TEXT_HOME_STATIC || op->callee->typed_text_result == TEXT_HOME_SPAN) ? 1 :
                                           op->callee->typed_text_result == TEXT_HOME_SLICE ? 3 : 2) :
                                      whole_owner && native_format_words(op) && (op->imm >> 16) ? 1 :
                                      whole_owner && (native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) || native_format_words(op) ||
@@ -737,7 +791,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (c) return false;
         if (!a && !b) continue;
         if (whole_owner && literal_origins && view_list_producer(i, op) &&
-            i->storage[op->dst].view_list_home &&
+            piece_layout[op->dst].view_list_home &&
             (!a || text_origin_literal(groups, literal_origins, op->a) ||
              (dynamic_pieces && (kinds[text_origin_root(aliases, op->a)] == 2 ||
                                  kinds[text_origin_root(aliases, op->a)] == 3))))
@@ -785,7 +839,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             if (op->op != FINISH || !op->a) continue;
             int root = text_origin_root(aliases, op->a);
             if (root <= i->arguments ||
-                kinds[root] != (i->typed_text_result == TEXT_HOME_STATIC ? 1 :
+                kinds[root] != ((i->typed_text_result == TEXT_HOME_STATIC || i->typed_text_result == TEXT_HOME_SPAN) ? 1 :
                                 i->typed_text_result == TEXT_HOME_SLICE ? 3 : 2)) return false;
             returned = true;
         }
@@ -794,7 +848,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     if (layout_kinds)
         for (int j = 1; j < i->slots; ++j)
             if (text_argument_member(groups, j)) layout_kinds[j] = kinds[text_origin_root(aliases, j)];
-    if (literal_origins)
+    if (literal_origins && literal_spans)
         for (int j = 1; j < i->slots; ++j)
             literal_spans[j] = text_origin_literal(groups, literal_origins, j);
     return true;
@@ -1109,7 +1163,8 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (text_view_shape(op) &&
             (include_views || (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice))) views = any = true;
-        if (include_views && text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) any = true;
+        if (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SPAN ||
+            (include_views && op->callee->typed_text_result == TEXT_HOME_SLICE))) any = true;
         if (text_shape_copy(op)) ++copies;
     }
     if (!any) return NULL;
@@ -1129,7 +1184,8 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
         if (text_shape_copy(op)) {
             edges[++edge] = (TextShapeEdge){op->dst, heads[op->a]};
             heads[op->a] = (int)edge;
-        } else if (((include_views && text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) ||
+        } else if (((text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SPAN ||
+                     (include_views && op->callee->typed_text_result == TEXT_HOME_SLICE))) ||
                     (views && text_view_shape(op) &&
                      (include_views ||
                       (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice)))) && !spans[op->dst]) {
@@ -2520,11 +2576,11 @@ unsigned text_span_parts(Instance *fn, Instruction *op) {
 }
 
 static void borrowed_text_homes(Instance *fn, Range *ranges) {
-    bool any = fn->typed_text_spans != 0 || fn->typed_text_result == TEXT_HOME_SLICE;
+    bool any = fn->typed_text_spans != 0 || fn->typed_text_result == TEXT_HOME_SLICE || fn->typed_text_result == TEXT_HOME_SPAN;
     if (!any)
         for (Instruction *op = fn->first; op; op = op->next)
             if ((text_view_shape(op) && ranges[op->dst].text_view) ||
-                (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE)) {
+                (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SLICE || op->callee->typed_text_result == TEXT_HOME_SPAN))) {
                 any = true;
                 break;
             }
@@ -3016,7 +3072,7 @@ static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
 }
 
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
-    bool vectors = false, text_views = false, text_pieces = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE;
+    bool vectors = false, text_views = false, text_pieces = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE || fn->typed_text_result == TEXT_HOME_SPAN;
     TextOrigin *failure_origins = NULL;
     int n = 0;
     bool rows = false, copied_text = false, combined_text = false, text_edits = false, packed_lists = fn->typed_list_arguments != 0 || fn->typed_list_result;
@@ -3031,7 +3087,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             (op->op == POINTER_VIEW && projected_width(op->imm))) rows = true;
         if (text_view_shape(op)) text_views = true;
         if (view_list_producer(fn, op) && fn->storage[op->dst].view_list_home) text_pieces = true;
-        if (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) slice_results = true;
+        if (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SLICE || op->callee->typed_text_result == TEXT_HOME_SPAN)) slice_results = true;
         if (((op->op == NEW_LIST || (op->op == TABLE_COLLECT && native_table_operation(fn->storage, op))) &&
              scalar_list(instruction_type(op->imm))) ||
             (op->op == VIEW && op->slice_plan) ||
@@ -3275,7 +3331,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     if (owned) r->text_owned = true;
                     else r->text_literal = true;
                     if ((r->text_owned && r->text_literal) || r->scalar || r->pinned) r->pinned = true;
-                    else fn->storage[op->dst].text_home = owned ? TEXT_HOME_OWNED : op->callee->typed_text_result;
+                    else fn->storage[op->dst].text_home = owned ? TEXT_HOME_OWNED : TEXT_HOME_STATIC;
                 } else if (op->dst) pin(ranges, op->dst, call_outputs(op));
             } else if (whole_owner && op->op == FINISH && fn->typed_text_result && op->a) {
                 ranges[op->a].text_use = true;
@@ -4729,7 +4785,7 @@ static bool view_list_copy(Instance *fn, Instruction *op) {
            !op->b && !op->c && !op->target && !op->reasons;
 }
 
-static bool view_list_homes(Instance *fn, Range *ranges) {
+static bool view_list_homes(Instance *fn, Range *ranges, Storage *layout) {
     bool producers = false;
     for (Instruction *op = fn->first; op; op = op->next)
         if (view_list_producer(fn, op)) producers = true;
@@ -4769,13 +4825,13 @@ static bool view_list_homes(Instance *fn, Range *ranges) {
     }
     for (int j = 1; j < fn->slots; ++j)
         if (j <= fn->arguments || ranges[j].group || ranges[j].scalar || ranges[j].compact_word ||
-            fn->storage[j].text_home || compact_list_storage(&fn->storage[j]) || fn->storage[j].fixed_array)
+            layout[j].text_home || compact_list_storage(&layout[j]) || layout[j].fixed_array)
             groups[j].blocked = true;
     text_origin_finish(groups, fn->slots);
     bool selected = false;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!text_origin_whole(groups, j)) continue;
-        fn->storage[j].view_list_home = true;
+        layout[j].view_list_home = true;
         ranges[j].pinned = selected = true;
     }
     return selected;
@@ -8709,7 +8765,7 @@ void assign_storage(Instance *fn, Program *program) {
     }
     fn->no_calls = !fn->resources && !program->has_tasks;
     bool view_lists = program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
-                      view_list_homes(fn, ranges);
+                      view_list_homes(fn, ranges, fn->storage);
     bool header_lists = program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                         header_list_homes(fn, ranges);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)

@@ -497,6 +497,74 @@ print(owned,parts[0])
         self.assertNotIn(b"<rt_set_whole_text16>",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
 
+    def test_static_view_result_uses_pointer_and_length_across_calls(self):
+        self.source("""
+noinline suffix(int n) { return "abcdef"[n:] }
+noinline forward(int n) { return suffix(n) }
+noinline choose(int n,bool b) { if b {return "abc"[n:]}; return "uvwxyz"[n:] }
+n=read_int(stdin)
+first=forward(n)
+second=suffix(n+1)
+print(first,second,choose(n,true),choose(n,false))
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"bcdef cdef bc vwxyz\n")
+        self.assertEqual(self.command("run",stdin=b"6\n").stdout,b"   \n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_view_text_span>",asm)
+        for symbol in (b"<rt_result>",b"<rt_move_slice>",b"<rt_drop_slice>",b"<rt_view_words>",b"<rt_drop>"):
+            self.assertNotIn(symbol,asm)
+        self.source("""
+noinline wide(int n) { return utf16("x😀zy")[n:-1] }
+view=wide(read_int(stdin))
+print(view,view.len())
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,"😀z 3\n".encode())
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_view_text_span16>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
+        self.source("""
+noinline suffix(int n) { return "abcdef"[n:] }
+view=suffix(read_int(stdin))
+owned=copy(view)
+owned[0]=90
+print(view,owned)
+""")
+        self.assertEqual(self.command("run",stdin=b"2\n").stdout,b"cdef Zdef\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_clone_native_text>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_drop>",asm)
+
+    def test_static_return_spans_feed_compact_piece_lists(self):
+        self.source("""
+noinline body(int n) { return "xa,b,cy"[n:-1] }
+noinline forward(int n) { return body(n) }
+parts=forward(read_int(stdin)).split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.source("""
+noinline body(int n) { return utf16("xA\\u{0085}B\\u{2028}Cy")[n:-1] }
+parts=body(read_int(stdin)).lines()
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"3 A C\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_lines_unique_view_list_span16>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.source("""
+noinline body(int n) { return "xa,b,cy"[n:-1] }
+noinline collect(int n) { return body(n).split(",") }
+print(collect(read_int(stdin)))
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"[a, b, c]\n")
+
     def test_cfg_local_text_loan_uses_static_owner_liveness(self):
         self.source("""
 n=read_int(stdin)

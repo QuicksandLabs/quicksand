@@ -34,6 +34,18 @@ check({kind} x, {kind} y) {{
 class CrossText(CrossCase):
     test_literal_and_dynamic_length_and_units = test_utf16.Utf16Tests.test_literal_and_dynamic_length_and_units
 
+    def test_static_text_view_results_across_call_frames(self):
+        self.output("""
+noinline suffix(int n) { return "abcdef"[n:] }
+noinline forward(int n) { return suffix(n) }
+noinline choose(int n,bool b) { if b {return "abc"[n:]}; return "uvwxyz"[n:] }
+noinline wide(int n) { return utf16("x😀zy")[n:-1] }
+a=forward(1)
+b=suffix(2)
+print(a,b,choose(1,true),choose(1,false),wide(1),wide(1).len())
+print(suffix(6).len())
+""", "bcdef cdef bc vwxyz 😀z 3\n0\n")
+
     def test_strip_byte_sets_in_contiguous_views(self):
         rng = random.Random(42608)
         source = ["""

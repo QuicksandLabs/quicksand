@@ -3557,6 +3557,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     fatal("unique whole-text result escaped its owner layout");
                 helper(e, kind == TEXT_HOME_SLICE ? rt_move_slice :
                           e->function->typed_text_unique_result ? rt_move_unique_whole_text : rt_move_whole_text);
+            } else if (kind == TEXT_HOME_SPAN) {
+                text_span_words(e, op->a, AX, DX);
+                encode(e, 0x48, 0x89, 0x06);
+                encode(e, 0x48, 0x89, 0x56, 0x08);
             } else {
                 whole_text_pointer(e, AX, op->a);
                 encode(e, 0x48, 0x89, 0x06);
