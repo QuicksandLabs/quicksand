@@ -3534,6 +3534,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 else load_scalar(e, AX, slot);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SI, AX, (unsigned)j * sizeof(uint64_t));
+                if (e->function->typed_product_owned & (UINT64_C(1) << j)) {
+                    // Ownership crosses the ABI exactly once. The frame's
+                    // ordinary unique cleanup must not free that word.
+                    encode(e, 0x31, 0xc0);
+                    store_scalar(e, slot, AX);
+                }
             }
             mark(e, discard);
         } else if (op->a && (e->function->typed_list_result || e->function->typed_table_result || e->function->typed_piece_result)) {
@@ -3854,7 +3860,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 Label *failed = allocate(sizeof(Label));
                 encode(e, 0x85, 0xc0);
                 branch(e, 0x85, failed);
+                // Move any owned leaves first, so helper clobbers cannot
+                // destroy scalar register homes published by this result.
+                for (uint64_t bits = op->callee->typed_product_owned; bits; bits &= bits - 1) {
+                    unsigned index = (unsigned)__builtin_ctzll(bits);
+                    address(e, DI, op->dst + (int)index);
+                    encode(e, 0x48, 0x8d);
+                    address_bytes(e, SP, SI, argument_bytes + index * sizeof(uint64_t));
+                    helper(e, rt_move_unique_whole_text);
+                }
                 for (int j = 0; j < op->callee->results; ++j) {
+                    if (op->callee->typed_product_owned & (UINT64_C(1) << j)) continue;
                     int slot = op->dst + j;
                     encode(e, 0x48, 0x8b);
                     address_bytes(e, SP, AX, argument_bytes + (unsigned)j * sizeof(uint64_t));

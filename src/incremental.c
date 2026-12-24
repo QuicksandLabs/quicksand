@@ -1139,6 +1139,10 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->typed_product_text) {
         hash_string(&h, "native-static-product-result");
         hash_bytes(&h, &i->typed_product_text, sizeof(i->typed_product_text));
+        if (i->typed_product_owned) {
+            hash_string(&h, "unique-product-leaves");
+            hash_bytes(&h, &i->typed_product_owned, sizeof(i->typed_product_owned));
+        }
     }
     if (i->typed_list_unique_result) hash_string(&h, "unique-packed-list-result");
     hash_bytes(&h, &i->compact_frame, sizeof(i->compact_frame));

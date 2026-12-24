@@ -1910,9 +1910,15 @@ struct Input { str text; str query; str replacement }
 noinline pack(str text) { return Input(text.replace("a","b"),"a","b") }
 print(pack("aaa").text)
 """)
-        self.assertIn(b"noinline pack, typed argument frame ABI", self.command("lower").stdout)
+        self.assertIn(b"noinline pack, typed argument frame ABI, flat native scalar/unique-text product result",
+                      self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout,b"bbb\n")
-        self.assertIn(b"<rt_store_replaced_spans",self.command("build","--asm","--no-cache").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_replace_whole",listing)
+        self.assertIn(b"<rt_move_unique_whole_text>",listing)
+        for legacy in (b"<rt_store_replaced_spans",b"<rt_result>",b"<rt_copy_whole_text>",
+                       b"<rt_drop_whole_text>",b"<rt_move_whole_text>"):
+            self.assertNotIn(legacy,listing)
 
     def test_native_replacement_whole_results_and_failure(self):
         self.source("""
@@ -3525,6 +3531,79 @@ print(xs[0].n,xs[0].text)
 """)
         self.assertEqual(self.command("run").stdout,b"7 abc\n")
         self.assertNotIn(b"flat native scalar/static-text product result",self.command("lower").stdout)
+
+    def test_flat_owned_text_product_results_transfer_each_owner(self):
+        self.source("""
+dataclass Label { int n; tainted str raw; utf16 static_text; tainted utf16 wide }
+noinline make(int n,tainted str text) {return Label(n,copy(text),utf16("β"),utf16(text))}
+noinline relay(int n,tainted str text) {return make(n,text)}
+run(){
+    text=read_line(stdin)
+    p=relay(7,text)
+    print(p.n,p.raw,p.static_text,p.wide,text)
+}
+run()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"abc\n").stdout,"7 abc β abc abc\n".encode())
+            report=self.command("lower",*flags).stdout
+            for name in (b"make",b"relay"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI, flat native scalar/unique-text product result",report)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"rt_move_unique_whole_text",b"rt_release_unique_whole_frame",b"rt_unique_clone_native_text",
+                           b"rt_unique_transcode_native"):
+                self.assertIn(b"<"+helper+b">",asm)
+            for helper in (b"rt_result",b"rt_copy",b"rt_drop",b"rt_move",
+                           b"rt_copy_whole_text",b"rt_drop_whole_text",b"rt_move_whole_text"):
+                self.assertNotIn(b"<"+helper+b">",asm)
+        self.source("""
+dataclass Pair { int n; tainted str text }
+noinline make(int n,tainted str text) {return Pair(n,copy(text))}
+noinline relay(int n,tainted str text) {return make(n,text)}
+run(){
+    text=read_line(stdin)
+    tainted int64 total=0
+    for i in 1..10 {p=relay(i,text);total+=p.n+p.text.len()}
+    print(total,text)
+}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"85 abc\n")
+        self.assertIn(b"noinline relay, typed argument frame ABI, flat native scalar/unique-text product result",self.command("lower").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"rt_copy_whole_text",b"rt_move_whole_text",b"rt_drop_whole_text",b"rt_result"):
+            self.assertNotIn(b"<"+helper+b">",asm)
+        self.source("""
+dataclass Pair { int n; tainted str left; tainted str right }
+noinline make(int n) {
+    a=read_line(stdin)
+    k=10 % n
+    b=read_line(stdin)
+    return Pair(k,a,b)
+}
+noinline run(int n) {p=make(n);print(p.left,p.right);return p.n}
+match run(3) {ok(v)=>print(v) panic(e)=>print(e)}
+match run(0) {ok(v)=>print(v) panic(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\nc\n").stdout,b"a b\n1\nDivisionByZero\n")
+        self.assertIn(b"flat native scalar/unique-text product result",self.command("lower").stdout)
+        self.source("""
+dataclass Pair { int n;tainted str text }
+noinline make(int n,tainted str text){return Pair(n,copy(text))}
+run(){text=read_line(stdin);make(1,text);p=make(2,text);print(p.n,p.text,text)}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"2 abc abc\n")
+        self.assertEqual(self.command("lower").stdout.count(b"flat native scalar/unique-text product result"),2)
+        self.source("""
+dataclass Pair { tainted str a; tainted str b }
+noinline make(int n){s=read_line(stdin);return Pair(s,s)}
+p=make(0)
+print(p.a,p.b)
+""")
+        self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"abc abc\n")
+        self.assertNotIn(b"flat native scalar/unique-text product result",self.command("lower").stdout)
 
     def test_unique_multi_origin_borrowed_piece_results(self):
         self.source("""

@@ -543,6 +543,30 @@ run() {{
 }}
 run()
 """,f"{110*loops} xabc yabc\n".encode(),b"xabc\nyabc\n"),
+        "native-flat-owned-product-result": Case(f"""
+dataclass Pair {{ int n; tainted str text }}
+noinline make(int n,tainted str text) {{return Pair(n,copy(text))}}
+noinline relay(int n,tainted str text) {{return make(n,text)}}
+run() {{
+    text=read_line(stdin)
+    tainted int64 total=0
+    for i in 1..{loops} {{p=relay(i&1,text);total+=p.n+p.text.len()}}
+    print(total,text)
+}}
+run()
+""",f"{3*loops+(loops+1)//2} abc\n".encode(),b"abc\n"),
+        "native-flat-mixed-owned-product-result": Case(f"""
+dataclass Label {{ int n; tainted str raw; utf16 static_text; tainted utf16 wide }}
+noinline make(int n,tainted str text) {{return Label(n,copy(text),utf16("β"),utf16(text))}}
+noinline relay(int n,tainted str text) {{return make(n,text)}}
+run() {{
+    text=read_line(stdin)
+    tainted int64 total=0
+    for i in 1..{loops} {{p=relay(i&1,text);total+=p.n+p.raw.len()+p.static_text.len()+p.wide.len()}}
+    print(total,text)
+}}
+run()
+""",f"{7*loops+(loops+1)//2} abc\n".encode(),b"abc\n"),
         "native-flat-static-product-result": Case(f"""
 dataclass Pair {{ int n; str text }}
 noinline make(int n) {{if n>0 {{return Pair(n,"abc")}};return Pair(n,"xy")}}
