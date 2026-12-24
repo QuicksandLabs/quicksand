@@ -97,6 +97,53 @@ thread.scope { thread.start(empty,7) }
         report=self.command("lower","--no-cache").stdout
         self.assertIn(b"native word packet",report)
 
+    def test_native_unique_thread_owned_results(self):
+        source = """
+noinline worker(int n) {if n<0 {panic("bad")}; return "value"+str(n)}
+noinline scalar(int n) {return n*n}
+a=thread.start(worker,7,name="unique",stack=256KiB)
+b=thread.start(worker,9)
+c=thread.start(scalar,4)
+x=join(a)
+y=join(b)
+print(x,y,join(c))
+bad=thread.start(worker,-1)
+match join(bad) {err(e)=>print(e)}
+thread.scope { thread.start(worker,13) }
+"""
+        expected=b"value7 value9 16\nPanicked\n"
+        self.source(source)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"join OS thread, native handle, native word packet, native unique text result",report)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"rt_thread_start_typed_words:",asm)
+        self.assertIn(b"rt_thread_join_typed_words:",asm)
+        self.assertNotIn(b"rt_thread_start_typed:",asm)
+        mixed=source+'\nnoinline managed(str s) {return s+"!"}\nt=thread.start(managed,"x")\nprint(join(t))'
+        self.source(mixed)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected+b"x!\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"rt_thread_start_typed:",asm)
+        self.assertIn(b"rt_thread_join_typed:",asm)
+
+    def test_native_unique_thread_large_result_handoffs(self):
+        self.source("""
+noinline worker(int n) {return "x"*n}
+int64 total=0
+for i in 0..63 {
+    t=thread.start(worker,40000+i)
+    text=join(t)
+    total+=text.len()
+}
+print(total)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,f"{64*40000+sum(range(64))}\n".encode())
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"native unique text result",report)
+
     def test_native_linear_thread_call_packets(self):
         self.source("""
 noinline square(int x) {return x*x}

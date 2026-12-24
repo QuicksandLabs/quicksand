@@ -4788,6 +4788,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) || op->op == THREAD_START) {
                 bool words = op->op == TASK_SPAWN || op->callee->thread_word_packet;
                 unsigned outgoing = words ? (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) : 0;
+                if (op->op == THREAD_START && op->callee->typed_text_unique_result) outgoing += THREAD_RESULT_ENTRY_BYTES;
                 if (op->op == THREAD_START && op->b) {
                     outgoing += THREAD_OPTIONS_BYTES;
                     if (whole_text && !op->pins) {
@@ -4824,7 +4825,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         else fn->storage[op->dst].text_home = owned ? TEXT_HOME_OWNED : TEXT_HOME_STATIC;
                     } else for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
-                    if (op->op == THREAD_JOIN || op->callee->results > 1) {
+                    if ((op->op == THREAD_JOIN && !op->callee->typed_text_unique_result) || op->callee->results > 1) {
                         unsigned result_bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
                         if (fn->call_stack_bytes < result_bytes) fn->call_stack_bytes = result_bytes;
                     }
@@ -6541,11 +6542,12 @@ static void outgoing_frames(Instance *fn) {
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
         else if (op->op == THREAD_START)
             bytes = (op->callee->thread_word_packet ? (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) : 0) +
-                    (op->b ? THREAD_OPTIONS_BYTES : 0);
+                    (op->b ? THREAD_OPTIONS_BYTES : 0) +
+                    (op->callee->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
         else if (op->dst && ((op->op == TASK_AWAIT && op->callee->task_word_packet && op->callee->results > 1) ||
-                            (op->op == THREAD_JOIN && op->callee->thread_word_packet)))
+                            (op->op == THREAD_JOIN && op->callee->thread_word_packet && !op->callee->typed_text_unique_result)))
             bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
         else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) bytes = 0;
@@ -10576,12 +10578,13 @@ void select_native_unique_text_results(Program *p) {
 }
 
 static bool owned_worker_candidate(Instance *i, Instruction *op) {
-    return op->op == TASK_SPAWN && !sim_threads(i) && !op->callee->task_word_packet &&
+    return (op->op == TASK_SPAWN || op->op == THREAD_START) && !sim_threads(i) &&
+           !op->callee->task_word_packet && !op->callee->thread_word_packet &&
            whole_text_return(op->callee) && !worker_text_mask(op->callee);
 }
 
 bool native_owned_worker_candidates(Program *p) {
-    if (p->arch != ARCH_AMD64 || !p->has_tasks || p->coverage || p->testing || p->library ||
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
         p->cpu_regions) return false;
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
@@ -10589,14 +10592,15 @@ bool native_owned_worker_candidates(Program *p) {
     return false;
 }
 
-static bool owned_task_result_edge(Instruction *op) {
-    return op->op == TASK_AWAIT && op->callee->task_word_packet && op->callee->typed_text_unique_result;
+static bool owned_worker_result_edge(Instruction *op) {
+    return ((op->op == TASK_AWAIT && op->callee->task_word_packet) ||
+            (op->op == THREAD_JOIN && op->callee->thread_word_packet)) && op->callee->typed_text_unique_result;
 }
 
-static bool owned_task_result_homes(Instance *i) {
+static bool owned_worker_result_homes(Instance *i) {
     bool any = false;
     for (Instruction *op = i->first; op; op = op->next)
-        any |= op->dst && owned_task_result_edge(op);
+        any |= op->dst && owned_worker_result_edge(op);
     if (!any) return true;
     if (i->pointers || i->directives || i->pin_slots || typed_outcome_body(i)) return false;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
@@ -10605,7 +10609,7 @@ static bool owned_task_result_homes(Instance *i) {
         if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c)
             text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = i->first; op; op = op->next)
-        if (op->dst && owned_task_result_edge(op)) text_origin_mark(groups, op->dst);
+        if (op->dst && owned_worker_result_edge(op)) text_origin_mark(groups, op->dst);
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int output = instruction_output_slots(op), input = instruction_input_slots(op);
@@ -10617,7 +10621,7 @@ static bool owned_task_result_homes(Instance *i) {
         bool b = text_argument_range(groups, i->slots, op->b, bn);
         bool c = text_argument_range(groups, i->slots, op->c, cn);
         if (!dst && !a && !b && !c) continue;
-        if (dst && !a && !b && !c && owned_task_result_edge(op)) {
+        if (dst && !a && !b && !c && owned_worker_result_edge(op)) {
             groups[op->dst].defined = true;
             continue;
         }
@@ -10645,7 +10649,7 @@ static bool owned_task_result_homes(Instance *i) {
 void select_native_owned_worker_packets(Program *p) {
     if (!native_owned_worker_candidates(p)) return;
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
-    enum { OWNED_WORKER = 1, REJECTED_WORKER = 2 };
+    enum { OWNED_TASK = 1, OWNED_THREAD = 2, OWNED_WORKER = 3, REJECTED_WORKER = 4 };
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next) {
             if (!owned_worker_candidate(i, op)) continue;
@@ -10654,35 +10658,39 @@ void select_native_owned_worker_packets(Program *p) {
                 worker->compact_visit = REJECTED_WORKER;
                 continue;
             }
-            if (worker->compact_visit) continue;
-            worker->compact_visit = !worker->typed_arguments && !worker->typed_text_result &&
-                !worker->typed_text_unique_result && scalar_task_worker(worker, false, true) ?
-                OWNED_WORKER : REJECTED_WORKER;
+            if (!worker->compact_visit && (worker->typed_arguments || worker->typed_text_result ||
+                worker->typed_text_unique_result || !scalar_task_worker(worker, false, true)))
+                worker->compact_visit = REJECTED_WORKER;
+            if (worker->compact_visit != REJECTED_WORKER)
+                worker->compact_visit |= op->op == TASK_SPAWN ? OWNED_TASK : OWNED_THREAD;
         }
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
-            if (r->cleanup && r->cleanup->compact_visit == OWNED_WORKER) r->cleanup->compact_visit = REJECTED_WORKER;
+            if (r->cleanup && (r->cleanup->compact_visit & OWNED_WORKER)) r->cleanup->compact_visit = REJECTED_WORKER;
         for (Instruction *op = i->first; op; op = op->next)
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *target = target_at(op, j);
-                if (target->compact_visit != OWNED_WORKER) continue;
-                if (op->op != SCHED_CLOSE &&
+                if (!(target->compact_visit & OWNED_WORKER)) continue;
+                if (op->op != SCHED_CLOSE && op->op != GROUP_EXIT &&
                     (op->pins || op->resource || op->dispatch ||
-                     (op->op != TASK_SPAWN && op->op != TASK_AWAIT) || sim_threads(i)))
+                     (op->op != TASK_SPAWN && op->op != TASK_AWAIT && op->op != THREAD_START &&
+                      op->op != THREAD_JOIN) || sim_threads(i)))
                     target->compact_visit = REJECTED_WORKER;
             }
     }
     bool any = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->compact_visit == REJECTED_WORKER) i->compact_visit = 0;
-        any |= i->compact_visit == OWNED_WORKER;
+        any |= (i->compact_visit & OWNED_WORKER) != 0;
     }
     if (!any) return;
     bool valid = true;
     if (valid) {
         for (Instance *i = p->instances; i; i = i->next)
             if (i->compact_visit) {
-                i->task_word_packet = i->typed_arguments = i->typed_text_unique_result = true;
+                i->task_word_packet = (i->compact_visit & OWNED_TASK) != 0;
+                i->thread_word_packet = (i->compact_visit & OWNED_THREAD) != 0;
+                i->typed_arguments = i->typed_text_unique_result = true;
                 i->typed_text_result = TEXT_HOME_OWNED;
             }
         for (Instance *i = p->instances; i && valid; i = i->next) {
@@ -10696,13 +10704,13 @@ void select_native_owned_worker_packets(Program *p) {
                     }
                 valid = origins && returned;
             }
-            if (valid) valid = owned_task_result_homes(i);
+            if (valid) valid = owned_worker_result_homes(i);
         }
     }
     if (!valid) {
         for (Instance *i = p->instances; i; i = i->next) {
-            if (i->compact_visit && i->task_word_packet && i->typed_text_unique_result) {
-                i->task_word_packet = i->typed_arguments = i->typed_text_unique_result = false;
+            if (i->compact_visit && (i->task_word_packet || i->thread_word_packet) && i->typed_text_unique_result) {
+                i->task_word_packet = i->thread_word_packet = i->typed_arguments = i->typed_text_unique_result = false;
                 i->typed_text_result = TEXT_HOME_VALUE;
                 i->whole_text_plan = NULL;
             }
@@ -10711,14 +10719,18 @@ void select_native_owned_worker_packets(Program *p) {
         }
         return;
     }
+    bool owned_tasks = false;
     for (Instance *i = p->instances; i; i = i->next) {
+        owned_tasks |= (i->compact_visit & OWNED_TASK) != 0;
         if (i->compact_visit) commit_whole_text_loan_plan(i);
         if (i->compact_visit || i->worker_owned_text_slots) reset_argument_storage(i);
         for (Instruction *op = i->first; op; op = op->next)
-            if ((op->op == TASK_SPAWN || op->op == TASK_AWAIT) && op->callee->task_word_packet)
+            if (((op->op == TASK_SPAWN || op->op == TASK_AWAIT) && op->callee->task_word_packet) ||
+                ((op->op == THREAD_START || op->op == THREAD_JOIN) && op->callee->thread_word_packet))
                 reset_argument_storage(i);
         i->compact_visit = 0;
     }
+    if (!owned_tasks) return;
     for (Instance *i = p->instances; i; i = i->next)
         if (i->task_word_packet) {
             TaskReasonStorage storage = task_custom_reasons(i, 0);

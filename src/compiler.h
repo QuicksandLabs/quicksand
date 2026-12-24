@@ -971,7 +971,7 @@ typedef struct {
     unsigned warnings, proof_budget, written_budget, cpu, model;
     Architecture arch;
     unsigned jobs;
-    bool timings, querying, no_cache, scalar_image, threaded, spawns, native_thread_words, reads_input, numa_target, numa, placement;
+    bool timings, querying, no_cache, scalar_image, threaded, spawns, native_thread_words, typed_thread_results, reads_input, numa_target, numa, placement;
     Token *allocator_mode;
     bool cache_hit, recording, proof_report, lean_model;
     struct Conformance *conformance;

@@ -2241,6 +2241,30 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-thread-unique-text-results": Case(f"""
+noinline worker(int n) {{return "x"*n}}
+int64 total=0
+for i in 1..{min(64,loops)} {{
+    t=thread.start(worker,40000+i)
+    text=join(t)
+    total+=text.len()
+}}
+print(total)
+""", f"{sum(40000+i for i in range(1,min(64,loops)+1))}\n".encode()),
+        "native-thread-task-unique-text-results": Case(f"""
+noinline worker(int n) {{return "value"+str(n)}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for i in 1..{min(64,loops)} {{
+        a=spawn worker(i)
+        b=thread.start(worker,i+1)
+        x=await a
+        y=join(b)
+        total+=(int64)x.len()+y.len()
+    }}
+}}
+print(total)
+""", f"{sum(10+len(str(i))+len(str(i+1)) for i in range(1,min(64,loops)+1))}\n".encode()),
         "native-thread-static-text-results": Case(f"""
 noinline identity(str s) {{return s}}
 noinline measure(str s) {{return s.len()}}

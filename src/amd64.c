@@ -3944,7 +3944,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case THREAD_START: {
         Instance *worker = op->callee;
         unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments) : 0;
-        unsigned reserve = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
+        unsigned descriptor = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
+        unsigned reserve = descriptor + (worker->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
         if (reserve > e->function->call_stack_bytes || e->temporary_stack || (worker->thread_word_packet && op->pins))
             fatal("invalid native thread arguments");
         adjust_frame(e, reserve, true);
@@ -3980,10 +3981,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = op->callee;
+        if (worker->typed_text_unique_result) {
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, CX, descriptor);
+            encode(e, 0x48, 0x8d, 0x05);
+            runtime_reference(e, rt_task_transfer_unique_text);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, descriptor + WHOLE_SLOT_SIZE);
+            encode(e, 0x48, 0x8d);
+            address_bytes(e, SP, CX, descriptor);
+        }
         size_t stack = op->callee->stack_bound;
         encode(e, 0x49, 0xb8);
         word(e, (unsigned)worker->arguments | (worker_packet_results(worker) << 16) |
-                (worker->thread_word_packet ? TASK_WORDS : 0));
+                (worker->thread_word_packet ? TASK_WORDS : 0) |
+                (worker->typed_text_unique_result ? TASK_STATE : 0));
         word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
         if (op->b) {
             encode(e, 0x4c, 0x8d);
@@ -3997,6 +4009,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     case THREAD_JOIN: {
+        if (op->callee->thread_word_packet && op->callee->typed_text_unique_result) {
+            if (op->dst && (e->function->storage[op->dst].text_home != TEXT_HOME_OWNED ||
+                            !e->function->storage[op->dst].unique_owner))
+                fatal("invalid unique text thread result");
+            location(e, op->token);
+            runtime_context(e, op);
+            if (op->dst) address(e, SI, op->dst);
+            else load_constant(e, SI, 0);
+            address(e, DX, op->a);
+            encode(e, 0xff, 0x57, THREAD_JOIN_OFFSET);
+            if (op->pins) preserve_pins(e, op->pins, true);
+            check(e, op->target);
+            return;
+        }
         bool words = op->callee->thread_word_packet;
         unsigned results = worker_packet_results(op->callee);
         unsigned reserve = words && op->dst ? (unsigned)typed_argument_packet_bytes(0, results) : 0;
@@ -4924,10 +4950,12 @@ static void encode_instance(Program *p, Instance *i) {
     }
     if (i->thread_entry) {
         bool simulated = sim_threads(i) != 0;
-        thread_slot(part, simulated ? rt_sim_start : p->native_thread_words ? rt_thread_start_words : rt_thread_start,
-                    THREAD_SPAWN_OFFSET);
-        thread_slot(part, simulated ? rt_sim_join : p->native_thread_words ? rt_thread_join_words : rt_thread_join,
-                    THREAD_JOIN_OFFSET);
+        thread_slot(part, simulated ? rt_sim_start :
+                    p->typed_thread_results ? (p->native_thread_words ? rt_thread_start_typed_words : rt_thread_start_typed) :
+                    (p->native_thread_words ? rt_thread_start_words : rt_thread_start), THREAD_SPAWN_OFFSET);
+        thread_slot(part, simulated ? rt_sim_join :
+                    p->typed_thread_results ? (p->native_thread_words ? rt_thread_join_typed_words : rt_thread_join_typed) :
+                    (p->native_thread_words ? rt_thread_join_words : rt_thread_join), THREAD_JOIN_OFFSET);
     }
     if (part->scalar) scalar_function(part, body);
     else function(part, body);

@@ -1189,6 +1189,7 @@ static void instance_key(Program *p, Instance *i) {
     hash_bytes(&h, &p->numa, sizeof(p->numa));
     hash_bytes(&h, &i->thread_entry, sizeof(i->thread_entry));
     if (i->thread_entry && p->native_thread_words) hash_string(&h, "native-thread-only-runtime");
+    if (i->thread_entry && p->typed_thread_results) hash_string(&h, "typed-thread-result-transfer-runtime");
     hash_bytes(&h, &p->testing, sizeof(p->testing));
     hash_bytes(&h, &p->examples, sizeof(p->examples));
     hash_bytes(&h, &p->library, sizeof(p->library));

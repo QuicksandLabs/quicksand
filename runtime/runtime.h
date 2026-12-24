@@ -154,7 +154,10 @@ typedef struct {
 } Duty;
 _Static_assert(sizeof(Duty) == SLOT_SIZE && offsetof(Duty, reserved) == 8, "duty slot layout");
 typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
-typedef union { Entry value; WordEntry word; } ThreadEntry;
+typedef void (*TaskResultTransfer)(void *, uint64_t *);
+typedef struct { WordEntry entry; TaskResultTransfer transfer; } ThreadResultEntry;
+typedef union { Entry value; WordEntry word; const ThreadResultEntry *typed; } ThreadEntry;
+_Static_assert(sizeof(ThreadResultEntry) == THREAD_RESULT_ENTRY_BYTES, "typed thread entry descriptor");
 typedef int (*RawThreadJoin)(State *, void *, uint64_t *);
 _Static_assert(sizeof(ThreadEntry) == sizeof(Entry), "thread entry register ABI");
 typedef int (*TailEntry)(State *, Value *, Value *, Value *);
@@ -168,6 +171,10 @@ int rt_thread_start_words(State *, uint64_t *, const void *, ThreadEntry, uint64
     __attribute__((visibility("hidden")));
 int rt_thread_join(State *, void *, uint64_t *) __attribute__((visibility("hidden")));
 int rt_thread_join_words(State *, void *, uint64_t *) __attribute__((visibility("hidden")));
+int rt_thread_start_typed(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
+int rt_thread_start_typed_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
+int rt_thread_join_typed(State *, void *, uint64_t *);
+int rt_thread_join_typed_words(State *, void *, uint64_t *);
 int rt_thread_cleanup(State *, Value *, Value *) __attribute__((visibility("hidden")));
 #endif
 
@@ -536,7 +543,6 @@ int rt_scheduler_open_owned_text(State *, Duty *, uint64_t, unsigned);
 int rt_scheduler_close_owned_text(State *, Duty *);
 int rt_task_spawn_owned_text_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
 int rt_task_await_unique_text_raw(State *, unsigned char **, uint64_t *);
-typedef void (*TaskResultTransfer)(void *, uint64_t *);
 void rt_task_transfer_unique_text(void *, uint64_t *);
 int rt_scheduler_open_typed_drops(State *, Duty *, uint64_t, unsigned);
 int rt_scheduler_close_typed_drops(State *, Duty *);

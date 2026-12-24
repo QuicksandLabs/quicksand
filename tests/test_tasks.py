@@ -546,6 +546,26 @@ apply (sched=Scheduler(threads=WORKERS)) {
         self.assertIn(b"<rt_task_await_word_typed_unique_text_raw>",asm)
         self.assertNotIn(b"<rt_task_spawn_typed_mixed_raw>",asm)
 
+    def test_owned_text_worker_shared_by_task_and_thread(self):
+        self.source("""
+noinline worker(int n) {return "value"+str(n)}
+apply (sched=Scheduler(threads=3)) {
+    a=spawn worker(7)
+    b=thread.start(worker,9)
+    x=await a
+    y=join(b)
+    print(x,y)
+}
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"value7 value9\n")
+        self.assertEqual(self.command("run","--numa","--no-cache").stdout,b"value7 value9\n")
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"spawn task, native unique text result",report)
+        self.assertIn(b"join OS thread, native handle, native word packet, native unique text result",report)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"rt_thread_start_typed_words:",asm)
+        self.assertIn(b"<rt_task_await_unique_text_raw>",asm)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

@@ -46,15 +46,25 @@ static bool worker_words(const Worker *w) {
     return (w->arguments & TASK_WORDS) != 0;
 }
 
-static Value *worker_values(Worker *w) {
-    return (Value *)(void *)w->payload;
+static inline unsigned char *worker_payload(Worker *w, bool typed) {
+    return w->payload + (typed ? sizeof(TaskResultTransfer) : 0);
 }
 
-static uint64_t *worker_word_values(Worker *w) {
-    return (uint64_t *)(void *)w->payload;
+static inline Value *worker_values(Worker *w, bool typed) {
+    return (Value *)(void *)worker_payload(w, typed);
 }
 
-static inline __attribute__((always_inline)) void run_worker(Worker *w, bool words) {
+static inline uint64_t *worker_word_values(Worker *w, bool typed) {
+    return (uint64_t *)(void *)worker_payload(w, typed);
+}
+
+static inline TaskResultTransfer worker_transfer(Worker *w) {
+    TaskResultTransfer transfer;
+    __builtin_memcpy(&transfer, w->payload, sizeof(transfer));
+    return transfer;
+}
+
+static inline __attribute__((always_inline)) void run_worker(Worker *w, bool words, bool typed) {
     if (needs_setup(w)) {
         int status = configure(w);
         __atomic_store_n(&w->setup, status ? 2 : 1, __ATOMIC_RELEASE);
@@ -63,10 +73,10 @@ static inline __attribute__((always_inline)) void run_worker(Worker *w, bool wor
     }
     unsigned count = worker_arguments(w);
     if (words) {
-        uint64_t *packet = worker_word_values(w);
+        uint64_t *packet = worker_word_values(w, typed);
         w->entry.word(&w->local, packet + count, packet);
     } else {
-        Value *packet = worker_values(w);
+        Value *packet = worker_values(w, typed);
         w->entry.value(&w->local, packet + count, packet);
     }
     if (w->local.parallel) w->local.stop_parallel(&w->local);
@@ -74,11 +84,19 @@ static inline __attribute__((always_inline)) void run_worker(Worker *w, bool wor
 }
 
 static void run_thread_values(Worker *w) {
-    run_worker(w, false);
+    run_worker(w, false, false);
 }
 
 static void run_thread_words(Worker *w) {
-    run_worker(w, true);
+    run_worker(w, true, false);
+}
+
+static void run_typed_thread_values(Worker *w) {
+    run_worker(w, false, true);
+}
+
+static void run_typed_thread_words(Worker *w) {
+    run_worker(w, true, true);
 }
 
 static void wait_thread(Worker *w) {
@@ -108,8 +126,8 @@ void *worker_map(State *s, size_t bytes) {
     return (void *)(uintptr_t)base;
 }
 
-static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t stack, bool words, bool marked) {
-    size_t data_bytes = sizeof(Worker) + task_payload_bytes(arguments, results, words);
+static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t stack, size_t payload, bool marked) {
+    size_t data_bytes = sizeof(Worker) + payload;
     size_t offset = (data_bytes + GUARD_BYTES - 1) & ~(size_t)(GUARD_BYTES - 1);
     size_t bytes = offset + GUARD_BYTES + STACK_RECOVERY + stack;
     Worker *w = worker_map(s, bytes);
@@ -140,17 +158,25 @@ static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t 
     return w;
 }
 
-static void drop_arguments(Worker *w) {
-    Value *values = worker_values(w);
+static inline void drop_arguments(Worker *w, bool typed) {
+    Value *values = worker_values(w, typed);
     for (unsigned i = 0; i < worker_arguments(w); ++i) release(values[i]);
 }
 
 static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t *handle, const void *input,
                                                                  ThreadEntry entry, uint64_t layout,
-                                                                 const ThreadOptions *options, bool words, bool mixed) {
+                                                                 const ThreadOptions *options, bool words, bool mixed, bool typed) {
     if (s->region || s->request || s->authority) return failure(s, E_DENIED);
     unsigned count = task_argument_count((unsigned)layout);
-    unsigned results = ((unsigned)layout & ~TASK_WORDS) >> 16;
+    bool descriptor = typed && ((unsigned)layout & TASK_STATE);
+    unsigned results = ((unsigned)layout & ~(TASK_WORDS | (typed ? TASK_STATE : 0))) >> 16;
+    TaskResultTransfer transfer = NULL;
+    if (descriptor) {
+        if (!words || results != 1 || !entry.typed || !entry.typed->entry || !entry.typed->transfer)
+            return failure(s, E_DENIED);
+        transfer = entry.typed->transfer;
+        entry.word = entry.typed->entry;
+    }
     if (words ? !entry.word || results > TASK_MAX_WORD_CELLS : !entry.value)
         return failure(s, E_DENIED);
     size_t stack = layout >> 32;
@@ -169,15 +195,17 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
     if (!stack || stack > MAX_STACK) return failure(s, E_MEMORY);
     stack = (stack + 15) & ~(size_t)15;
     drain_heap(s);
-    Worker *w = workspace(s, count, results, stack, words, mixed && words);
+    size_t payload = task_payload_bytes(count, results, words) + (typed ? sizeof(transfer) : 0);
+    Worker *w = workspace(s, count, results, stack, payload, mixed && words);
     if (!w) return failure(s, E_MEMORY);
+    if (typed) __builtin_memcpy(w->payload, &transfer, sizeof(transfer));
     if (words) {
         const uint64_t *args = input;
-        uint64_t *packet = worker_word_values(w);
+        uint64_t *packet = worker_word_values(w, typed);
         for (unsigned i = 0; i < count; ++i) packet[i] = args[i];
     } else {
         const Value *args = input;
-        Value *packet = worker_values(w);
+        Value *packet = worker_values(w, typed);
         for (unsigned i = 0; i < count; ++i) {
             if (!publish_value(args[i])) {
                 worker_unmap(s, w, w->bytes);
@@ -190,9 +218,10 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
     w->core = (unsigned)core;
     w->entry = entry;
     long status = start_thread(w, (unsigned char *)(void *)w + w->bytes, &w->tid,
-                               words ? run_thread_words : run_thread_values);
+                               typed ? (words ? run_typed_thread_words : run_typed_thread_values) :
+                                       (words ? run_thread_words : run_thread_values));
     if (status < 0) {
-        if (!words) drop_arguments(w);
+        if (!words) drop_arguments(w, typed);
         worker_unmap(s, w, w->bytes);
         return failure(s, status == -1 || status == -13 ? E_DENIED : E_MEMORY);
     }
@@ -202,7 +231,7 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
             linux_call(202, (long)(uintptr_t)&w->setup, 0, 0, 0, 0, 0);
         if (setup != 1) {
             wait_thread(w);
-            if (!words) drop_arguments(w);
+            if (!words) drop_arguments(w, typed);
             worker_unmap(s, w, w->bytes);
             return failure(s, E_DENIED);
         }
@@ -213,32 +242,44 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
 
 int rt_thread_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
                     const ThreadOptions *options) {
-    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true);
+    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true, false);
 }
 
 int rt_thread_start_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
                           const ThreadOptions *options) {
-    return start_worker(s, handle, args, entry, layout, options, true, false);
+    return start_worker(s, handle, args, entry, layout, options, true, false, false);
 }
 
-static inline __attribute__((always_inline)) int collect(State *s, Worker *w, void *out, bool words) {
+int rt_thread_start_typed(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
+                          const ThreadOptions *options) {
+    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true, true);
+}
+
+int rt_thread_start_typed_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
+                                const ThreadOptions *options) {
+    return start_worker(s, handle, args, entry, layout, options, true, false, true);
+}
+
+static inline __attribute__((always_inline)) int collect(State *s, Worker *w, void *out, bool words, bool typed) {
     State *child = &w->local;
     unsigned count = worker_arguments(w);
-    if (!words) drop_arguments(w);
+    if (!words) drop_arguments(w, typed);
     bool panicked = child->tag == PANIC;
     if (!words && !out) {
-        Value *values = worker_values(w);
+        Value *values = worker_values(w, typed);
         for (unsigned i = 0; i < w->results; ++i) release(values[count + i]);
         w->results = 0;
     }
     bool taken = !panicked && adopt_heap(s, child);
     if (words) {
-        if (taken && !child->tag && out) {
-            uint64_t *values = worker_word_values(w), *result = out;
+        if (typed && worker_transfer(w))
+            worker_transfer(w)(taken && !child->tag ? out : NULL, worker_word_values(w, typed) + count);
+        else if (taken && !child->tag && out) {
+            uint64_t *values = worker_word_values(w, typed), *result = out;
             for (unsigned i = 0; i < w->results; ++i) result[i] = values[count + i];
         }
     } else {
-        Value *values = worker_values(w), *result = out;
+        Value *values = worker_values(w, typed), *result = out;
         for (unsigned i = 0; i < w->results; ++i) {
             if (taken && !child->tag && out) replace(result + i, values[count + i]);
             else release(values[count + i]);
@@ -263,10 +304,10 @@ static inline __attribute__((always_inline)) int collect(State *s, Worker *w, vo
 }
 
 static inline __attribute__((always_inline)) int join_worker(State *s, void *out, uint64_t *handle,
-                                                               Worker *w, bool words) {
+                                                               Worker *w, bool words, bool typed) {
     wait_thread(w);
     int status;
-    if (__atomic_load_n(&w->complete, __ATOMIC_ACQUIRE)) status = collect(s, w, out, words);
+    if (__atomic_load_n(&w->complete, __ATOMIC_ACQUIRE)) status = collect(s, w, out, words, typed);
     else status = failure(s, E_PANICKED);
     *handle = 0;
     worker_unmap(s, w, w->bytes);
@@ -275,12 +316,22 @@ static inline __attribute__((always_inline)) int join_worker(State *s, void *out
 
 int rt_thread_join(State *s, void *out, uint64_t *handle) {
     Worker *w = (Worker *)(uintptr_t)*handle;
-    return join_worker(s, out, handle, w, worker_words(w));
+    return join_worker(s, out, handle, w, worker_words(w), false);
 }
 
 int rt_thread_join_words(State *s, void *out, uint64_t *handle) {
     Worker *w = (Worker *)(uintptr_t)*handle;
-    return join_worker(s, out, handle, w, true);
+    return join_worker(s, out, handle, w, true, false);
+}
+
+int rt_thread_join_typed(State *s, void *out, uint64_t *handle) {
+    Worker *w = (Worker *)(uintptr_t)*handle;
+    return join_worker(s, out, handle, w, worker_words(w), true);
+}
+
+int rt_thread_join_typed_words(State *s, void *out, uint64_t *handle) {
+    Worker *w = (Worker *)(uintptr_t)*handle;
+    return join_worker(s, out, handle, w, true, true);
 }
 
 int rt_thread_cleanup(State *s, Value *out, Value *opaque) {

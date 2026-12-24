@@ -88,6 +88,7 @@ void solve_graph(Program *p) {
     reachability(p, &work);
     bool shared_export = false, uses_heap = false;
     p->native_thread_words = true;
+    p->typed_thread_results = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->exported && !i->function->single_thread) shared_export = true;
         unsigned direct = 0;
@@ -95,7 +96,10 @@ void solve_graph(Program *p) {
             direct |= direct_effect(op);
             if (op->op == THREAD_START || op->op == PAR_FOR) check_worker_context(op->callee, op->token);
             if (!op->inactive && i->reachable) {
-                if (op->op == THREAD_START && !op->callee->thread_word_packet) p->native_thread_words = false;
+                if (op->op == THREAD_START) {
+                    if (!op->callee->thread_word_packet) p->native_thread_words = false;
+                    else p->typed_thread_results |= op->callee->typed_text_unique_result;
+                }
                 if (op->op == THREAD_START || op->op == PAR_FOR || (op->op == SCHED_OPEN && op->imm))
                     p->spawns = true;
                 if (op->op == INPUT || op->op == INPUT_INT) p->reads_input = true;
