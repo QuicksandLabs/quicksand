@@ -473,6 +473,38 @@ for i in 1..{loops} {{ xs.append("abc") }}
 print(xs.len())
 print(xs.join(","))
 """, (f"{loops}\n" + ",".join(["abc"]*loops) + "\n").encode()),
+        "native-view-piece-copy": Case(f"""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+tainted int total=0
+for i in 1..{loops} {{
+    saved=copy(parts[0])
+    total+=saved.len()
+}}
+print(total)
+""",f"{3*loops}\n".encode(),b"xabc,defy\n"),
+        "native-wide-view-piece-transcode": Case(f"""
+text=utf16(read_line(stdin))
+view=text[1:-1]
+parts=view.lines()
+tainted int total=0
+for i in 1..{loops} {{
+    owned=utf8(parts[0])
+    total+=owned.len()
+}}
+print(total)
+""",f"{2*loops}\n".encode(),"xé\u0085βy\n".encode()),
+        "native-record-source-copy": Case(f"""
+dataclass Payload {{ tainted str text }}
+value=Payload(read_line(stdin))
+tainted int total=0
+for i in 1..{loops} {{
+    owned=copy(value.text)
+    total+=owned.len()
+}}
+print(total)
+""",f"{4*loops}\n".encode(),b"abcd\n"),
         "native-borrowed-long-view-join": Case(f"""
 text="abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh,abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh"
 parts=text.split(",")

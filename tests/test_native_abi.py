@@ -373,7 +373,9 @@ print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """)
         self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"3 A C\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_lines_view_list_span_borrowed16>",asm)
+        self.assertIn(b"<rt_lines_unique_view_list_span16>",asm)
+        self.assertIn(b"<rt_unique_transcode_native>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
         self.assertNotIn(b"<rt_lines_view_list16>",asm)
         # A second, dynamically allocated definition must disqualify the
         # entire source component, even on the branch containing a literal.
@@ -446,6 +448,62 @@ print(last)
 """)
         self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
 
+    def test_piece_transforms_produce_independent_native_owners(self):
+        self.source("""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+saved=copy(parts[0])
+rev=parts[-1].reversed()
+up=parts[1].upper()
+text=read_line(stdin)
+print(saved,rev,up,text)
+""")
+        self.assertEqual(self.command("run",stdin=b"xa,b,cy\nother\n").stdout,b"a c B other\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        for symbol in (b"<rt_unique_clone_native_text>",b"<rt_unique_reverse_native_byte>",
+                       b"<rt_unique_case_native_byte>",b"<rt_split_unique_view_list_span"):
+            self.assertIn(symbol,asm)
+        for symbol in (b"<rt_get_view_list>",b"<rt_clone>",b"<rt_case>",b"<rt_reversed>",b"<rt_drop>"):
+            self.assertNotIn(symbol,asm)
+
+    def test_text_transform_result_layout_does_not_require_a_native_source(self):
+        self.source("""
+dataclass A { str text }
+a=A("abcd")
+t=copy(a.text)
+print(t,t.len())
+""")
+        self.assertEqual(self.command("run").stdout,b"abcd 4\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_clone_native_text>",asm)
+        self.assertNotIn(b"<rt_clone>",asm)
+        # A generic aggregate result imposes the opposite dependency:
+        # its source must remain representable by the generic kernel.
+        self.source("""
+dataclass A { tainted str text }
+origin=read_line(stdin)
+upper=origin.upper()
+lower=upper.lower()
+a=A(lower)
+print(a.text)
+""")
+        self.assertEqual(self.command("run",stdin=b"AbCd\n").stdout,b"abcd\n")
+        self.source("""
+dataclass A {str name; int n}
+noinline measure(A a, tainted str text) {
+    val=copy(text)
+    print(a.name,val)
+    return a.n+val.len()
+}
+text=read_line(stdin)
+print(measure(A("kind",7),text))
+""")
+        self.assertEqual(self.command("run",stdin=b"abcd\n").stdout,b"kind abcd\n11\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_clone_native_text>",asm)
+        self.assertNotIn(b"<rt_clone>",asm)
+
     def test_piece_source_owner_extends_through_closed_loop(self):
         self.source("""
 n=read_int(stdin)
@@ -499,7 +557,7 @@ parts=text.split(separator,1)
 print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """)
         self.assertEqual(self.command("run",stdin=b"a::b::c\n::\n").stdout,b"2 a b::c\n")
-        self.assertIn(b"<rt_split_view_list_header16_owned>",self.command("build","--no-cache","--asm").stdout)
+        self.assertIn(b"<rt_split_unique_view_list_header16>",self.command("build","--no-cache","--asm").stdout)
 
     def test_compact_unicode_line_view_lists(self):
         self.source("""
@@ -515,7 +573,7 @@ parts=text.lines()
 print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """)
         self.assertEqual(self.command("run", stdin="abc\u0085def\n".encode()).stdout, b"2 abc def\n")
-        self.assertIn(b"<rt_lines_view_list_header16_owned>", self.command("build", "--no-cache", "--asm").stdout)
+        self.assertIn(b"<rt_lines_unique_view_list_header16>", self.command("build", "--no-cache", "--asm").stdout)
 
     def test_compact_view_list_loop_and_failure_cleanup(self):
         self.source("""
@@ -698,7 +756,9 @@ print(utf8(parts[0]),utf8(parts.join(utf16("/"))))
 """)
         self.assertEqual(self.command("run",stdin="xa\u0085by\n".encode()).stdout,b"a a/b\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_join_unique_view_list_header16>",asm)
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header16>",asm)
+        self.assertIn(b"<rt_unique_transcode_native>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
         self.assertNotIn(b"<rt_join_view_list_header16>",asm)
         self.source("""
 text=read_line(stdin)

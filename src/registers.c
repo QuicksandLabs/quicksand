@@ -576,8 +576,7 @@ static bool native_repeat(Instance *i, Instruction *op) {
 static bool native_text_transform(Instance *i, Instruction *op) {
     return ((op->op == TRANSCODE && string((Type)op->imm) && !op->b && !op->c) || native_unary_text_shape(op) ||
             text_clone_shape(op)) &&
-           op->dst > i->arguments && op->dst < i->slots && op->a > 0 && op->a < i->slots &&
-           (op->a > i->arguments || candidate_text_slot(i, op->a));
+           op->dst > i->arguments && op->dst < i->slots && op->a > 0 && op->a < i->slots;
 }
 
 /* Encoding is a compile-time layout fact, never a runtime descriptor. */
@@ -2021,6 +2020,31 @@ static void link_layout(Range *ranges, int dst, int src) {
     else ranges[a].text_group = b;
 }
 
+/* An allocating text transform has an independent result layout.
+ * The typed kernel accepts either a native span/header or the contiguous
+ * legacy input; a generic result, however, still requires generic input.
+ * Close this implication from blocked result groups back to their source
+ * groups, without forcing a typed result to inherit a legacy source. */
+static void close_text_transform_blocks(Instance *fn, Range *ranges) {
+    size_t count = 0, slots = (size_t)fn->slots;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (native_text_transform(fn, op)) ++count;
+    if (!count) return;
+    ArgumentLayout *layouts = allocate(slots * sizeof(*layouts));
+    ArgumentDependency *edges = allocate((count + 1) * sizeof(*edges));
+    size_t *queue = allocate(slots * sizeof(*queue)), edge = 0;
+    for (size_t j = 0; j < slots; ++j)
+        layouts[j].enabled = ranges[j].text_group != (int)j || !ranges[j].pinned;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (!native_text_transform(fn, op)) continue;
+        size_t source = (size_t)layout_root(ranges, op->a), result = (size_t)layout_root(ranges, op->dst);
+        if (source != result) require_argument_layout(layouts, edges, ++edge, result, source);
+    }
+    close_argument_layouts(layouts, edges, slots, queue);
+    for (size_t j = 1; j < slots; ++j)
+        if (!layouts[j].enabled) ranges[j].pinned = true;
+}
+
 static bool whole_copy(Instance *fn, Instruction *op) {
     return candidate_whole_copy(fn, op);
 }
@@ -2925,7 +2949,7 @@ static bool piece_span_plan(Instance *fn, const unsigned char *kinds, int **resu
         if ((op->op == LENGTH && direct(op)) || (direct(op) && text_read_shape(op)) ||
             (op->op == PRINT && string((Type)op->imm) && !op->b && !op->c) ||
             (op->op == COUNT && direct(op) && !op->b && byte_string(instruction_type(op->imm))) ||
-            (op->op == PARSE_INT && !op->b && !op->c)) continue;
+            (op->op == PARSE_INT && !op->b && !op->c) || native_text_transform(fn, op)) continue;
         return false;
     }
     *result = pieces;
@@ -3577,10 +3601,16 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) ranges[op->dst].pinned = true;
                 continue;
             }
-            if (native_text_transform(fn, op) || native_repeat(fn, op)) {
+            if (native_text_transform(fn, op)) {
+                layout_root(ranges, op->a);
+                layout_root(ranges, op->dst);
+                if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) ranges[op->dst].pinned = true;
+                continue;
+            }
+            if (native_repeat(fn, op)) {
                 link_layout(ranges, op->dst, op->a);
                 if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED ||
-                    (native_repeat(fn, op) && (op->imm & REPEAT_OWNED_SOURCE) &&
+                    ((op->imm & REPEAT_OWNED_SOURCE) &&
                      fn->storage[op->a].text_home != TEXT_HOME_OWNED)) ranges[op->dst].pinned = true;
                 continue;
             }
@@ -3607,6 +3637,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             if (r->text_group && (r->pinned || !fn->storage[j].text_home))
                 ranges[layout_root(ranges, j)].pinned = true;
         }
+        close_text_transform_blocks(fn, ranges);
         for (int j = fn->typed_text_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
             if (r->text_group && ranges[layout_root(ranges, j)].pinned) {
@@ -5788,7 +5819,8 @@ static void view_list_spans(Instance *fn, Range *ranges) {
                     (op->native && text_read_shape(op)) ||
                     (op->op == PRINT && string((Type)op->imm) && !op->b && !op->c) ||
                     (op->op == COUNT && op->native && !op->b && byte_string(instruction_type(op->imm))) ||
-                    (op->op == PARSE_INT && !op->b && !op->c);
+                    (op->op == PARSE_INT && !op->b && !op->c) ||
+                    (native_text_transform(fn, op) && fn->storage[op->dst].text_home == TEXT_HOME_OWNED);
         if ((read || predicate || (wide_predicate && fn->storage[op->b].text_home)) && instruction_input_slots(op) == 1)
             view_span_use(groups, loans, op->a, pc);
         else fixed_block_range(groups, fn->slots, op->a, instruction_input_slots(op));
@@ -6417,6 +6449,10 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
         fn->storage[j].table_kind = types[text_origin_root(groups, j)];
         ranges[j].pinned = true;
     }
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (native_text_transform(fn, op) && fn->storage[op->dst].text_home != TEXT_HOME_OWNED &&
+            fn->storage[op->a].text_home)
+            fatal("generic text transform escaped its contiguous source layout");
     for (Instruction *op = fn->first; op; op = op->next) {
         int source = nested_list_store_operand(op);
         if (source && native_nested_list_home(fn->storage[op->dst])) {

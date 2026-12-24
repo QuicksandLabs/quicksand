@@ -2177,7 +2177,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (op->op == CLONE && string((Type)op->imm) && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
-        if (!e->function->storage[op->a].text_home) fatal("invalid native text copy source");
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
@@ -2383,7 +2382,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == STRING_OP && (op->imm & 255) == TEXT_REVERSED && !op->b && !op->c &&
         e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
-        if (!e->function->storage[op->a].text_home) fatal("invalid native reverse source");
         Type type = unqualified((Type)(op->imm >> 8));
         location(e, op->token);
         runtime_context(e, op);
@@ -2397,7 +2395,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == STRING_OP && (op->imm & 255) <= LOWER && !op->b && !op->c &&
         e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
-        if (!e->function->storage[op->a].text_home) fatal("invalid native case source");
         Type type = unqualified((Type)(op->imm >> 8));
         location(e, op->token);
         runtime_context(e, op);
@@ -2443,7 +2440,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (op->op == TRANSCODE && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
-        if (!e->function->storage[op->a].text_home) fatal("invalid native transcode source");
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
