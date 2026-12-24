@@ -325,7 +325,7 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
     unsigned count = task_argument_count(layout), results = words ? task_result_count(layout, true) : (layout & ~TASK_STATE) >> 16;
     if (!pool || s->region || s->authority || s->request || !(words ? entry.word != NULL : entry.value != NULL) ||
         pool->created == UINT32_MAX || count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value) ||
-        (words && (!results || results > TASK_MAX_WORD_CELLS)))
+        (words && results > TASK_MAX_WORD_CELLS))
         return failure(s, E_DENIED);
     if (!sim_reserve(pool)) return failure(s, E_MEMORY);
     Allocation *storage = acquire_unique(s, sizeof(SimTask) + task_payload_bytes(count, results, words));

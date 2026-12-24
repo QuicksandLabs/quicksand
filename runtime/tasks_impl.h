@@ -573,7 +573,7 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #if defined(QS_TASK_WORD_ONLY) && !defined(QS_TASK_MULTI_WORDS)
         (words && results != 1))
 #else
-        (words && (!results || results > TASK_MAX_WORD_CELLS)))
+        (words && results > TASK_MAX_WORD_CELLS))
 #endif
 #else
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))

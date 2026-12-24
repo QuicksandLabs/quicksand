@@ -82,6 +82,12 @@ static int word_pair(State *s, uint64_t *out, const uint64_t *args) {
     return OK;
 }
 
+static int word_void(State *s, uint64_t *out, const uint64_t *args) {
+    (void)out;
+    assert(s->tasks && s->stack >= TASK_RESERVE && args[0] == 7);
+    return OK;
+}
+
 static int word_product(State *s, uint64_t *out, const uint64_t *args) {
     assert(s->tasks && s->stack >= TASK_RESERVE);
     out[0] = args[0] + args[1];
@@ -693,6 +699,16 @@ void task_tests(State *s, unsigned workers) {
     assert(!rt_scheduler_open_product_words(s, &node, workers, MAX_STACK));
     enum { PRODUCT = (3u << 16) | 2 };
     uint64_t product_handle = 0, product_out[5] = {UINT64_C(0x1122334455667788), 0, 0, 0, UINT64_C(0xaabbccdd11223344)};
+    assert(!rt_task_spawn_product_words_raw(s, &product_handle, pair, word_void, 1));
+    assert(rt_task_await_product_packet_raw(s, product_out + 1, &product_handle, 1) == ERROR);
+    assert(s->problem == E_DENIED && product_handle);
+    rt_catch(s, NULL);
+    assert(!rt_task_await_product_packet_raw(s, product_out + 1, &product_handle, 0));
+    assert(!product_handle && !product_out[1] && !product_out[2] && !product_out[3]);
+    assert(!rt_task_spawn_product_words_raw(s, &product_handle, &error_line, word_broken, 1));
+    assert(rt_task_await_product_packet_raw(s, NULL, &product_handle, 0) == PANIC);
+    assert(!product_handle && s->problem == P_ZERO && s->line == 93);
+    rt_catch(s, NULL);
     assert(!rt_task_spawn_product_words_raw(s, &product_handle, pair, word_product, PRODUCT));
     TaskWord wrong_product = rt_task_await_product_word_raw(s, &product_handle);
     assert(wrong_product.status == ERROR && s->problem == E_DENIED && product_handle);

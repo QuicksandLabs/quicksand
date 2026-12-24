@@ -797,6 +797,10 @@ static inline bool typed_outcome_row(OutcomeRow row) {
     return false;
 }
 
+static inline unsigned task_packet_results(const Instance *i) {
+    return i->task_word_packet && i->result == VOID ? 0 : (unsigned)i->results;
+}
+
 static inline bool typed_outcome_return(const Instance *i) {
     return typed_outcome_row(i->outcome_result) || typed_outcome_row(i->function->outcome_row);
 }

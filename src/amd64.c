@@ -3809,20 +3809,22 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         bool simulated = sim_threads(e->function) != 0;
         size_t packet = simulated ? rt_sim_await_packet_raw : task->await_packet;
         size_t scalar = simulated ? rt_sim_await_word_raw : task->await_word;
-        if (op->callee->results > 1) {
-            unsigned reserve = op->dst ? (unsigned)typed_argument_packet_bytes(0, (unsigned)op->callee->results) : 0;
+        unsigned results = task_packet_results(op->callee);
+        if (results != 1) {
+            bool save = op->dst && results;
+            unsigned reserve = save ? (unsigned)typed_argument_packet_bytes(0, results) : 0;
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || !packet)
                 fatal("invalid native task result packet");
             adjust_frame(e, reserve, true);
             e->temporary_stack = reserve;
             location(e, op->token);
             runtime_context(e, op);
-            if (op->dst) encode(e, 0x48, 0x89, 0xe6);
+            if (save) encode(e, 0x48, 0x89, 0xe6);
             else load_constant(e, SI, 0);
             address(e, DX, op->a);
-            load_constant(e, CX, (unsigned)op->callee->results);
+            load_constant(e, CX, results);
             invoke_helper(e, op, packet);
-            if (op->dst) {
+            if (save) {
                 Label *failed = allocate(sizeof(Label));
                 encode(e, 0x85, 0xc0);
                 branch(e, 0x85, failed);
@@ -3851,7 +3853,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     case TASK_SPAWN: {
         Instance *worker = op->callee;
-        unsigned layout = (unsigned)worker->arguments | ((unsigned)worker->results << 16);
+        unsigned layout = (unsigned)worker->arguments | (task_packet_results(worker) << 16);
         if (worker->task_word_packet && worker->task_reason_values)
             layout |= worker->task_reason_owned ? TASK_LAYOUT_REASON_VALUES : TASK_LAYOUT_REASON_HEADERS;
         if (owned_type(worker->result) || (record(worker->result) && !worker->task_word_packet) ||

@@ -8,7 +8,7 @@ int main(void) {
     unsigned arguments = nondet_unsigned(), results = nondet_unsigned();
     bool words = nondet_bool(), state = nondet_bool(), custom = nondet_bool(), headers = nondet_bool();
     __ESBMC_assume(arguments <= MAX_STACK / SLOT_SIZE && results < (TASK_STATE >> 16));
-    __ESBMC_assume(!words || (results >= 1 && results <= TASK_MAX_WORD_CELLS));
+    __ESBMC_assume(!words || results <= TASK_MAX_WORD_CELLS);
     __ESBMC_assume(words || (!custom && !headers));
     __ESBMC_assume(!custom || !headers);
     unsigned layout = arguments | (results << 16) | (custom ? TASK_LAYOUT_REASON_VALUES : 0) |

@@ -297,6 +297,40 @@ apply (sched=Scheduler()) {
         self.command("build")
         self.assertEqual((self.work / "main").read_bytes(),original_image)
 
+    def test_native_void_task_packets_have_no_result_payload(self):
+        source = """
+noinline worker(int n) {
+    if n<0 { panic("bad void task") }
+    assert n<100
+}
+noinline scalar(int n) { return n*2 }
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn worker(7)
+    b=spawn scalar(9)
+    await a
+    print(await b)
+    bad=spawn worker(-3)
+    match await bad { panic(e)=>print(e) }
+    spawn worker(0)
+}
+"""
+        for workers in (1,3):
+            self.source(source.replace("WORKERS",str(workers)))
+            expected = b"18\nbad void task\n"
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+            self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+            listing = self.command("lower","--no-cache").stdout
+            self.assertIn(b"spawn task, native word packet, no result payload",listing)
+            self.assertIn(b"await task, no result payload",listing)
+            asm = self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_task_spawn_product_headers_raw>",asm)
+            self.assertNotIn(b"<rt_task_spawn_managed_raw>",asm)
+            self.assertNotIn(b"<rt_task_spawn_mixed_raw>",asm)
+            self.assertEqual(self.command("run").stdout,expected)
+        self.source(source.replace("WORKERS","3").replace("spawn worker(0)", "spawn worker(-1)"))
+        failure = self.command("run","--no-cache",status=1)
+        self.assertIn(b"bad void task",failure.stderr)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

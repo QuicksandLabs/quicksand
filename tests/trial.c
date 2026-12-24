@@ -178,6 +178,13 @@ static int sim_word_single(State *s, uint64_t *out, const uint64_t *args) {
     return OK;
 }
 
+static int sim_word_void(State *s, uint64_t *out, const uint64_t *args) {
+    (void)out;
+    assert(args[0] == 7);
+    sim_point(s, 1);
+    return OK;
+}
+
 static int sim_word_failure(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
@@ -188,6 +195,11 @@ static void sim_word_cases(State *s) {
     uint64_t handle[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
     uint64_t input[2] = {7, 9}, output[4] = {31, 32, 33, 34};
     enum { PRODUCT = 2 | (2 << 16) };
+    assert(!rt_sim_spawn_words_raw(s, handle + 1, input, sim_word_void, 1, 65536));
+    assert(rt_sim_await_packet_raw(s, output + 1, handle + 1, 1) == ERROR && s->problem == E_DENIED && handle[1]);
+    rt_catch(s, NULL);
+    assert(!rt_sim_await_packet_raw(s, output + 1, handle + 1, 0));
+    assert(!handle[1] && output[0] == 31 && output[1] == 32 && output[2] == 33 && output[3] == 34);
     assert(!rt_sim_spawn_words_raw(s, handle + 1, input, sim_word_pair, PRODUCT, 65536));
     assert(rt_sim_await_raw(s, NULL, handle + 1) == ERROR && s->problem == E_DENIED && handle[1]);
     rt_catch(s, NULL);

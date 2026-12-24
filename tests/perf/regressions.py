@@ -1232,6 +1232,18 @@ apply (sched=Scheduler()) {{
 }}
 print(total)
 """, f"{(14+13)*loops}\n".encode()),
+        "task-void-packets": Case(f"""
+noinline check(int n) {{ if n<0 {{panic("negative")}} }}
+apply (sched=Scheduler()) {{
+    for i in 1..{loops} {{
+        a=spawn check(i)
+        b=spawn check(i+1)
+        await a
+        await b
+    }}
+}}
+print({loops})
+""", f"{loops}\n".encode()),
         "task-managed-packets": Case(f"""
 noinline worker(str input) {{return input}}
 int64 total=0

@@ -152,6 +152,25 @@ sim "thread call packets" (runs=25,sched=Sim(threads=4)) {
         self.assertIn(b"inference report complete: 5 instances",inference.stdout)
         self.assertNotIn(b"PASS thread call packets",inference.stderr)
 
+    def test_native_void_task_packets(self):
+        self.source("""
+noinline worker(int n) {
+    if n<0 { panic("void failure") }
+    assert n==7
+}
+sim "void packets" (runs=25,sched=Sim(threads=4)) {
+    a=spawn worker(7)
+    await a
+    bad=spawn worker(-1)
+    match await bad { panic(reason)=>assert reason=="void failure" }
+    spawn worker(7)
+}
+""")
+        data, _ = self.report("--seed=1","--no-cache")
+        detail = data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"],25)
+        self.assertEqual(detail["scheduling"]["status"],"matched")
+
     def test_native_scalar_and_product_task_packets(self):
         self.source("""struct Pair { int a; float b }
 noinline work(Pair p,int d) {

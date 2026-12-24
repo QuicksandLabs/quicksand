@@ -2075,7 +2075,8 @@ static bool scalar_task_worker(Instance *i, bool pending_test) {
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
         i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
-        i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS || !task_word_type(i->result) ||
+        i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
+        (i->result != VOID && !task_word_type(i->result)) ||
         value_slots(i->result) != i->results || (i->results > 1 && typed_outcome_body(i)))
         return false;
     int slots = 0;
@@ -2088,6 +2089,7 @@ static bool scalar_task_worker(Instance *i, bool pending_test) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN || op->op == ARRAY_STORAGE ||
             (op->op == LABEL && expand_loop(op->target))) return false;
+        if (op->op == FINISH && !op->a && i->result == VOID) result = true;
         if (op->op == FINISH && op->a) {
             if (op->split_result || value_slots(op->imm) != i->results || !task_word_type(op->imm) ||
                 (i->results == 1 && !direct(op))) return false;
@@ -2192,7 +2194,7 @@ static void select_word_task_packets(Program *p, bool simulation_only) {
                 if (!target->compact_visit) continue;
                 if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch && op->op == TASK_SPAWN)
                     target->compact_visit = 2;
-                else if (op->pins || op->dispatch || op->op != TASK_AWAIT)
+                else if (op->op != SCHED_CLOSE && (op->pins || op->dispatch || op->op != TASK_AWAIT))
                     target->compact_visit = 0;
             }
         }
@@ -2219,7 +2221,7 @@ static void select_word_task_packets(Program *p, bool simulation_only) {
             if (op->op != TASK_SPAWN || !op->callee->task_word_packet) continue;
             Instance *worker = op->callee;
             p->task_word_packets = TASK_RUNTIME_WORDS;
-            product |= worker->results > 1;
+            product |= task_packet_results(worker) != 1;
             custom |= worker->task_reason_values;
             owned |= worker->task_reason_owned;
             static_reason |= worker->task_reason_values && !worker->task_reason_owned;
@@ -4590,7 +4592,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
             } else if (op->op == TASK_AWAIT && op->callee->task_word_packet) {
                 ranges[op->a].pinned = true;
-                if (op->dst) {
+                if (op->dst && task_packet_results(op->callee)) {
                     for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
                     if (op->callee->results > 1) {
