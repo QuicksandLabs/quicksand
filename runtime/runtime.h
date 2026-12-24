@@ -137,6 +137,7 @@ typedef struct {
 typedef int (*Entry)(State *, Value *, Value *);
 typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
 typedef int (*TailEntry)(State *, Value *, Value *, Value *);
+typedef int (*WordTailEntry)(State *, uint64_t *, const uint64_t *, uint64_t *);
 
 #ifdef QS_THREADS
 typedef int (*ThreadSpawn)(State *, Value *, Value *, Entry, uint64_t, const Value *);
@@ -564,6 +565,8 @@ int rt_leave_view_lists(State *s, Value *frame, size_t slots, size_t whole, size
 int rt_leave_view_lists_plain(State *s, Value *frame, size_t slots, size_t views);
 int rt_leave_view_lists_whole(State *s, Value *frame, size_t slots, size_t whole, size_t views);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
+int rt_word_tail_begin(State *s, uint64_t *dst, const uint64_t *args, WordTailEntry fn, unsigned slots);
+int rt_word_tail_leave(State *s, Value *frame, size_t slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void cleanup_entry(State *s, Entry run, Value *value);
 void rt_track(State *s, Value *node, Value *value, Entry cleanup);

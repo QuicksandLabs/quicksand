@@ -694,18 +694,34 @@ static void tail_call(Encoder *e, Instruction *op) {
     if (e->frame_mode != FULL_FRAME || count >= i->tail_slots ||
         (!op->inactive && op->callee->tail_slots > i->tail_slots))
         fatal("invalid tail argument capacity");
-    context(e);
-    encode(e, 0x48, 0x89, 0xe6);
-    load_constant(e, DX, i->full_slots);
-    frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
-    address(e, 8, op->a);
-    load_constant(e, 9, count);
-    helper(e, rt_tail_leave);
+    if (i->typed_plain_packet) {
+        if (!op->callee->typed_plain_packet || op->callee->typed_register_arguments ||
+            op->callee->typed_register_result) fatal("mixed native tail packet");
+        for (unsigned j = 0; j < count; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, CX, AX, (unsigned)typed_argument_offset(j));
+        }
+        context(e);
+        encode(e, 0x48, 0x89, 0xe6);
+        load_constant(e, DX, i->full_slots);
+        helper(e, rt_word_tail_leave);
+    } else {
+        context(e);
+        encode(e, 0x48, 0x89, 0xe6);
+        load_constant(e, DX, i->full_slots);
+        frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+        address(e, 8, op->a);
+        load_constant(e, 9, count);
+        helper(e, rt_tail_leave);
+    }
     check(e, e->leave);
     context(e);
     result_address(e);
     frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
-    encode(e, 0x48, 0x8d, 0x51, SLOT_SIZE);
+    if (i->typed_plain_packet) encode(e, 0x48, 0x89, 0xca);
+    else encode(e, 0x48, 0x8d, 0x51, SLOT_SIZE);
     adjust_frame(e, i->frame_bytes + frame_header(i, false), false);
     restore_registers(e, i);
     jump_instance(e, op->callee);
@@ -4356,7 +4372,7 @@ static void function(Encoder *e, Instance *i) {
         encode(e, 0x41, 0xb8);
         word(e, i->tail_slots);
         encode(e, 0x48, 0x8d, 0x0d, 5, 0, 0, 0, 0xe9);
-        runtime_reference(e, rt_tail_begin);
+        runtime_reference(e, i->typed_plain_packet ? rt_word_tail_begin : rt_tail_begin);
         if (e->code.size - first != TAIL_PREFIX) fatal("invalid tail entry offset");
     }
     if (saved_frame_base(i)) byte(e, 0x53);

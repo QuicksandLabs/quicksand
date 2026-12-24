@@ -153,6 +153,52 @@ static void receiver_arguments(void) {
     shutdown_heap(&s);
 }
 
+static int word_switch_frames(State *s, uint64_t *dst, const uint64_t *args, uint64_t *exchange) {
+    assert(args[0] == 17 && args[1] == UINT64_MAX && args[2] == 31);
+    Frame *parent = s->frame;
+    const size_t base = s->stack;
+    assert(base == 128 + word_tail_bytes(4));
+    for (unsigned j = 0; j < 5000; ++j) {
+        Frame current;
+        assert(!rt_reserve_default(s, 320, &current));
+        const uint64_t *input = j ? exchange : args;
+        uint64_t n = input[0] + 1, b = input[1], c = input[2];
+        exchange[0] = n;
+        exchange[1] = b;
+        exchange[2] = c;
+        if (!j) {
+            assert(failure(s, P_INDEX) == PANIC);
+            assert(rt_word_tail_leave(s, NULL, 0) == PANIC && s->frame == &current);
+            rt_catch(s, NULL);
+        }
+        assert(!rt_word_tail_leave(s, NULL, 0));
+        assert(s->frame == parent && s->stack == base);
+    }
+    assert(exchange[1] == UINT64_MAX && exchange[2] == 31);
+    *dst = exchange[0];
+    return OK;
+}
+
+static void word_tail_limits(void) {
+    State s = {.limit = MAX_HEAP};
+    Frame root;
+    uint64_t args[] = {17, UINT64_MAX, 31}, result = 0;
+    assert(!rt_reserve_default(&s, 128, &root));
+    assert(rt_word_tail_begin(&s, &result, args, word_switch_frames, 0) == PANIC);
+    rt_catch(&s, NULL);
+    assert(rt_word_tail_begin(&s, &result, args, word_switch_frames, UINT32_MAX) == PANIC);
+    rt_catch(&s, NULL);
+    root.stack_limit = 127 + word_tail_bytes(4);
+    assert(rt_word_tail_begin(&s, &result, args, word_switch_frames, 4) == PANIC);
+    rt_catch(&s, NULL);
+    root.stack_limit = 128 + word_tail_bytes(4) + 320;
+    assert(!rt_word_tail_begin(&s, &result, args, word_switch_frames, 4));
+    assert(s.frame == &root && s.stack == 128 && result == 5017);
+    assert(!rt_leave_empty(&s));
+    assert(!s.stack && !s.heap && !s.frame);
+    shutdown_heap(&s);
+}
+
 static void tail_limits(void) {
     State s = {.limit = MAX_HEAP};
     Frame root;
@@ -4823,6 +4869,7 @@ int main(void) {
     scalar_call_status();
     receiver_arguments();
     tail_limits();
+    word_tail_limits();
     State s = {.limit = MAX_HEAP};
     size_classes(&s);
     regions(&s);

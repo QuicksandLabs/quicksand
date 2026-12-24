@@ -2076,7 +2076,7 @@ static bool foreign_word_type(Type type) {
 
 static bool foreign_word_signature(Instance *i) {
     if (typed_outcome_body(i) || i->function->receiver || i->receiver_result || i->thread_entry ||
-        i->tail_slots || i->function->inlining == INLINE_CALL ||
+        i->function->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results > MAX_ARGS) return false;
     int slots = 0;
     for (int j = 0; j < i->function->count; ++j) {
@@ -2103,7 +2103,7 @@ static void select_foreign_words(Program *p) {
     do {
         changed = false;
         // A native C entry and its processor variants must agree on
-        // the packet. Unsupported dynamic or tail edges keep the older
+        // the packet. Unsupported dynamic or mixed tail edges keep the older
         // convention until their whole component has been migrated.
         for (Instance *i = p->instances; i; i = i->next) {
             if (i->entry_dispatch) {
@@ -2121,6 +2121,15 @@ static void select_foreign_words(Program *p) {
             for (Instruction *op = i->first; op; op = op->next) {
                 // Self-tail loops lower to transfers and a back edge, not an ABI call.
                 if (direct_argument_edge(op) || (op->tail == TAIL_LOOP && op->callee == i)) continue;
+                if (op->tail == TAIL_CALL) {
+                    // A sibling tail transfer reuses the caller's result
+                    // packet and exchange: both ends must have the same ABI.
+                    if (!i->typed_plain_packet || !op->callee->typed_plain_packet) {
+                        changed |= disable_foreign_words(i);
+                        changed |= disable_foreign_words(op->callee);
+                    }
+                    continue;
+                }
                 if (op->callee) changed |= disable_foreign_words(op->callee);
                 for (size_t j = 0; j < target_count(op); ++j)
                     changed |= disable_foreign_words(target_at(op, j));
@@ -4105,6 +4114,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == TASK_AWAIT && op->callee->task_word_packet) {
                 ranges[op->a].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) {
+                for (int j = 0; j < op->callee->arguments; ++j)
+                    touch(&ranges[op->a + j], pc, block, weight, false);
             } else if (op->op == INVOKE && op->callee->typed_arguments) {
                 unsigned outgoing = (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
                                                                           (size_t)op->callee->arguments);
@@ -5559,6 +5571,7 @@ static void outgoing_frames(Instance *fn) {
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
+        else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) bytes = 0;
         else if (op->op == INVOKE && op->callee->typed_arguments && !typed_argument_direct(fn, op))
             bytes = (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee), (size_t)op->callee->arguments);
         if (word_result_call(op)) bytes += (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results);

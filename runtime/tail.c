@@ -46,3 +46,24 @@ int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *
     exchange->length = count;
     return rt_leave_plain(s, frame, slots);
 }
+
+
+// All incoming and outgoing arguments in this component are scalar
+// words. Capacity is fixed by the compiler's closed tail graph.
+int rt_word_tail_begin(State *s, uint64_t *dst, const uint64_t *args, WordTailEntry fn, unsigned slots) {
+    if (!slots || slots > MAX_STACK / sizeof(uint64_t)) return failure(s, P_STACK);
+    size_t capacity = typed_argument_bytes(slots - 1);
+    size_t bytes = word_tail_bytes(slots);
+    int status = rt_stack_probe(s, bytes);
+    if (status) return status;
+    s->stack += bytes;
+    uint64_t *exchange = __builtin_alloca(capacity);
+    status = fn(s, dst, args, exchange);
+    s->stack -= bytes;
+    return status;
+}
+
+int rt_word_tail_leave(State *s, Value *frame, size_t slots) {
+    if (s->tag) return (int)s->tag;
+    return slots ? rt_leave_plain(s, frame, slots) : rt_leave_empty(s);
+}

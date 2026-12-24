@@ -155,6 +155,69 @@ assert(dec(10, INT_MAX).tag == DEC_PANIC_INTEGER_OVERFLOW);
 assert(dec(3, 1).value.ok == 4);
 """, both=True)
 
+    def test_native_tail_components_reuse_flat_word_exchange(self):
+        source = """
+bool odd(int n) {
+    if n <= 0 { return false }
+    become even(n - 1)
+}
+bool even(int n) {
+    if n <= 0 { return true }
+    become odd(n - 1)
+}
+struct Pair { int a; double b }
+Pair first(Pair p, int n) {
+    if n <= 0 { return p }
+    become second(n-1,p.a,p.b)
+}
+Pair second(int n,int a,double b) {
+    if n <= 0 { return Pair(a,b) }
+    become first(Pair(a,b+0.5),n-1)
+}
+"""
+        for mode in ("shared", "archive"):
+            with self.subTest(mode=mode):
+                library, _, listing = self.library(source, mode, check_cache=True)
+                self.assertIn(b"<rt_word_tail_begin>", listing)
+                self.assertIn(b"<rt_word_tail_leave>", listing)
+                self.assertIn(b"<rt_word_foreign>", listing)
+                for legacy in (b"<rt_foreign>", b"<rt_tail_begin>", b"<rt_tail_enter>", b"<rt_tail_leave>"):
+                    self.assertNotIn(legacy, listing)
+                self.host(library, """
+assert(odd(789123) && even(456780));
+assert(!odd(200000) && !even(17));
+Pair r = first((Pair){-123,1.0},100001);
+assert(r.a == -123 && r.b == 25001.0);
+r = second(100001,-12,-2.0);
+assert(r.a == -12 && r.b == 24998.5);
+""", both=True)
+
+    def test_mixed_tail_component_keeps_a_consistent_convention(self):
+        library, _, listing = self.library("""
+private int relay(str text, int n) { return n if text == "x" else 0 }
+int run(int n) { become relay("x", n) }
+""", check_cache=True)
+        self.assertIn(b"<rt_tail_begin>", listing)
+        self.assertNotIn(b"<rt_word_tail_begin>", listing)
+        self.host(library, "assert(run(-12) == -12 && run(42) == 42);")
+
+    def test_expanded_record_export_retains_native_packet_layout(self):
+        library, _, listing = self.library("""
+struct Pair { int a; double b }
+Pair accumulate(int n, double v) {
+    unroll(3) for i in 1..n { v += 0.5 }
+    return Pair(n,v)
+}
+""", check_cache=True)
+        self.assertIn(b"<rt_word_foreign>", listing)
+        self.assertNotIn(b"<rt_foreign>", listing)
+        self.host(library, """
+Pair a = accumulate(100,1.25);
+assert(a.a == 100 && a.b == 51.25);
+a = accumulate(7,0.5);
+assert(a.a == 7 && a.b == 4.0);
+""", both=True)
+
     def test_source_verifier_recomputes_native_record_packet(self):
         library, _, listing = self.library("""
 struct Pair { int64 x; double y }

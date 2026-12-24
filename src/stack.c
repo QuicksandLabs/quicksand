@@ -201,8 +201,11 @@ static void measure(Program *program, Instance **queue) {
             size_t cost = combine(frames, node.children > node.extra ? node.children : node.extra);
             if (peak < cost) peak = cost;
         }
-        size_t bound = head->tail_slots ? combine(tail_bytes(head->tail_slots), peak) : peak;
+        size_t bound = head->tail_slots ? combine(head->typed_plain_packet ? word_tail_bytes(head->tail_slots) :
+                                                   tail_bytes(head->tail_slots), peak) : peak;
         for (Instance *i = head; i; i = following(chains, i)) {
+            if (head->tail_slots && i->typed_plain_packet != head->typed_plain_packet)
+                fatal("mixed native tail packet component");
             i->stack_bound = bound;
             for (unsigned k = 0; k < i->caller_count; ++k) {
                 Caller via = i->callers[k];

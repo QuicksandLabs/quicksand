@@ -189,5 +189,15 @@ int main(void) {
         size_t at = argument_end + typed_argument_offset(result_index);
         assert(at >= argument_end && at + sizeof(uint64_t) <= result_end);
     }
+    unsigned tails = (unsigned)(nondet_uint64_t() % 65) + 1;
+    size_t exchange = word_tail_bytes(tails) - 2 * FRAME_RESERVE;
+    assert(exchange % 16 == 0);
+    assert(exchange >= (tails - 1) * sizeof(uint64_t));
+    assert(exchange - (tails - 1) * sizeof(uint64_t) < 16);
+    assert(word_tail_bytes(tails) < tail_bytes(tails));
+    unsigned edge_args = (unsigned)(nondet_uint64_t() % 65);
+    unsigned arg_index = (unsigned)(nondet_uint64_t() % 65);
+    if (edge_args < tails && arg_index < edge_args)
+        assert(typed_argument_offset(arg_index) + sizeof(uint64_t) <= exchange);
     return 0;
 }
