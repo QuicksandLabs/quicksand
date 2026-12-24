@@ -29,8 +29,15 @@ int rt_native_outcome_publish(State *s, const NativeDiagnosticPlan *plan, unsign
     if (item->payload_bytes && packet->data != payload) __builtin_memcpy(packet->data, payload, item->payload_bytes);
     s->tag = outcome_tag_family(tag);
     s->problem = s->tag == PANIC ? P_CUSTOM : E_CUSTOM;
-    replace_reason_payload(&s->reason, reason_native_payload(plan, tag, storage));
+    replace_native_reason(&s->reason, plan, tag, storage);
     return (int)s->tag;
+}
+
+void rt_native_outcome_take_text(State *s, unsigned char **out, unsigned offset) {
+    unsigned char *header;
+    if (!take_native_text_field(s->reason, offset, &header)) __builtin_trap();
+    release_unique_whole_text(*out);
+    *out = header;
 }
 
 int rt_native_diagnostics_transfer(State *s, const NativeDiagnosticTarget *target) {

@@ -558,6 +558,7 @@ int rt_task_await_native_unique_text_raw(State *, unsigned char **, uint64_t *);
 uint64_t rt_native_outcome_extract(State *, unsigned char *, unsigned);
 int rt_native_outcome_publish(State *, const NativeDiagnosticPlan *, unsigned, const unsigned char *, unsigned char *);
 int rt_native_diagnostics_transfer(State *, const NativeDiagnosticTarget *);
+void rt_native_outcome_take_text(State *, unsigned char **, unsigned);
 int rt_task_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_await_native_outcome_raw(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *, unsigned);
 int rt_task_spawn_typed_mixed_raw(State *, uint64_t *, Value *, Entry, unsigned);
@@ -596,6 +597,8 @@ ScalarNumber rt_time_native(State *s, uint64_t input, unsigned kind);
 void release(Value v);
 void release_rows(Allocation *p, const RowLayout *layout);
 void rt_release_reason_payload(const ReasonPayload *reason);
+void rt_release_reason_owned_native(const ReasonPayload *reason);
+void rt_release_reason_native_only(const ReasonPayload *reason);
 #define release_reason_payload rt_release_reason_payload
 static inline void replace_reason_payload(ReasonPayload *slot, ReasonPayload reason) {
     release_reason_payload(slot);

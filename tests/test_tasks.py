@@ -794,6 +794,65 @@ apply(sched=Scheduler(threads=WORKERS)) {
         self.source(source.replace("WORKERS", "3").replace('    if n==1 {return panic(Wide(5,123456789))}\n', ''))
         self.assertEqual(self.command("run").stdout, b"bad -3\nother 17\n2\n5\n")
 
+    def test_native_owned_string_fields_in_nominal_task_outcomes(self):
+        source = """struct First { str message; int code }
+struct Second { str message; int code }
+noinline worker(int n) {
+    if n<0 { return err(First(str(n), n)) }
+    if n==0 { return err(Second(str(n), 42)) }
+    return n
+}
+apply(sched=Scheduler(threads=WORKERS)) {
+    for n in [-3,0,9] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>print(v)
+            err(First f)=>print(f.message,f.code)
+            err(Second f)=>print(f.message,f.code)
+            err(_)=>print("other")
+        }
+    }
+}
+"""
+        for workers in (1, 3):
+            self.source(source.replace("WORKERS", str(workers)))
+            self.assertEqual(self.command("run").stdout, b"-3 -3\n0 42\n9\n")
+            listing = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(b"<rt_unique_format_whole_integer>", listing)
+            self.assertIn(b"<rt_native_outcome_take_text>", listing)
+            self.assertIn(b"<rt_move_unique_whole_text>", listing)
+            self.assertIn(b"<rt_release_reason_native_only>", listing)
+        self.source(source.replace("WORKERS", "3").replace("err(First f)=>print(f.message,f.code)",
+                        'err(First _)=>print("discard")'))
+        self.assertEqual(self.command("run").stdout, b"discard\n0 42\n9\n")
+        self.source(source.replace("WORKERS", "3").replace("[-3,0,9]", "-500..500"))
+        result = self.command("run")
+        expected = [f"{n} {n}" if n<0 else "0 42" if n==0 else str(n) for n in range(-500,501)]
+        self.assertEqual(result.stdout.decode().splitlines(), expected)
+        self.assertEqual(result.stderr, b"")
+
+    def test_native_owned_outcome_secondary_and_discarded_cleanup(self):
+        self.source("""struct First { str message; int code }
+struct Second { int code; str message }
+noinline worker(int n) {
+    if n<0 {return err(First(str(n),n))}
+    if n==0 {return panic(Second(42,str(n)))}
+    return n
+}
+noinline attempt(int n) {
+    apply(sched=Scheduler(threads=3)) {
+        spawn worker(n)
+        spawn worker(n-1)
+        spawn worker(0)
+    }
+}
+attempt(read_int(stdin))
+""")
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, b"panic at line 5: Second {code=42, message=0}\n"
+                         b"secondary err at line 4: First {message=-3, code=-3}\n"
+                         b"additional cleanup failures\n")
+
     def test_native_unhandled_await_reports_exact_worker_origin(self):
         self.source("""struct Bad { int code }
 noinline worker(int n) { if n<0 {return err(Bad(n))}; return n }

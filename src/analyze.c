@@ -552,6 +552,10 @@ static void select_native_diagnostics(Program *program) {
             unsigned own = diagnostic_row_stride(i->outcome_active);
             unsigned stride = i->diagnostic_stride, scope = i->diagnostic_scope_stride, outgoing = i->diagnostic_result_stride;
             bool can_secondary = outgoing != 0;
+            if (program->has_owned_native_outcomes)
+                for (size_t j = 0; j < i->outcome_active.count; ++j)
+                    if (managed_outcome_payload(i->outcome_active.items[j].payload) && own > stride)
+                        stride = own;
             if (has_pending_tasks(i)) {
                 ThreadGroup *group = inherited_tasks(i);
                 for (unsigned j = 0; j < group->count; ++j) {
@@ -829,7 +833,13 @@ void analyze(Program *program) {
     if (program->conformance) prepare_conformance(program);
     link_cleanup(program);
     if (program->has_tasks) resolve_tasks(program);
-    program->has_native_diagnostics = program->has_native_task_outcomes;
+    for (Instance *i = program->instances; i && !program->has_owned_native_outcomes; i = i->next)
+        for (size_t j = 0; j < i->outcome_active.count; ++j)
+            if (managed_outcome_payload(i->outcome_active.items[j].payload)) {
+                program->has_owned_native_outcomes = true;
+                break;
+            }
+    program->has_native_diagnostics = program->has_native_task_outcomes || program->has_owned_native_outcomes;
     if (!program->has_native_diagnostics && program->arch == ARCH_AMD64)
         for (Instance *i = program->instances; i && !program->has_native_diagnostics; i = i->next)
             if (i->outcome_active.count)

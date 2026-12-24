@@ -33,6 +33,17 @@ static inline const NativeDiagnosticPacket *native_reason_packet(ReasonPayload r
     return reason.form == REASON_NATIVE ? (const NativeDiagnosticPacket *)(const void *)reason.address : NULL;
 }
 
+static inline void replace_native_reason(ReasonPayload *reason, const NativeDiagnosticPlan *plan,
+                                         unsigned tag, unsigned char *storage) {
+    if (reason->form == REASON_NATIVE && reason->address == storage) {
+        const NativeDiagnosticAlternative *old = native_reason_packet(*reason)->alternative;
+        const NativeDiagnosticAlternative *next = native_outcome_alternative(plan, tag);
+        if (!old || !next || old->payload_type != next->payload_type ||
+            outcome_tag_family(old->tag) != outcome_tag_family(next->tag)) __builtin_trap();
+        *reason = reason_native_payload(plan, tag, storage);
+    } else replace_reason_payload(reason, reason_native_payload(plan, tag, storage));
+}
+
 static inline bool copy_native_reason(ReasonPayload *reason, unsigned char *dst, size_t capacity) {
     if (reason->form != REASON_NATIVE) return true;
     const NativeDiagnosticPacket *packet = native_reason_packet(*reason);
@@ -42,6 +53,30 @@ static inline bool copy_native_reason(ReasonPayload *reason, unsigned char *dst,
     if (reason->address != dst) __builtin_memcpy(dst, reason->address, bytes);
     reason->address = dst;
     return true;
+}
+
+static inline bool take_native_text_field(ReasonPayload reason, unsigned offset, unsigned char **out) {
+    const NativeDiagnosticPacket *packet = native_reason_packet(reason);
+    if (!packet || !packet->alternative || offset > packet->alternative->payload_bytes ||
+        packet->alternative->payload_bytes - offset < WHOLE_SLOT_SIZE) return false;
+    unsigned char *source = (unsigned char *)(uintptr_t)(packet->data + offset);
+    __builtin_memcpy(out, source, WHOLE_SLOT_SIZE);
+    __builtin_memset(source, 0, WHOLE_SLOT_SIZE);
+    return true;
+}
+
+static inline void drop_native_text_fields(ReasonPayload reason, void (*drop)(unsigned char *)) {
+    const NativeDiagnosticPacket *packet = native_reason_packet(reason);
+    const NativeDiagnosticAlternative *item = packet->alternative;
+    const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
+    const NativeDiagnosticField *fields = (const NativeDiagnosticField *)(const void *)(base + item->fields_offset);
+    for (unsigned k = 0; k < item->fields; ++k) {
+        NativeDiagnosticField f = fields[k];
+        if (!byte_string(f.type)) continue;
+        unsigned char *header;
+        __builtin_memcpy(&header, packet->data + f.offset, WHOLE_SLOT_SIZE);
+        drop(header);
+    }
 }
 
 static inline NativeDiagnosticTarget native_diagnostic_target(unsigned char *storage, size_t stride,

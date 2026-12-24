@@ -459,7 +459,7 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
             if (plan->register_result) __builtin_memcpy(payload, &completed.payload, item->payload_bytes);
             state.tag = outcome_tag_family(item->tag);
             state.problem = state.tag == PANIC ? P_CUSTOM : E_CUSTOM;
-            replace_reason_payload(&state.reason, reason_native_payload(plan, item->tag, scratch));
+            replace_native_reason(&state.reason, plan, item->tag, scratch);
             result->status = state.tag;
         } else result->status = (unsigned)completed.tag;
     } else result->status = (unsigned)entry(&state, NULL, NULL);

@@ -237,6 +237,16 @@ attempt(read_int(stdin))
                          b"additional cleanup failures\n")
         self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
 
+    def test_native_owned_nested_failure_reports_only_public_fields(self):
+        self.source("""struct Inner { str message; int id }
+struct Outer { int code; Inner data; str _private }
+noinline worker(int n) { return err(Outer(n,Inner(str(n),n+1),str(n+2))) }
+worker(read_int(stdin))
+""")
+        result = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(result.stderr, b"err at line 3: Outer {code=-3, data.message=-3, data.id=-2}\n")
+        self.assertEqual(result.stdout, b"")
+
     def test_dead_failure_destroyer_does_not_change_declared_outcomes(self):
         source = """linear(close,fail=rollback) struct Ticket { int id }
 close(Ticket t) { _ = destruct t }

@@ -26,12 +26,20 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
     char text[48];
     native_diagnostic_piece(out, base + item->name_offset, item->name_length);
     const NativeDiagnosticField *fields = (const NativeDiagnosticField *)(const void *)(base + item->fields_offset);
-    if (item->fields) native_diagnostic_piece(out, " {", 2);
+    bool shown = false;
     for (unsigned k = 0; k < item->fields; ++k) {
         NativeDiagnosticField f = fields[k];
-        if (k) native_diagnostic_piece(out, ", ", 2);
+        if (!f.name_length) continue;
+        native_diagnostic_piece(out, shown ? ", " : " {", 2);
+        shown = true;
         native_diagnostic_piece(out, base + f.name_offset, f.name_length);
         native_diagnostic_piece(out, "=", 1);
+        if (byte_string(f.type)) {
+            const unsigned char *header;
+            __builtin_memcpy(&header, payload + f.offset, sizeof(header));
+            if (header) native_diagnostic_piece(out, header + TEXT_PREFIX, whole_text_length(header));
+            continue;
+        }
         uint64_t bits = scalar_cell_bits(payload + f.offset, f.type);
         if (f.type == BOOL) native_diagnostic_piece(out, bits ? "true" : "false", bits ? 4 : 5);
         else if (floating(f.type))
@@ -41,7 +49,7 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
             native_diagnostic_piece(out, text, decimal(text, sign ? -bits : bits, sign));
         }
     }
-    if (item->fields) native_diagnostic_piece(out, "}", 1);
+    if (shown) native_diagnostic_piece(out, "}", 1);
 }
 
 #endif

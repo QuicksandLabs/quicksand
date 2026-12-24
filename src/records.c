@@ -281,10 +281,57 @@ bool plain_outcome_payload(Type type) {
     return true;
 }
 
+bool native_outcome_payload_supported(Type type) {
+    if (byte_string(type) || plain_outcome_payload(type)) return true;
+    Record *r = record(type);
+    if (!r || r->packed || r->reorder || r->quantity || r->view_of || r->tag_type || r->worker ||
+        r->task || r->capability || r->destroyers || r->constrained || r->invariants || vector_type(type))
+        return false;
+    value_slots(type);
+    for (int j = 0; j < r->count; ++j)
+        if (r->fields[j].shape || !native_outcome_payload_supported(r->fields[j].type)) return false;
+    return true;
+}
+
+bool managed_outcome_payload(Type type) {
+    return byte_string(type) || (!plain_outcome_payload(type) && native_outcome_payload_supported(type));
+}
+
+static OutcomePayload native_outcome_field_layout(Type type) {
+    return byte_string(type) ? (OutcomePayload){WHOLE_SLOT_SIZE, WHOLE_SLOT_SIZE} :
+           native_outcome_payload_layout(type);
+}
+
+unsigned native_outcome_field_offset(Type type, int field) {
+    Record *r = record(type);
+    if (!r || field < 0 || field >= r->count) fatal("invalid native outcome field");
+    if (!managed_outcome_payload(type)) return r->fields[field].byte_offset;
+    size_t offset = 0;
+    for (int j = 0; j <= field; ++j) {
+        OutcomePayload child = native_outcome_field_layout(r->fields[j].type);
+        offset = aligned(offset, child.alignment);
+        if (offset > UINT32_MAX) fatal("native outcome field offset overflow");
+        if (j == field) return (unsigned)offset;
+        offset += child.bytes;
+    }
+    fatal("invalid native outcome field index");
+}
+
 OutcomePayload native_outcome_payload_layout(Type type) {
     if (type == VOID || type == NEVER) return (OutcomePayload){0, 1};
     Record *r = record(type);
     if (r && type >= 256 && !r->count) return (OutcomePayload){0, 1};
+    if (r && managed_outcome_payload(type)) {
+        size_t bytes = 0, align = 1;
+        for (int j = 0; j < r->count; ++j) {
+            OutcomePayload child = native_outcome_field_layout(r->fields[j].type);
+            if (child.alignment > align) align = child.alignment;
+            bytes = aligned(bytes, child.alignment) + child.bytes;
+        }
+        bytes = aligned(bytes, align);
+        if (bytes > UINT32_MAX) fatal("native outcome payload layout overflow");
+        return (OutcomePayload){(uint32_t)bytes, (uint32_t)align};
+    }
     size_t bytes = layout_size(type, false), align = layout_size(type, true);
     if (bytes > UINT32_MAX || align > UINT32_MAX) fatal("typed outcome layout overflow");
     return (OutcomePayload){(uint32_t)bytes, (uint32_t)align};

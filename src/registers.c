@@ -4800,11 +4800,24 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
             }
             else if (op->op == FAIL && typed_outcome_payload(op)) {
-                for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j)
-                    touch(&ranges[op->a + j], pc, block, weight, false);
+                for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j) {
+                    int slot = op->a + j;
+                    if (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[slot]) {
+                        ranges[slot].text_use = true;
+                        text_slot_width(fn, ranges, slot, 1);
+                    } else touch(&ranges[slot], pc, block, weight, false);
+                }
             } else if (op->op == CATCH && typed_outcome_payload(op)) {
-                if (op->dst) for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j)
-                    touch(&ranges[op->dst + j], pc, block + 1, weight, true);
+                if (op->dst) for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j) {
+                    int slot = op->dst + j;
+                    if (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[slot]) {
+                        Range *r = &ranges[slot];
+                        text_slot_width(fn, ranges, slot, 1);
+                        r->text_use = r->text_owned = true;
+                        if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
+                        else fn->storage[slot].text_home = TEXT_HOME_OWNED;
+                    } else touch(&ranges[slot], pc, block + 1, weight, true);
+                }
             }
             else if (whole_text && op->op == FAIL && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
                      whole_reason_slot(fn, op, &failure_origins, whole_owner)) {
@@ -5147,7 +5160,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 combined_text = true;
             } else if (whole_copy(fn, op) && (whole_owner ||
                        (worker_literals && text_origin_marked(worker_literals, op->dst)) ||
-                       (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->dst]))) {
+                       (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->dst]) ||
+                       (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[op->dst]))) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = ranges[op->a].text_use = true;
@@ -5172,7 +5186,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned outgoing = (unsigned)typed_argument_bytes(native_format_words(op));
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
                 combined_text = true;
-            } else if (whole_owner && op->dst > fn->arguments && typed_scalar_format(op)) {
+            } else if ((whole_owner || (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[op->dst])) &&
+                       op->dst > fn->arguments && typed_scalar_format(op)) {
                 Range *r = &ranges[op->dst];
                 r->text_use = r->text_owned = true;
                 if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
@@ -5180,7 +5195,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 touch(&ranges[op->a], pc, block, weight, false);
             } else if (whole_text && op->dst > fn->arguments &&
                        (((op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons) ||
-                        (whole_owner && op->op == INPUT && !op->a && !op->b && !op->c))) {
+                        ((whole_owner || (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[op->dst])) &&
+                         op->op == INPUT && !op->a && !op->b && !op->c))) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = true;
@@ -11159,7 +11175,79 @@ static void mark_product_forwarding(Instance *fn) {
     }
 }
 
+static bool outcome_text_producer(Instruction *op) {
+    return typed_scalar_format(op) || (op->op == INPUT && !op->a && !op->b && !op->c);
+}
+
+static bool *owned_outcome_text_homes(Instance *i) {
+    bool any = false;
+    for (Instruction *op = i->first; op; op = op->next)
+        if ((op->op == FAIL || (op->op == CATCH && op->dst)) && managed_outcome_payload(typed_outcome_payload(op)))
+            any = true;
+    if (!any) return NULL;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == COPY && byte_string((Type)op->imm) && !op->b && !op->c)
+            text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = i->first; op; op = op->next) {
+        Type type = typed_outcome_payload(op);
+        if ((op->op != FAIL && op->op != CATCH) || !type) continue;
+        int base = op->op == FAIL ? op->a : op->dst;
+        if (!base) continue;
+        Record *r = record(type);
+        for (int j = 0; j < value_slots(type); ++j)
+            if (byte_string(r->flat[j])) text_origin_mark(groups, base + j);
+    }
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int output = instruction_output_slots(op), input = instruction_input_slots(op);
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        bool dst = text_argument_range(groups, i->slots, op->dst, output);
+        bool a = text_argument_range(groups, i->slots, op->a, input);
+        bool b = text_argument_range(groups, i->slots, op->b, bn);
+        bool c = text_argument_range(groups, i->slots, op->c, cn);
+        if (!dst && !a && !b && !c) continue;
+        Type type = typed_outcome_payload(op);
+        if (!b && !c && ((op->op == CATCH && dst && !a) || (op->op == FAIL && a && !dst)) && type) {
+            Record *r = record(type);
+            int base = op->op == FAIL ? op->a : op->dst;
+            for (int j = 0; j < value_slots(type); ++j)
+                if (byte_string(r->flat[j])) {
+                    if (op->op == CATCH) groups[base + j].defined = true;
+                } else if (text_origin_marked(groups, base + j)) groups[base + j].blocked = true;
+            continue;
+        }
+        if (op->op == COPY && dst && a && !b && !c && byte_string((Type)op->imm) && packed_owner_transfer(op)) {
+            groups[op->dst].defined = true;
+            continue;
+        }
+        if (dst && !a && !b && !c && output == 1 && outcome_text_producer(op)) {
+            groups[op->dst].defined = true;
+            continue;
+        }
+        if (!dst && a && !b && !c && input == 1 &&
+            (op->op == LENGTH || (op->op == PRINT && byte_string((Type)op->imm)))) continue;
+        fixed_block_range(groups, i->slots, op->dst, output);
+        fixed_block_range(groups, i->slots, op->a, input);
+        fixed_block_range(groups, i->slots, op->b, bn);
+        fixed_block_range(groups, i->slots, op->c, cn);
+    }
+    text_origin_finish(groups, i->slots);
+    bool *plan = allocate((size_t)i->slots * sizeof(*plan));
+    for (int j = 1; j < i->slots; ++j) {
+        if (!text_origin_marked(groups, j)) continue;
+        if (j <= i->arguments || !text_origin_whole(groups, j))
+            unsupported(i->function->name, "typed outcome string field without a proven unique owner");
+        plan[j] = true;
+    }
+    return plan;
+}
+
 void assign_storage(Instance *fn, Program *program) {
+    if (program->has_owned_native_outcomes) fn->outcome_owned_text_slots = owned_outcome_text_homes(fn);
     mark_product_forwarding(fn);
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
@@ -11197,7 +11285,7 @@ void assign_storage(Instance *fn, Program *program) {
     }
     bool sim_text = false;
     if (program->arch == ARCH_AMD64 && sim_threads(fn)) {
-        sim_text = fn->typed_text_arguments || fn->typed_text_result || fn->worker_owned_text_slots;
+        sim_text = fn->typed_text_arguments || fn->typed_text_result || fn->worker_owned_text_slots || fn->outcome_owned_text_slots;
         for (Instruction *op = fn->first; op && !sim_text; op = op->next)
             if (worker_packet_edge(op) || op->op == TASK_AWAIT || op->op == THREAD_JOIN)
                 sim_text = (op->callee->task_word_packet || op->callee->thread_word_packet) &&
@@ -11205,7 +11293,7 @@ void assign_storage(Instance *fn, Program *program) {
     }
     LoopWindow *loops;
     bool leaf = true, drops = false;
-    bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && (!program->coverage || sim_text),
+    bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && (!program->coverage || sim_text || fn->outcome_owned_text_slots),
                          program->arch == ARCH_AMD64 && !program->coverage);
     select_static_reason_spans(fn,ranges,program);
     select_fixed_arrays(fn, ranges, program);
@@ -11248,6 +11336,13 @@ void assign_storage(Instance *fn, Program *program) {
             if (fn->worker_owned_text_slots[j]) {
                 if (fn->storage[j].text_home != TEXT_HOME_OWNED)
                     fatal("unique task result escaped its statically selected home");
+                fn->storage[j].unique_owner = true;
+            }
+    if (fn->outcome_owned_text_slots)
+        for (int j = fn->arguments + 1; j < fn->slots; ++j)
+            if (fn->outcome_owned_text_slots[j]) {
+                if (fn->storage[j].text_home != TEXT_HOME_OWNED)
+                    unsupported(fn->function->name, "typed outcome string field without native header storage");
                 fn->storage[j].unique_owner = true;
             }
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -11525,7 +11620,7 @@ void assign_storage(Instance *fn, Program *program) {
         if (!outcome_register_scratch(layout, &reserved) || reserved > MAX_STACK - fn->frame_bytes)
             error(fn->function->name, "typed outcome scratch exceeds the native frame limit");
         fn->outcome_tag_offset = fn->frame_bytes;
-        if (fn->diagnostic_stride) fn->frame_bytes += 16;
+        if (fn->diagnostic_stride && !program->has_owned_native_outcomes) fn->frame_bytes += 16;
         else {
             fn->outcome_payload_offset = fn->frame_bytes + layout.payload_offset;
             fn->frame_bytes += reserved;
@@ -11545,7 +11640,8 @@ void assign_storage(Instance *fn, Program *program) {
             error(fn->function->name, "typed diagnostic exceeds the native frame limit");
         fn->diagnostic_raw_bytes = raw;
         fn->diagnostic_offset = (unsigned)offset;
-        if (typed_outcome_frame(fn)) fn->outcome_payload_offset = (unsigned)offset + sizeof(NativeDiagnosticPacket);
+        if (typed_outcome_frame(fn) && !program->has_owned_native_outcomes)
+            fn->outcome_payload_offset = (unsigned)offset + sizeof(NativeDiagnosticPacket);
         fn->diagnostic_target_offset = (unsigned)(offset + 2 * stride);
         fn->frame_bytes = (unsigned)(offset + 2 * stride + 4 * WHOLE_SLOT_SIZE);
     }

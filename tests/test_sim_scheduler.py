@@ -305,6 +305,50 @@ sim "typed outcomes" (runs=20,sched=Sim(threads=3)) {
         for key in ("control", "scheduling", "clock"):
             self.assertEqual(detail[key]["status"], "matched")
 
+    def test_native_owned_string_outcomes_in_deterministic_simulation(self):
+        self.source("""struct First { str message; int code }
+struct Second { str message; int code }
+noinline worker(int n) {
+    sleep(1ms)
+    if n<0 { return err(First(str(n), n)) }
+    if n==0 { return err(Second(str(n), 42)) }
+    return n
+}
+sim "owned messages" (runs=10,sched=Sim(threads=3)) {
+    for n in [-3,0,9] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>{assert v==9}
+            err(First f)=>{assert f.message.len()==2 && f.code==-3}
+            err(Second f)=>{assert f.message.len()==1 && f.code==42}
+            err(_)=>{assert false}
+        }
+    }
+}
+""")
+        data, _ = self.report("--seed=1", "--no-cache")
+        detail = data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"], 10)
+        self.assertEqual(detail["scheduling"]["status"], "matched")
+        self.assertEqual(detail["clock"]["status"], "matched")
+
+    def test_native_owned_simulated_failure_reports_secondary(self):
+        self.source("""struct First { str message; int code }
+struct Second { int code; str message }
+noinline worker(int n) {
+    sleep(1ms)
+    if n<0 { return err(First(str(n), n)) }
+    return panic(Second(42,str(n)))
+}
+sim "owned messages fail" (runs=1,sched=Sim(threads=3)) {
+    spawn worker(-3)
+    spawn worker(0)
+}
+""")
+        result = self.command("sim", "--seed=1", "--check-determinism", status=1)
+        self.assertIn(b"panic at line 6: Second {code=42, message=0}\n"
+                      b"secondary err at line 5: First {message=-3, code=-3}\n", result.stderr)
+
     def test_native_simulated_orphan_diagnostics_keep_both_nominal_payloads(self):
         self.source("""struct Bad { int code }
 struct Wide { int64 code; int64 extra }

@@ -1527,8 +1527,9 @@ static int owners(Graph *g, Instance *fn, bool include_linear) {
     for (Instruction *i = fn->first; i; i = i->next) {
         if (((i->op == INVOKE || i->op == THREAD_JOIN || i->op == TASK_AWAIT) &&
              record(transfer_type(i->callee))) || i->op == OPEN_VIEW ||
-            i->op == ROW_GET || i->op == ROW_REMOVE) {
-            Type type = row_operation(i) ? row_operand(i) : (Type)i->imm;
+            i->op == ROW_GET || i->op == ROW_REMOVE ||
+            (i->op == CATCH && i->dst && typed_outcome_payload(i))) {
+            Type type = i->op == CATCH ? typed_outcome_payload(i) : row_operation(i) ? row_operand(i) : (Type)i->imm;
             Record *r = record(type);
             int n = value_slots(type);
             for (int k = 0; k < n; ++k)

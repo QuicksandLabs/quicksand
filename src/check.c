@@ -106,8 +106,8 @@ static void add_outcome_alternative(OutcomeRow *row, OutcomeAlternative item) {
 static bool note_instance_outcome(Program *program, Instance *instance, Token *site, OutcomeAlternative item,
                                   unsigned base_handled, OutcomeRow typed_handled) {
     if (program->arch != ARCH_AMD64 ||
-        !plain_outcome_payload(item.payload) || item.payload < 256)
-        unsupported(site, "native outcome payload outside plain records on x86-64");
+        !native_outcome_payload_supported(item.payload) || item.payload < 256)
+        unsupported(site, "native outcome payload outside supported records on x86-64");
     add_outcome_alternative(&instance->outcome_active, item);
     uint16_t tag;
     unsigned mask = family_mask(item.family);
@@ -1134,7 +1134,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         Label *target_label = ordered[index++] = label();
         if (arm->mode == OTHERWISE) wildcard = true;
         if (arm->type >= 256) {
-            if (!plain_outcome_payload(arm->type) || s->program->arch != ARCH_AMD64)
+            if (!native_outcome_payload_supported(arm->type) || s->program->arch != ARCH_AMD64)
                 unsupported(arm->token, "native matching of nonplain typed outcome payloads");
             OutcomeAlternative alternative = {.payload = arm->type, .family = (unsigned)arm->mode};
             add_outcome_alternative(&s->typed_handled, alternative);
@@ -1253,7 +1253,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
             // to reconstruct from the runtime's outcome state. Custom text
             // reasons still transfer their actual payload.
             if (arm->type >= 256) {
-                if (!plain_outcome_payload(arm->type)) unsupported(arm->token, "a nonplain typed outcome payload");
+                if (!native_outcome_payload_supported(arm->type)) unsupported(arm->token, "a nonplain typed outcome payload");
                 int slot = binding ? slots(s, arm->token, value_slots(arm->type)) : 0;
                 emit(s, arm->token, CATCH, slot, 0, 0, ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
                 payload = reference(slot, arm->type);

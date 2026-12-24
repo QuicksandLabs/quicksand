@@ -652,6 +652,19 @@ static unsigned native_indirect_worker(State *s, uint64_t *out, const uint64_t *
     return OUTCOME_PANIC_TAG;
 }
 
+static unsigned native_owned_text_worker(State *s, uint64_t *out, const uint64_t *args,
+                                        uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
+    (void)out;
+    (void)unused;
+    (void)secondary;
+    unsigned char *header = NULL;
+    if (rt_unique_format_whole_integer(s, &header, args[0], 0)) return s->tag;
+    __builtin_memcpy(payload, &header, WHOLE_SLOT_SIZE);
+    __builtin_memcpy(payload + WHOLE_SLOT_SIZE, args, WHOLE_SLOT_SIZE);
+    s->line = 300 + (unsigned)args[0];
+    return OUTCOME_ERROR_TAG;
+}
+
 static NativeOutcomePair native_nested_worker(State *s, uint64_t *out, const uint64_t *args,
                                                uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
@@ -732,6 +745,41 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
     assert(native_reason_word(s->secondary.reason, 0, 256) == UINT64_C(0x123456789abcdef0));
     assert(s->reason.address != s->secondary.reason.address);
     rt_catch_discard(s);
+    drain_heap(s);
+    assert(!s->frame->duties && !s->tasks && !s->heap && !s->stack);
+    _Alignas(NativeDiagnosticPlan) unsigned char owned_bytes[sizeof(NativeDiagnosticPlan) +
+        sizeof(NativeDiagnosticAlternative) + 2 * sizeof(NativeDiagnosticField)] = {0};
+    NativeDiagnosticPlan *owned = (NativeDiagnosticPlan *)(void *)owned_bytes;
+    *owned = (NativeDiagnosticPlan){.payload_bytes = 16, .success_type = VOID, .count = 1};
+    size_t fields_offset = sizeof(*owned) + sizeof(NativeDiagnosticAlternative);
+    owned->alternatives[0] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG, .payload_type = 259,
+        .payload_bytes = 16, .plan_offset = sizeof(*owned), .fields_offset = (uint32_t)fields_offset, .fields = 2};
+    NativeDiagnosticField *fields = (NativeDiagnosticField *)(void *)(owned_bytes + fields_offset);
+    fields[0] = (NativeDiagnosticField){.type = STR, .offset = 0};
+    fields[1] = (NativeDiagnosticField){.type = U64, .offset = WHOLE_SLOT_SIZE};
+    uint64_t pending[128] = {0};
+    assert(!rt_scheduler_open_native_outcomes(s, node, workers, MAX_STACK, scope, 24));
+    for (unsigned j = 0; j < 128; ++j) {
+        uint64_t arg = j + 100;
+        assert(!rt_task_spawn_native_outcome_raw(s, pending + j, &arg, (uintptr_t)native_owned_text_worker, layout, owned));
+    }
+    for (unsigned j = 0; j < 128; ++j) {
+        assert(rt_task_await_native_outcome_raw(s, &result, pending + j, &output, 1) == ERROR);
+        assert(!pending[j] && s->line == 400 + j && native_reason_word(s->reason, WHOLE_SLOT_SIZE, 259) == j + 100);
+        if (j & 1u) {
+            unsigned char *header = NULL;
+            rt_native_outcome_take_text(s, &header, 0);
+            assert(header && whole_text_length(header) == 3 &&
+                   native_reason_word(s->reason, 0, 259) == 0);
+            assert(header[TEXT_PREFIX] == (unsigned char)('0' + (j + 100) / 100));
+            rt_drop_unique_whole_text(&header);
+        } else {
+            rt_release_reason_owned_native(&s->reason);
+            s->reason = (ReasonPayload){0};
+        }
+        rt_catch_discard(s);
+    }
+    assert(!rt_scheduler_close_native_outcomes(s, node));
     drain_heap(s);
     assert(!s->frame->duties && !s->tasks && !s->heap && !s->stack);
 }

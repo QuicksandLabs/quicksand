@@ -1,0 +1,54 @@
+#include "../../runtime/task_reason.h"
+#include <assert.h>
+
+extern bool nondet_bool(void);
+
+static unsigned char a[8], b[8];
+static unsigned released_a, released_b, replaced;
+
+static void release_text(unsigned char *header) {
+    if (header == a) ++released_a;
+    else if (header == b) ++released_b;
+    else assert(header == NULL);
+}
+
+void rt_release_reason_payload(const ReasonPayload *reason) {
+    (void)reason;
+    ++replaced;
+}
+
+int main(void) {
+    _Alignas(NativeDiagnosticPlan) unsigned char metadata[sizeof(NativeDiagnosticPlan) +
+        sizeof(NativeDiagnosticAlternative) + 3 * sizeof(NativeDiagnosticField)] = {0};
+    NativeDiagnosticPlan *plan = (NativeDiagnosticPlan *)(void *)metadata;
+    *plan = (NativeDiagnosticPlan){.payload_bytes = 24, .count = 1};
+    size_t offset = sizeof(*plan) + sizeof(NativeDiagnosticAlternative);
+    plan->alternatives[0] = (NativeDiagnosticAlternative){
+        .payload_type = 256, .tag = OUTCOME_ERROR_TAG, .fields = 3,
+        .fields_offset = (uint32_t)offset, .plan_offset = sizeof(*plan), .payload_bytes = 24
+    };
+    NativeDiagnosticField *fields = (NativeDiagnosticField *)(void *)(metadata + offset);
+    fields[0] = (NativeDiagnosticField){.offset=0, .name_length=7, .type=STR};
+    fields[1] = (NativeDiagnosticField){.offset=8, .name_length=0, .type=STR};
+    fields[2] = (NativeDiagnosticField){.offset=16, .name_length=4, .type=I32};
+    _Alignas(NativeDiagnosticPacket) unsigned char storage[32] = {0};
+    NativeDiagnosticPacket *packet = (NativeDiagnosticPacket *)(void *)storage;
+    unsigned char *first = a, *second = b;
+    __builtin_memcpy(packet->data, &first, WHOLE_SLOT_SIZE);
+    __builtin_memcpy(packet->data + 8, &second, WHOLE_SLOT_SIZE);
+    ReasonPayload reason = reason_native_payload(plan, OUTCOME_ERROR_TAG, storage);
+    replace_native_reason(&reason, plan, OUTCOME_ERROR_TAG, storage);
+    assert(reason.address == storage);
+    assert(!replaced && !released_a && !released_b);
+    bool take_first = nondet_bool();
+    unsigned char *moved = NULL;
+    assert(take_native_text_field(reason, take_first ? 0 : 8, &moved));
+    assert(moved == (take_first ? a : b));
+    unsigned char *again = moved;
+    assert(take_native_text_field(reason, take_first ? 0 : 8, &again) && !again);
+    assert(!take_native_text_field(reason, 24, &again));
+    drop_native_text_fields(reason, release_text);
+    assert(released_a == !take_first && released_b == take_first);
+    release_text(moved);
+    assert(released_a == 1 && released_b == 1);
+}
