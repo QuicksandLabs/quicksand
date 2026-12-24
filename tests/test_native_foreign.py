@@ -606,6 +606,33 @@ assert(maybe(-2).value.assertion_failed.line == 8 && maybe(0).tag == MAYBE_NONE)
 assert(validate(1).tag == VALIDATE_OK && validate(0).value.assertion_failed.line == 9);
 """, both=True)
 
+    def test_native_cpu_dispatch_inside_a_c_export(self):
+        source = """
+struct Pair { int a; double b }
+Pair target_pair(Pair p) target(v3, default) {
+    if cpu.here.page.size == 4096 { return Pair(p.a,p.b+0.5) }
+    return p
+}
+Pair relay(Pair p) { return target_pair(p) }
+int panic(IntegerOverflow) inc(int x) target(v3, default) { return x+1 }
+int panic(IntegerOverflow) forward(int x) { return inc(x) }
+"""
+        for mode in ("shared", "archive"):
+            with self.subTest(mode=mode):
+                library, _, listing = self.library(source, mode, check_cache=True)
+                self.assertIn(b"<rt_processor_word_foreign>", listing)
+                self.assertNotIn(b"<rt_processor_foreign>", listing)
+                self.assertNotIn(b"<rt_foreign>", listing)
+                self.host(library, """
+Pair p = {-123,1.25};
+Pair a = target_pair(p), b = relay(p);
+assert(a.a == -123 && b.a == a.a && b.b == a.b);
+assert(a.b == (sysconf(_SC_PAGESIZE) == 4096 ? 1.75 : 1.25));
+assert(forward(7).tag == FORWARD_OK && forward(7).value.ok == 8);
+assert(forward(INT_MAX).tag == FORWARD_PANIC_INTEGER_OVERFLOW);
+assert(forward(11).value.ok == 12);
+""", definitions="#include <unistd.h>", both=True)
+
     def test_mixed_single_thread_and_cpu_entry(self):
         source = """struct Pair { int64 a; double b }
 single_thread Pair retained(Pair p) target(v3, default) { return p }

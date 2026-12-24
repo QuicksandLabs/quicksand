@@ -334,8 +334,13 @@ static bool product_result_call(Instruction *op) {
            !op->pins && !op->resource && !inline_call(op);
 }
 
+static bool plain_word_call(Instruction *op) {
+    return op->op == INVOKE && !op->tail && !op->writes_receiver &&
+           (!op->dispatch || !op->dispatch->base) && op->callee->typed_plain_packet;
+}
+
 static bool word_result_call(Instruction *op) {
-    return product_result_call(op) || (direct_argument_edge(op) && op->callee->typed_plain_packet && op->dst);
+    return product_result_call(op) || (plain_word_call(op) && op->dst);
 }
 
 static bool table_result_call(Instruction *op) {
@@ -2121,6 +2126,23 @@ static void select_foreign_words(Program *p) {
             for (Instruction *op = i->first; op; op = op->next) {
                 // Self-tail loops lower to transfers and a back edge, not an ABI call.
                 if (direct_argument_edge(op) || (op->tail == TAIL_LOOP && op->callee == i)) continue;
+                if (op->op == INVOKE && op->dispatch && !op->dispatch->base &&
+                    !op->tail && !op->writes_receiver) {
+                    // CPU dispatch has no receiver representation; every
+                    // selected variant must accept the same native packet.
+                    bool all = op->callee->typed_plain_packet;
+                    for (size_t j = 0; j < target_count(op); ++j) {
+                        Instance *target = target_at(op, j);
+                        all &= target->typed_plain_packet && target->arguments == op->callee->arguments &&
+                               target->results == op->callee->results;
+                    }
+                    if (!all) {
+                        changed |= disable_foreign_words(op->callee);
+                        for (size_t j = 0; j < target_count(op); ++j)
+                            changed |= disable_foreign_words(target_at(op, j));
+                    }
+                    continue;
+                }
                 if (op->tail == TAIL_CALL) {
                     // A sibling tail transfer reuses the caller's result
                     // packet and exchange: both ends must have the same ABI.

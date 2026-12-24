@@ -3870,7 +3870,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 fatal("proved product forwarding escaped its native return");
             bool product = typed_result_packet(op->callee) && op->dst && !forward_product;
             unsigned reserve = argument_bytes + (product ? (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results) : 0);
-            if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack ||
+                (op->dispatch && (op->dispatch->base || !op->callee->typed_plain_packet)))
                 fatal("invalid typed argument frame");
             adjust_frame(e, reserve, true);
             e->temporary_stack = reserve;
@@ -3922,7 +3923,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             } else if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
             typed_call_destination(e, op->callee);
-            call_instance(e, op->callee);
+            if (op->dispatch && op->dispatch->index != UINT32_MAX) {
+                encode(e, 0x48, 0x8b, 0x47, TARGETS_OFFSET, 0xff, 0x90);
+                word(e, op->dispatch->index * 8);
+            } else call_instance(e, op->callee);
             if (product && op->pins) preserve_pins(e, op->pins, true);
             if (product) {
                 Label *failed = allocate(sizeof(Label));
