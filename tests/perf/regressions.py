@@ -2241,6 +2241,22 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-thread-static-text-results": Case(f"""
+noinline identity(str s) {{return s}}
+noinline measure(str s) {{return s.len()}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for i in 1..{min(64,loops)} {{
+        a=spawn identity("alpha")
+        b=thread.start(identity,"beta")
+        x=await a
+        y=join(b)
+        c=thread.start(measure,x)
+        total+=(int64)join(c)+y.len()+identity("gamma").len()
+    }}
+}}
+print(total)
+""", f"{14*min(64,loops)}\n".encode()),
         "task-static-text-arguments": Case(f"""
 noinline worker(str s,int n) {{return s.len()+n}}
 int64 total=0

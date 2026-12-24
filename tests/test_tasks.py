@@ -426,6 +426,45 @@ apply (sched=Scheduler(threads=3)) {
         report=self.command("lower","--no-cache").stdout
         self.assertIn(b"start OS thread, native handle\n",report)
 
+    def test_static_worker_text_results_cross_all_entry_modes(self):
+        source = """
+noinline worker(int n) {return "alpha" if n==0 else "β"}
+noinline identity(str s) {return s}
+noinline wide() {return utf16("𐐨")}
+noinline length(str s) {return s.len()}
+apply (sched=Scheduler(threads=3)) {
+    a=spawn worker(1)
+    b=thread.start(worker,0)
+    c=spawn identity("gamma")
+    w=thread.start(wide)
+    value=await a
+    d=thread.start(length,value)
+    print(value)
+    print(join(d))
+    print(join(b))
+    print(await c)
+    print(join(w))
+    print(worker(1))
+    print(identity("delta"))
+}
+"""
+        expected="β\n2\nalpha\ngamma\n𐐨\nβ\ndelta\n".encode()
+        self.source(source)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"await task, scalar word result, static text result header",report)
+        self.assertIn(b"join OS thread, native handle, native word packet, static text result header",report)
+        self.assertIn(b"start OS thread, native handle, native word packet, static text headers",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_task_spawn_managed_raw>",listing)
+        self.assertNotIn(b"\nrt_thread_start:",listing)
+        dynamic=source.replace('return "alpha" if n==0 else "β"','return "alpha"+str(n) if n==0 else "β"')
+        self.source(dynamic)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected.replace(b"alpha",b"alpha0"))
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"start OS thread, native handle\n",report)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

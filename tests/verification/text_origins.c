@@ -73,5 +73,19 @@ int main(void) {
             marked |= reach[i][j] && whole[j];
         assert(text_origin_marked(origins, i) == marked);
     }
+    bool unsupported[SLOTS] = {0};
+    for (int i = 1; i < SLOTS; ++i) origins[i].blocked = false;
+    for (int i = 1; i < SLOTS; ++i) {
+        unsupported[i] = nondet_bool();
+        if (unsupported[i]) text_origin_block(origins, i);
+    }
+    for (int i = 1; i < SLOTS; ++i) {
+        bool any_literal = false, invalid = false;
+        for (int j = 1; j < SLOTS; ++j) {
+            any_literal |= reach[i][j] && literal[j];
+            invalid |= reach[i][j] && (other[j] || external[j] || unsupported[j]);
+        }
+        assert(text_origin_literal_available(origins, kinds, i) == (any_literal && !invalid));
+    }
     return 0;
 }

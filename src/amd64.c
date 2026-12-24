@@ -3848,7 +3848,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, scalar);
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
-        if (op->dst) store_scalar(e, op->dst, AX);
+        if (op->dst) {
+            if (op->callee->typed_text_result == TEXT_HOME_STATIC &&
+                e->function->storage[op->dst].text_home != TEXT_HOME_STATIC)
+                fatal("native task literal result lacks a static header home");
+            store_scalar(e, op->dst, AX);
+        }
         return;
     }
     case TASK_SPAWN: {
@@ -3856,7 +3861,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned layout = (unsigned)worker->arguments | (worker_packet_results(worker) << 16);
         if (worker->task_word_packet && worker->task_reason_values)
             layout |= worker->task_reason_owned ? TASK_LAYOUT_REASON_VALUES : TASK_LAYOUT_REASON_HEADERS;
-        if (owned_type(worker->result) || (record(worker->result) && !worker->task_word_packet) ||
+        if ((owned_type(worker->result) && worker->typed_text_result != TEXT_HOME_STATIC) ||
+            (record(worker->result) && !worker->task_word_packet) ||
             worker->needs_cleanup || has_pending_tasks(worker) ||
             (worker->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)) &&
              (!worker->task_word_packet || worker->task_reason_owned))) layout |= TASK_STATE;
@@ -3979,6 +3985,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, DX, op->a);
         encode(e, 0xff, 0x57, THREAD_JOIN_OFFSET);
         if (reserve) {
+            if (op->callee->typed_text_result == TEXT_HOME_STATIC &&
+                e->function->storage[op->dst].text_home != TEXT_HOME_STATIC)
+                fatal("native thread literal result lacks a static header home");
             Label *failed = allocate(sizeof(Label));
             encode(e, 0x85, 0xc0);
             branch(e, 0x85, failed);

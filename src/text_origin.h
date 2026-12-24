@@ -38,6 +38,15 @@ static inline bool text_origin_literal(TextOrigin *origins, const unsigned char 
     return kinds[text_origin_root(origins, slot)] == LITERAL_TEXT_ORIGIN;
 }
 
+static inline void text_origin_block(TextOrigin *origins, int slot) {
+    origins[text_origin_root(origins, slot)].blocked = true;
+}
+
+static inline bool text_origin_literal_available(TextOrigin *origins, const unsigned char *kinds, int slot) {
+    int root = text_origin_root(origins, slot);
+    return kinds[root] == LITERAL_TEXT_ORIGIN && !origins[root].blocked;
+}
+
 /* A static parameter claim is an intersection over every incoming
  * edge. Non-direct edges prove no immortal origins; no incoming edge
  * must not admit the vacuous intersection. */

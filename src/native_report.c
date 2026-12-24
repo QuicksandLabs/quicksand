@@ -484,6 +484,9 @@ void native_report(Program *p, Instance *i) {
         if (((op->op == TASK_SPAWN && op->callee->task_word_packet) ||
              (op->op == THREAD_START && op->callee->thread_word_packet)) && op->callee->typed_text_arguments)
             name = format("%s, static text headers", name);
+        if (((op->op == TASK_AWAIT && op->callee->task_word_packet) ||
+             (op->op == THREAD_JOIN && op->callee->thread_word_packet)) && op->callee->typed_text_result == TEXT_HOME_STATIC)
+            name = format("%s, static text result header", name);
         if (op->op == STACK_ARGS && i->storage && i->storage[op->dst].borrowed_list)
             name = format("native pointer/count pack %s arguments on stack, at most %u elements",
                           type_string(element(stack_type(op))), (unsigned)(op->imm >> 32));

@@ -689,29 +689,39 @@ static bool immortal_text_argument_group(Instance *i, TextOrigin *groups, int ro
     return found;
 }
 
-static unsigned char *caller_literal_origins(Instance *i, TextOrigin **out, bool worker_sites) {
-    if (i->pointers || (!worker_sites && (i->resources || i->needs_cleanup || i->thread_entry)) ||
-        i->external_variant || i->external_imports || i->directives || i->pin_slots) return NULL;
-    TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
-    unsigned char *kinds=allocate((size_t)i->slots);
-    for (int j=0;j<i->slots;++j) groups[j].parent=j;
-    for (Instruction *op=i->first;op;op=op->next)
-        if (text_alias_shape(op)) text_origin_link(groups,op->a,op->dst);
-    for (int j=1;j<=i->arguments;++j)
-        text_origin_classify(groups,kinds,j,!worker_sites && immortal_text_argument(i,j) ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
-    for (Instruction *op=i->first;op;op=op->next) {
+static bool worker_literal_result(Instruction *op, bool proposed);
+
+static bool classify_caller_literals(Instance *i, TextOrigin *groups, unsigned char *kinds,
+                                    bool worker_sites, bool proposed) {
+    memset(kinds, 0, (size_t)i->slots);
+    for (int j = 1; j <= i->arguments; ++j)
+        text_origin_classify(groups, kinds, j, !worker_sites && immortal_text_argument(i, j) ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
+    for (Instruction *op = i->first; op; op = op->next) {
         if (op->writes_receiver && op->a > 0) {
-            int count=instruction_input_slots(op);
-            if (op->a >= i->slots || count < 0 || count > i->slots-op->a) return NULL;
-            for (int j=0;j<count;++j) text_origin_classify(groups,kinds,op->a+j,OTHER_TEXT_ORIGIN);
+            int count = instruction_input_slots(op);
+            if (op->a >= i->slots || count < 0 || count > i->slots - op->a) return false;
+            for (int j = 0; j < count; ++j) text_origin_classify(groups, kinds, op->a + j, OTHER_TEXT_ORIGIN);
         }
         if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || text_alias_shape(op)) continue;
-        unsigned char kind=(op->op == TEXT || op->op == TEXT16) ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN;
-        int count=instruction_output_slots(op);
-        if (op->dst <= 0 || op->dst >= i->slots || count < 0 || count > i->slots-op->dst) return NULL;
-        for (int j=0;j<count;++j) text_origin_classify(groups,kinds,op->dst+j,kind);
+        bool literal = op->op == TEXT || op->op == TEXT16 || (worker_sites && worker_literal_result(op, proposed));
+        int count = instruction_output_slots(op);
+        if (op->dst <= 0 || op->dst >= i->slots || count < 0 || count > i->slots - op->dst) return false;
+        for (int j = 0; j < count; ++j)
+            text_origin_classify(groups, kinds, op->dst + j, literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
     }
-    *out=groups;
+    return true;
+}
+
+static unsigned char *caller_literal_origins(Instance *i, TextOrigin **out, bool worker_sites, bool proposed) {
+    if (i->pointers || (!worker_sites && (i->resources || i->needs_cleanup || i->thread_entry)) ||
+        i->external_variant || i->external_imports || i->directives || i->pin_slots) return NULL;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    unsigned char *kinds = allocate((size_t)i->slots);
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (text_alias_shape(op)) text_origin_link(groups, op->a, op->dst);
+    if (!classify_caller_literals(i, groups, kinds, worker_sites, proposed)) return NULL;
+    *out = groups;
     return kinds;
 }
 
@@ -792,7 +802,7 @@ static void prove_immortal_text_arguments(Program *p) {
                         instruction_input_slots(op) == callee->arguments;
                     uint64_t literal=0;
                     if (direct) {
-                        if (!inspected) { kinds=caller_literal_origins(i,&groups,false); inspected=true; }
+                        if (!inspected) { kinds=caller_literal_origins(i,&groups,false,false); inspected=true; }
                         if (kinds)
                             for (uint64_t bits=callee->immortal_text_arguments;bits;bits&=bits-1) {
                                 unsigned j=(unsigned)__builtin_ctzll(bits);
@@ -2084,11 +2094,12 @@ static uint64_t worker_text_mask(Instance *i) {
 
 static bool scalar_task_worker(Instance *i, bool pending_test) {
     Function *f = i->function;
+    bool text_result = !pending_test && whole_text_return(i);
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
         i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
-        (i->result != VOID && i->result != NEVER && !task_word_type(i->result)) ||
+        (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result) ||
         value_slots(i->result) != i->results || (i->results > 1 && typed_outcome_body(i)))
         return false;
     int slots = 0;
@@ -2106,21 +2117,33 @@ static bool scalar_task_worker(Instance *i, bool pending_test) {
         if (op->op == FINISH && i->result == NEVER) return false;
         if (op->op == FINISH && !op->a && i->result == VOID) result = true;
         if (op->op == FINISH && op->a) {
-            if (op->split_result || value_slots(op->imm) != i->results || !task_word_type(op->imm) ||
-                (i->results == 1 && !direct(op))) return false;
+            if (op->split_result || value_slots(op->imm) != i->results ||
+                (text_result ? !string(op->imm) || text_view_type(op->imm) :
+                 !task_word_type(op->imm) || (i->results == 1 && !direct(op)))) return false;
             result = true;
         }
     }
     if (result) {
         uint64_t text = worker_text_mask(i);
-        if (text) {
+        if (text || text_result) {
             uint64_t previous = i->typed_text_arguments, immortal = i->immortal_text_arguments;
+            unsigned char previous_result = i->typed_text_result;
             bool typed = i->typed_arguments;
             i->typed_text_arguments = i->immortal_text_arguments = text;
             i->typed_arguments = true;
-            result = read_whole_layout(i, NULL, false, false, false, NULL, NULL, false);
+            if (text_result) {
+                TextOrigin *groups = NULL;
+                unsigned char *kinds = caller_literal_origins(i, &groups, false, false);
+                result = kinds != NULL;
+                for (Instruction *op = i->first; result && op; op = op->next)
+                    if (op->op == FINISH && op->a)
+                        result = text_origin_literal(groups, kinds, op->a);
+                i->typed_text_result = TEXT_HOME_STATIC;
+            }
+            result = result && read_whole_layout(i, NULL, false, false, false, NULL, NULL, false);
             i->typed_text_arguments = previous;
             i->immortal_text_arguments = immortal;
+            i->typed_text_result = previous_result;
             i->typed_arguments = typed;
         }
     }
@@ -2220,6 +2243,14 @@ static bool proposed_worker_packet(Instruction *op) {
     return worker_packet_edge(op) && (op->callee->compact_visit & (PACKET_TASK | PACKET_THREAD));
 }
 
+static bool worker_literal_result(Instruction *op, bool proposed) {
+    if (op->op != TASK_AWAIT && op->op != THREAD_JOIN && !direct_argument_edge(op)) return false;
+    Instance *worker = op->callee;
+    if (proposed)
+        return whole_text_return(worker) && (worker->compact_visit & (PACKET_TASK | PACKET_THREAD));
+    return worker->typed_text_result == TEXT_HOME_STATIC && (worker->task_word_packet || worker->thread_word_packet);
+}
+
 typedef struct WorkerLiteralCaller {
     Instance *caller;
     TextOrigin *groups;
@@ -2232,17 +2263,18 @@ static void block_worker_literal_range(Instance *i, TextOrigin *groups, int firs
     if (count > i->slots - first) count = i->slots - first;
     for (int j = 0; j < count; ++j)
         if (j >= 64 || !(allowed & (UINT64_C(1) << j)))
-            groups[text_origin_root(groups, first + j)].blocked = true;
+            text_origin_block(groups, first + j);
 }
 
 static void close_worker_literal_packets(Program *p) {
     WorkerLiteralCaller *callers = NULL;
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
-            if (proposed_worker_packet(op) && worker_text_mask(op->callee)) {
+            if ((proposed_worker_packet(op) && worker_text_mask(op->callee)) ||
+                (worker_literal_result(op, true) && op->dst)) {
                 WorkerLiteralCaller *caller = allocate(sizeof(*caller));
                 caller->caller = i;
-                caller->kinds = caller_literal_origins(i, &caller->groups, true);
+                caller->kinds = caller_literal_origins(i, &caller->groups, true, true);
                 caller->next = callers;
                 callers = caller;
                 break;
@@ -2253,12 +2285,14 @@ static void close_worker_literal_packets(Program *p) {
         for (WorkerLiteralCaller *site = callers; site; site = site->next) {
             Instance *i = site->caller;
             TextOrigin *groups = site->groups;
+            if (groups && !classify_caller_literals(i, groups, site->kinds, true, true)) groups = NULL;
             if (groups) {
                 for (int j = 1; j < i->slots; ++j) groups[j].blocked = false;
                 for (Instruction *op = i->first; op; op = op->next) {
                     if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
                     if (op->op == COPY && candidate_whole_copy(i, op)) continue;
                     uint64_t allowed = proposed_worker_packet(op) ? worker_text_mask(op->callee) : 0;
+                    if ((op->op == PRINT && string((Type)op->imm)) || op->op == LENGTH) allowed |= 1;
                     block_worker_literal_range(i, groups, op->a, instruction_input_slots(op), allowed);
                     int other = op->op == DB_WRITE ? (int)op->imm :
                                 op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
@@ -2268,6 +2302,11 @@ static void close_worker_literal_packets(Program *p) {
                 }
             }
             for (Instruction *op = i->first; op; op = op->next) {
+                if (worker_literal_result(op, true) && op->dst &&
+                    (!groups || op->dst >= i->slots || !text_origin_literal_available(groups, site->kinds, op->dst))) {
+                    op->callee->compact_visit = 0;
+                    changed = true;
+                }
                 if (!proposed_worker_packet(op)) continue;
                 uint64_t text = worker_text_mask(op->callee);
                 if (!text) continue;
@@ -2275,8 +2314,7 @@ static void close_worker_literal_packets(Program *p) {
                              op->callee->arguments <= i->slots - op->a;
                 for (uint64_t bits = text; valid && bits; bits &= bits - 1) {
                     int slot = op->a + (int)__builtin_ctzll(bits);
-                    valid = text_origin_literal(groups, site->kinds, slot) &&
-                            !groups[text_origin_root(groups, slot)].blocked;
+                    valid = text_origin_literal_available(groups, site->kinds, slot);
                 }
                 if (!valid) {
                     op->callee->compact_visit = 0;
@@ -2287,7 +2325,7 @@ static void close_worker_literal_packets(Program *p) {
         if (!changed) return;
         if (pass >= MAX_DEPTH) {
             for (Instance *i = p->instances; i; i = i->next)
-                if (worker_text_mask(i)) i->compact_visit = 0;
+                if (worker_text_mask(i) || whole_text_return(i)) i->compact_visit = 0;
             return;
         }
     }
@@ -2297,10 +2335,18 @@ static TextOrigin *selected_worker_literal_groups(Instance *i) {
     TextOrigin *groups = NULL;
     unsigned char *kinds = NULL;
     for (Instruction *op = i->first; op; op = op->next) {
-        if (!worker_packet_edge(op) || !op->callee->typed_text_arguments ||
-            (!op->callee->task_word_packet && !op->callee->thread_word_packet)) continue;
-        if (!groups) kinds = caller_literal_origins(i, &groups, true);
+        bool argument = worker_packet_edge(op) && op->callee->typed_text_arguments &&
+                        (op->callee->task_word_packet || op->callee->thread_word_packet);
+        bool result = worker_literal_result(op, false) && op->dst;
+        if (!argument && !result) continue;
+        if (!groups) kinds = caller_literal_origins(i, &groups, true, false);
         if (!kinds) fatal("native worker literal proof lost its source");
+        if (result) {
+            if (op->dst >= i->slots || !text_origin_literal(groups, kinds, op->dst))
+                fatal("native worker literal result changed");
+            text_origin_mark(groups, op->dst);
+        }
+        if (!argument) continue;
         for (uint64_t bits = op->callee->typed_text_arguments; bits; bits &= bits - 1) {
             int slot = op->a + (int)__builtin_ctzll(bits);
             if (slot <= 0 || slot >= i->slots || !text_origin_literal(groups, kinds, slot))
@@ -2348,7 +2394,8 @@ static void select_worker_word_packets(Program *p) {
             i->thread_word_packet = (i->compact_visit & PACKET_THREAD) != 0;
             i->typed_arguments = true;
             i->typed_text_arguments = i->immortal_text_arguments = worker_text_mask(i);
-            if (i->results > 1 || (i->compact_visit & PACKET_DIRECT)) i->typed_plain_packet = true;
+            if (whole_text_return(i)) i->typed_text_result = TEXT_HOME_STATIC;
+            else if (i->results > 1 || (i->compact_visit & PACKET_DIRECT)) i->typed_plain_packet = true;
             reset_argument_storage(i);
         }
         i->compact_visit = 0;
@@ -4762,7 +4809,13 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                        (op->op == THREAD_JOIN && op->callee->thread_word_packet)) {
                 ranges[op->a].pinned = true;
                 if (op->dst && worker_packet_results(op->callee)) {
-                    for (int j = 0; j < op->callee->results; ++j)
+                    if (op->callee->typed_text_result == TEXT_HOME_STATIC) {
+                        Range *r = &ranges[op->dst];
+                        r->text_use = r->text_literal = true;
+                        text_slot_width(fn, ranges, op->dst, (unsigned)text_width(op->callee->result));
+                        if (r->text_owned || r->scalar || r->pinned) r->pinned = true;
+                        else fn->storage[op->dst].text_home = TEXT_HOME_STATIC;
+                    } else for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
                     if (op->op == THREAD_JOIN || op->callee->results > 1) {
                         unsigned result_bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
