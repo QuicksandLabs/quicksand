@@ -661,24 +661,25 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
 /* A whole string passed by reference may originate in immortal literal
  * storage at every closed direct caller. Unlike an ordinary borrowed
  * argument, that header may safely escape in a returned product. This
- * proof is deliberately independent of physical argument homes: it
+ * proof also permits a static diagnostic header. It is independent
+ * of physical argument homes: it
  * classifies flattened source definitions, not a runtime owner flag. */
-static bool static_product_argument(Instance *i, int slot) {
+static bool immortal_text_argument(Instance *i, int slot) {
     return slot > 0 && slot <= i->arguments && slot <= 64 &&
-           (i->static_product_arguments & (UINT64_C(1) << (slot-1)));
+           (i->immortal_text_arguments & (UINT64_C(1) << (slot-1)));
 }
 
-static bool static_product_argument_group(Instance *i, TextOrigin *groups, int root) {
+static bool immortal_text_argument_group(Instance *i, TextOrigin *groups, int root) {
     bool found=false;
     for (int j=1;j<=i->arguments;++j) {
         if (text_origin_root(groups,j) != root) continue;
-        if (!static_product_argument(i,j)) return false;
+        if (!immortal_text_argument(i,j)) return false;
         found=true;
     }
     return found;
 }
 
-static unsigned char *product_literal_origins(Instance *i,TextOrigin **out) {
+static unsigned char *caller_literal_origins(Instance *i,TextOrigin **out) {
     if (i->pointers || i->resources || i->needs_cleanup || i->external_variant || i->thread_entry ||
         i->external_imports || i->directives || i->pin_slots) return NULL;
     TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
@@ -703,19 +704,22 @@ static unsigned char *product_literal_origins(Instance *i,TextOrigin **out) {
     return kinds;
 }
 
-static void prove_static_product_arguments(Program *p) {
+static void prove_immortal_text_arguments(Program *p) {
     bool any=false;
     for (Instance *i=p->instances;i;i=i->next) {
-        i->static_product_arguments=0;
+        i->immortal_text_arguments=0;
         i->compact_visit=0;
-        if (!i->typed_product_text || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
+        bool reason=false;
+        for (Instruction *op=i->first;op && !reason;op=op->next)
+            reason=op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) && !typed_outcome_payload(op);
+        if ((!i->typed_product_text && !reason) || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
             i->entry_dispatch || i->thread_entry || i->recursive || i->tail_slots || i->tail_loop || i->function->receiver ||
             i->function->captures || i->function->test || i->function->inlining == INLINE_CALL || p->threaded) continue;
         for (int j=0;j<i->arguments;++j) {
             Type type=packet_argument_type(i,j);
-            if (string(type) && !text_view_type(type)) i->static_product_arguments |= UINT64_C(1) << j;
+            if (!text_view_type(type) && (i->typed_product_text ? string(type) : byte_string(type))) i->immortal_text_arguments |= UINT64_C(1) << j;
         }
-        any |= i->static_product_arguments != 0;
+        any |= i->immortal_text_arguments != 0;
     }
     if (!any) return;
     for (Instance *i=p->instances;i;i=i->next) {
@@ -723,33 +727,33 @@ static void prove_static_product_arguments(Program *p) {
         TextOrigin *groups=NULL;
         unsigned char *kinds=NULL;
         for (Resource *r=i->resources;r;r=r->next)
-            if (r->cleanup) r->cleanup->static_product_arguments=0;
+            if (r->cleanup) r->cleanup->immortal_text_arguments=0;
         for (Instruction *op=i->first;op;op=op->next) {
             for (size_t edge=0;edge<target_count(op);++edge) {
                 Instance *callee=target_at(op,edge);
-                if (!callee->static_product_arguments) continue;
+                if (!callee->immortal_text_arguments) continue;
                 if (!direct_argument_edge(op) || op->callee != callee || op->resource || op->pins || inline_call(op) ||
                     op->a <= 0 || op->a >= i->slots || callee->arguments > i->slots-op->a ||
                     instruction_input_slots(op) != callee->arguments) {
-                    callee->static_product_arguments=static_argument_intersection(callee->static_product_arguments,0,false);
+                    callee->immortal_text_arguments=static_argument_intersection(callee->immortal_text_arguments,0,false);
                     continue;
                 }
                 callee->compact_visit=1;
-                if (!inspected) { kinds=product_literal_origins(i,&groups); inspected=true; }
-                if (!kinds) { callee->static_product_arguments=static_argument_intersection(callee->static_product_arguments,0,false); continue; }
+                if (!inspected) { kinds=caller_literal_origins(i,&groups); inspected=true; }
+                if (!kinds) { callee->immortal_text_arguments=static_argument_intersection(callee->immortal_text_arguments,0,false); continue; }
                 uint64_t literal=0;
-                for (uint64_t bits=callee->static_product_arguments;bits;bits&=bits-1) {
+                for (uint64_t bits=callee->immortal_text_arguments;bits;bits&=bits-1) {
                     unsigned j=(unsigned)__builtin_ctzll(bits);
                     if (text_origin_literal(groups,kinds,op->a+(int)j)) literal |= UINT64_C(1) << j;
                 }
-                callee->static_product_arguments=static_argument_intersection(callee->static_product_arguments,literal,true);
+                callee->immortal_text_arguments=static_argument_intersection(callee->immortal_text_arguments,literal,true);
             }
         }
     }
     // An instance with no observed direct caller cannot assume immortal
     // parameters (e.g. an externally selected entry).
     for (Instance *i=p->instances;i;i=i->next)
-        i->static_product_arguments=static_argument_finish(i->static_product_arguments,i->compact_visit != 0);
+        i->immortal_text_arguments=static_argument_finish(i->immortal_text_arguments,i->compact_visit != 0);
 }
 
 /* Infer one storage class per returned text leaf. This is a compile-time
@@ -763,7 +767,7 @@ static bool classify_product_result(Instance *i, unsigned depth) {
     unsigned char *kinds = allocate((size_t)i->slots);
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
     for (int j=1;j<=i->arguments;++j) {
-        if (static_product_argument(i,j)) {
+        if (immortal_text_argument(i,j)) {
             origins[j].defined=true;
             kinds[j]=RESULT_STATIC;
         } else origins[j].blocked=true;
@@ -1084,7 +1088,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     const Storage *join_layout = local_views ? i->storage : piece_layout;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     TextOrigin *aliases = allocate((size_t)i->slots * sizeof(*aliases));
-    TextOrigin *failure_origins = NULL;
+    TextOrigin *failure_origins = NULL, *static_failure_origins = NULL;
     unsigned char *kinds = allocate((size_t)i->slots);
     for (int j = 0; j < i->slots; ++j) groups[j].parent = aliases[j].parent = j;
     bool whole_owner = !i->tail_slots && !i->tail_loop && !i->resources;
@@ -1255,8 +1259,11 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         }
         if (i->typed_text_result && op->op == FINISH && a && !b && instruction_input_slots(op) == 1) continue;
         if (whole_owner && a && !b && op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) &&
-            kinds[text_origin_root(aliases, op->a)] == 2 && instruction_input_slots(op) == 1 &&
-            whole_reason_slot(i, op, &failure_origins, true)) continue;
+            instruction_input_slots(op) == 1) {
+            unsigned char kind=kinds[text_origin_root(aliases, op->a)];
+            if ((kind == 2 && whole_reason_slot(i,op,&failure_origins,true)) ||
+                (kind == 1 && whole_reason_slot(i,op,&static_failure_origins,false))) continue;
+        }
         if (text_predicate_shape(i, op) && instruction_input_slots(op) == 1 && other == 1) continue;
         if (whole_owner && a && !b &&
             (native_format_words(op) || (native_format_shape_words(op) && aliases[text_origin_root(aliases, op->dst)].result))) {
@@ -1309,7 +1316,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             for (uint64_t bits = i->typed_product_text; bits; bits &= bits - 1) {
                 int root = text_origin_root(aliases, op->a + (int)__builtin_ctzll(bits));
                 unsigned char kind = i->typed_product_owned & (UINT64_C(1) << __builtin_ctzll(bits)) ? 2 : 1;
-                if ((root <= i->arguments && (kind != 1 || !static_product_argument_group(i,aliases,root))) || kinds[root] != kind) return false;
+                if ((root <= i->arguments && (kind != 1 || !immortal_text_argument_group(i,aliases,root))) || kinds[root] != kind) return false;
             }
             returned = true;
         }
@@ -2033,7 +2040,11 @@ typedef enum { TASK_REASON_NONE = 2, TASK_REASON_STATIC, TASK_REASON_OWNED } Tas
 static TextOrigin *reason_origins(Instance *i, bool owned) {
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
-    for (int j = 1; j <= i->arguments; ++j) origins[j].blocked = true;
+    for (int j=1;j<=i->arguments;++j) {
+        if (immortal_text_argument(i,j) && byte_string(packet_argument_type(i,j-1)))
+            origins[j].defined=origins[j].whole=true;
+        else origins[j].blocked=true;
+    }
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->writes_receiver && op->a > 0) {
             int count = instruction_input_slots(op);
@@ -2165,7 +2176,8 @@ bool typed_argument_flow_candidates(Program *p) {
         }
         if (text)
             for (Instruction *op = i->first; op; op = op->next)
-                if (view_list_producer(i, op)) return true;
+                if (view_list_producer(i, op) || (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) &&
+                    !typed_outcome_payload(op))) return true;
     }
     return false;
 }
@@ -2516,7 +2528,7 @@ void prepare_native_product_results(Program *p) {
         i->typed_product_lists = product_list_mask(i);
         i->typed_product_owned = 0;
     }
-    prove_static_product_arguments(p);
+    prove_immortal_text_arguments(p);
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
     for (Instance *i = p->instances; i; i = i->next)
         if (typed_product_result_mask(i)) (void)classify_product_result(i, 0);

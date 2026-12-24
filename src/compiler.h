@@ -748,7 +748,7 @@ struct Instance {
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
-    uint64_t static_product_arguments; /* compile-time immortal whole-text argument origins */
+    uint64_t immortal_text_arguments; /* compile-time immortal whole-text argument origins */
     bool typed_plain_packet; /* direct plain-call arguments and native result words */
     bool native_frame_register_result; /* scalar result saved across full resource frames */
     Dispatch *entry_dispatch;

@@ -1424,11 +1424,43 @@ match sliced(42) { panic(e)=>print(e) }
 match borrowed("literal") { panic(e)=>print(e) }
 """, "42\nliteral\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_fail>",asm)
-        self.assertIn(b"<rt_report_reason>",asm)
-        self.assertNotIn(b"<rt_report_header>",asm)
+        self.assertIn(b"<rt_fail_static_header>",asm)
+        self.assertNotIn(b"<rt_fail>",asm)
+        self.assertNotIn(b"<rt_report_reason>",asm)
+        self.assertIn(b"<rt_report_header>",asm)
         self.assertIn(b"<rt_fail_move_header>",asm)
         self.assertNotIn(b"<rt_fail_owned_header>",asm)
+
+    def test_static_failure_arguments_require_every_call_to_be_immortal(self):
+        source="""
+noinline borrowed(str msg) { panic(msg) }
+match borrowed("literal") { panic(e)=>print(e) }
+match borrowed("another") { panic(e)=>print(e) }
+"""
+        for target in ("v1","v2","v3","v4"):
+            flags=("--target="+target,)
+            self.source(source)
+            self.assertEqual(self.command("run",*flags).stdout,b"literal\nanother\n")
+            self.assertIn(b"static failure reason header",self.command("lower",*flags).stdout)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_fail_static_header>",asm)
+            self.assertNotIn(b"<rt_fail>",asm)
+            self.assertNotIn(b"<rt_report_reason>",asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+            self.source(source+"""
+let n=read_int(stdin)
+match borrowed(str(n)) { panic(e)=>print(e) }
+""")
+            self.assertEqual(self.command("run",*flags,stdin=b"123\n").stdout,b"literal\nanother\n123\n")
+            asm=self.command("build","--asm",*flags).stdout
+            self.assertIn(b"<rt_fail>",asm)
+            self.assertIn(b"<rt_report_reason>",asm)
+            self.assertNotIn(b"<rt_fail_static_header>",asm)
+            self.source(source)
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
 
     def test_mixed_gpr_sse_overflow_and_full_arity(self):
         for count in [1, 2, 6, 13, 14, 15, 16, 17, 18, 19, 20, 31, 63, 64]:

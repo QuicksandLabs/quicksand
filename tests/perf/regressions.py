@@ -1034,6 +1034,15 @@ for i in 1..{loops} {{
 }}
 print(total)
 """, f"{6*loops}\n".encode()),
+        "static-argument-failure-headers": Case(f"""
+noinline failure(str msg) {{ panic(msg) }}
+int64 total=0
+for i in 1..{loops} {{
+    match failure("reason") {{panic(e)=>total+=e.len()}}
+    match failure("retry") {{panic(e)=>total+=e.len()}}
+}}
+print(total)
+""", f"{11*loops}\n".encode()),
         "static-rest-calls": Case(f"""
 noinline choose(..kw opts) {{ return opts.value ?? 7 }}
 noinline pair(...args) {{ return args.0+args.1 }}

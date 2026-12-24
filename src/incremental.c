@@ -1138,13 +1138,13 @@ static void instance_shape(Program *p, Instance *i) {
     }
     hash_bytes(&h, &i->typed_list_result, sizeof(i->typed_list_result));
     hash_bytes(&h, &i->typed_piece_result, sizeof(i->typed_piece_result));
+    if (i->immortal_text_arguments) {
+        hash_string(&h,"immortal-text-arguments");
+        hash_bytes(&h,&i->immortal_text_arguments,sizeof(i->immortal_text_arguments));
+    }
     if (typed_product_result_mask(i)) {
         hash_string(&h, "native-static-product-result");
         hash_bytes(&h, &i->typed_product_text, sizeof(i->typed_product_text));
-        if (i->static_product_arguments) {
-            hash_string(&h,"immortal-product-arguments");
-            hash_bytes(&h,&i->static_product_arguments,sizeof(i->static_product_arguments));
-        }
         if (i->typed_product_owned) {
             hash_string(&h, "unique-product-leaves");
             hash_bytes(&h, &i->typed_product_owned, sizeof(i->typed_product_owned));
