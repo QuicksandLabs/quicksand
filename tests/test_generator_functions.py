@@ -519,6 +519,39 @@ mut h = mk()
 print(h.next() ?? -1)
 """, "cannot return a pointer into local value 'a'")
 
+    def test_generators_install_handlers_of_their_own(self):
+        self.output("""
+class Tens {
+    handle {
+        Scale(v), k => k(v * 10)
+    }
+}
+class Ones {
+    handle {
+        Scale(v), k => k(v + 1)
+    }
+}
+walk(int n) {
+    apply (t = Tens()) {
+        for i in 1..n { perform Yield(perform Scale(i)) }
+    }
+    perform Yield(perform Scale(100))
+}
+apply (o = Ones()) {
+    for x in walk(2) { print(x, perform Scale(x)) }
+    let g = walk(1)
+    for x in g { print("g", x, perform Scale(x)) }
+}
+""", "10 11\n20 21\n101 102\ng 10 11\ng 101 102\n")
+        self.reject("""
+walk(int n) {
+    apply (budget = Fuel(100)) {
+        for i in 1..n { perform Yield(i) }
+    }
+}
+for x in walk(2) { print(x) }
+""", "an apply inside a generator other than of handlers without state whose arms resume")
+
     def test_a_match_catches_failures_from_a_generator_body(self):
         source = """
 int err check(int i) {
