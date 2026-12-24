@@ -5664,7 +5664,7 @@ static bool header_index_read(Instance *fn, TextOrigin *groups, TextOrigin *text
         ++pc;
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
-        int changed = packed_mutation_list(op);
+        int changed = op->op == POP || op->op == REMOVE ? op->a : packed_mutation_list(op);
         if (changed && text_origin_root(groups, changed) == root) return false;
         for (int j = op->dst; j && j < fn->slots && j - op->dst < argument_outputs(op); ++j)
             if (text_origin_root(groups, j) == root) return false;
@@ -5703,7 +5703,8 @@ static bool header_read_alias(Instance *fn, const HeaderUse *uses, Instruction *
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
         int count = argument_outputs(op);
-        if (packed_mutation_list(op) == copy->a ||
+        int changed = op->op == POP || op->op == REMOVE ? op->a : packed_mutation_list(op);
+        if (changed == copy->a ||
             (op->dst && copy->a >= op->dst && copy->a - op->dst < count)) return false;
     }
     return true;

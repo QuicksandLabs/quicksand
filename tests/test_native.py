@@ -1480,6 +1480,16 @@ noinline broken(int index) {
 broken(3)
 """)
         self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+        self.source("""
+noinline consume(int index) {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[index]
+    removed=xs.remove(index)
+    print(before,removed,xs.len())
+}
+consume(0)
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\n").stdout,b"a a 1\n")
 
     def test_legacy_aggregate_replacement_reads_typed_spans(self):
         self.source(r"""
