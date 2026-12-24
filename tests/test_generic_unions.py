@@ -148,6 +148,29 @@ print(first(make(),0),choose(maybe(42,true),0),choose(maybe("x",false),"other"))
                        b"choose: algebraic result int",b"choose: algebraic result str"):
             self.assertIn(result,report)
 
+    def test_partial_variant_join_supplies_invariant_result_arguments(self):
+        self.source("""
+generic T,U
+union Either { Left(T value); Right(U value) }
+branch(bool b) { if b { return Left(1) }; return Right("x") }
+match_join(bool b) { return match b { true=>Left(2) false=>Right("y") } }
+parameter(Either(int,str) e,bool b) { if b {return e}; return Left(9) }
+generic T
+union Option { Some(T value); Empty() }
+generic T
+maybe(T value, bool present) { if present {return Some(value)}; return Empty() }
+print(branch(true),branch(false),match_join(true),match_join(false),parameter(Right("z"),false))
+print(maybe(1,true),maybe("x",false))
+""")
+        self.assertEqual(self.command("run").stdout,b"Left(value=1) Right(value=x) Left(value=2) Right(value=y) Left(value=9)\nSome(value=1) Empty()\n")
+        report=self.command("check","--require-algebraic-result","--inference-all").stdout
+        for result in (b"branch: algebraic result Either(int, str)",b"match_join: algebraic result Either(int, str)",
+                       b"parameter: algebraic result Either(int, str)",b"maybe: algebraic result Option(int)",b"maybe: algebraic result Option(str)"):
+            self.assertIn(result,report)
+        self.reject(OPTION + "make(){return Empty()}\nprint(make())", "cannot infer type argument")
+        self.reject(OPTION + 'make(bool b){if b {return Some(1)}; return Some("x")}\nprint(make(true))',
+                    "incompatible types")
+
     def test_recursive_and_conflicting_layouts(self):
         self.reject("""
 generic T

@@ -1849,6 +1849,23 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "principal-partial-variant-join": Case(f"""
+generic T
+union Maybe {{ Present(T value); Missing() }}
+generic T
+noinline maybe(T value,bool present) {{ if present {{return Present(value)}}; return Missing() }}
+int64 total=0
+for i in 1..{loops} {{ match maybe(i,(i&1)!=0) {{ Present(n)=>total+=(int64)n Missing()=>{{}} }} }}
+print(total)
+""", f"{((loops+1)//2)**2}\n".encode(), reference_source=f"""
+generic T
+union Maybe {{ Present(T value); Missing() }}
+generic T
+noinline Maybe(T) maybe(T value,bool present) {{ if present {{return Present(value)}}; return Missing() }}
+int64 total=0
+for i in 1..{loops} {{ match maybe(i,(i&1)!=0) {{ Present(n)=>total+=(int64)n Missing()=>{{}} }} }}
+print(total)
+"""),
         "principal-positional-builtin-spread": Case(f"""
 noinline quotient(...args) {{return floordiv(...args)}}
 noinline measure(int n) {{

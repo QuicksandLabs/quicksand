@@ -494,4 +494,49 @@ theorem conditionalIntegrityDoesNotEraseTaint (predicate yes no : Bool) :
       IntegritySub no (predicate || yes || no) := by
   exact (conditionalIntegrityJoin predicate yes no (predicate || yes || no)).mp (fun h => h)
 
+/-- A partial variant constructor specifies only some invariant arguments
+of its nominal union family. A compatible contextual completion must agree
+with every supplied argument, regardless of which variant was constructed. -/
+def CompletesArguments {α : Type} {n : Nat}
+    (supplied : Fin n → Option α) (complete : Fin n → α) : Prop :=
+  ∀ i value, supplied i = some value → complete i = value
+
+def CompatibleArguments {α : Type} {n : Nat}
+    (left right : Fin n → Option α) : Prop :=
+  ∀ i a b, left i = some a → right i = some b → a = b
+
+def JoinArguments {α : Type} {n : Nat}
+    (left right : Fin n → Option α) (i : Fin n) : Option α :=
+  match left i with
+  | some value => some value
+  | none => right i
+
+/-- Requiring one nominal representation for the joined value is
+exactly compatibility of the supplied positions plus completion of their
+merged partial assignment. This finite model does not claim a refinement
+proof of the C solver or of default selection. -/
+theorem partialVariantJoinCompletion {α : Type} {n : Nat}
+    (left right : Fin n → Option α) (complete : Fin n → α) :
+    CompletesArguments left complete ∧ CompletesArguments right complete ↔
+      CompatibleArguments left right ∧ CompletesArguments (JoinArguments left right) complete := by
+  constructor
+  · rintro ⟨l, r⟩
+    refine ⟨?_, ?_⟩
+    · intro i a b ha hb
+      exact (l i a ha).symm.trans (r i b hb)
+    · intro i value h
+      cases hl : left i with
+      | none => exact r i value (by simpa [JoinArguments, hl] using h)
+      | some a => exact l i value (by simpa [JoinArguments, hl] using h)
+  · rintro ⟨compatible, joined⟩
+    constructor
+    · intro i a ha
+      exact joined i a (by simp [JoinArguments, ha])
+    · intro i b hb
+      cases hl : left i with
+      | none => exact joined i b (by simp [JoinArguments, hl, hb])
+      | some a =>
+        have eq := compatible i a b hl hb
+        exact (joined i a (by simp [JoinArguments, hl])).trans eq
+
 end Quicksand.PrincipalConstraints

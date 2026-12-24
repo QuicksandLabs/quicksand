@@ -34,6 +34,7 @@ typedef struct {
     Module *scope;
     const struct TypeRule *rule;
     bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index, exact_result, view_contract, literal_context;
+    bool nominal_join : 1, partial_application : 1, union_argument : 1;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -135,6 +136,9 @@ TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);
 typedef Type (*TypeSolverLocalAction)(TypeSolver *, void *);
 Type type_solver_with_local(TypeSolverLocalAction action, void *context);
 TypeTermId type_variable(TypeSolver *s, Token *site);
+TypeTermId type_join_variable(TypeSolver *s, Token *site);
+TypeTermId type_union_argument(TypeSolver *s, Token *site);
+void type_partial_application(TypeSolver *s, TypeTermId application);
 TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
 TypeTermId type_literal(TypeSolver *s, Node *literal);

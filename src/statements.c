@@ -556,6 +556,12 @@ static bool return_statement(Check *s, Node *n) {
         return true;
     }
     Type expected = declared_result(s->instance);
+    // An invariant generic union result solved by the principal join is
+    // also a contextual type for a partial variant constructor. The
+    // following ordinary layout check still validates the exact result.
+    Record *inferred = record(s->instance->seed_result);
+    if (!expected && inferred && inferred->tag_type && inferred->application && !inferred->application->open)
+        expected = s->instance->seed_result;
     if (n->kind == BECOME) s->becoming = n->a;
     bool owned = n->a && callable_view_rule(expected) && !(f->receiver && f->receiver->callable) &&
                  (n->a->kind == LAMBDA || n->a->kind == CALL || callable_name(s, n->a));

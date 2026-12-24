@@ -1189,19 +1189,24 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
         for (unsigned j = 0; j < pending_count; ++j) {
             unsigned index = pending[j].formal;
             if (formals[index] == UINT32_MAX) {
-                formals[index] = type_variable(s->solver, pending[j].site);
+                formals[index] = result->tag_type ? type_union_argument(s->solver, pending[j].site) :
+                    type_variable(s->solver, pending[j].site);
                 type_default_atom(s->solver, formals[index], hints[index]);
             }
             // This is a field initializer into an already chosen storage
             // representation. A literal can fit it but cannot widen it.
             type_require_store(s->solver, pending[j].value, formals[index], pending[j].site);
         }
+        bool partial = false;
         for (unsigned j = 0; j < formal_count; ++j)
             if (formals[j] == UINT32_MAX) {
                 if (!result->tag_type) unsupported(call->token, "this unbound generic constructor argument in principal inference");
-                formals[j] = type_variable(s->solver, call->token);
+                formals[j] = type_union_argument(s->solver, call->token);
+                partial = true;
             }
-        return generic_application(s, pattern, formals, scope->function->module, call->token, depth + 1);
+        TypeTermId application = generic_application(s, pattern, formals, scope->function->module, call->token, depth + 1);
+        if (partial) type_partial_application(s->solver, application);
+        return application;
     }
     return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
 }
@@ -4061,7 +4066,7 @@ static bool symbolic_test(void *state, unsigned condition, Token *site) {
 
 static unsigned symbolic_join(void *state, unsigned left, unsigned right, bool append, Token *site) {
     SymbolicDriver *s = state;
-    unsigned join = append ? left : type_variable(s->inference->solver, site);
+    unsigned join = append ? left : type_join_variable(s->inference->solver, site);
     if (!append) type_require_subtype(s->inference->solver, left, join, site);
     type_require_subtype(s->inference->solver, right, join, site);
     return join;

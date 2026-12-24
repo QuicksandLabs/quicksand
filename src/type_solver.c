@@ -934,6 +934,7 @@ TypeTermId type_conditional_join(TypeSolver *s, TypeTermId predicate, TypeTermId
     // callable signature) still flow backward to each arm even before
     // the predicate or the concrete layout has been instantiated.
     if (type_term(s, left)->kind != LITERAL_SHAPE && type_term(s, right)->kind != LITERAL_SHAPE) {
+        s->nodes[result].term.nominal_join = true;
         type_require_subtype(s, left, result, site);
         type_require_subtype(s, right, result, site);
     }
@@ -949,7 +950,7 @@ TypeTermId type_match_join(TypeSolver *s, const TypeTermId *arms, unsigned count
     for (unsigned j = 0; j < count; ++j)
         literal_arm |= s->nodes[arms[j]].term.kind == LITERAL_SHAPE;
     if (!literal_arm) {
-        TypeTermId result = type_variable(s, site);
+        TypeTermId result = type_join_variable(s, site);
         for (unsigned j = 0; j < count; ++j)
             type_require_subtype(s, arms[j], result, site);
         return result;
@@ -2809,6 +2810,34 @@ static void solve_printable(TypeSolver *s, TypeTermId source, TypeTermId target,
     }
 }
 
+/* An empty or partial variant has unsupplied invariant arguments, not
+ * a distinct nominal union layout. In a value join, another alternative
+ * of the same sum can supply the missing context. Do not equate two fully
+ * specified applications (they may be incompatible or have distinct
+ * algebraic lower bounds), nor applications from different families. */
+static Type join_union_model(const TypeTerm *term) {
+    if (term->kind != ATOM_SHAPE && term->kind != RECORD_SHAPE && term->kind != APPLICATION_SHAPE) return UNKNOWN;
+    Record *r = record(term->atom);
+    if (!r || !r->application) return UNKNOWN;
+    Record *model = r->application->model;
+    return model && model->tag_type ? model->type : UNKNOWN;
+}
+
+static void join_partial_variants(TypeSolver *s, Bound bound) {
+    const TypeTerm *lower = type_term(s, bound.lower);
+    Type family = join_union_model(lower);
+    if (!family) return;
+    bool partial = lower->partial_application;
+    for (unsigned edge = s->nodes[bound.upper].incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId other = s->edges[edge].lower;
+        if (other == bound.lower) continue;
+        const TypeTerm *term = type_term(s, other);
+        if ((!partial && !term->partial_application) || join_union_model(term) != family) continue;
+        type_require_subtype(s, bound.lower, other, bound.site);
+        type_require_subtype(s, other, bound.lower, bound.site);
+    }
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -2818,6 +2847,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                 type_require_subtype(s, s->edges[edge].lower, bound.upper, bound.site);
         }
         if (b->term.kind == VARIABLE_SHAPE) {
+            if (b->term.nominal_join) join_partial_variants(s, bound);
             for (unsigned edge = b->outgoing; edge; edge = s->edges[edge].next_out)
                 type_require_subtype(s, bound.lower, s->edges[edge].upper, bound.site);
         }
@@ -3167,23 +3197,46 @@ void type_solve(TypeSolver *s) {
         for (TypeDefault *entry = s->defaults; entry; entry = entry->next) {
             TypeSlot *slot = &s->nodes[entry->term];
             // Invariant/contextual constraints have an incoming edge.
-            // A literal must not default those type arguments. An
-            // unconstrained producer may have outgoing variable consumers
-            // (e.g. a field projection), which inherit its default.
-            if (entry->resolved || slot->term.kind != VARIABLE_SHAPE || slot->incoming) continue;
-            bool context = false;
+            // A literal must not default a general contextual argument.
+            // The exception is a closed equality component of fresh
+            // union arguments: a missing variant argument supplies no
+            // representation and must not suppress the other defaults.
+            if (entry->resolved || slot->term.kind != VARIABLE_SHAPE) continue;
+            bool context = false, joined = slot->incoming != 0;
+            if (joined) {
+                if (!slot->term.union_argument) continue;
+                for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+                    TypeTermId peer = s->edges[edge].lower;
+                    const TypeTerm *term = type_term(s, peer);
+                    if (term->kind != VARIABLE_SHAPE || !term->union_argument ||
+                        !solver_relation_seen(s, entry->term, peer)) { context = true; break; }
+                }
+            }
             for (unsigned edge = slot->outgoing; edge; edge = s->edges[edge].next_out) {
                 TypeTermKind kind = s->nodes[s->edges[edge].upper].term.kind;
                 context |= kind != VARIABLE_SHAPE && kind != PRINTABLE_SHAPE;
             }
             if (context) continue;
+            Type atom_default = entry->atom;
             entry->resolved = true;
+            if (joined) {
+                // All literal hints for this invariant position must be
+                // considered before any one variant chooses its width.
+                for (TypeDefault *peer = s->defaults; peer; peer = peer->next) {
+                    if (peer != entry && !peer->resolved &&
+                        solver_relation_seen(s, entry->term, peer->term) &&
+                        solver_relation_seen(s, peer->term, entry->term)) {
+                        atom_default = type_concrete_join(atom_default, peer->atom, slot->term.field);
+                        peer->resolved = true;
+                    }
+                }
+            }
             if (!slot->outgoing) {
                 slot->term.kind = ATOM_SHAPE;
-                slot->term.atom = entry->atom;
+                slot->term.atom = atom_default;
             } else {
                 Token *site = slot->term.field;
-                TypeTermId atom = type_atom(s, entry->atom, site);
+                TypeTermId atom = type_atom(s, atom_default, site);
                 type_require_subtype(s, atom, entry->term, site);
                 type_require_subtype(s, entry->term, atom, site);
             }
@@ -3260,6 +3313,23 @@ TypeSolver *type_solver(void) {
 
 TypeTermId type_variable(TypeSolver *s, Token *site) {
     return shape(s, VARIABLE_SHAPE, site);
+}
+
+TypeTermId type_join_variable(TypeSolver *s, Token *site) {
+    TypeTermId id = type_variable(s, site);
+    s->nodes[id].term.nominal_join = true;
+    return id;
+}
+
+TypeTermId type_union_argument(TypeSolver *s, Token *site) {
+    TypeTermId id = type_variable(s, site);
+    s->nodes[id].term.union_argument = true;
+    return id;
+}
+
+void type_partial_application(TypeSolver *s, TypeTermId application) {
+    if (s->nodes[application].term.kind != APPLICATION_SHAPE) fatal("invalid partial application");
+    s->nodes[application].term.partial_application = true;
 }
 
 TypeTermId type_boolean(void) {
