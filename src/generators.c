@@ -662,6 +662,14 @@ static void yielding_body(Node *n, unsigned depth) {
 }
 
 Function *yielding_function(Check *s, Node *call) {
+    if (call->kind == METHOD) {
+        Record *r = record(stored_type(s, call->a));
+        if (!r && call->a->kind == CALL && call->a->a->kind == IDENT && !lookup(s, call->a->a->token, false))
+            r = find_record(s->module, call->a->a->token);
+        if (r && r->view_of) r = r->view_of;
+        Function *f = r && !generic_record(r) ? find_method(r, call->name) : NULL;
+        return f && f->yields && instance_method(f) && !f->member && !updates_receiver(f) ? f : NULL;
+    }
     if (call->kind != CALL || call->a->kind != IDENT) return NULL;
     if (lookup(s, call->a->token, false)) return NULL;
     Function *f = resolve(s->module, call->a->token);
@@ -695,6 +703,14 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
     f->driven = true;
     Ref args[MAX_ARGS];
     int count = 0;
+    if (call->kind == METHOD) {
+        Ref self = value(s, call->a, UNKNOWN);
+        Record *r = record(self.type);
+        if (r && r->view_of) r = r->view_of;
+        if (linear(self.type) || r != f->receiver)
+            unsupported(call->name, "this receiver for a generator method");
+        args[count++] = self;
+    }
     for (Node *arg = call->b; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to a generator function");
         if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
@@ -722,6 +738,10 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
         var->parameter = true;
     }
     g.parameters = g.vars;
+    if (call->kind == METHOD) {
+        g.receiver = lookup(&g, f->params[0].name, false);
+        bind_fields(&g, f);
+    }
     y->caller = s;
     y->function = f;
     y->end = label();

@@ -105,6 +105,31 @@ for y in (x * 10 for x in countdown(3) if x != 2) { print(y) }
 print(sum(y for y in (x * 2 for x in countdown(3))))
 """, "30 12\n[4, 3, 2] [0, 2, 6, 12]\n[v0!, v1!, v2!] 3\ntrue true false\n30\n10\n12\n")
 
+    def test_generator_methods_read_their_receiver(self):
+        self.output("""
+class Bag {
+    list(int) items
+    int limit
+
+    int panic(IntegerOverflow) twice(int x) { return x * 2 }
+
+    evens() {
+        for x in items {
+            if (x % 2 == 0 && x <= limit) { perform Yield(this.twice(x)) }
+        }
+    }
+
+    scaled(int by) {
+        for x in items { perform Yield(x * by) }
+    }
+}
+let bag = Bag([1, 2, 3, 4, 6, 8], 6)
+for x in bag.evens() { print(x) }
+print(sum(x for x in bag.scaled(10)), [x for x in Bag([5, 10], 100).evens()])
+""", "4\n8\n12\n240 [20]\n")
+        self.reject("class C {\n    int n\n    bump() {\n        n += 1\n        perform Yield(n)\n    }\n}\n"
+                    "let c = C(1)\nfor x in c.bump() { print(x) }\n", "cannot change immutable binding")
+
     def test_generator_function_errors(self):
         self.reject("gen() {\n    perform Yield(1)\n    perform Yield(\"two\")\n}\nfor x in gen() { print(x) }\n",
                     "cannot convert str to int")
