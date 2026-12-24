@@ -482,6 +482,45 @@ let g = counts(7)
 for x in g { print(x) }
 """, "LoopBoundExceeded")
 
+    def test_stored_generators_borrow_through_pointer_arguments(self):
+        self.output("""
+dataclass Acc { int total }
+feed(Acc* a, int n) {
+    for i in 0..n {
+        a->total += i
+        perform Yield(a->total)
+    }
+}
+around(Acc* a) {
+    return feed(a, 2)
+}
+show(g) {
+    for x in g { print("show", x) }
+}
+mut acc = Acc(0)
+let g = feed(&acc, 3)
+for x in g { print(x) }
+print(acc.total)
+mut other = Acc(10)
+mut h = around(&other)
+print(h.next() ?? -1)
+other.total = 100
+show(h)
+print(other.total)
+""", "0\n1\n3\n6\n6\n10\nshow 101\nshow 103\n103\n")
+        self.reject("""
+dataclass Acc { int total }
+feed(Acc* a, int n) {
+    for i in 0..n { perform Yield(a->total + i) }
+}
+mk() {
+    mut a = Acc(0)
+    return feed(&a, 2)
+}
+mut h = mk()
+print(h.next() ?? -1)
+""", "cannot return a pointer into local value 'a'")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
