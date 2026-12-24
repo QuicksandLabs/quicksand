@@ -4831,8 +4831,8 @@ static bool principal_application(Type type, unsigned count, bool *typed, bool *
     // value that already exists. Project applied arguments independently;
     // constructor calls themselves still require their own constraints.
     if (model == r || model->count > MAX_ARGS || !model->module ||
-        model->properties || model->base || model->invariants || model->destroyers || model->pool ||
-        model->links || model->view_of || model->capability || model->constrained || model->dynamic)
+        model->base || model->destroyers || model->pool ||
+        model->links || model->view_of || model->capability || model->dynamic)
         return false;
     const Scheme *scheme = model_scheme(model);
     if (!scheme || scheme->count != app->count || app->count > MAX_ARGS) return false;
@@ -4892,7 +4892,9 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions) 
     for (int j = 0; j < f->count; ++j) {
         const Param *parameter = &f->params[j];
         if (parameter->shape) {
-            Type layout = scheme->parameters[j].variable ? scheme->parameters[j].variable : parameter->type;
+            const TypePattern *pattern = &scheme->parameters[j];
+            Type layout = pattern->variable ? pattern->variable :
+                          pattern->application ? pattern->application : parameter->type;
             if (!list_depth(layout) && !string(layout)) return false;
             if (parameter->shape & SHAPE_VARIABLE) {
                 unsigned index = parameter->shape & ~SHAPE_VARIABLE;

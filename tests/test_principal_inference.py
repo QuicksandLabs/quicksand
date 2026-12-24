@@ -976,6 +976,34 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_generic_projection_with_fixed_fields_and_properties(self):
+        source="""
+generic T
+dataclass Box { T value }
+generic T
+worker(Box(T) xs[2]) { return xs[1].value }
+generic T
+class Count {
+    T current
+    T get value() { return current }
+    operator +(T v) { return Count(current+v) }
+    operator +(Count(T) other) { return Count(current+other.current) }
+}
+Box(str) xs[2]=[Box("x"),Box("y"+"z")]
+h=thread.start(worker,xs)
+x=Count(int8)(3)
+print(thread.join(h),(x+2).value,(x+Count(int8)(5)).value)
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"worker: algebraic result str",report)
+        self.assertGreaterEqual(report.count(b"add: algebraic result Count(int8)"),2)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"yz 5 8\n")
+        self.command("build","--no-type-seed")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+
     def test_principal_view_list_literal_borrows_each_nominal_receiver(self):
         source="""
 interface Entry { int id() }
