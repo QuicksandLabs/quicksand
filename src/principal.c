@@ -1839,6 +1839,32 @@ static TypeTermId principal_address(Inference *s, const PrincipalScope *scope, N
     return type_project_address(solver, value, pointer, indexed, read_only, module, site);
 }
 
+static const Binding *principal_io_binding(Inference *s,const PrincipalScope *scope) {
+    if (!s->concrete || scope->contextual || !s->context) return NULL;
+    const Binding *binding=context_principal_binding(s->context,IO_SLOT);
+    return binding && binding->source ? binding : NULL;
+}
+
+/* In a concrete lexical context the provider's own arrow supplies its
+ * success and effect/outcome constraints. The concrete context checker
+ * continues to validate provider restrictions and argument execution. */
+static TypeTermId principal_io_provider_call(Inference *s,const PrincipalScope *scope,const Binding *binding,
+                                             Node *call,Token *name,unsigned depth) {
+    Function *provider=resolve_public(binding->source,name);
+    if (!provider) error(binding->slot,"io provider requires %s",name->text);
+    if (provider==scope->function) error(name,"io provider calls its own slot");
+    TypeTermId callee=named_type(s,scope,provider,name,depth+1), args[MAX_ARGS];
+    unsigned count=named_arguments(s,scope,provider,callee,call,args,depth+1,NULL);
+    const TypeTerm *arrow=type_term(s->solver,callee);
+    if (arrow->kind != FUNCTION_SHAPE || arrow->count != count) unsupported(name,"this io provider signature in principal inference");
+    TypeTermId result=arrow->result;
+    EffectRowId effects=arrow->effects;
+    const TypeTermId *params=type_arguments_of(arrow);
+    for (unsigned j=0;j<count;++j) type_require_subtype(s->solver,args[j],params[j],name);
+    type_effect_include(s->solver,effects,scope->effects,name);
+    return result;
+}
+
 static bool principal_database_call(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth,
                                     TypeTermId *result) {
     if (n->kind != METHOD || plain_call(scope->function, scope->locals, n)) return false;
@@ -2560,6 +2586,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     error(limit->token, "expected max byte count");
                 TypeTermId value = expression_type(s, scope, limit->a, depth + 1);
                 type_require_subtype(s->solver, value, type_atom(s->solver, I32, site), limit->token);
+            }
+            const Binding *provider=principal_io_binding(s,scope);
+            if (provider && read_number) unsupported(site,"read_int with a custom io provider");
+            if (provider) {
+                Node supplied=*n;
+                supplied.b=limit;
+                TypeTermId value=principal_io_provider_call(s,scope,provider,&supplied,site,depth+1);
+                type_require_subtype(s->solver,value,type_atom(s->solver,STR | TAINT,site),site);
+                type_reason_defer(s->solver,scope->effects,1u << E_LONG);
+                return type_atom(s->solver,STR | TAINT,site);
             }
             unsigned reasons = ABSENT_MASK | (1u << E_READ) | (1u << E_LONG);
             if (read_number) reasons |= (1u << E_INTEGER) | (1u << E_DENIED) | (1u << E_REVOKED);
@@ -3744,6 +3780,14 @@ static bool principal_output_arguments(Inference *s, const TypeTermId *args, con
 }
 
 static unsigned principal_output_call(Inference *inference, const PrincipalScope *scope, Node *n, unsigned depth) {
+    const Binding *provider=principal_io_binding(inference,scope);
+    if (provider) {
+        Token *name=n->kind == METHOD ? n->name : n->a->token;
+        TypeTermId returned=principal_io_provider_call(inference,scope,provider,n,name,depth+1);
+        TypeTermId result=type_atom(inference->solver,VOID,name);
+        type_require_subtype(inference->solver,returned,result,name);
+        return result;
+    }
     TypeTermId args[MAX_ARGS];
     TypeCallArgument metadata[MAX_ARGS];
     unsigned count = application_arguments(inference, scope, n, args, metadata, depth);

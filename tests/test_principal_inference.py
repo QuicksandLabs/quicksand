@@ -976,6 +976,30 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_contextual_io_provider_effects_follow_selected_signature(self):
+        provider=self.work/"memory.q"
+        provider.write_text('print(int x) { assert x==27 }\nread_line(int max=50) { return "27" }\n')
+        source="""
+#import "memory.q" as memory
+load() { return int.parse(read_line(stdin,max=3)) }
+effects(panic) show() { print(load()) }
+apply(io=memory) { show() }
+print("ok")
+"""
+        self.source(source)
+        report=self.command("lower","--require-algebraic-result","--inference-all").stdout
+        self.assertIn(b"show: algebraic result void",report)
+        self.assertIn(b"load: algebraic result int",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"ok\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        provider.write_text('print(int x) { assert x==27 }\nread_line(int max=50) { return str(max) }\n')
+        self.command("check","--require-algebraic-result",status=1)
+        provider.write_text('print(int x) { assert x==27 }\nread_line(int max=50) { return 27 }\n')
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_dispatch_checks_only_selected_compile_time_profile_branches(self):
         source="""
 work(float4 a) {

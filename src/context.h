@@ -60,6 +60,7 @@ void remember_call(Check *s, Function *original, Instance *resolved);
 void remember_view_call(Check *s, Dispatch *table);
 void resolve_view_calls(Program *p);
 Binding *context_binding(Check *s, unsigned slot);
+const Binding *context_principal_binding(Context *context, unsigned slot);
 bool apply_context(Check *s, Node *n);
 bool thread_scope(Check *s, Node *n);
 bool local_scheduler(Check *s);

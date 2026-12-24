@@ -467,6 +467,14 @@ static Binding *selected(Context *c, unsigned slot) {
     return c ? c->slots[slot] : NULL;
 }
 
+/* Read an already selected binding without recording a concrete use or
+ * altering any runtime context. Principal inference uses it only when
+ * the exact enclosing specialization context is known. */
+const Binding *context_principal_binding(Context *context, unsigned slot) {
+    if (slot >= SLOT_COUNT) fatal("invalid principal context slot");
+    return selected(context,slot);
+}
+
 unsigned sim_threads(Instance *i) {
     Binding *b = selected(i->context, SCHED_SLOT);
     return b ? b->simulated_threads : 0;
