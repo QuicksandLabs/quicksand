@@ -44,6 +44,38 @@ apply (text=Text()) { print(ask(7)) }
         self.assertIn(b"ask: algebraic result str", report)
         self.assertIn(b"Outer.Read: algebraic result int", report)
 
+    def test_principal_thread_handles_preserve_worker_context(self):
+        self.source("""class Number {
+    handle { Read(n), k => k(n+1) }
+}
+class Text {
+    handle { Read(n), k => k(str(n)+"!") }
+}
+noinline work(int n) {return perform Read(n)}
+noinline fork(int n) {return thread.start(work,n)}
+noinline finish(h) {return join(h)}
+apply (num=Number()) { print(finish(fork(4))) }
+apply (text=Text()) { print(finish(fork(7))) }
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"5\n7!\n")
+        report=self.command("check","--require-algebraic-result","--inference-all").stdout
+        self.assertIn(b"fork: algebraic result Thread(int)",report)
+        self.assertIn(b"fork: algebraic result Thread(str)",report)
+        self.assertNotIn(b"inference gap:",report)
+        source="""class First { handle { Read(n), k => k(n+1) } }
+class Second { handle { Read(n), k => k(n+2) } }
+noinline worker(int n) {return perform Read(n)}
+noinline choose(bool b) {
+    if b { apply (first=First()) { return thread.start(worker,4) } }
+    apply (second=Second()) { return thread.start(worker,4) }
+}
+print(join(choose(true)))
+"""
+        self.source(source)
+        self.assertIn(b"different worker specializations",self.command("check","--require-algebraic-result",status=1).stderr)
+        self.source(source.replace("return perform Read(n)","return n*n"))
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"16\n")
+
     def test_immediate_arms_resume_with_a_value_or_nothing(self):
         self.output(STUB + """
 work(int n) {

@@ -2991,7 +2991,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_handle_reasons(s->solver, effects, scope->effects, PANIC_MASK | ERROR_MASK | ABSENT_MASK, spawn->token);
             type_effect_add(s->solver, scope->effects, 0, true);
             TypeTermId task = type_task_shape(s->solver, result, effects, spawn->token);
-            type_task_bind_worker(s->solver, task, named, callee);
+            bool context_known = !s->program->contexts || scope->handler_context_known;
+            Context *worker_context = named && context_known && s->program->contexts ?
+                function_context(s->program, named, scope->context) : NULL;
+            type_task_bind_worker(s->solver, task, named, callee, worker_context, context_known);
             return task;
         }
         type_effect_include(s->solver, effects, scope->effects, n->token);
@@ -5633,7 +5636,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         if (worker->function->count > MAX_ARGS) unsupported(site, "this worker signature in principal inference");
         for (int j = 0; j < worker->function->count; ++j) args[j] = type_atom(s->solver, worker->args[j], site);
         TypeTermId result = concrete_shape(s, worker->result, scope, site, depth + 1);
-        return type_thread_nominal(s->solver, type, worker->function, result, args, (unsigned)worker->function->count, site);
+        return type_thread_nominal(s->solver, type, worker->function, result, args, (unsigned)worker->function->count, worker->context, site);
     }
     if (pending && pending->type == type && pending->capability)
         return type_atom(s->solver, type, site);
@@ -6074,7 +6077,7 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     if (materialize_closure) (void)materialize_closure_plan(&s, &closure, context);
     if (recursive) *recursive = s.cyclic;
     Type result = type_result_representation(s.solver, scheme.result, f->name);
-    if (!result && thread && !s.cyclic && !context && !p->contexts && !p->cpu_regions) {
+    if (!result && thread && !s.cyclic && !p->cpu_regions) {
         PrincipalThreadSeed candidate = {0};
         if (type_thread_result_seed(s.solver, scheme.result, f->name, &candidate)) {
             Function *worker = candidate.worker;

@@ -9,11 +9,17 @@ void principal_check_call(Program *p, Function *f, const Type *args, const Type 
 /* A thread is nominally tied to its actual checked worker specialization.
  * Preserve the solved worker signature until that specialization exists;
  * do not invent a record for a merely structural Thread(result) term. */
+typedef struct PrincipalThreadContext {
+    Context *context;
+    struct PrincipalThreadContext *next;
+} PrincipalThreadContext;
+
 typedef struct PrincipalThreadSeed {
     Function *worker;
     Type result, args[MAX_ARGS];
     unsigned count;
     bool global_atomics;
+    PrincipalThreadContext *contexts;
 } PrincipalThreadSeed;
 Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs, Context *context, bool *recursive, const char **gap, PrincipalThreadSeed *thread);
 

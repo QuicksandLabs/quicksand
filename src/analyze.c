@@ -223,12 +223,14 @@ static void lower_body(Program *program, Instance *instance, int depth) {
             // actually specializes that worker; verify its identity now.
             Record *handle = record(checked);
             Instance *worker = handle ? handle->worker : NULL;
-            if (worker && !handle->scoped_worker && worker->function == thread_seed.worker &&
+            bool same = worker && !handle->scoped_worker && worker->function == thread_seed.worker &&
                 worker->result == thread_seed.result && worker->profile == instance->profile &&
-                !worker->context && !worker->borrow_layout && !worker->mock_contract &&
+                !worker->borrow_layout && !worker->mock_contract && thread_seed.contexts &&
                 (unsigned)worker->function->count == thread_seed.count &&
-                (!thread_seed.count || !memcmp(worker->args, thread_seed.args, thread_seed.count * sizeof(Type))))
-                instance->seed_result = checked;
+                (!thread_seed.count || !memcmp(worker->args, thread_seed.args, thread_seed.count * sizeof(Type)));
+            for (PrincipalThreadContext *c = thread_seed.contexts; same && c; c = c->next)
+                same = worker->context == c->context || (program->contexts && context_matches(program, worker, c->context));
+            if (same) instance->seed_result = checked;
             else {
                 instance->principal_gap = "principal thread signature did not match the actual worker specialization";
                 if (program->require_algebraic_result) error(f->name, "%s", instance->principal_gap);

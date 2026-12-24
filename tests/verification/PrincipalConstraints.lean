@@ -548,6 +548,7 @@ structure WorkerSignature (α : Type) where
   arguments : List α
   result : α
   profile : Nat
+  context : Nat
   stackScope : Bool
 
 /-- Exact signature checks select the same worker when the specialization
@@ -568,6 +569,31 @@ theorem differentWorkerArgumentsNotSameHandle {α : Type} (a b : WorkerSignature
     (distinct : a.arguments ≠ b.arguments) : a ≠ b := by
   intro same
   exact distinct (congrArg WorkerSignature.arguments same)
+
+theorem differentWorkerContextsNotSameHandle {α : Type} (a b : WorkerSignature α)
+    (distinct : a.context ≠ b.context) : a ≠ b := by
+  intro same
+  exact distinct (congrArg WorkerSignature.context same)
+
+def WorkerContextMatches (used : List Nat) (actual incoming : Nat → Nat) : Prop :=
+  ∀ slot ∈ used, actual slot = incoming slot
+
+theorem checkedWorkerContextsAgree (used : List Nat) (actual left right : Nat → Nat)
+    (first : WorkerContextMatches used actual left)
+    (second : WorkerContextMatches used actual right) :
+    WorkerContextMatches used left right := by
+  intro slot member
+  exact (first slot member).symm.trans (second slot member)
+
+theorem unusedWorkerBindingDoesNotDistinguish (used : List Nat) (actual incoming : Nat → Nat)
+    (slot : Nat) (value : Nat) (unused : slot ∉ used)
+    (matched : WorkerContextMatches used actual incoming) :
+    WorkerContextMatches used actual (fun j => if j = slot then value else incoming j) := by
+  intro j member
+  have different : j ≠ slot := by
+    intro equal
+    exact unused (equal ▸ member)
+  simp [different, matched j member]
 
 /-- For one text encoding family the concrete join chooses the larger
 encoding rank, preserves taint, and selects the immutable span representation

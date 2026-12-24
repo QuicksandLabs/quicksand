@@ -164,6 +164,8 @@ Type type_concrete_join(Type a, Type b, Token *where) {
     if (record(a) && record(b) && record(a)->callable && record(b)->callable)
         error(where, "choosing between function values at run time needs a declared function type, "
                      "such as fn(int) -> int f = a if c else b");
+    if (record(a) && record(b) && record(a)->worker && record(b)->worker)
+        error(where, "thread handles belong to different worker specializations");
     error(where, "incompatible types %s and %s, use an explicit cast", type_string(a), type_string(b));
 }
 
@@ -3864,12 +3866,15 @@ TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects
     return id;
 }
 
-void type_task_bind_worker(TypeSolver *s, TypeTermId task, Function *worker, TypeTermId callable) {
+void type_task_bind_worker(TypeSolver *s, TypeTermId task, Function *worker, TypeTermId callable,
+                           Context *context, bool context_known) {
     const TypeTerm *arrow = type_term(s, callable);
     if (!worker || arrow->kind != FUNCTION_SHAPE || arrow->count != (unsigned)worker->count) return;
     TypeTerm *term = &s->nodes[task].term;
     if (term->kind != TASK_SHAPE) fatal("invalid worker launch shape");
     term->thread_worker = worker;
+    term->thread_context = context;
+    term->thread_context_known = context_known;
     shape_arguments(term, type_arguments_of(arrow), arrow->count);
 }
 
@@ -3878,17 +3883,21 @@ TypeTermId type_thread_from_task(TypeSolver *s, TypeTermId task, Token *site, bo
     const TypeTerm *launch = type_term(s, task);
     TypeTerm *term = &s->nodes[id].term;
     term->thread_worker = launch->thread_worker;
+    term->thread_context = launch->thread_context;
+    term->thread_context_known = launch->thread_context_known;
     term->thread_global_atomics = global_atomics;
     if (launch->thread_worker) shape_arguments(term, type_arguments_of(launch), launch->count);
     return id;
 }
 
 TypeTermId type_thread_nominal(TypeSolver *s, Type nominal, Function *worker, TypeTermId result,
-                               const TypeTermId *args, unsigned count, Token *site) {
+                               const TypeTermId *args, unsigned count, Context *context, Token *site) {
     TypeTermId id = type_thread_shape(s, result, site);
     TypeTerm *term = &s->nodes[id].term;
     term->atom = nominal;
     term->thread_worker = worker;
+    term->thread_context = context;
+    term->thread_context_known = true;
     for (unsigned j = 0; j < count; ++j)
         term->thread_global_atomics |= type_term(s, args[j])->atom == ATOMIC_REF;
     shape_arguments(term, args, count);
@@ -4479,7 +4488,7 @@ Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site)
 
 static bool thread_seed_term(TypeSolver *s, TypeTermId id, Token *site, PrincipalThreadSeed *seed) {
     const TypeTerm *term = type_term(s, id);
-    if (term->kind != THREAD_SHAPE || !term->thread_worker || term->count > MAX_ARGS) return false;
+    if (term->kind != THREAD_SHAPE || !term->thread_worker || !term->thread_context_known || term->count > MAX_ARGS) return false;
     PrincipalThreadSeed candidate = {.worker = term->thread_worker, .count = term->count,
                                      .global_atomics = term->thread_global_atomics};
     candidate.result = type_result_representation(s, term->result, site);
@@ -4493,7 +4502,12 @@ static bool thread_seed_term(TypeSolver *s, TypeTermId id, Token *site, Principa
                          seed->result != candidate.result || seed->global_atomics != candidate.global_atomics ||
                          memcmp(seed->args, candidate.args, candidate.count * sizeof(Type))))
         error(site, "thread result alternatives belong to different worker specializations");
-    *seed = candidate;
+    if (!seed->worker) *seed = candidate;
+    for (PrincipalThreadContext *c = seed->contexts; c; c = c->next)
+        if (c->context == term->thread_context) return true;
+    PrincipalThreadContext *context = allocate(sizeof(*context));
+    *context = (PrincipalThreadContext){term->thread_context, seed->contexts};
+    seed->contexts = context;
     return true;
 }
 

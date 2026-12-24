@@ -106,8 +106,8 @@ apply (sched=Scheduler(threads=3)) {
     print(finish(relay(fork(7))),await t)
 }
 """)
-        self.assertEqual(self.command("run","--no-cache").stdout,b"49 15\n")
-        report=self.command("lower").stdout
+        self.assertEqual(self.command("run","--no-cache","--require-algebraic-result").stdout,b"49 15\n")
+        report=self.command("lower","--require-algebraic-result").stdout
         self.assertIn(b"spawn task, scalar word packet",report)
         self.assertIn(b"noinline fork, typed argument frame ABI, register scalar result",report)
         self.assertIn(b"noinline relay, typed argument frame ABI, register scalar result",report)
