@@ -44,7 +44,7 @@ Ref simulation_random(Check *s, Node *n) {
     return reference(dst, I32);
 }
 
-static Token *fault_name(Node *n, uint64_t *threshold) {
+Token *simulation_fault_name(Node *n, uint64_t *threshold) {
     Node *argument = n->b;
     if (!argument || argument->name || argument->a->kind != LITERAL || argument->a->token->kind != STRING ||
         !argument->next || argument->next->name || argument->next->next)
@@ -71,13 +71,13 @@ bool simulation_excluded(Check *s, Node *n) {
     for (Import *i = s->module->imports; i; i = i->next)
         if (!i->qualified && is(i->alias, "chaos")) return false;
     uint64_t threshold;
-    fault_name(n, &threshold);
+    simulation_fault_name(n, &threshold);
     return true;
 }
 
 Ref simulation_fault(Check *s, Node *n) {
     uint64_t threshold;
-    Token *name = fault_name(n, &threshold);
+    Token *name = simulation_fault_name(n, &threshold);
     if (!simulation_active(s)) return constant(s, n->token, BOOL, 0);
     Digest d = digest(name->text, name->length);
     uint64_t hash;

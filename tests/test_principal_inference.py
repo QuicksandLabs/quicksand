@@ -175,6 +175,31 @@ print(identify(Item(1,"a")),identify(Item(2,3)))
         self.assertIn(b"only be implemented in its declaring file",
                       self.command("check","--require-algebraic-result",status=1).stderr)
 
+    def test_ordinary_chaos_preserves_exact_unreachable_branch_inference(self):
+        source = """
+faulty() {
+    if chaos("special fault",1) { panic("fault handler marker") }
+    return 31
+}
+choose() {
+    if chaos("other fault",0.5) { return "not an integer" }
+    else { return 42 }
+}
+print(faulty(),choose())
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout,b"31 42\n")
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        image = (self.work / "main").read_bytes()
+        self.assertNotIn(b"special fault", image)
+        self.assertNotIn(b"fault handler marker", image)
+        self.assertNotIn(b"other fault", image)
+        self.assertNotIn(b"not an integer", image)
+        self.assertNotIn(b"outcomes panic", self.report(source,"faulty").stdout)
+        self.assertIn(b"fault probability",self.report('bad() { return chaos("bad",2) }',"bad",1).stderr)
+        self.source('chaos(str label,int n) { return true }\nchoose() { if chaos("x",1) { return 7 } return 8 }\nprint(choose())')
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"7\n")
+
     def test_literal_and_empty_spreads_into_known_typed_rest(self):
         source = """
 generic T

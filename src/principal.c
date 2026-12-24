@@ -11,6 +11,7 @@
 #include "parallel_loop.h"
 #include "native_pins.h"
 #include "native_ops.h"
+#include "sim_actions.h"
 #include "rows.h"
 #include <string.h>
 
@@ -2353,6 +2354,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 return result;
             }
         }
+        if (builtin_named(scope->function, scope->locals, n, "chaos")) {
+            uint64_t threshold;
+            (void)simulation_fault_name(n, &threshold);
+            if (s->program->contexts || s->program->trials) {
+                if (scope->contract) error(n->token, "a simulation choice requires an effectful expression");
+                type_effect_add(s->solver, scope->effects, 0, true);
+            }
+            return type_atom(s->solver, BOOL, n->token);
+        }
         bool sleep = builtin_named(scope->function, scope->locals, n, "sleep");
         bool clock = principal_namespace(scope, n, "clock", true);
         if (sleep || (clock && (is(n->name, "now") || is(n->name, "monotonic") || is(n->name, "sleep")))) {
@@ -3125,6 +3135,7 @@ typedef struct {
     bool (*discard)(void *, const FlowBinding *, Node *, unsigned, bool *);
     void (*row_layout)(void *, unsigned, Node *, Token *);
     void (*objective)(void *, const FlowBinding *, Node *, unsigned);
+    bool (*excluded_condition)(void *, const FlowBinding *, Node *);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -3484,7 +3495,9 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             unsigned cond = driver->expression(driver_state, bindings, n->a, depth, false);
             if (cond == flow_unknown || !driver->test(driver_state, cond, n->a->token))
                 return (ResultFlow){0};
-            ResultFlow yes = collect_flow(driver, driver_state, function, bindings, n->b->a, depth + 1, loops);
+            bool excluded = driver->excluded_condition && driver->excluded_condition(driver_state, bindings, n->a);
+            ResultFlow yes = excluded ? (ResultFlow){.valid = true, .complete = true, .assigned = flow.assigned} :
+                                       collect_flow(driver, driver_state, function, bindings, n->b->a, depth + 1, loops);
             if (!yes.valid) return (ResultFlow){0};
             flow_set_outputs(driver, driver_state, flow.assigned);
             ResultFlow no = n->c ? collect_flow(driver, driver_state, function, bindings,
@@ -4409,13 +4422,21 @@ static bool symbolic_fuel_binding(void *state, const FlowBinding *bindings, Node
     return true;
 }
 
+static bool symbolic_excluded_condition(void *state, const FlowBinding *bindings, Node *n) {
+    SymbolicDriver *driver = state;
+    Program *p = driver->inference->program;
+    // With no contextual/simulation scheduler the builtin is exactly
+    // false. Keep both branches when the simulation context is open.
+    return !p->contexts && !p->trials && builtin_named(driver->scope.function, bindings, n, "chaos");
+}
+
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
     symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope,
-    symbolic_fuel_binding, symbolic_discard, symbolic_row_layout, symbolic_observation
+    symbolic_fuel_binding, symbolic_discard, symbolic_row_layout, symbolic_observation, symbolic_excluded_condition
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
