@@ -1,4 +1,4 @@
-#include "runtime.h"
+#include "header_list_api.h"
 
 void rt_text16(State *s, Value *dst, const unsigned char *text, Value *unused, uint64_t length) {
     (void)s;
