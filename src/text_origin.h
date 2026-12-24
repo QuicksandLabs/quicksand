@@ -2,6 +2,7 @@
 #define QS_TEXT_ORIGIN_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct {
     int parent;
@@ -34,6 +35,17 @@ static inline void text_origin_classify(TextOrigin *origins, unsigned char *kind
 
 static inline bool text_origin_literal(TextOrigin *origins, const unsigned char *kinds, int slot) {
     return kinds[text_origin_root(origins, slot)] == LITERAL_TEXT_ORIGIN;
+}
+
+/* A static parameter claim is an intersection over every incoming
+ * edge. Non-direct edges prove no immortal origins; no incoming edge
+ * must not admit the vacuous intersection. */
+static inline uint64_t static_argument_intersection(uint64_t current, uint64_t literal, bool direct) {
+    return direct ? current & literal : 0;
+}
+
+static inline uint64_t static_argument_finish(uint64_t current, bool seen) {
+    return seen ? current : 0;
 }
 
 static inline bool text_origin_external(TextOrigin *origins, const unsigned char *kinds, int slot) {

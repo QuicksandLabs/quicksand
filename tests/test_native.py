@@ -3627,6 +3627,39 @@ print(p.a,p.b)
         self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"abc abc\n")
         self.assertNotIn(b"flat native scalar/unique-text product result",self.command("lower").stdout)
 
+    def test_flat_product_static_text_requires_every_direct_caller(self):
+        source = """
+struct Bag {str text;str query;str replacement}
+noinline change(Bag b) {return Bag(b.text.replace(b.query,b.replacement),b.query,b.replacement)}
+let b=Bag("ababab","ab","x")
+let u=change(b)
+let v=change(Bag("zzz","z","q"))
+print(u.text,u.query,u.replacement,v.text,v.query,v.replacement,b.text)
+"""
+        expected=b"xxx ab x qqq z q ababab\n"
+        for target in ("v1","v2","v3","v4"):
+            flags=("--target="+target,)
+            self.source(source)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            report=self.command("lower",*flags).stdout
+            self.assertEqual(report.count(b"noinline change, typed argument frame ABI, flat native scalar/unique-text product result"),2)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"rt_copy",b"rt_drop",b"rt_move",b"rt_result",b"rt_copy_whole_text"):
+                self.assertNotIn(b"<"+helper+b">",asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+            self.source(source+"""
+let n=read_int(stdin)
+let dynamic=change(Bag("12 12",str(n),"y"))
+print(dynamic.text,dynamic.query,dynamic.replacement)
+""")
+            self.assertEqual(self.command("run",*flags,stdin=b"12\n").stdout,expected+b"y y 12 y\n")
+            self.assertNotIn(b"flat native scalar/unique-text product result",self.command("lower",*flags).stdout)
+            self.source(source)
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+
     def test_flat_native_packed_list_product_results(self):
         self.source("""
 dataclass Inner { list(int) values; str name }

@@ -85,6 +85,8 @@ def commands(tool, large):
                "-D", f"ALIAS_PCS={6 if large else 5}", "tests/verification/risc_copy_alias.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
                str(6 if large else 5), "--quiet", "-D", f"ORIGIN_SLOTS={4 if large else 3}", "tests/verification/text_origins.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "4",
+               "--quiet", "--multi-property", "tests/verification/static_arguments.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
                str(7 if large else 6), "--quiet", "-D", f"ARGUMENT_NODES={4 if large else 3}", "tests/verification/argument_layout.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
