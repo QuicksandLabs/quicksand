@@ -1620,6 +1620,14 @@ int64 result=0
 for i in 1..{loops} {{ result+=measure(xs,i & 63) }}
 print(result)
 """, f"{56*loops+2*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "legacy-aggregate-text-validation": Case(f"""
+struct Bag {{ str text }}
+noinline measure(Bag b) {{ return utf8(b.text).len() }}
+b=Bag("hé" * 32)
+int64 total=0
+for i in 1..{loops} {{ total+=measure(b) }}
+print(total)
+""",f"{96*loops}\n".encode()),
         "native-dead-text-alias-frames": Case(f"""
 noinline join(str a, str b) {{ return a+b }}
 noinline measure(str a, str b) {{

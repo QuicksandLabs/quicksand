@@ -339,24 +339,6 @@ static int join(State *s, Value *dst, Value parts, Value sep, Type type) {
     return OK;
 }
 
-static int validate(State *s, Value *dst, Value source, Type type, AsciiSpan span) {
-    for (int64_t i = 0; i < source.length;) {
-        if (source.stride == 1 && unit(source, i) < 128) {
-            i += (int64_t)span(data(source) + i, (size_t)(source.length - i));
-            if (i == source.length) break;
-        }
-        unsigned char buf[4] = {0};
-        size_t left = (size_t)(source.length - i);
-        size_t n = left < 4 ? left : 4;
-        for (size_t j = 0; j < n; ++j) buf[j] = unit(source, i + (int64_t)j);
-        size_t width = scalar_width(buf, n);
-        if (!width || (unqualified(type) == ASCII && width > 1)) return failure(s, E_ENCODING);
-        i += (int64_t)width;
-    }
-    replace(dst, retain(source));
-    return OK;
-}
-
 int rt_join(State *s, Value *dst, Value *v, Value *arg) {
     return join(s, dst, *v, *arg, STR);
 }
@@ -414,7 +396,7 @@ int rt_replace##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info
     return substitute(s, dst, *v, &pattern, *extra); \
 }
 
-#define TEXT_HELPERS(suffix, scan, compare, span, counter) \
+#define TEXT_HELPERS(suffix, scan, compare, counter) \
 SEARCH_HELPERS(suffix, scan, false, counter) \
 void rt_affix##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
     (void)s; \
@@ -423,16 +405,12 @@ void rt_affix##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info)
 void rt_compare_text##suffix(State *s, Value *dst, Value *a, Value *b, unsigned info) { \
     (void)s; \
     replace(dst, number(relation((info >> 8) & 255, text_order(*a, *b, compare)))); \
-} \
-int rt_validate##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
-    (void)arg; \
-    return validate(s, dst, *v, info >> 8, span); \
 }
 
 SEARCH_HELPERS(16, NULL, true, NULL)
-TEXT_HELPERS(, find_byte_baseline, compare_bytes, ascii_span, count_byte_baseline)
-TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, ascii_span_target, count_byte_target)
-TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_ascii(s), select_count(s))
+TEXT_HELPERS(, find_byte_baseline, compare_bytes, count_byte_baseline)
+TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, count_byte_target)
+TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_count(s))
 
 static inline TextSpan whole_span(unsigned char *header) {
     return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 1};

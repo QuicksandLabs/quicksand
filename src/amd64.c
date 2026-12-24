@@ -732,8 +732,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
             [TEXT_COMPARE] = SEARCH_ENTRY(rt_compare_text),
             [TEXT_AFFIX] = SEARCH_ENTRY(rt_affix),
             [TEXT_SPLIT] = SEARCH_ENTRY(rt_split),
-            [TEXT_REPLACE] = SEARCH_ENTRY(rt_replace),
-            [TEXT_VALIDATE] = SEARCH_ENTRY(rt_validate)
+            [TEXT_REPLACE] = SEARCH_ENTRY(rt_replace)
         };
 #undef SEARCH_ENTRY
         unsigned variant = text_variant(e, narrow);
@@ -2215,8 +2214,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     }
-    if (text_kernel(op) == TEXT_VALIDATE && e->function->storage[op->dst].text_home) {
-        if (!e->function->storage[op->a].text_home) fatal("invalid native validation source");
+    if (text_kernel(op) == TEXT_VALIDATE) {
+        // Legacy homes, too, contain contiguous byte text. The validator
+        // needs only data/count; the existing typed/legacy copy publishes
+        // the result after successful validation.
+        if (!!e->function->storage[op->a].text_home != !!e->function->storage[op->dst].text_home)
+            fatal("incompatible text validation homes");
         static const size_t routines[] = {rt_validate_span, rt_validate_span_target, rt_validate_span_auto};
         location(e, op->token);
         runtime_context(e, op);

@@ -1465,6 +1465,28 @@ consume()
         self.assertTextHelper(b"<rt_case_native8>", listing)
         self.assertEqual(self.command("run", stdin="xhé𐐨\n".encode()).stdout, "HÉ𐐀|7\nxhé𐐨\n".encode())
 
+    def test_validation_uses_typed_spans_even_for_legacy_aggregate_fields(self):
+        self.source(r"""
+struct Bag { str text }
+noinline inspect(Bag value) { valid=utf8(value.text); return valid.len() }
+noinline consume(Bag b,Bag c) {
+    valid=utf8(b.text)
+    match valid=utf8(c.text) { err(e)=>print(e,valid) ok(_)=>print(valid) }
+}
+noinline as_ascii(Bag b) { return ascii(b.text).len() }
+consume(Bag("old"),Bag("\xff"))
+consume(Bag("old"),Bag("hé"))
+print(inspect(Bag("hé")),as_ascii(Bag("abc")))
+match as_ascii(Bag("hé")) { err(e)=>print(e) ok(v)=>print(v) }
+""")
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,
+                             "InvalidEncoding old\nhé\n3 3\nInvalidEncoding\n".encode())
+            listing=self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertIn(b"<rt_validate_span",listing)
+            for legacy in (b"<rt_validate>",b"<rt_validate_auto>",b"<rt_validate_target>"):
+                self.assertNotIn(legacy,listing)
+
     def test_native_validation_failure_preserves_prior_value(self):
         self.source("""
 consume() {
