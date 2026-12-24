@@ -204,7 +204,8 @@ static const char *instruction(Program *p, Instruction *op) {
     case IF_CPU: return "CPU dispatch test";
     case INVOKE:
         if (op->tail == TAIL_LOOP) return format("tail loop %s", op->callee->function->name->text);
-        if (op->tail == TAIL_CALL) return format("tail jump %s", op->callee->function->name->text);
+        if (op->tail == TAIL_CALL) return format("tail jump %s%s", op->callee->function->name->text,
+                                               op->callee->typed_plain_packet ? ", native word exchange" : "");
         if (op->callee->function->parallel) return "parallel counted loop, single chunk on caller";
         if (inline_call(op)) return format("inline %s", op->callee->function->name->text);
         if (op->callee->compact_call) {
@@ -215,7 +216,7 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
         if (op->callee->typed_arguments) {
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
                           op->callee->typed_table_arguments ? ", borrowed native table arguments (one pointer)" : "",
@@ -236,7 +237,8 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_register_result ? ", register scalar result" : "",
                           op->callee->typed_register_arguments == 1 ? ", 1-word register arguments" :
                           op->callee->typed_register_arguments == 2 ? ", 2-word register arguments" : "",
-                          (op->callee->typed_text_unique_result || op->callee->typed_list_unique_result) ? ", statically unique result owner" : "");
+                          (op->callee->typed_text_unique_result || op->callee->typed_list_unique_result) ? ", statically unique result owner" : "",
+                          op->callee->typed_plain_packet ? ", native word result packet" : "");
         }
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);

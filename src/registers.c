@@ -2166,6 +2166,78 @@ static void select_foreign_words(Program *p) {
     }
 }
 
+/* Ordinary executable tail components use the same scalar word
+ * exchange as C exports. Only closed sibling graphs can share a
+ * result packet: mixed managed signatures and indirect entry edges
+ * retain their existing convention until separately migrated. */
+static void select_plain_tail_components(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
+        p->threaded || p->contexts || p->cpu_regions || p->trials) return;
+    bool any = false;
+    for (Instance *i = p->instances; i && !any; i = i->next)
+        any = i->tail_slots != 0;
+    if (!any) return;
+    typedef struct { unsigned ordinal; bool member, eligible; } Choice;
+    Choice *choices = allocate((size_t)p->instance_count * sizeof(*choices));
+    unsigned n = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (n >= (unsigned)p->instance_count) fatal("invalid native tail component inventory");
+        choices[n].ordinal = i->ordinal;
+        i->ordinal = n++;
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->tail == TAIL_CALL)
+                choices[i->ordinal].member = choices[op->callee->ordinal].member = true;
+    for (Instance *i = p->instances; i; i = i->next)
+        choices[i->ordinal].eligible = choices[i->ordinal].member && i != p->main &&
+            !i->compact_call && foreign_word_signature(i);
+    bool changed;
+    do {
+        changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            Choice *source = choices + i->ordinal;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup) {
+                    Choice *target = choices + r->cleanup->ordinal;
+                    changed |= target->eligible;
+                    target->eligible = false;
+                }
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (direct_argument_edge(op) || (op->tail == TAIL_LOOP && op->callee == i)) continue;
+                if (op->tail == TAIL_CALL) {
+                    Choice *target = choices + op->callee->ordinal;
+                    if (!source->eligible || !target->eligible) {
+                        changed |= source->eligible || target->eligible;
+                        source->eligible = target->eligible = false;
+                    }
+                    continue;
+                }
+                if (op->callee) {
+                    Choice *target = choices + op->callee->ordinal;
+                    changed |= target->eligible;
+                    target->eligible = false;
+                }
+                for (size_t j = 0; j < target_count(op); ++j) {
+                    Choice *target = choices + target_at(op, j)->ordinal;
+                    changed |= target->eligible;
+                    target->eligible = false;
+                }
+            }
+        }
+    } while (changed);
+    for (Instance *i = p->instances; i; i = i->next) {
+        bool native = choices[i->ordinal].eligible;
+        bool inspect = native || i->typed_plain_packet;
+        i->typed_plain_packet = native;
+        if (native) i->typed_arguments = true;
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->callee && choices[op->callee->ordinal].eligible) inspect = true;
+        if (inspect) reset_argument_storage(i);
+    }
+    for (Instance *i = p->instances; i; i = i->next) i->ordinal = choices[i->ordinal].ordinal;
+}
+
 void select_typed_arguments(Program *p) {
     // Typed C adapters send scalar words directly. Do not introduce a
     // generic Value argument packet to transport the new result ABI.
@@ -2184,7 +2256,11 @@ void select_typed_arguments(Program *p) {
     if (p->arch == ARCH_AMD64 && p->has_tasks && !p->coverage && !p->testing && !p->library && !p->cpu_regions)
         select_word_task_packets(p);
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
-        p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
+        p->contexts || p->cpu_regions) return;
+    if (!mixed_argument_program(p)) {
+        select_plain_tail_components(p);
+        return;
+    }
     bool any_result = false, text_views = false, text_signatures = false;
     for (Instance *i = p->instances; i && !text_signatures; i = i->next) {
         text_signatures = string(i->result) || i->typed_product_text;
@@ -2255,6 +2331,7 @@ void select_typed_arguments(Program *p) {
             i->reads_cpu = 0;
         }
     }
+    select_plain_tail_components(p);
 }
 
 /* Select a closed direct-call component. A whole-text field is a static

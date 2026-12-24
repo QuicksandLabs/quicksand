@@ -595,15 +595,26 @@ run()
 noinline show(int n) { print(n); return n+1 }
 relay(int n) { become show(n) }
 """
-        self.source(declarations + "print(show(21), [1])\n")
-        self.assertNotIn(b"noinline show, typed argument frame ABI", self.command("lower").stdout)
+        tail = declarations + "print(relay(21), [1])\n"
+        self.source(tail)
+        report = self.command("lower").stdout
+        self.assertIn(b"tail jump show, native word exchange", report)
+        self.assertIn(b"native word result packet", report)
         self.command("build", "-j4")
+        tail_image = (self.work / "main").read_bytes()
+        self.assertEqual(self.command("run").stdout, b"21\n22 [1]\n")
         self.source(declarations.replace("relay(int n) { become show(n) }\n", "") + "print(show(21), [1])\n")
-        self.assertIn(b"noinline show, typed argument frame ABI", self.command("lower").stdout)
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline show, typed argument frame ABI", report)
+        self.assertNotIn(b"native word result packet", report)
         self.command("build", "-j4")
         warm = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j1")
         self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, b"21\n22 [1]\n")
+        self.source(tail)
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), tail_image)
         self.assertEqual(self.command("run").stdout, b"21\n22 [1]\n")
 
     def test_whole_text_typed_arguments_and_view_fallback(self):

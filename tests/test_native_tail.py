@@ -74,8 +74,12 @@ list(int) err panic up(int n, list(int) ys) {
             self.assertRegex(code, rf"jmp 0x[0-9a-f]+ <{callee}>")
             self.assertNotIn("call ", code)
         self.assertNotIn("rt_tail", first)
+        self.assertNotIn("rt_word_tail", first)
         self.output(program + "\nprint([1])", "true true\n[1]\n")
-        self.assertIn("rt_tail_leave", self.listing())
+        native = self.listing()
+        self.assertIn("rt_word_tail_leave", native)
+        self.assertNotIn("rt_tail_leave", native)
+        self.assertNotIn("rt_tail_enter", native)
         self.source(program)
         self.assertEqual(self.listing(), first)
 
@@ -89,12 +93,37 @@ list(int) err panic up(int n, list(int) ys) {
         first = self.listing()
         for name in ("one", "two", "three"):
             code = body(first, name)
-            self.assertIn("<rt_tail_begin>", code)
-            self.assertIn("<rt_tail_enter>", code)
-            self.assertIn("<rt_tail_leave>", code)
+            self.assertIn("<rt_word_tail_begin>", code)
+            self.assertIn("<rt_word_tail_leave>", code)
+            self.assertNotIn("<rt_tail_begin>", code)
+            self.assertNotIn("<rt_tail_enter>", code)
+            self.assertNotIn("<rt_tail_leave>", code)
         self.assertEqual(self.listing(), first)
         self.assertEqual(self.listing("--no-cache"), first)
         self.assertIn(b"tail jump two", self.command("lower").stdout)
+
+    def test_native_record_sibling_tails_in_ordinary_executable(self):
+        self.output("""
+struct Pair { int a; double b }
+first(Pair p,int n) {
+    if n <= 0 { return p }
+    become second(n-1,p.a,p.b)
+}
+second(int n,int a,double b) {
+    if n <= 0 { return Pair(a,b) }
+    become first(Pair(a,b+0.5),n-1)
+}
+v = first(Pair(-123,1.0),100001)
+print(v.a,v.b)
+print([1,2])
+""", "-123 25001.0\n[1, 2]\n")
+        listing = self.listing()
+        for name in ("first", "second"):
+            code = body(listing, name)
+            self.assertIn("<rt_word_tail_begin>", code)
+            self.assertIn("<rt_word_tail_leave>", code)
+            self.assertNotIn("<rt_tail_enter>", code)
+        self.assertEqual(self.listing("--no-cache"), listing)
 
     def test_large_mixed_arguments_and_incoming_stack_reuse(self):
         for count in (1, 15, 31, 64):
