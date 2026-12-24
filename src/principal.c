@@ -2015,7 +2015,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return type_named_tuple_shape(s->solver, fields, names, count, n->token);
     }
     case GENERATOR: case COMPREHENSION: case QUANTIFIER:
-        return principal_generator(s, scope, n, depth, false);
+        return principal_generator(s, scope, n, depth, n->kind == GENERATOR);
     case RANGE: {
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         unsigned right = expression_type(s, scope, n->b, depth + 1);
