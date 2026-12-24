@@ -495,9 +495,47 @@ static Record *view_list_base(Type type) {
     return item ? item->view_of : NULL;
 }
 
+/* A mutable field can have a structurally typed callable layout. Its
+ * receiver projection supplies the arrow as a lower bound; adding the
+ * replacement as another lower bound would widen the storage rather than
+ * checking it. Resolve only one established arrow, and revalidate it
+ * after saturation so a late conflicting projection cannot be ignored. */
+static TypeTermId callable_storage_target(const TypeSolver *s, TypeTermId storage) {
+    const TypeSlot *slot = &s->nodes[storage];
+    if (slot->term.kind == FUNCTION_SHAPE) return storage + 1;
+    if (slot->term.kind != VARIABLE_SHAPE) return 0;
+    TypeTermId target = 0;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        const TypeTerm *term = &s->nodes[lower].term;
+        if (term->kind == VARIABLE_SHAPE || (term->kind == ATOM_SHAPE && term->atom == NEVER)) continue;
+        if (term->kind != FUNCTION_SHAPE || (target && target != lower + 1)) return 0;
+        target = lower + 1;
+    }
+    return target;
+}
+
+static bool solve_callable_stores(TypeSolver *s) {
+    bool changed = false;
+    for (TypeStore *bound = s->stores; bound; bound = bound->next) {
+        if (bound->callable_target_plus_one || bound->kind != STORE_ELEMENT) continue;
+        TypeTermId target = callable_storage_target(s, bound->edge.upper);
+        if (!target) continue;
+        bound->callable_target_plus_one = target;
+        type_require_subtype(s, bound->edge.lower, target - 1, bound->site);
+        changed = true;
+    }
+    return changed;
+}
+
 void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId row) {
     unsigned char *memo = latent_effect_memo(s, latent);
     for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
+        if (bound->callable_target_plus_one) {
+            if (callable_storage_target(s, bound->edge.upper) != bound->callable_target_plus_one)
+                unsupported(bound->site, "an unstable callable storage layout in principal inference");
+            continue;
+        }
         Type value = type_single_atom(s, bound->edge.lower);
         Type storage = type_single_atom(s, bound->edge.upper);
         const TypeTerm *source = type_term(s, bound->edge.lower);
@@ -3376,7 +3414,7 @@ void type_solve(TypeSolver *s) {
     do {
         do {
             next = solve_type_edges(s, next);
-        } while (solve_dimensions(s) || solve_operations(s, false) || solve_operations(s, true) ||
+        } while (solve_dimensions(s) || solve_callable_stores(s) || solve_operations(s, false) || solve_operations(s, true) ||
                  solve_deferred_application(s, false));
         defaulted = false;
         for (TypeDefault *entry = s->defaults; entry; entry = entry->next) {

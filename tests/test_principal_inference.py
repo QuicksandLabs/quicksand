@@ -976,6 +976,32 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_callable_field_assignment_preserves_declared_arrow(self):
+        source="""
+dataclass Button { str label; fn(int) -> int panic action }
+class Panel { Button left; Button right; int total }
+inc(int x) { return x + 1 }
+work() {
+    mut b=Button("left",inc)
+    b.action=(n) { return n - 2 }
+    mut p=Panel(b,Button("right",inc),0)
+    p.total += p.left.action(12) + p.right.action(3)
+    return p.total
+}
+print(work())
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"work: algebraic result int",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"14\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        for replacement in ('(n) { return "bad" }','(bool n) { return 1 }','(n) { print(n); return n }'):
+            self.source(source.replace('(n) { return n - 2 }',replacement))
+            self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_interface_labels_and_defaults_follow_contract(self):
         source="""
 interface Price { int cost(int units=7) }

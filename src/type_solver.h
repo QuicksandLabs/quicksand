@@ -53,6 +53,7 @@ typedef struct TypeStore {
     struct TypeStore *next;
     TypeStoreKind kind;
     unsigned latent_row_plus_one;
+    TypeTermId callable_target_plus_one;
 } TypeStore;
 
 typedef enum {
