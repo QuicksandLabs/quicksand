@@ -1773,6 +1773,30 @@ run()
         self.assertEqual(self.command("run", stdin=b"hello\n").stdout, b"HELLO 5\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b" 0\n")
 
+    def test_scalar_reductions_in_legacy_aggregate_homes_use_native_packet(self):
+        self.source("""
+struct Bag { list(int8) xs; list(wrap int8) ys; list(double) zs }
+noinline amount(Bag b) { return sum(b.xs) }
+noinline wrapsum(Bag b) { return sum(b.ys) }
+noinline real(Bag b) { return sum(b.zs) }
+noinline work(int8 n) {
+    b=Bag([n,10],[(wrap int8)n,(wrap int8)10],[1.25,-2.5])
+    match amount(b) { ok(v)=>print(v) panic(e)=>print(e) }
+    print(wrapsum(b),real(b))
+}
+work(4)
+work(120)
+""")
+        expected=b"14\n14 -1.25\nIntegerOverflow\n-126 -1.25\n"
+        for target in ("v1","v2","v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run","--target="+target).stdout,expected)
+                listing=self.command("build","--target="+target,"--asm","--no-cache").stdout
+                for helper in (b"rt_sum_packed_i8",b"rt_sum_packed_f64",b"rt_wrap_packed8"):
+                    self.assertIn(b"<"+helper+b">",listing)
+                for helper in (b"rt_sum_i8",b"rt_sum_f64",b"rt_wrap8",b"rt_narrow8"):
+                    self.assertNotIn(b"<"+helper+b">",listing)
+
     def test_whole_text_argument_branch_provenance(self):
         source = """
 noinline count_text(tainted str text) { return text.len() }

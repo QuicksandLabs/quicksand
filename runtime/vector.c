@@ -55,33 +55,6 @@ MODULAR_SUM(wide64, uint64_t, 32, AVX2(wide64))
 #define WIDE(s) ((s)->cpu >= 3)
 #endif
 
-#define WRAPPING_SUM(bits, lane) \
-static inline __attribute__((always_inline)) int wrap##bits(Value *dst, Value *v, Type type, bool wide) { \
-    size_t n = (size_t)v->length; \
-    const unsigned char *p = data(*v); \
-    uint64_t sum = 0; \
-    if (v->stride == sizeof(lane)) { \
-        sum = wide && n >= WIDE_SUM_BYTES / sizeof(lane) ? wide##bits(p, n) : sum##bits(p, n); \
-    } else { \
-        for (int64_t i = 0; i < v->length; ++i) { \
-            lane x; \
-            __builtin_memcpy(&x, p + i * v->stride, sizeof(x)); \
-            sum += x; \
-        } \
-    } \
-    replace(dst, number(normalize(type, sum))); \
-    return OK; \
-} \
-int rt_wrap##bits(State *s, Value *dst, Value *v, Value *unused, unsigned info) { \
-    (void)unused; \
-    return wrap##bits(dst, v, element(info), WIDE(s)); \
-} \
-int rt_narrow##bits(State *s, Value *dst, Value *v, Value *unused, unsigned info) { \
-    (void)s; \
-    (void)unused; \
-    return wrap##bits(dst, v, element(info), false); \
-}
-
 #define PACKED_WRAPPING_SUM(bits, lane) \
 uint64_t rt_wrap_packed##bits(State *s, const unsigned char *p, size_t count, unsigned info) { \
     uint64_t sum = WIDE(s) && count >= WIDE_SUM_BYTES / sizeof(lane) ? \
@@ -97,24 +70,6 @@ PACKED_WRAPPING_SUM(8, uint8_t)
 PACKED_WRAPPING_SUM(16, uint16_t)
 PACKED_WRAPPING_SUM(32, uint32_t)
 PACKED_WRAPPING_SUM(64, uint64_t)
-
-WRAPPING_SUM(8, uint8_t)
-WRAPPING_SUM(16, uint16_t)
-WRAPPING_SUM(32, uint32_t)
-WRAPPING_SUM(64, uint64_t)
-
-#define CHECKED_SUM(name, lane) \
-int rt_sum_##name(State *s, Value *dst, Value *v) { \
-    const unsigned char *p = data(*v); \
-    lane sum = 0; \
-    for (int64_t i = 0; i < v->length; ++i) { \
-        lane x; \
-        __builtin_memcpy(&x, p + i * v->stride, sizeof(x)); \
-        if (__builtin_add_overflow(sum, x, &sum)) return failure(s, P_OVERFLOW); \
-    } \
-    replace(dst, number((uint64_t)sum)); \
-    return OK; \
-}
 
 #define PACKED_CHECKED_SUM(name, lane) \
 ScalarNumber rt_sum_packed_##name(State *s, const unsigned char *p, size_t count) { \
@@ -139,29 +94,6 @@ PACKED_CHECKED_SUM(u32, uint32_t)
 PACKED_CHECKED_SUM(i64, int64_t)
 PACKED_CHECKED_SUM(u64, uint64_t)
 
-CHECKED_SUM(i8, int8_t)
-CHECKED_SUM(u8, uint8_t)
-CHECKED_SUM(i16, int16_t)
-CHECKED_SUM(u16, uint16_t)
-CHECKED_SUM(i32, int32_t)
-CHECKED_SUM(u32, uint32_t)
-CHECKED_SUM(i64, int64_t)
-CHECKED_SUM(u64, uint64_t)
-
-#define FLOAT_SUM(name, lane) \
-int rt_sum_##name(State *s, Value *dst, Value *v) { \
-    (void)s; \
-    const unsigned char *p = data(*v); \
-    lane sum = 0; \
-    for (int64_t i = 0; i < v->length; ++i) { \
-        lane x; \
-        __builtin_memcpy(&x, p + i * v->stride, sizeof(x)); \
-        sum += x; \
-    } \
-    replace(dst, number(bits_real(sum))); \
-    return OK; \
-}
-
 #define PACKED_FLOAT_SUM(name, lane) \
 ScalarNumber rt_sum_packed_##name(State *s, const unsigned char *p, size_t count) { \
     (void)s; \
@@ -176,9 +108,6 @@ ScalarNumber rt_sum_packed_##name(State *s, const unsigned char *p, size_t count
 
 PACKED_FLOAT_SUM(f32, float)
 PACKED_FLOAT_SUM(f64, double)
-
-FLOAT_SUM(f32, float)
-FLOAT_SUM(f64, double)
 
 static AVX2(wide_find) size_t wide_find(const unsigned char *p, size_t n, unsigned char byte) {
     __m256i needle = _mm256_set1_epi8((char)byte);

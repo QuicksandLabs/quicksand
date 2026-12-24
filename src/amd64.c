@@ -803,19 +803,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
             return split[index][(op->imm >> 16) != 4];
         }
         if ((op->imm >> 8) != SUM) return numeric ? rt_extreme : rt_extreme_text;
-        if (item & WRAP) {
-            static const size_t wide[] = {rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64};
-            static const size_t small[] = {rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64};
-            unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
-            if (lane >= 4) fatal("invalid wrapping reduction");
-            return narrow ? small[lane] : wide[lane];
-        }
-        static const size_t sums[] = {
-            rt_sum_i8, rt_sum_u8, rt_sum_i16, rt_sum_u16, rt_sum_i32, rt_sum_u32,
-            rt_sum_i64, rt_sum_u64, rt_sum_f32, rt_sum_f64
-        };
-        if (!integer(item) && !floating(item)) fatal("invalid sum type");
-        return sums[unqualified(item) - I8];
+        fatal("scalar sum must use a native contiguous packet");
     }
     case SORT:
         switch (element_bytes(item)) {
@@ -2742,15 +2730,27 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == REDUCE && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home ||
-                            e->function->storage[op->a].fixed_array)) {
+    bool native_sum = op->op == REDUCE && op->imm >> 8 == SUM && !op->b && !op->c &&
+                      (instruction_type(op->imm) & LIST) &&
+                      (integer(element(instruction_type(op->imm))) || floating(element(instruction_type(op->imm))));
+    if (op->op == REDUCE && (native_sum || e->function->storage[op->a].list_home ||
+                            e->function->storage[op->a].slice_home || e->function->storage[op->a].fixed_array)) {
         unsigned reduction = (unsigned)(op->imm >> 8);
         if ((reduction != SUM && reduction != MINIMUM && reduction != MAXIMUM) || op->b || op->c)
             fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
         if (reduction == SUM && inline_fixed_sum(e, op, item)) return;
         runtime_context(e, op);
-        packed_span(e, op->a);
+        Storage source = e->function->storage[op->a];
+        if (source.list_home || source.slice_home || source.fixed_array) packed_span(e, op->a);
+        else {
+            // Scalar language slices are contiguous. Legacy container
+            // homes may still carry a descriptor, but the reduction ABI
+            // accepts only its native data pointer and element count.
+            unsigned base = displacement(e, op->a);
+            frame_access(e, 0x8b, SI, base);
+            frame_access(e, 0x8b, DX, base + 16);
+        }
         if (reduction != SUM) {
 #define EXTREME_ENTRIES(name) rt_extreme_packed_##name
             static const size_t extremes[] = {

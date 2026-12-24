@@ -34,8 +34,6 @@ int rt_leave(State *, Value *, size_t);
 int rt_replace(State *, Value *, Value *, Value *, unsigned, Value *);
 void foreign_tests(void);
 typedef int Operation(State *, Value *, Value *, Value *, unsigned);
-Operation rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64;
-Operation rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64;
 Operation rt_sort8, rt_sort16, rt_sort32, rt_sort64, rt_sort_text;
 Operation rt_view_list, rt_view_at;
 Operation rt_transcode, rt_set16, rt_case;
@@ -57,9 +55,8 @@ SUM_PROTOTYPES(f64);
 #undef SUM_PROTOTYPES
 
 typedef ScalarNumber PackedSum(State *, const unsigned char *, size_t);
-typedef int GenericSum(State *, Value *, Value *);
 typedef uint64_t PackedWrap(State *, const unsigned char *, size_t, unsigned);
-#define PACKED_SUM_PROTOTYPES(name) PackedSum rt_sum_packed_##name; GenericSum rt_sum_##name
+#define PACKED_SUM_PROTOTYPES(name) PackedSum rt_sum_packed_##name
 PACKED_SUM_PROTOTYPES(i8);
 PACKED_SUM_PROTOTYPES(u8);
 PACKED_SUM_PROTOTYPES(i16);
@@ -72,6 +69,7 @@ PACKED_SUM_PROTOTYPES(f32);
 PACKED_SUM_PROTOTYPES(f64);
 #undef PACKED_SUM_PROTOTYPES
 PackedWrap rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64;
+PackedWrap rt_narrow_packed8, rt_narrow_packed16, rt_narrow_packed32, rt_narrow_packed64;
 
 
 static uint64_t seed = 0x91ec17210967ull;
@@ -3094,23 +3092,46 @@ static void packed_list_layout(State *s) {
             static PackedSum *const packed_sums[] = {rt_sum_packed_i8, rt_sum_packed_u8, rt_sum_packed_i16,
                 rt_sum_packed_u16, rt_sum_packed_i32, rt_sum_packed_u32, rt_sum_packed_i64, rt_sum_packed_u64,
                 rt_sum_packed_f32, rt_sum_packed_f64};
-            static GenericSum *const generic_sums[] = {rt_sum_i8, rt_sum_u8, rt_sum_i16, rt_sum_u16,
-                rt_sum_i32, rt_sum_u32, rt_sum_i64, rt_sum_u64, rt_sum_f32, rt_sum_f64};
-            Value sum = {0};
             ScalarNumber p = packed_sums[t - I8](s, packed_data(&xs), xs.length);
-            int status = generic_sums[t - I8](&reference, &sum, &generic);
-            assert((p.reason == R_OK) == (status == OK));
-            if (status) {
-                assert(p.reason == reference.problem && s->problem == reference.problem);
+            uint64_t expected = 0;
+            bool overflow = false;
+            if (t == F32) {
+                float acc = 0;
+                for (int64_t j = 0; j < generic.length; ++j)
+                    acc += (float)real_bits(list_value(generic, j, t).bits);
+                expected = bits_real(acc);
+            } else if (t == F64) {
+                double acc = 0;
+                for (int64_t j = 0; j < generic.length; ++j)
+                    acc += real_bits(list_value(generic, j, t).bits);
+                expected = bits_real(acc);
+            } else if (unsigned_type(t)) {
+                for (int64_t j = 0; j < generic.length; ++j) {
+                    uint64_t next = list_value(generic, j, t).bits;
+                    if (next > maximum(t) - expected) { overflow = true; break; }
+                    expected += next;
+                }
+            } else {
+                __int128_t acc = 0;
+                for (int64_t j = 0; j < generic.length; ++j) {
+                    acc += signed_bits(list_value(generic, j, t).bits);
+                    if (acc < -(__int128_t)negative_limit(t) || acc > (__int128_t)maximum(t)) {
+                        overflow = true; break;
+                    }
+                }
+                expected = (uint64_t)acc;
+            }
+            assert((p.reason == R_OK) == !overflow);
+            if (overflow) {
+                assert(p.reason == P_OVERFLOW && s->problem == P_OVERFLOW);
                 rt_catch(s, NULL);
-                rt_catch(&reference, NULL);
-            } else assert(p.bits == sum.bits);
+            } else assert(p.bits == expected);
             if (integer(t)) {
                 static PackedWrap *const wraps[] = {rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64};
-                static Operation *const old[] = {rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64};
                 unsigned lane = (t - I8) / 2;
-                assert(!old[lane](&reference, &sum, &generic, NULL, type | WRAP));
-                assert(wraps[lane](s, packed_data(&xs), xs.length, type | WRAP) == sum.bits);
+                uint64_t modular = 0;
+                for (int64_t j = 0; j < generic.length; ++j) modular += list_value(generic, j, t).bits;
+                assert(wraps[lane](s, packed_data(&xs), xs.length, type | WRAP) == normalize(t, modular));
             }
         }
         rt_copy_packed(&saved, &xs);
@@ -3341,8 +3362,8 @@ static void search_views(State *s) {
 static void vector_tails(State *s) {
     unsigned cpu = cpu_level();
     s->facilities = cpu_facilities();
-    Operation *wide[] = {rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64};
-    Operation *narrow[] = {rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64};
+    PackedWrap *wide[] = {rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64};
+    PackedWrap *narrow[] = {rt_narrow_packed8, rt_narrow_packed16, rt_narrow_packed32, rt_narrow_packed64};
     unsigned char bytes[8192];
     for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = (unsigned char)random_bits();
     for (size_t len = 0; len <= 512; ++len) {
@@ -3370,14 +3391,11 @@ static void vector_tails(State *s) {
                        .length = (int64_t)len, .stride = (int64_t)step};
             uint64_t expected = 0;
             for (size_t j = 0; j < len; ++j) expected += list_value(v, (int64_t)j, t).bits;
-            Value result = {0};
             s->cpu = 1;
             unsigned index_type = (t - I8) / 2;
-            assert(!narrow[index_type](s, &result, &v, NULL, t | WRAP | LIST));
-            assert(result.bits == normalize(t, expected));
+            assert(narrow[index_type](s, data(v), len, t | WRAP | LIST) == normalize(t, expected));
             s->cpu = cpu;
-            assert(!wide[index_type](s, &result, &v, NULL, t | WRAP | LIST));
-            assert(result.bits == normalize(t, expected));
+            assert(wide[index_type](s, data(v), len, t | WRAP | LIST) == normalize(t, expected));
         }
     }
 }

@@ -3046,7 +3046,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[packed_search_list(op)].pinned = true;
                 touch(&ranges[packed_search_needle(op)], pc, block, weight, false);
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
-            } else if (whole_owner && packed_lists && packed_reduction(op)) {
+            } else if (packed_reduction(op) && ((whole_owner && packed_lists) || op->imm >> 8 == SUM)) {
                 ranges[op->a].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (op->op == GET && fn->storage[op->a].view_list_home) {
@@ -3397,7 +3397,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             if (op->op == VIEW && (fn->storage[op->dst].borrowed_list || op->slice_plan == SLICE_COPY) &&
                 !op->scratch && fn->call_stack_bytes < 16)
                 fn->call_stack_bytes = 16;
-            if (packed_reduction(op) && !compact_list_storage(&fn->storage[op->a])) ranges[op->dst].pinned = true;
+            if (packed_reduction(op) && op->imm >> 8 != SUM && !compact_list_storage(&fn->storage[op->a]))
+                ranges[op->dst].pinned = true;
             int mutated = packed_mutation_list(op);
             if (mutated && !compact_list_storage(&fn->storage[mutated])) {
                 if (op->op == POP || op->op == REMOVE) ranges[op->dst].pinned = true;
