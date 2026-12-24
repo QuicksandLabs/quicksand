@@ -352,18 +352,53 @@ let h = halves(2.0)
 print([v * 10.0 for v in h])
 """, "5 5\n1\n4\n9\n16\n-1\n1\n4\n1.75\n[20.0, 10.0, 5.0, 2.5]\n")
 
+    def test_generator_methods_and_records_are_kept_in_frames(self):
+        self.output("""
+struct Point {
+    int x
+    int y
+}
+class Grid {
+    int w
+    int h
+
+    cells(int row) {
+        for c in 0..w - 1 { perform Yield(row * 10 + c) }
+    }
+
+    all() {
+        for r in 0..h - 1 { this.cells(r) }
+    }
+}
+walk(Point start, int steps) {
+    mut p = start
+    for i in 1..steps {
+        p.x += 1
+        p.y += i
+        perform Yield(p.x * 100 + p.y)
+    }
+}
+let grid = Grid(3, 2)
+let g = grid.all()
+print(g.next() ?? -1)
+for x in g { print(x) }
+let w = walk(Point(1, 2), 3)
+for v in w { print(v) }
+print(sum(grid.all()))
+""", "0\n1\n2\n10\n11\n12\n203\n305\n408\n36\n")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("evens(list(int) xs) {\n    for x in xs { perform Yield(x) }\n}\nlet g = evens([1])\nlet h = g\n",
                     "a stored generator that keeps a list or string argument is only consumed by a for loop or next()")
         self.reject("evens(list(int) xs) {\n    for x in xs { perform Yield(x) }\n}\nshow(g) { for x in g { print(x) } }\n"
-                    "show(evens([1]))\n", "a generator value whose function takes something other than a declared number or bool")
+                    "show(evens([1]))\n", "a generator value whose function takes something other than a number, bool or record of them")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
                     "for x in g { print(x) }\n", "a loop other than a counted range or a named list")
         self.reject("gen(int n) {\n    let xs = [n, 2]\n    for x in xs { perform Yield(x) }\n}\nlet g = gen(1)\n"
                     "for x in g { print(x) }\n", "keeping a value other than")
         self.reject("gen(int n) {\n    let s = str(n)\n    perform Yield(n)\n    print(s)\n}\nlet g = gen(1)\n"
-                    "for x in g { print(x) }\n", "keeping a value other than a number or bool across a yield")
+                    "for x in g { print(x) }\n", "keeping a value other than a number, bool or record of them across a yield")
         self.reject("gen(int n) { perform Yield(str(n)) }\nlet g = gen(1)\nfor x in g { print(x) }\n",
                     "a stored generator yielding something other than a number or bool")
 
