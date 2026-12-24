@@ -177,16 +177,17 @@ static void drop_region(Region *region, Allocation *p) {
     if (!--r->count && r->retired) free_region(r);
 }
 
-static int finish_region(State *s, Value *unused, Value *meta) {
+static int finish_region(State *s, void *unused, void *payload) {
     (void)unused;
-    Storage *r = (Storage *)(uintptr_t)meta->bits;
+    Storage *r = payload;
     s->region = r->parent;
     r->retired = true;
     if (!r->count) free_region(r);
     return OK;
 }
 
-int enter_region(State *s, Value *node, Value *meta, unsigned kind, uint64_t capacity) {
+int rt_enter_region(State *s, void *node, uint64_t capacity, unsigned kind) {
+    if (kind != SCOPE_ARENA && kind != SCOPE_POOL) return failure(s, E_DENIED);
     unsigned depth = s->region ? ((Storage *)s->region)->depth + 1 : 1;
     if (depth > REGION_DEPTH || capacity > MAX_HEAP) return failure(s, E_MEMORY);
     bool pool = kind == SCOPE_POOL;
@@ -201,8 +202,7 @@ int enter_region(State *s, Value *node, Value *meta, unsigned kind, uint64_t cap
         r->available = (size_t)capacity & ~(size_t)(MIN_BLOCK - 1);
         seed_pool(r);
     }
-    *meta = number((uintptr_t)r);
     s->region = &r->allocator;
-    rt_track(s, node, meta, finish_region);
+    rt_track(s, node, r, finish_region);
     return OK;
 }

@@ -16,7 +16,7 @@ static int finish_group(State *s, GroupHome *group) {
     return (int)s->tag;
 }
 
-static int cleanup_group(State *s, Value *out, Value *opaque) {
+static int cleanup_group(State *s, void *out, void *opaque) {
     (void)out;
     return finish_group(s, (GroupHome *)(void *)opaque);
 }

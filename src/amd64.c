@@ -843,9 +843,6 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         if (type > LINES || !methods[type]) fatal("invalid string method");
         return methods[type];
     }
-    case ENTER_SCOPE:
-        if (placed_scope((unsigned)op->imm) && e->numa) return rt_numa_enter;
-        return op->imm == SCOPE_AUTHORITY ? rt_authority : fallback;
     default: return fallback;
     }
 }
@@ -3418,7 +3415,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [ROW_REVERSE] = rt_rows_reverse, [ROW_ORDER] = rt_rows_order, [ROW_SORT] = rt_rows_sort,
         [TASK_AWAIT] = rt_task_await_managed_raw,
         [PAR_UNIQUE] = rt_parallel_unique,
-        [ENTER_SCOPE] = rt_enter_scope, [EXIT_SCOPE] = rt_exit_scope, [CHARGE_WORK] = rt_charge_work,
+        [CHARGE_WORK] = rt_charge_work,
         [TAIL_DEPTH] = rt_tail_depth,
         [DB_NEW] = rt_db_new, [DB_BEGIN] = rt_db_begin, [DB_COMMIT] = rt_db_commit,
         [DB_READ] = rt_db_read, [DB_WRITE] = rt_db_write, [DB_ONLY] = rt_db_only,
@@ -3758,6 +3755,26 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, 6, op->dst);
         invoke_helper(e, op, rt_consume);
+        return;
+    case ENTER_SCOPE:
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        if (op->imm == SCOPE_AUTHORITY || op->imm == SCOPE_FUEL) {
+            address(e, DX, op->a);
+            address(e, CX, op->b);
+            invoke_helper(e, op, op->imm == SCOPE_FUEL ? rt_enter_fuel : rt_authority);
+        } else {
+            load_scalar(e, DX, op->a);
+            load_constant(e, CX, op->imm);
+            invoke_helper(e, op, placed_scope((unsigned)op->imm) && e->numa ? rt_numa_enter : rt_enter_region);
+        }
+        check(e, op->target);
+        return;
+    case EXIT_SCOPE:
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        invoke_helper(e, op, rt_exit_scope);
         return;
     case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT:
         if (op->op == GROUP_EXIT) location(e, op->token);
@@ -4216,7 +4233,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             store_scalar(e, op->dst, DX);
         typed_register_success(e, op);
         return;
-    case DB_CAP: case DB_ONLY: case EXIT_SCOPE: case OPEN_VIEW: case LENGTH:
+    case DB_CAP: case DB_ONLY: case OPEN_VIEW: case LENGTH:
     case TABLE_STEP: case TABLE_CLEAR: case TABLE_EQUAL:
     case TEXT: case TEXT16: case COMPARE: case SUBSTRING: case POINTER_EQUAL:
     case OPEN_NODES: case CLOSE_NODES: case NODE_FREE: case ARENA_RESET:

@@ -301,7 +301,7 @@ static int finish_simulation(State *s, Simulation *pool) {
     return (int)s->tag;
 }
 
-static int sim_close(State *s, Value *out, Value *opaque) {
+static int sim_close(State *s, void *out, void *opaque) {
     (void)out;
     return finish_simulation(s, (Simulation *)(void *)opaque);
 }

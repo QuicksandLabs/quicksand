@@ -151,14 +151,16 @@ static int remote_budget_word(State *s, uint64_t *out, const uint64_t *args) {
     assert(s != remote_origin && s->budget);
     Frame frame = {.parent = s->frame};
     s->frame = &frame;
-    Value node = {0}, meta = {0}, credit = number(100);
-    assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
+    Duty node = {0};
+    WorkBudget meta = {0};
+    uint64_t credit = 100;
+    assert(!rt_enter_fuel(s, &node, &credit, &meta));
     assert(!rt_charge_work(s));
     atomic_store_explicit(&remote_entered, 1, memory_order_release);
     while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
     assert(!rt_charge_work(s));
     rt_exit_scope(s, &node);
-    assert(credit.bits == 98 && !frame.duties);
+    assert(credit == 98 && !frame.duties && !meta.parent && !meta.credit && !meta.initial && !meta.remaining);
     s->frame = frame.parent;
     return word_pair(s, out, args);
 }
@@ -169,13 +171,15 @@ static int charged_word(State *s, uint64_t *out, const uint64_t *args) {
 }
 
 static void check_shared_work_budget(State *s) {
-    Value node = {0}, meta = {0}, credit = number(3);
+    Duty node = {0};
+    WorkBudget meta = {0};
+    uint64_t credit = 3;
     uint64_t handle = 0;
     uint64_t input[] = {31,11};
     remote_origin = s;
     atomic_store(&remote_entered, 0);
     atomic_store(&remote_release, 0);
-    assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
+    assert(!rt_enter_fuel(s, &node, &credit, &meta));
     assert(!rt_task_spawn_word_raw(s, &handle, input, remote_budget_word, (1u << 16) | 2));
     struct timespec begin, now;
     assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
@@ -193,15 +197,15 @@ static void check_shared_work_budget(State *s) {
     assert(rt_charge_work(s) == ERROR && s->problem == E_BUDGET);
     rt_catch(s, NULL);
     rt_exit_scope(s, &node);
-    assert(!credit.bits && !s->budget);
+    assert(!credit && !s->budget);
 
     // The lexical budget may end inside an outer scheduler. Its tasks
     // must finish borrowing it before the scope record is reclaimed.
-    credit = number(1);
-    assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
+    credit = 1;
+    assert(!rt_enter_fuel(s, &node, &credit, &meta));
     assert(!rt_task_spawn_word_raw(s, &handle, input, charged_word, (1u << 16) | 2));
     rt_exit_scope(s, &node);
-    assert(!s->budget && !credit.bits && handle);
+    assert(!s->budget && !credit && handle);
     result = rt_task_await_word_raw(s, &handle);
     assert(!result.status && result.bits == 42 && !handle);
 }

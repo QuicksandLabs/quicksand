@@ -27,7 +27,8 @@ static void unlink_block(NodeBlock *block) {
     reclaim((Allocation *)(void *)((unsigned char *)(void *)block - sizeof(Allocation)));
 }
 
-static int close_nodes(State *s, Value *out, Value *head) {
+static int close_nodes(State *s, void *out, void *payload) {
+    Value *head = payload;
     (void)s;
     (void)out;
     while (head->bits) unlink_block((NodeBlock *)(uintptr_t)head->bits);

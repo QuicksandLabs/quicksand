@@ -523,7 +523,7 @@ static int finish_scheduler(State *s, Scheduler *pool) {
     return (int)s->tag;
 }
 
-static int task_finish_scheduler(State *s, Value *out, Value *opaque) {
+static int task_finish_scheduler(State *s, void *out, void *opaque) {
     (void)out;
     return finish_scheduler(s, (Scheduler *)(void *)opaque);
 }

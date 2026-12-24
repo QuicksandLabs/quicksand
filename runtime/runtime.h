@@ -147,10 +147,11 @@ typedef struct {
 } Request;
 
 typedef int (*Entry)(State *, Value *, Value *);
+typedef int (*CleanupEntry)(State *, void *, void *);
 typedef struct {
     uint64_t next, reserved;
     void *payload;
-    Entry cleanup;
+    CleanupEntry cleanup;
 } Duty;
 _Static_assert(sizeof(Duty) == SLOT_SIZE && offsetof(Duty, reserved) == 8, "duty slot layout");
 typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
@@ -175,7 +176,7 @@ int rt_thread_start_typed(State *, uint64_t *, const void *, ThreadEntry, uint64
 int rt_thread_start_typed_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_thread_join_typed(State *, void *, uint64_t *);
 int rt_thread_join_typed_words(State *, void *, uint64_t *);
-int rt_thread_cleanup(State *, Value *, Value *) __attribute__((visibility("hidden")));
+int rt_thread_cleanup(State *, void *, void *) __attribute__((visibility("hidden")));
 #endif
 
 typedef struct PageCache {
@@ -627,13 +628,13 @@ int rt_word_tail_leave(State *s, Value *frame, size_t slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void begin_cleanup(State *s, CleanupState *saved);
 void end_cleanup(State *s, CleanupState *saved, int status);
-void cleanup_entry(State *s, Entry run, Value *value);
-void rt_track(State *s, void *node, void *payload, Entry cleanup);
+void cleanup_entry(State *s, CleanupEntry run, void *payload);
+void rt_track(State *s, void *node, void *payload, CleanupEntry cleanup);
 void rt_unwind(State *s, uint64_t checkpoint);
 void rt_consume(State *s, void *node);
-int enter_region(State *s, Value *node, Value *meta, unsigned kind, uint64_t capacity);
-int rt_enter_scope(State *s, Value *node, Value *arg, Value *meta, unsigned kind);
-void rt_exit_scope(State *s, Value *node);
+int rt_enter_region(State *s, void *node, uint64_t capacity, unsigned kind);
+int rt_enter_fuel(State *s, void *node, uint64_t *credit, WorkBudget *scope);
+void rt_exit_scope(State *s, void *node);
 int rt_charge_work(State *s);
 int rt_authority(State *s, Value *node, Value *handle, Value *meta);
 int rt_db_new(State *s, Value *dst);

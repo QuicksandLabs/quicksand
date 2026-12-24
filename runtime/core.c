@@ -276,7 +276,7 @@ void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots) {
     for (size_t i = count + 1; i < slots; ++i) frame[i] = (Value){0};
 }
 
-void rt_track(State *s, void *node, void *payload, Entry cleanup) {
+void rt_track(State *s, void *node, void *payload, CleanupEntry cleanup) {
     Duty duty = {.next = s->frame->duties, .payload = payload, .cleanup = cleanup};
     __builtin_memcpy(node, &duty, sizeof(duty));
     s->frame->duties = (uintptr_t)node;
@@ -323,10 +323,10 @@ void end_cleanup(State *s, CleanupState *saved, int status) {
     s->secondary = *secondary;
 }
 
-void cleanup_entry(State *s, Entry run, Value *value) {
+void cleanup_entry(State *s, CleanupEntry run, void *payload) {
     CleanupState saved;
     begin_cleanup(s, &saved);
-    int status = run(s, NULL, value);
+    int status = run(s, NULL, payload);
     end_cleanup(s, &saved, status);
 }
 

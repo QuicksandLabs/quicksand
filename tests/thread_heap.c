@@ -165,8 +165,8 @@ static void handoff(void) {
     }
     Frame frame = {0};
     root.frame = &frame;
-    Value node = {0}, scope = {0}, size = number(32768);
-    assert(!rt_enter_scope(&root, &node, &size, &scope, SCOPE_ARENA));
+    Duty node = {0};
+    assert(!rt_enter_region(&root, &node, 32768, SCOPE_ARENA));
     Value region = buffer(&root, 13);
     assert(!publish_value(region) && exclusive_owner(region.owner));
     assert(adopt_heap(&root, &child));

@@ -4779,6 +4779,13 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
             } else if (op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) {
                 touch(&ranges[op->dst], pc, block, weight, op->op == SAVE_DUTIES);
+            } else if (op->op == ENTER_SCOPE || op->op == EXIT_SCOPE) {
+                ranges[op->dst].pinned = true;
+                if (op->op == ENTER_SCOPE) {
+                    if (op->imm == SCOPE_FUEL || op->imm == SCOPE_AUTHORITY) {
+                        ranges[op->a].pinned = ranges[op->b].pinned = true;
+                    } else touch(&ranges[op->a], pc, block, weight, false);
+                }
             } else if (op->op == GROUP_ENTER || op->op == GROUP_ADD || op->op == GROUP_EXIT) {
                 ranges[op->dst].pinned = ranges[op->dst].compact_word = ranges[op->dst].thread_group = true;
                 ranges[op->a].pinned = true;

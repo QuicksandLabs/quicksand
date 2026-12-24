@@ -62,9 +62,9 @@ void close_caches(State *s) {
     }
 }
 
-static int restore_placement(State *s, Value *unused, Value *meta) {
+static int restore_placement(State *s, void *unused, void *payload) {
     (void)unused;
-    s->placement = (PageCache *)(uintptr_t)meta->bits;
+    s->placement = payload;
     return OK;
 }
 
@@ -83,16 +83,15 @@ PageCache *placement_cache(State *s, unsigned policy, Reason *error) {
     return cache;
 }
 
-int rt_numa_enter(State *s, Value *node, Value *arg, Value *meta, unsigned kind) {
-    if (s->region || s->request || s->authority || (kind == SCOPE_NODE && arg->bits >= NUMA_NODES))
+int rt_numa_enter(State *s, void *node, uint64_t arg, unsigned kind) {
+    if (s->region || s->request || s->authority || (kind == SCOPE_NODE && arg >= NUMA_NODES))
         return failure(s, E_DENIED);
-    unsigned policy = kind == SCOPE_NODE ? NUMA_BIND + (unsigned)arg->bits : NUMA_INTERLEAVE;
+    unsigned policy = kind == SCOPE_NODE ? NUMA_BIND + (unsigned)arg : NUMA_INTERLEAVE;
     Reason reason;
     PageCache *cache = placement_cache(s, policy, &reason);
     if (!cache) return failure(s, reason);
-    *meta = number((uintptr_t)s->placement);
+    rt_track(s, node, s->placement, restore_placement);
     s->placement = cache;
-    rt_track(s, node, meta, restore_placement);
     return OK;
 }
 

@@ -767,10 +767,11 @@ bool bind_fuel(Check *s, Node *n) {
 
 static void enter_guard(Check *s, Token *t, unsigned kind, Ref arg, Variable *borrowed) {
     Guard *guard = allocate(sizeof(Guard));
-    int node = slots(s, t, 2);
+    bool meta = kind == SCOPE_FUEL || kind == SCOPE_AUTHORITY;
+    int node = slots(s, t, meta ? 2 : 1);
     *guard = (Guard){kind, node, s->instance->slots, s->loop, borrowed, s->guards, NULL};
     s->guards = guard;
-    Instruction *op = emit(s, t, ENTER_SCOPE, node, arg.slot, node + 1, kind);
+    Instruction *op = emit(s, t, ENTER_SCOPE, node, arg.slot, meta ? node + 1 : 0, kind);
     op->reasons = 1u << (kind == SCOPE_FUEL ? E_BUDGET : kind == SCOPE_AUTHORITY ? E_DENIED : E_MEMORY);
     if (placed_scope(kind)) op->reasons |= 1u << E_DENIED;
     fallible(s, op, ERROR);

@@ -345,8 +345,8 @@ static void refusal(State *s) {
 static void pool_churn(State *s) {
     enum { COUNT = 911, CAPACITY = 65536 + 1024 + 32 };
     Allocation *blocks[COUNT] = {0};
-    Value node = {0}, meta = {0}, capacity = number(CAPACITY);
-    assert(!rt_enter_scope(s, &node, &capacity, &meta, SCOPE_POOL));
+    Duty node = {0};
+    assert(!rt_enter_region(s, &node, CAPACITY, SCOPE_POOL));
     size_t total = 0, physical = s->heap;
     assert(physical > CAPACITY);
     for (unsigned j = 0; j < 100000; ++j) {
@@ -386,9 +386,8 @@ static void pool_churn(State *s) {
 }
 
 static void arena_lifetime(State *s) {
-    Value node = {0}, meta = {0}, inner = {0}, info = {0};
-    Value zero = {0}, cap = number(1 << 18);
-    assert(!rt_enter_scope(s, &node, &zero, &meta, SCOPE_ARENA));
+    Duty node = {0}, inner = {0};
+    assert(!rt_enter_region(s, &node, 0, SCOPE_ARENA));
     Region *outer = s->region;
     Value root = {0}, text = {0}, strings = {0};
     assert(!allocate_value(s, &root, 7, 0));
@@ -403,7 +402,7 @@ static void arena_lifetime(State *s) {
         reclaim(p);
     }
     assert(s->heap > total);
-    assert(!rt_enter_scope(s, &inner, &cap, &info, SCOPE_POOL));
+    assert(!rt_enter_region(s, &inner, 1 << 18, SCOPE_POOL));
     assert(!duplicate(s, &text, literal("alive"), 1, 0));
     for (int k = 0; k < 1400; ++k) assert(!rt_append(s, &strings, &text, NULL, LIST | STR));
     assert(text.owner->references == 1401);
@@ -424,13 +423,14 @@ static void regions(State *s) {
     s->frame = &frame;
     pool_churn(s);
     arena_lifetime(s);
-    Value node = {0}, meta = {0}, cap = number(SIZE_MAX);
-    assert(rt_enter_scope(s, &node, &cap, &meta, SCOPE_POOL) == ERROR);
+    Duty node = {0};
+    uint64_t cap = SIZE_MAX;
+    assert(rt_enter_region(s, &node, cap, SCOPE_POOL) == ERROR);
     assert(!s->region && !s->heap && !frame.duties);
     rt_catch(s, NULL);
     s->limit = 256;
-    cap = number(512);
-    assert(rt_enter_scope(s, &node, &cap, &meta, SCOPE_POOL) == ERROR);
+    cap = 512;
+    assert(rt_enter_region(s, &node, cap, SCOPE_POOL) == ERROR);
     assert(!s->region && !s->heap && !frame.duties);
     rt_catch(s, NULL);
     s->limit = MAX_HEAP;
@@ -464,8 +464,8 @@ static void database_regions(State *s) {
     assert(!rt_db_write(s, &key, &shop, &original, 1));
     assert(!rt_db_begin(s, &tx, &shop));
     assert(!rt_db_write(s, &key, &tx, &next, 1));
-    Value node = {0}, meta = {0}, size = number(4096);
-    assert(!rt_enter_scope(s, &node, &size, &meta, SCOPE_POOL));
+    Duty node = {0};
+    assert(!rt_enter_region(s, &node, 4096, SCOPE_POOL));
     assert(!rt_db_read(s, &result, &shop, &key, 1) && result.bits == 11);
     assert(rt_db_write(s, &key, &shop, &next, 1) == ERROR && s->problem == E_DENIED);
     rt_catch(s, NULL);
@@ -3955,7 +3955,8 @@ static void vector_tails(State *s) {
     }
 }
 
-static int obligation(State *s, Value *unused, Value *argument) {
+static int obligation(State *s, void *unused, void *payload) {
+    Value *argument = payload;
     (void)unused;
     unsigned reason = (unsigned)argument->bits;
     argument->bits = 0;
@@ -4037,7 +4038,8 @@ static void scoped_unwind(void) {
     assert(!frame.duties);
 }
 
-static int owned_cleanup_failure(State *s, Value *unused, Value *argument) {
+static int owned_cleanup_failure(State *s, void *unused, void *payload) {
+    Value *argument = payload;
     (void)unused;
     s->line = (unsigned)argument->bits;
     argument->bits = 0;
@@ -4093,11 +4095,12 @@ static void linked_nodes(void) {
     for (int region = 0; region < 3; ++region) {
         for (int fail = 0; fail < 2; ++fail) {
             Frame frame;
-            Value anchor[2], child[2], guard[2], nodes[1024];
+            Value anchor[2], child[2], nodes[1024];
+            Duty guard;
             assert(!rt_reserve_default(&s, 128, &frame));
             if (region) {
                 unsigned kind = region == 1 ? SCOPE_ARENA : SCOPE_POOL;
-                assert(!enter_region(&s, guard, guard + 1, kind, 256 * 1024));
+                assert(!rt_enter_region(&s, &guard, 256 * 1024, kind));
             }
             uint64_t start = frame.duties;
             rt_nodes_open(&s, anchor);
@@ -4131,7 +4134,7 @@ static void linked_nodes(void) {
                 assert(frame.duties == (uintptr_t)child);
                 rt_nodes_close(&s, child);
                 assert(frame.duties == start);
-                if (region) rt_exit_scope(&s, guard);
+                if (region) rt_exit_scope(&s, &guard);
                 assert(!frame.duties && !rt_leave(&s, NULL, 0));
             }
             assert(!s.frame && !s.stack && !s.region && !s.heap && !s.tag);

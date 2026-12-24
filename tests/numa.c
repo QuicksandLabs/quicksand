@@ -65,10 +65,10 @@ static Value take(State *s, size_t bytes, unsigned policy) {
     return value;
 }
 
-static void enter(State *s, Value node[2], unsigned policy) {
-    Value arg = number(policy >= NUMA_BIND ? policy - NUMA_BIND : 0);
+static void enter(State *s, Duty *node, unsigned policy) {
+    uint64_t arg = policy >= NUMA_BIND ? policy - NUMA_BIND : 0;
     unsigned kind = policy == NUMA_INTERLEAVE ? SCOPE_INTERLEAVE : SCOPE_NODE;
-    assert(!rt_numa_enter(s, node, &arg, node + 1, kind));
+    assert(!rt_numa_enter(s, node, arg, kind));
     assert(current_cache(s)->policy == policy);
 }
 
@@ -84,35 +84,35 @@ static void finish(State *s) {
 static void policies(void) {
     Frame frame = {0};
     State s = {.limit = MAX_HEAP, .frame = &frame};
-    Value outer[2] = {0}, inner[2] = {0};
+    Duty outer = {0}, inner = {0};
     calls.home = 2;
     Value local = take(&s, 120, NUMA_BIND + 2);
     assert(calls.bound == 2 && calls.segments == 1 && calls.huge == 1);
-    enter(&s, outer, NUMA_BIND + 70);
+    enter(&s, &outer, NUMA_BIND + 70);
     Value node = take(&s, 120, NUMA_BIND + 70);
     Value big = take(&s, 3u << 20, NUMA_BIND + 70);
     assert(calls.huge == 3);
     Allocation *grown = grow_direct(&s, big.owner, 4u << 20);
     assert(grown && grown->data[0] == 0x57 && grown->data[(3u << 20) - 1] == 0x5a);
     big.owner = grown;
-    enter(&s, inner, NUMA_INTERLEAVE);
+    enter(&s, &inner, NUMA_INTERLEAVE);
     Value spread = take(&s, 120, NUMA_INTERLEAVE);
     Value large = take(&s, 40000, NUMA_INTERLEAVE);
     release(node);
     release(local);
-    rt_exit_scope(&s, inner);
+    rt_exit_scope(&s, &inner);
     unsigned before = calls.bound;
     node = take(&s, 120, NUMA_BIND + 70);
     assert(calls.bound == before);
-    rt_exit_scope(&s, outer);
+    rt_exit_scope(&s, &outer);
     assert(!s.placement);
     release(spread);
     release(node);
     release(large);
     release(big);
-    enter(&s, outer, NUMA_BIND + NUMA_NODES - 1);
+    enter(&s, &outer, NUMA_BIND + NUMA_NODES - 1);
     assert(calls.policy == NUMA_BIND + NUMA_NODES - 1);
-    enter(&s, inner, NUMA_INTERLEAVE);
+    enter(&s, &inner, NUMA_INTERLEAVE);
     rt_unwind(&s, 0);
     assert(!s.placement);
     finish(&s);
@@ -121,27 +121,27 @@ static void policies(void) {
 static void denied(void) {
     Frame frame = {0};
     State s = {.limit = MAX_HEAP, .frame = &frame};
-    Value scopes[2] = {0}, bad = number(NUMA_NODES), zero = number(0);
-    assert(rt_numa_enter(&s, scopes, &bad, scopes + 1, SCOPE_NODE) == ERROR);
+    Duty scopes = {0};
+    assert(rt_numa_enter(&s, &scopes, NUMA_NODES, SCOPE_NODE) == ERROR);
     assert(s.problem == E_DENIED && !s.mapped);
     calls.no_nodes = true;
-    assert(rt_numa_enter(&s, scopes, &zero, scopes + 1, SCOPE_INTERLEAVE) == ERROR);
+    assert(rt_numa_enter(&s, &scopes, 0, SCOPE_INTERLEAVE) == ERROR);
     assert(s.problem == E_DENIED && !s.mapped);
     calls.no_nodes = false;
     calls.denied = true;
-    assert(rt_numa_enter(&s, scopes, &zero, scopes + 1, SCOPE_NODE) == ERROR);
+    assert(rt_numa_enter(&s, &scopes, 0, SCOPE_NODE) == ERROR);
     assert(s.problem == E_DENIED && !s.mapped && !s.pages.next);
     release(take(&s, 30, NUMA_LOCAL));
     assert(s.pages.local_only);
     calls.denied = false;
-    enter(&s, scopes, NUMA_BIND);
+    enter(&s, &scopes, NUMA_BIND);
     size_t prior = s.mapped;
     calls.reject_payload = true;
     assert(!acquire(&s, 40) && s.mapped == prior);
     assert(!acquire(&s, 80000) && s.mapped == prior);
     calls.reject_payload = false;
     release(take(&s, 40, NUMA_BIND));
-    rt_exit_scope(&s, scopes);
+    rt_exit_scope(&s, &scopes);
     finish(&s);
     calls.bad_query = true;
     assert(local_policy() == NUMA_LOCAL);
@@ -176,12 +176,12 @@ static void *parallel(void *input) {
     State *s = &job->state;
     calls.home = job->home;
     s->frame = &job->frame;
-    Value binding[2] = {0};
+    Duty binding = {0};
     job->live = take(s, 140, NUMA_BIND + calls.home);
     job->direct = take(s, 40000, NUMA_BIND + calls.home);
-    enter(s, binding, NUMA_INTERLEAVE);
+    enter(s, &binding, NUMA_INTERLEAVE);
     for (unsigned i = 0; i < 3000; ++i) release(take(s, 140, NUMA_INTERLEAVE));
-    rt_exit_scope(s, binding);
+    rt_exit_scope(s, &binding);
     return NULL;
 }
 
@@ -195,11 +195,11 @@ static void handoff(void) {
         jobs[i] = (Job){.home = i % 4, .state = {.limit = MAX_HEAP, .root = &s}};
         assert(!pthread_create(&threads[i], NULL, parallel, jobs + i));
     }
-    Value node[2] = {0};
+    Duty node = {0};
     for (unsigned i = 0; i < 100; ++i) {
-        enter(&s, node, NUMA_BIND + i % 4);
+        enter(&s, &node, NUMA_BIND + i % 4);
         release(take(&s, 140, NUMA_BIND + i % 4));
-        rt_exit_scope(&s, node);
+        rt_exit_scope(&s, &node);
     }
     for (unsigned i = 0; i < THREADS; ++i) {
         assert(!pthread_join(threads[i], NULL));
@@ -254,22 +254,23 @@ static int task_location(State *s, Value *out, Value *args) {
 static void scheduled_placement(void) {
     Frame frame = {.stack_limit = MAX_STACK};
     State s = {.limit = MAX_HEAP, .frame = &frame};
-    Value node[2] = {0}, out = {0};
+    Duty node = {0};
+    Value out = {0};
     Duty scheduler = {0};
     uint64_t first = 0, second = 0;
     Value a = number(NUMA_LOCAL), b = number(NUMA_BIND + 70);
     calls.home = 2;
     assert(!rt_scheduler_open(&s, &scheduler, 1, 0));
     assert(!rt_task_spawn_managed_raw(&s, &first, &a, task_location, 1 | (1u << 16)));
-    enter(&s, node, (unsigned)b.bits);
+    enter(&s, &node, (unsigned)b.bits);
     assert(!rt_task_spawn_managed_raw(&s, &second, &b, task_location, 1 | (1u << 16)));
     assert(!rt_task_await_managed_raw(&s, &out, &first));
     assert(!out.bits && current_cache(&s)->policy == b.bits);
-    rt_exit_scope(&s, node);
-    enter(&s, node, NUMA_INTERLEAVE);
+    rt_exit_scope(&s, &node);
+    enter(&s, &node, NUMA_INTERLEAVE);
     assert(!rt_task_await_managed_raw(&s, &out, &second));
     assert(out.bits == b.bits && current_cache(&s)->policy == NUMA_INTERLEAVE);
-    rt_exit_scope(&s, node);
+    rt_exit_scope(&s, &node);
     assert(!rt_scheduler_close(&s, &scheduler));
     finish(&s);
 }

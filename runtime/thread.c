@@ -334,7 +334,7 @@ int rt_thread_join_typed_words(State *s, void *out, uint64_t *handle) {
     return join_worker(s, out, handle, w, true, true);
 }
 
-int rt_thread_cleanup(State *s, Value *out, Value *opaque) {
+int rt_thread_cleanup(State *s, void *out, void *opaque) {
     return s->join(s, out, (uint64_t *)(void *)opaque);
 }
 

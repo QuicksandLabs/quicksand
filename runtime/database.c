@@ -36,7 +36,8 @@ static bool protected(const Value *handle) {
     return cells(source(handle))[1].bits != 0;
 }
 
-static int restore_authority(State *s, Value *unused, Value *meta) {
+static int restore_authority(State *s, void *unused, void *payload) {
+    Value *meta = payload;
     (void)unused;
     s->authority = (Value *)(uintptr_t)meta->bits;
     replace(meta, (Value){0});
