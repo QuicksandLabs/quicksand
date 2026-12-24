@@ -240,6 +240,9 @@ static const char *instruction(Program *p, Instruction *op) {
                           (op->callee->typed_text_unique_result || op->callee->typed_list_unique_result) ? ", statically unique result owner" : "",
                           op->callee->typed_plain_packet && !op->callee->typed_register_result ? ", native word result packet" : "");
         }
+        if (op->callee->native_frame_register_result)
+            return format("%s%s, register scalar result", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+                          op->callee->function->name->text);
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
         return NULL;

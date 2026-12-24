@@ -246,6 +246,58 @@ int main(void) {
                        cwd=self.work, check=True, timeout=15)
         subprocess.run([self.work / "managed"], check=True, timeout=5)
 
+    def test_legacy_argument_packet_does_not_require_legacy_scalar_result(self):
+        self.source("""
+struct Bag { list(str) items; int n }
+noinline score(Bag item,int n) heap(0,static) { return item.items.len()+floordiv(item.n,n) }
+b=Bag(["ab","cd"],20)
+print(score(b,2),b)
+match score(b,0) { panic(e) => print(e) }
+print(score(b,4))
+""")
+        lower=self.command("lower").stdout
+        self.assertIn(b"noinline score, register scalar result",lower)
+        self.assertNotIn(b"noinline score, typed argument frame ABI",lower)
+        code=self.code("score")
+        self.assertIn("mov rdx, r13",code)
+        self.assertNotIn("<rt_result>",code)
+        self.command("build","--no-cache")
+        image=(self.work/"main").read_bytes()
+        self.command("build","-j4")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+        self.assertEqual(self.command("run").stdout,b"12 Bag(items=[ab, cd], n=20)\nDivisionByZero\n7\n")
+        if not shutil.which("cc"):
+            return
+        self.native_entries({"score":int(self.code("score").split()[0],16)})
+        (self.work/"legacy_input.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+typedef struct { unsigned status; uint64_t bits; } NativeResult;
+_Static_assert(sizeof(NativeResult)==16 && offsetof(NativeResult,bits)==8,"register result");
+extern NativeResult score(State *, void *, const Value *);
+int main(void) {
+    State s={.limit=MAX_HEAP,.stack_limit=MAX_STACK};
+    Value cells[2]={0}, args[]={
+        {.bits=(uintptr_t)cells,.length=2,.stride=sizeof(Value)}, {.bits=20}, {.bits=2}
+    };
+    Value saved[3];
+    memcpy(saved,args,sizeof args);
+    NativeResult r=score(&s,0,args);
+    assert(r.status==OK && r.bits==12 && !s.stack && !s.heap && !s.frame);
+    assert(!memcmp(saved,args,sizeof args));
+    args[2].bits=0;
+    r=score(&s,0,args);
+    assert(r.status==PANIC && s.problem==P_ZERO && !s.stack && !s.heap && !s.frame);
+    assert(!memcmp(saved,args,2*sizeof(Value)) && !args[2].bits);
+}
+""")
+        subprocess.run(["cc","-std=c17","-O2","-Wall","-Wextra","-Werror",
+                        "-I", ROOT/"src","-I",ROOT/"runtime","code.S","legacy_input.c","-o","legacy_input"],
+                       cwd=self.work,check=True,timeout=15)
+        subprocess.run([self.work/"legacy_input"],check=True,timeout=5)
+
     def test_native_explicit_text_copy_result_entry(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")

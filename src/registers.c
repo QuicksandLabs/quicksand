@@ -2648,58 +2648,61 @@ void select_static_stack_guards(Program *p) {
 }
 
 /* Select scalar register results before allocating caller and callee
- * homes. Managed arguments retain their proven native borrow ABI; a
- * result does not require a generic addressable slot merely because a
- * resource frame is present. Only closed direct edges are eligible. */
-static bool managed_register_candidate(Program *p, Instance *i) {
-    return i != p->main && i->typed_arguments && !i->typed_plain_packet &&
-           (i->typed_text_arguments || i->typed_list_arguments || i->typed_table_arguments) &&
+ * homes. The result ABI is independent of the argument packet: even
+ * arguments still using the legacy layout cannot require a generic
+ * scalar result slot. Only closed direct edges are eligible. */
+static bool frame_register_candidate(Program *p, Instance *i) {
+    bool arguments = i->typed_arguments ?
+        (i->typed_text_arguments || i->typed_list_arguments || i->typed_table_arguments) :
+        !i->function->receiver && i->function->inlining != INLINE_CALL;
+    return i != p->main && arguments && !i->typed_plain_packet &&
            plain_word_frame(i) && !i->tail_slots && !i->tail_loop && !i->compact_call &&
            !i->directives && !i->pin_slots && !i->entry_dispatch && !i->external_variant &&
            !i->exported && !i->thread_entry && !i->receiver_result && !typed_outcome_body(i) &&
            i->results == 1 && abi_scalar(unit_storage(i->result));
 }
 
-bool managed_register_candidates(Program *p) {
+bool frame_register_candidates(Program *p) {
     if (p->arch != ARCH_AMD64 || p->testing || p->coverage || p->library ||
         p->has_tasks || p->threaded || p->contexts || p->cpu_regions || p->trials) return false;
     for (Instance *i = p->instances; i; i = i->next)
-        if (managed_register_candidate(p, i)) return true;
+        if (frame_register_candidate(p, i)) return true;
     return false;
 }
 
-void select_managed_register_results(Program *p) {
-    if (!managed_register_candidates(p)) return;
+void select_frame_register_results(Program *p) {
+    if (!frame_register_candidates(p)) return;
     for (Instance *i = p->instances; i; i = i->next) {
-        i->typed_managed_register_result = managed_register_candidate(p, i);
+        i->native_frame_register_result = frame_register_candidate(p, i);
         bool returns = false;
-        for (Instruction *op = i->first; op && i->typed_managed_register_result; op = op->next) {
+        for (Instruction *op = i->first; op && i->native_frame_register_result; op = op->next) {
             if (op->pins || op->op == PIN || op->op == UNPIN || op->tail)
-                i->typed_managed_register_result = false;
+                i->native_frame_register_result = false;
             if (op->op == FINISH) {
                 returns = true;
                 if (!op->a || op->split_result || !abi_scalar(unit_storage((Type)op->imm)))
-                    i->typed_managed_register_result = false;
+                    i->native_frame_register_result = false;
             }
         }
-        i->typed_managed_register_result &= returns;
+        i->native_frame_register_result &= returns;
     }
     for (Instance *i = p->instances; i; i = i->next) {
         bool pins = i->pin_slots || i->directives;
         for (Instruction *op = i->first; op && !pins; op = op->next)
             pins = op->pins || op->op == PIN || op->op == UNPIN;
         for (Resource *r = i->resources; r; r = r->next)
-            if (r->cleanup) r->cleanup->typed_managed_register_result = false;
+            if (r->cleanup) r->cleanup->native_frame_register_result = false;
         for (Instruction *op = i->first; op; op = op->next)
             for (size_t j = 0; j < target_count(op); ++j)
-                if (pins || !direct_argument_edge(op))
-                    target_at(op, j)->typed_managed_register_result = false;
+                if (pins || !direct_argument_edge(op) ||
+                    (!target_at(op, j)->typed_arguments && (op->resource || inline_call(op) || op->b || op->c)))
+                    target_at(op, j)->native_frame_register_result = false;
     }
     for (Instance *i = p->instances; i; i = i->next) {
-        bool inspect = i->typed_managed_register_result;
+        bool inspect = i->native_frame_register_result;
         if (inspect) i->typed_register_result = true;
         for (Instruction *op = i->first; op; op = op->next)
-            if (op->callee && op->callee->typed_managed_register_result) inspect = true;
+            if (op->callee && op->callee->native_frame_register_result) inspect = true;
         if (inspect) reset_argument_storage(i);
     }
 }
@@ -2724,7 +2727,7 @@ void select_typed_register_results(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next) {
         Instance *body = native_body(i);
-        if (i->typed_plain_packet || i->typed_managed_register_result) continue;
+        if (i->typed_plain_packet || i->native_frame_register_result) continue;
         if (body->outcome_leaf) {
             bool valid = i->typed_arguments && i->caller_count && i->arguments > 0 && i->arguments <= 2 &&
                          !body->directives && !i->pin_slots && !body->pin_slots &&
@@ -4234,7 +4237,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             ++block;
             continue;
         }
-        if ((fn->typed_plain_packet || fn->typed_managed_register_result) && op->op == FINISH && op->a) {
+        if ((fn->typed_plain_packet || fn->native_frame_register_result) && op->op == FINISH && op->a) {
             for (int j = 0; j < fn->results; ++j) touch(&ranges[op->a + j], pc, block, weight, false);
             ++block;
             continue;
@@ -4342,6 +4345,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) {
                 for (int j = 0; j < op->callee->arguments; ++j)
                     touch(&ranges[op->a + j], pc, block, weight, false);
+            } else if (op->op == INVOKE && !op->callee->typed_arguments &&
+                       op->callee->native_frame_register_result) {
+                pin(ranges, op->a, call_inputs(op));
+                if (op->dst) touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (op->op == INVOKE && op->callee->typed_arguments) {
                 unsigned outgoing = (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
                                                                           (size_t)op->callee->arguments);
@@ -4376,7 +4383,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                             ranges[slot].pinned = true;
                         else touch(&ranges[slot], pc, block + 1, weight, true);
                     }
-                } else if (op->dst && (op->callee->typed_plain_packet || op->callee->typed_managed_register_result) && op->callee->typed_register_result) {
+                } else if (op->dst && (op->callee->typed_plain_packet || op->callee->native_frame_register_result) && op->callee->typed_register_result) {
                     touch(&ranges[op->dst], pc, block + 1, weight, true);
                 } else if (op->dst && op->callee->typed_text_result) {
                     text_slot_width(fn, ranges, op->dst, (unsigned)text_width(op->callee->result));
