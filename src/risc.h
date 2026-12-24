@@ -38,14 +38,15 @@ typedef struct {
 typedef struct Risc {
     Program *program;
     Buffer code, data, patches;
-    Label writer, wide_writer, exit, decimal, real, failed, product;
+    Label writer, wide_writer, exit, decimal, real, failed, product, report_decimal, report_real;
+    OutcomeRow outcomes;
     Label search[2];
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
     size_t startup_end, helper_start, globals_at, depth_at, depth_end;
     bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
-    bool searches[2], prints_wide;
+    bool searches[2], prints_wide, reports, reports_real;
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {

@@ -28,6 +28,7 @@ typedef struct RFunction {
     RSlot *slots;
     RArgument *args;
     unsigned incoming, outgoing, saved, frame, result_words, limit_slot, depth_at;
+    unsigned outcome_bytes, outcome_at, outcome_return_bytes, outcome_return_at;
     bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
 } RFunction;
 
@@ -91,7 +92,7 @@ void r_copy_real(Risc *e, RFunction *f, int slot, unsigned dst, bool single);
 void r_power(Risc *e, RFunction *f, Instruction *op);
 void r_scale(Risc *e, RFunction *f, Instruction *op);
 void r_product(Risc *e);
-void r_real_output(Risc *e);
+void r_real_output(Risc *e, bool diagnostic);
 void r_wide_output(Risc *e);
 void r_view(Risc *e, RFunction *f, Instruction *op);
 void r_search(Risc *e, RFunction *f, Instruction *op);
@@ -102,5 +103,13 @@ RRegister r_length(Risc *e, RFunction *f, int slot, RRegister scratch);
 void r_function(Risc *e, RFunction *f);
 void r_startup(Risc *e);
 void r_runtime(Risc *e);
+void r_prepare_outcomes(Risc *e);
+unsigned r_outcome_wide_bytes(OutcomeRow row);
+void r_observe_outcome(Risc *e, RFunction *f, Instruction *op);
+void r_fail_outcome(Risc *e, RFunction *f, Instruction *op);
+void r_catch_outcome(Risc *e, RFunction *f, Instruction *op);
+void r_test_outcome(Risc *e, Instruction *op);
+void r_return_outcome(Risc *e, RFunction *f);
+void r_report_outcome(Risc *e);
 
 #endif

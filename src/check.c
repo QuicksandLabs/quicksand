@@ -105,9 +105,9 @@ static void add_outcome_alternative(OutcomeRow *row, OutcomeAlternative item) {
 
 static bool note_instance_outcome(Program *program, Instance *instance, Token *site, OutcomeAlternative item,
                                   unsigned base_handled, OutcomeRow typed_handled) {
-    if (program->arch != ARCH_AMD64 ||
-        !native_outcome_payload_supported(item.payload) || item.payload < 256)
-        unsupported(site, "native outcome payload outside supported records on x86-64");
+    if (item.payload < 256 || !native_outcome_payload_supported(item.payload) ||
+        (program->arch != ARCH_AMD64 && !plain_outcome_payload(item.payload)))
+        unsupported(site, "native outcome payload outside supported records on this target");
     add_outcome_alternative(&instance->outcome_active, item);
     uint16_t tag;
     unsigned mask = family_mask(item.family);
@@ -1152,7 +1152,8 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         Label *target_label = ordered[index++] = label();
         if (arm->mode == OTHERWISE) wildcard = true;
         if (arm->type >= 256) {
-            if (!native_outcome_payload_supported(arm->type) || s->program->arch != ARCH_AMD64)
+            if (!native_outcome_payload_supported(arm->type) ||
+                (s->program->arch != ARCH_AMD64 && !plain_outcome_payload(arm->type)))
                 unsupported(arm->token, "native matching of nonplain typed outcome payloads");
             OutcomeAlternative alternative = {.payload = arm->type, .family = (unsigned)arm->mode};
             add_outcome_alternative(&s->typed_handled, alternative);

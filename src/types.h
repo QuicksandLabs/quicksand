@@ -535,7 +535,7 @@ static inline Type element(Type t) {
 }
 
 static inline bool native_outcome_scalar_list(Type type) {
-    if (!(type & LIST) || element_bytes(element(type)) >= SLOT_SIZE) return false;
+    if (!(type & LIST)) return false;
     Type item = element(type);
     return integer(item) || floating(item) || unqualified(item) == BOOL;
 }

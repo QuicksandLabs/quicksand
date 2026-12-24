@@ -626,10 +626,10 @@ static void select_native_diagnostics(Program *program) {
 }
 
 static void prepare_outcome_layout(Program *program, Instance *i) {
-    if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 ||
-        i->pin_slots || i->thread_entry || i->external_variant ||
+    if (typed_outcome_body(i) && (i->pin_slots || i->thread_entry || i->external_variant ||
         i->function->inlining == INLINE_CALL))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
+    if (program->arch != ARCH_AMD64) return;
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
         bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;

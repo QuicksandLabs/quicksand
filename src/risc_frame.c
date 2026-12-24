@@ -111,6 +111,9 @@ static void signature(Risc *e, Instance *i) {
         r_unsupported(e, fn->name, "this function context");
     RFunction *f = r_callee(e, i);
     f->instance = i;
+    f->outcome_return_bytes = r_outcome_wide_bytes(i->outcome_result.count ? i->outcome_result : i->function->outcome_row);
+    f->outcome_bytes = r_outcome_wide_bytes(i->outcome_active);
+    if (f->outcome_return_bytes > f->outcome_bytes) f->outcome_bytes = f->outcome_return_bytes;
     f->first = native_order(native_body(i));
     f->slots = allocate((size_t)native_body(i)->slots * sizeof(*f->slots));
     f->args = allocate((size_t)i->arguments * sizeof(*f->args));
@@ -224,6 +227,7 @@ static void packet_reads(RFunction *f, Instruction *op) {
     if (op->op == DROP || op->op == LABEL || op->op == JUMP) return;
     int count = 1;
     if (op->op == INVOKE && op->callee) count = op->callee->arguments;
+    else if (op->op == FAIL && typed_outcome_payload(op)) count = value_slots(typed_outcome_payload(op));
     else if (op->op == ARRAY_STORAGE && array_mode(op->imm) == ARRAY_VALUES)
         count = (int)(op->imm >> 32);
     else if (op->op == POINTER_ADDRESS || op->op == COPY) count = value_slots(op->imm);
@@ -241,6 +245,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         indirect_call(e, op->token, op->callee->args[0]);
     if (op->resource || op->dispatch) r_unsupported(e, op->token, "this call or resource");
     if (op->handled) e->recover = f->calls = f->handlers = true;
+    if (typed_outcome_payload(op)) { r_observe_outcome(e, f, op); return; }
     bool pair = false, static_text = false;
     switch (op->op) {
     case LABEL: case JUMP: return;
@@ -465,6 +470,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         RFunction *callee = r_callee(e, op->callee);
         if (op->tail) r_unsupported(e, op->token, "this tail call");
         if (callee->incoming > f->outgoing) f->outgoing = callee->incoming;
+        if (callee->outcome_return_bytes > f->outcome_bytes) f->outcome_bytes = callee->outcome_return_bytes;
         for (int j = 0; j < op->callee->arguments; ++j) {
             RSlot actual = f->slots[op->a + j], formal = callee->slots[j + 1];
             if (actual.span_type) r_unsupported(e, op->token, "this scalar slice call layout");
@@ -778,6 +784,14 @@ static void assign(Risc *e, RFunction *f) {
         f->depth_at = (unsigned)e->depth_at;
         e->depth_at += 8;
     }
+    if (f->outcome_bytes) {
+        unsigned needed = (f->outcome_bytes + 7) / 8 + (f->outcome_return_bytes != 0);
+        if (words > (unsigned)(INT32_MAX / 8 - 4) - needed)
+            r_unsupported(e, fn->name, "this native outcome frame size");
+        f->outcome_at = words * 8;
+        words += (f->outcome_bytes + 7) / 8;
+        if (f->outcome_return_bytes) f->outcome_return_at = 8 * words++;
+    }
     f->frame = (words * 8 + 15) & ~15u;
     e->program->risc[f->instance->ordinal].frame = f->frame;
 }
@@ -841,12 +855,14 @@ static void peaks(Risc *e) {
 void r_prepare(Risc *e) {
     Program *p = e->program;
     e->functions = allocate((size_t)p->instance_count * sizeof(*e->functions));
+    r_prepare_outcomes(e);
     p->risc = allocate((size_t)p->instance_count * sizeof(*p->risc));
     for (Instance *i = p->instances; i; i = i->next)
         if (i->retained) signature(e, i);
     for (Instance *i = p->instances; i; i = i->next)
         if (i->retained) assign(e, r_callee(e, i));
     peaks(e);
+    if (p->main && r_callee(e, p->main)->outcome_return_bytes) e->guard = true;
     p->scalar_image = true;
 }
 
@@ -952,6 +968,7 @@ void r_prologue(Risc *e, RFunction *f) {
         r_move(e, RR_SP, RR_T0);
     } else if (f->frame) r_step(e, RR_SP, RR_SP, -(int)f->frame);
     preserve(e, f, false);
+    if (f->outcome_return_bytes) r_memory(e, false, 8, RR_T5, RR_SP, f->outcome_return_at);
     enter_limits(e, f);
     for (int j = 0; j < f->instance->arguments; ++j) {
         bool single = f->args[j].single;
@@ -997,6 +1014,7 @@ void r_epilogue(Risc *e, RFunction *f) {
     r_bind(e, &f->success);
     if (e->recover) r_success(e);
     r_bind(e, &f->leave);
+    r_return_outcome(e, f);
     leave_limits(e, f);
     preserve(e, f, true);
     if (f->frame) r_step(e, RR_SP, RR_SP, (int)f->frame);
@@ -1057,6 +1075,7 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
             else r_memory(e, false, 8, arg, RR_SP, 8 * (index - 8));
         }
     }
+    if (callee->outcome_return_bytes) r_step(e, RR_T5, RR_SP, (int)f->outcome_at);
     r_call(e, &callee->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);
     if (!op->dst || op->discarded || op->callee->result == VOID) return;

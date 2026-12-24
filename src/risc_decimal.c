@@ -363,10 +363,11 @@ static void saved(Risc *e, bool restore) {
     r_memory(e, restore, 8, RR_LR, RR_SP, SAVED_LINK);
 }
 
-void r_real_output(Risc *e) {
+void r_real_output(Risc *e, bool diagnostic) {
+    Label *entry = diagnostic ? &e->report_real : &e->real;
     Label *write = r_label(), *wide = r_label(), *convert = r_label();
     Label *expand = r_label(), *sci = r_label();
-    r_bind(e, &e->real);
+    r_bind(e, entry);
     r_step(e, RR_SP, RR_SP, -R_REAL_FRAME);
     saved(e, false);
     r_step(e, RR_S9, RR_SP, END_DIGITS);
@@ -388,14 +389,14 @@ void r_real_output(Risc *e) {
     r_bind(e, sci);
     scientific(e);
     r_bind(e, write);
-    r_load(e, RR_A0, 1);
+    r_load(e, RR_A0, diagnostic ? 2 : 1);
     r_step(e, RR_A1, RR_SP, END_DIGITS);
     r_binary(e, SUB, RR_A2, RR_S9, RR_A1);
     r_call(e, &e->writer);
     saved(e, true);
     r_step(e, RR_SP, RR_SP, R_REAL_FRAME);
     r_return(e);
-    list_region(e->program, e->real.position, e->code.size, "rt_real");
+    list_region(e->program, entry->position, e->code.size, diagnostic ? "rt_report_real" : "rt_real");
     r_bind(e, expand);
     split_limbs(e);
     scale_limbs(e);

@@ -89,8 +89,9 @@ static void direct(Risc *e, Output *head, unsigned status) {
     e->program->footprint.direct = true;
 }
 
-static void decimal_output(Risc *e) {
-    r_bind(e, &e->decimal);
+static void decimal_output(Risc *e, bool diagnostic) {
+    Label *entry = diagnostic ? &e->report_decimal : &e->decimal;
+    r_bind(e, entry);
     Label *next = r_label(), *write = r_label(), *positive = r_label();
     r_step(e, RR_SP, RR_SP, -32);
     r_memory(e, false, 8, RR_LR, RR_SP, 24);
@@ -113,7 +114,7 @@ static void decimal_output(Risc *e) {
     r_step(e, RR_T3, RR_T3, -1);
     r_memory(e, false, 1, RR_T1, RR_T3, 0);
     r_bind(e, write);
-    r_load(e, RR_A0, 1);
+    r_load(e, RR_A0, diagnostic ? 2 : 1);
     r_move(e, RR_A1, RR_T3);
     r_step(e, RR_A2, RR_SP, 24);
     r_binary(e, SUB, RR_A2, RR_A2, RR_T3);
@@ -121,7 +122,7 @@ static void decimal_output(Risc *e) {
     r_memory(e, true, 8, RR_LR, RR_SP, 24);
     r_step(e, RR_SP, RR_SP, 32);
     r_return(e);
-    list_region(e->program, e->decimal.position, e->code.size, "rt_decimal");
+    list_region(e->program, entry->position, e->code.size, diagnostic ? "rt_report_decimal" : "rt_decimal");
 }
 
 static void map_stack(Risc *e) {
@@ -155,7 +156,13 @@ void r_startup(Risc *e) {
         }
     }
     Instance *main = e->program->main;
-    r_call(e, &r_callee(e, main)->entry);
+    RFunction *root = r_callee(e, main);
+    if (root->outcome_return_bytes) {
+        unsigned bytes = (root->outcome_return_bytes + 15) & ~15u;
+        r_step(e, RR_SP, RR_SP, -(int)bytes);
+        r_move(e, RR_T5, RR_SP);
+    }
+    r_call(e, &root->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, &e->failed);
     if (main->function->implicit || main->result != I32) r_load(e, RR_A0, 0);
     r_bind(e, &e->exit);
@@ -212,6 +219,7 @@ static void failures(Risc *e) {
         list_data(e->program, pos, e->data.size, "failure", failure->token);
     }
     r_bind(e, &e->failed);
+    r_report_outcome(e);
     if (e->recover) r_move(e, RR_A1, RR_A3);
     r_load(e, RR_A0, 2);
     r_call(e, &e->writer);
@@ -232,8 +240,10 @@ static void failures(Risc *e) {
 void r_runtime(Risc *e) {
     e->helper_start = e->code.size;
     if (e->failures || e->recover) failures(e);
-    if (e->prints) decimal_output(e);
-    if (e->prints_real) r_real_output(e);
+    if (e->prints) decimal_output(e, false);
+    if (e->reports) decimal_output(e, true);
+    if (e->prints_real) r_real_output(e, false);
+    if (e->reports_real) r_real_output(e, true);
     if (e->prints_wide) r_wide_output(e);
     for (unsigned j = 0; j < 2; ++j)
         if (e->searches[j]) r_search_helper(e, j + 1);
