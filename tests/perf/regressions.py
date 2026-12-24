@@ -1630,6 +1630,20 @@ noinline measure(int n) {{
 }}
 print(measure({loops}))
 """,f"{10*(loops//4)+sum((i&3)+1 for i in range(1,loops%4+1))+4}\n".encode()),
+        "native-owned-header-alias": Case(f"""
+noinline measure(int n) {{
+    xs = [read_line(stdin),read_line(stdin),read_line(stdin),read_line(stdin)]
+    tainted wrap int total=0
+    for i in 1..n {{
+        first=xs[i & 3]
+        second=first
+        total+=(tainted wrap int)(second.len()+first.count("a"))
+    }}
+    total+=(tainted wrap int)xs.len()
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{11*(loops//4)+sum((i&3)+1 for i in range(1,loops%4+1))+4}\n".encode(),b"a\nbb\nccc\ndddd\n"),
         "native-owned-header-index": Case(f"""
 noinline measure(int n) {{
     xs = [read_line(stdin),read_line(stdin),read_line(stdin),read_line(stdin)]

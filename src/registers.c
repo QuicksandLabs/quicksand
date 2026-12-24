@@ -5556,13 +5556,14 @@ static void view_list_spans(Instance *fn, Range *ranges) {
 typedef struct {
     Instruction *definition;
     unsigned definitions, uses;
-    int position, last;
+    int position, first, last;
     bool other_reads, alias;
 } HeaderUse;
 
 static void header_use_range(HeaderUse *uses, int slots, int first, int count, bool read_only, int pc) {
     if (!first) return;
     for (int j = first; j < slots && j - first < count; ++j) {
+        if (!uses[j].uses) uses[j].first = pc;
         ++uses[j].uses;
         uses[j].last = pc;
         uses[j].other_reads |= !read_only;
@@ -5602,13 +5603,44 @@ static bool header_index_shape(Instance *fn, Instruction *op) {
         !op->c && !path_indices(op) && header_list_type(instruction_type(op->imm));
 }
 
-static bool header_index_read(Instance *fn, const HeaderUse *uses, TextOrigin *groups, Instruction *get) {
-    if (!header_index_shape(fn, get)) return false;
-    const HeaderUse *result = uses + get->dst;
-    if (result->definitions != 1 || !result->uses || result->other_reads) return false;
+static bool header_text_copy(Instance *fn, Instruction *op) {
+    return op->op == COPY && text_alias_shape(op) && !text_view_type((Type)op->imm) &&
+        op->dst > fn->arguments && op->dst < fn->slots &&
+        op->a > fn->arguments && op->a < fn->slots && !op->inactive && !op->pins;
+}
+
+static void header_read_plans(Instance *fn, const HeaderUse *uses, TextOrigin *texts, LocalTextLoan *loans) {
+    for (int j = 1; j < fn->slots; ++j) {
+        LocalTextLoan *loan = &loans[text_origin_root(texts, j)];
+        if (j <= fn->arguments || uses[j].definitions != 1 || uses[j].other_reads) {
+            loan->blocked = true;
+            continue;
+        }
+        Instruction *definition = uses[j].definition;
+        if (header_index_shape(fn, definition)) {
+            if (loan->owner) loan->blocked = true;
+            loan->owner = j;
+            loan->write = uses[j].position;
+        } else if (!header_text_copy(fn, definition)) loan->blocked = true;
+        if (loan->last < uses[j].last) loan->last = uses[j].last;
+    }
+    for (int j = 1; j < fn->slots; ++j) {
+        LocalTextLoan *loan = &loans[text_origin_root(texts, j)];
+        if (loan->blocked || !loan->owner) continue;
+        int parent = j == loan->owner ? 0 : uses[uses[j].definition->a].position;
+        if (!header_read_alias_order(loan->write, uses[j].position, parent, uses[j].first, uses[j].last))
+            loan->blocked = true;
+    }
+}
+
+static bool header_index_read(Instance *fn, TextOrigin *groups, TextOrigin *texts,
+                              const LocalTextLoan *loans, Instruction *get) {
+    if (!texts || !header_index_shape(fn, get)) return false;
+    const LocalTextLoan *loan = &loans[text_origin_root(texts, get->dst)];
+    if (loan->blocked || loan->owner != get->dst || loan->last <= loan->write) return false;
     int root = text_origin_root(groups, get->a);
-    int pc = result->position;
-    for (Instruction *op = get->next; op && pc < result->last; op = op->next) {
+    int pc = loan->write;
+    for (Instruction *op = get->next; op && pc < loan->last; op = op->next) {
         ++pc;
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
@@ -5656,16 +5688,18 @@ static bool header_read_alias(Instance *fn, const HeaderUse *uses, Instruction *
 static bool header_list_homes(Instance *fn, Range *ranges) {
     if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
         fn->tail_slots || fn->tail_loop) return false;
-    bool any = false;
+    bool any = false, indexed = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->resource || op->tail || op->pins || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
             op->op == EXIT_SCOPE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
             op->op == UNWIND_DUTIES || op->op == OPEN_NODES) return false;
         any |= op->op == NEW_LIST && op->owned_text_elements && op->dst > fn->arguments;
+        indexed |= header_index_shape(fn, op);
     }
     if (!any) return false;
     HeaderUse local_uses[32], *uses = local_uses;
-    TextOrigin local_groups[32], *groups = local_groups;
+    TextOrigin local_groups[32], *groups = local_groups, local_texts[32], *texts = NULL;
+    LocalTextLoan local_loans[32], *loans = NULL;
     unsigned char local_kinds[32] = {0}, *kinds = local_kinds;
     size_t n = (size_t)fn->slots;
     if (n > 32) {
@@ -5677,11 +5711,22 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         memset(groups, 0, n * sizeof(*groups));
     }
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    if (indexed) {
+        texts = n > 32 ? allocate(n * sizeof(*texts)) : local_texts;
+        loans = n > 32 ? allocate(n * sizeof(*loans)) : local_loans;
+        if (n <= 32) {
+            memset(texts, 0, n * sizeof(*texts));
+            memset(loans, 0, n * sizeof(*loans));
+        }
+        for (int j = 0; j < fn->slots; ++j) texts[j].parent = j;
+    }
     int pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
         if (op->op == DROP) continue;
         if (header_list_copy(fn, op)) text_origin_link(groups, op->dst, op->a);
+        bool alias = indexed && header_text_copy(fn, op);
+        if (alias) text_origin_link(texts, op->dst, op->a);
         int output = argument_outputs(op);
         for (int j = op->dst; j && j < fn->slots && j - op->dst < output; ++j) {
             ++uses[j].definitions;
@@ -5689,7 +5734,9 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             uses[j].position = pc;
         }
         bool predicate = text_predicate_shape(fn, op);
-        bool simple_read = op->op == LENGTH || op->op == CHECK_INDEX || header_index_shape(fn, op) || predicate ||
+        bool simple_read = op->op == LENGTH || op->op == CHECK_INDEX || header_index_shape(fn, op) || predicate || alias ||
+            text_read_shape(op) || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
+            (op->op == PARSE_INT && !op->b && !op->c) ||
             (op->op == PRINT && (string(instruction_type(op->imm)) || header_list_type(instruction_type(op->imm)))) ||
             (op->op == STRING_OP && (op->imm & 255) == JOIN);
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
@@ -5699,6 +5746,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         header_use_range(uses, fn->slots, op->b, second, predicate, pc);
         header_use_range(uses, fn->slots, op->c, third, false, pc);
     }
+    if (indexed) header_read_plans(fn, uses, texts, loans);
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
         if (header_list_copy(fn, op)) {
@@ -5721,7 +5769,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             continue;
         }
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || header_list_join(uses, op) ||
-                    header_index_read(fn, uses, groups, op) ||
+                    header_index_read(fn, groups, texts, loans, op) ||
                     (op->op == PRINT && header_list_type(instruction_type(op->imm)) && !(op->imm & END_PRINT));
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
@@ -5744,9 +5792,13 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             fn->storage[j].header_list_alias = uses[j].alias;
             ranges[j].pinned = selected = true;
         }
-    if (selected) for (Instruction *op = fn->first; op; op = op->next)
-        if (header_index_shape(fn, op) && fn->storage[op->a].header_list_home)
-            fn->storage[op->dst].text_home = TEXT_HOME_BORROWED_HEADER;
+    if (selected && indexed) for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        LocalTextLoan *loan = &loans[text_origin_root(texts, j)];
+        if (loan->blocked || !loan->owner) continue;
+        Instruction *get = uses[loan->owner].definition;
+        if (fn->storage[get->a].header_list_home)
+            fn->storage[j].text_home = TEXT_HOME_BORROWED_HEADER;
+    }
     return selected;
 }
 

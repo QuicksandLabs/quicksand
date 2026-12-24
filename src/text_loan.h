@@ -34,6 +34,12 @@ static inline void text_loan_owner_event(int first, int last, int position, bool
     else if (!*end) *end = position;
 }
 
+static inline bool header_read_alias_order(int origin, int definition, int parent, int first, int last) {
+    return origin > 0 && definition >= origin &&
+           (!parent ? definition == origin : parent >= origin && parent < definition) &&
+           (!first || (definition < first && first <= last));
+}
+
 /* A packed scalar alias also rules out backing-store mutation, including
  * operations that may reallocate the cells, while its address is live. */
 static inline bool packed_loan_interval(int first, int last, int write, int drop, int mutation) {

@@ -1355,6 +1355,40 @@ consume(1)
         self.assertNotIn(b"<rt_copy_whole_text>",asm)
         self.source("""
 noinline inspect(int index) {
+    xs = [read_line(stdin),read_line(stdin)]
+    first = xs[index]
+    second = first
+    print(second,first.len())
+    print(xs.len())
+}
+inspect(1)
+""")
+        self.assertEqual(self.command("run",stdin=b"one\ntwo\n").stdout,b"two 3\n2\n")
+        asm = self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_new_header_list>",asm)
+        for helper in (b"<rt_get>", b"<rt_copy>", b"<rt_copy_whole_text>"):
+            self.assertNotIn(helper,asm)
+        self.source("""
+noinline measure(int n) {
+    xs = [read_line(stdin),read_line(stdin),read_line(stdin),read_line(stdin)]
+    tainted wrap int total=0
+    for i in 1..n {
+        first=xs[i & 3]
+        second=first
+        total+=(tainted wrap int)(second.len()+first.count("a"))
+    }
+    total+=(tainted wrap int)xs.len()
+    return total & 2147483647
+}
+print(measure(4))
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nbb\nccc\ndddd\n").stdout,b"15\n")
+        asm = self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_new_header_list>",asm)
+        self.assertNotIn(b"<rt_get>",asm)
+        self.assertNotIn(b"<rt_copy>",asm)
+        self.source("""
+noinline inspect(int index) {
     xs = ["aa","bbb"]
     print(xs[index])
     print(xs.len())

@@ -79,5 +79,15 @@ int main(void) {
         assert(!drop || use < drop);
         assert(mutation < use);
     }
+    int born = 1 + (int)(nondet_unsigned() % LOAN_OPS);
+    int parent = 1 + (int)(nondet_unsigned() % LOAN_OPS);
+    int child = 1 + (int)(nondet_unsigned() % LOAN_OPS);
+    int first_read = (int)(nondet_unsigned() % (LOAN_OPS + 1));
+    int last_read = (int)(nondet_unsigned() % (LOAN_OPS + 1));
+    if (header_read_alias_order(born, parent, born, child, child) &&
+        header_read_alias_order(born, child, parent, first_read, last_read)) {
+        assert(born < parent && parent < child);
+        if (first_read) assert(born < first_read && first_read <= last_read);
+    }
     return 0;
 }
