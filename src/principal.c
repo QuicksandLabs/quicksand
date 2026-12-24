@@ -2121,8 +2121,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (scope->contract || scope->in_default || !scope->early_return)
                 error(n->token, "a task needs an executable body");
             n = spawn->a;
-            if (!plain_call(scope->function, scope->locals, n) &&
-                !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token)))
+            if ((n->kind != CALL && n->kind != METHOD) || (!plain_call(scope->function, scope->locals, n) &&
+                !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token))))
                 error(spawn->token, "spawn requires a named function call or a lambda binding");
         }
         TypeTermId database_result;
