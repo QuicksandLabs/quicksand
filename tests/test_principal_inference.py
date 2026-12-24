@@ -976,6 +976,25 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_invariant_field_projection_is_nominal(self):
+        source="""
+struct Span { int start; int end; invariant start<=end }
+change(int n) { r=Span(0,1); r.start=n; return r }
+read(Span r) { return r.start+r.end }
+print(change(1),read(Span(1,2)))
+match change(5) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"change: algebraic result Span",report)
+        self.assertIn(b"read: algebraic result int",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"Span(start=1, end=1) 3\nInvariantFailed\n")
+        self.source(source.replace("r.start=n",'r.start="x"'))
+        result=self.command("check","--require-algebraic-result",status=1)
+        self.assertIn(b"incompatible",result.stderr)
+
     def test_principal_refinement_storage_preserves_proof_obligations(self):
         source = """
 type Port = int where 1<=self && self<=65535
