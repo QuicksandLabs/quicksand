@@ -976,6 +976,25 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_interface_labels_and_defaults_follow_contract(self):
+        source="""
+interface Price { int cost(int units=7) }
+class Item { int cost(int units=9) { return units } }
+bill(dyn Price p) { return p.cost(),p.cost(units=11) }
+print(bill(Item()),Item().cost())
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"bill: algebraic result (int, int)",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"(7, 11) 9\n")
+        self.command("build","--no-type-seed")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+        for invalid in (source.replace("units=11","other=11"),source.replace("units=11",'units="wrong"')):
+            self.source(invalid)
+            self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_linear_receiver_field_read_preserves_ownership_checks(self):
         source="""
 interface Speaker { str speak() }

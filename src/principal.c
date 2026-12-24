@@ -1448,6 +1448,28 @@ static const PrincipalMethod *principal_method(const Inference *s, unsigned rece
     return NULL;
 }
 
+/* Dynamic interface calls are bound to the interface declaration's
+ * labels and defaults rather than those of the selected implementation.
+ * The same lexical argument mapper used for direct calls applies to
+ * the contract, then the method constraint handles dispatch. */
+static Function *principal_interface_method(Type receiver, Token *name) {
+    Record *r=record(receiver);
+    if (!r || !r->view_of || !r->view_of->interface || r->view_of->interface->kind==CALLABLE) return NULL;
+    for (TypeMember *member=r->view_of->interface->members; member; member=member->next)
+        if (member->method && is(name,member->signature->name->text)) return member->signature;
+    return NULL;
+}
+
+static TypeTermId principal_interface_arrow(Inference *s, Function *f, Token *site, unsigned depth) {
+    if (!f->result || f->scheme || f->count > MAX_ARGS)
+        unsupported(site,"this dynamic interface signature in principal inference");
+    TypeTermId params[MAX_ARGS];
+    for (int j=0;j<f->count;++j)
+        params[j]=concrete_shape(s,f->params[j].type,f->module,site,depth+1);
+    TypeTermId result=concrete_shape(s,f->result,f->module,site,depth+1);
+    return type_function(s->solver,params,(unsigned)f->count,result,type_effect_row(s->solver,site),site);
+}
+
 static TypeTermId principal_atomic_method(Inference *s, const PrincipalScope *scope, Node *n,
                                            Type type, bool indirect, unsigned depth) {
     if (scope->contract) error(n->name, "an atomic operation needs an executable body");
@@ -2760,7 +2782,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned count = 0;
         bool order_reverse = false;
         bool deferred = named && deferred_named_spread(scope, named, n, closure);
-        if (named && !deferred) {
+        const PrincipalMethod *method_contract = n->kind == METHOD && !named ? principal_method(s,callee,n->name) : NULL;
+        Function *interface_method = n->kind == METHOD && !named && !method_contract ?
+            principal_interface_method(type_single_atom(s->solver,callee),n->name) : NULL;
+        if (method_contract || interface_method) {
+            Function *signature=method_contract ? (Function *)method_contract->signature : interface_method;
+            TypeTermId arrow=method_contract ? method_contract->arrow : principal_interface_arrow(s,signature,n->name,depth);
+            count=named_arguments(s,scope,signature,arrow,n,args,depth,NULL);
+        } else if (named && !deferred) {
             count = named_arguments(s, scope, named, callee, n, args, depth, closure);
         } else if (deferred || n->kind != METHOD) {
             if (deferred)
