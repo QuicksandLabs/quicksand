@@ -1155,6 +1155,25 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         Record *r = record(receiver);
         if (r && r->tuple) return I32;
     }
+    if (!op->requirement && is(op->method, "join") &&
+        (((receiver & LIST) && !pointer_type(receiver)) || table_type(receiver))) {
+        Type item;
+        if (table_type(receiver)) {
+            item = table_item(receiver);
+            if (!item) item = table_key(receiver);
+            item |= table_taint(receiver);
+        } else item = element(receiver);
+        if (!string(item)) error(op->site, "join requires a collection of strings");
+        if (op->count > 1) error(op->site, "expected at most one positional argument");
+        Type result = whole_text_type(item);
+        if (constrain && op->count)
+            type_require_subtype(s, op->arguments[0], type_atom(s, result, op->site), op->site);
+        if (constrain && op->has_evaluation) {
+            type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+            type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+        }
+        return result;
+    }
     if (!op->requirement && string(receiver)) {
         Type text = text_method_representation(s, op, receiver, constrain);
         if (text) return text;

@@ -66,6 +66,32 @@ print(step(Add(),5),step(Sub(),7),step(End(),99))
             with self.subTest(invalid=invalid):
                 self.assertIn(diagnostic, self.report(invalid, "bad", 1).stderr)
 
+    def test_join_preserves_text_encoding_and_owns_the_result(self):
+        source = r"""
+narrow(utf8 text) { return text.lines().join("|") }
+wide(utf16 text) { return text.lines().join("!") }
+raw(str text) { return text.split(",").join() }
+sliced(utf8 text) { return narrow(text[1:]) }
+empty(list(str) xs) { return xs.join() }
+sets(set(str) xs) { return xs.join("|") }
+dicts(dict(int,str) xs) { return xs.join() }
+print(narrow("a\nb"),wide("a\u{2028}b"),raw("a,b"),sliced("xa\nb"),empty([]),sets({"s"}),dicts({1:"d"}),sep="/")
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"a|b/a!b/ab/a|b//s/d\n")
+        report=self.command("lower","--inference-all").stdout
+        self.assertIn(b"wide: algebraic result utf16",report)
+        self.assertIn(b"narrow: algebraic result utf8",report)
+        self.assertIn(b"dicts: algebraic result str",report)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        bad="bad(list(int) xs) { return xs.join() }"
+        self.assertIn(b"join requires a collection of strings", self.report(bad,"bad",1).stderr)
+        self.assertIn(b"at most one positional argument", self.report(
+            'bad(list(str) xs) { return xs.join(",", "|") }',"bad",1).stderr)
+
     def test_long_binary_spine_preserves_left_to_right_constraints(self):
         count=64
         params=", ".join(f"int x{i}" for i in range(count))
