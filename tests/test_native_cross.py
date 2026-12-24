@@ -122,12 +122,21 @@ print(read_all(), ready.load(), small.load(relaxed))
                 listing = self.build(target, "--asm")[1]
                 self.assertIn(b"ldar" if target == "aarch64" else b"fence", listing)
 
-    def test_unsupported_atomic_updates_are_named(self):
-        self.source("atomic int count\ncount.add(1)\nprint(count.load())\n")
-        for target in TARGETS:
-            with self.subTest(target=target):
-                result = self.command("build", "--target=" + target, status=1)
-                self.assertIn(b"this atomic operation is unavailable on " + target.encode(), result.stderr)
+    def test_global_atomic_updates_at_each_width(self):
+        self.output("""
+atomic int count = 5
+atomic int8 small = 1
+atomic bool flag
+atomic uint16 wide = 300
+atomic int8 low = -5
+atomic wrap uint8 wraps = 250
+print(count.add(3), count.fetch_add(2), count.sub(1), count.fetch_sub(4), count.load())
+print(count.cas(5, 9), count.cas(5, 10), count.swap(15), count.load())
+print(small.add(2), flag.swap(true), wide.fetch_sub(1), low.sub(3), wraps.add(10))
+print(small.cas(3, 9), low.cas(0, 1), wide.swap(7), small.load(), low.load(), wide.load(), flag.load())
+match small.add(120) { panic(reason) => print(reason) }
+print(small.load())
+""", "8 8 9 9 5\ntrue false 9 15\n3 false 300 -8 4\ntrue false 299 9 -8 7 true\nIntegerOverflow\n9\n")
 
     def test_handler_state_lives_in_global_cells(self):
         self.output("""
