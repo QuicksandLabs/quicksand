@@ -2,6 +2,7 @@
 #define QS_TYPE_SOLVER_H
 
 #include "compiler.h"
+#include "principal_effects.h"
 
 enum { TYPE_INLINE_ARGUMENTS = 8 };
 
@@ -10,6 +11,7 @@ typedef unsigned EffectRowId;
 typedef struct TypeOutcomeTerm {
     TypeTermId payload;
     unsigned family;
+    PrincipalReasons arrival; // one flag for each way this alternative is met
     Token *site;
     struct TypeOutcomeTerm *next;
 } TypeOutcomeTerm;
@@ -171,7 +173,7 @@ TypeTermId type_fixed_initializer(TypeSolver *s, TypeTermId formal, EffectRowId 
 TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token *site);
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
-TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, Token *site);
+TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_conditional_join(TypeSolver *s, TypeTermId predicate, TypeTermId left,
                                 TypeTermId right, Module *module, Token *site);
@@ -214,6 +216,7 @@ enum {
 void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open);
 void type_effect_open(TypeSolver *s, EffectRowId row, unsigned hidden);
 unsigned type_hidden_reasons(const TypeSolver *s, EffectRowId row);
+unsigned type_left_reasons(const TypeSolver *s, EffectRowId row);
 void type_operator_lowered(TypeSolver *s, EffectRowId row);
 void type_close_payload_bindings(const TypeSolver *s);
 void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId row);
@@ -221,7 +224,11 @@ void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Toke
 void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site);
 void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
                           unsigned replaced, unsigned replacement, Token *site);
+void type_route_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
+                        PrincipalRoute route, Token *site);
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons);
+void type_reason_leave(TypeSolver *s, EffectRowId row, unsigned reasons);
+void type_tasks_open(TypeSolver *s, EffectRowId row);
 void type_payload_add(TypeSolver *s, EffectRowId row, unsigned family, TypeTermId payload, Token *site);
 void type_payload_limit(TypeSolver *s, EffectRowId row, OutcomeRow allowed);
 void type_payload_patterns(TypeSolver *s, EffectRowId row, OutcomeRow caught);

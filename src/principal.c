@@ -127,12 +127,16 @@ typedef struct PrincipalScope {
     TypeTermId *cycle;
     const TypeTermId *formals;
     PrincipalExit *early_return;
-    EffectRowId effects;
+    Context *context, *entered; // here and at the start; meaningful when in_context
+    const Node *statement; // evaluated without using its value
+    EffectRowId effects;   // of the code here, inside any handler or scheduler
+    EffectRowId outcomes;  // of the whole function
+    EffectRowId threads;   // of the workers this thread.scope joins
     TypeTermId post_result, output_result;
     uint64_t dimensions, all_outputs, assigned_outputs;
     Reason contract;
     int default_before;
-    bool in_default, in_loop;
+    bool in_default, in_loop, in_context, in_scheduler, in_threads;
     TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
 
@@ -344,7 +348,7 @@ static void remember_closed_summary(Inference *s, Function *f, const Type *args,
         (!summary_scalar(result) && result != VOID && result != NEVER)) return;
     size_t count = 0;
     for (const TypeOutcomeTerm *payload = type_payloads(s->solver, effects); payload; payload = payload->next) {
-        if (!type_single_atom(s->solver, payload->payload)) return;
+        if (!payload->arrival.known || !type_single_atom(s->solver, payload->payload)) return;
         ++count;
     }
     PrincipalSummary *summary = allocate(sizeof(*summary) + count * sizeof(*summary->payloads));
@@ -368,10 +372,14 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
         if (current->in_default) unsupported(site, "recursive default arguments in principal inference");
         if (!current->cycle) unsupported(site, "recursive inference without a provisional function");
         s->cyclic = true;
+        // Another context is another instance, with failures of its own.
+        if (current->in_context && (!scope->in_context ||
+                                    function_context(s->program, f, scope->context) != current->entered))
+            type_effect_open(s->solver, current->outcomes, ~0u);
         if (!*current->cycle) {
             TypeTermId result = type_variable(s->solver, site);
             *current->cycle = type_function(s->solver, current->parameters,
-                                           (unsigned)(f->count - f->captures), result, current->effects, site);
+                                           (unsigned)(f->count - f->captures), result, current->outcomes, site);
         }
         return *current->cycle;
     }
@@ -457,6 +465,34 @@ static bool principal_namespace(const PrincipalScope *scope, Node *n, const char
         if (import->qualified && is(import->alias, n->a->token->text))
             return import->standard && is(import->standard, standard);
     return implicit && is(n->a->token, standard);
+}
+
+/* The function that answers rand() or print() here instead of the system. */
+static Function *request_provider(const Inference *s, const PrincipalScope *scope, Node *n, Token *random) {
+    if (!s->program->contexts || !scope->in_context) return NULL;
+    if (random) return slot_provider(scope->context, RANDOM_SLOT, random);
+    Token *name = principal_standard_call(scope, n, "stdio", "print");
+    return name ? slot_provider(scope->context, IO_SLOT, name) : NULL;
+}
+
+/* Where the context is not known, any provider in the program may answer. */
+static bool provider_unknown(Inference *s, const PrincipalScope *scope, unsigned slot) {
+    if (scope->in_context || !slot_provided(s->program, slot)) return false;
+    type_effect_open(s->solver, scope->effects, ~0u);
+    return true;
+}
+
+/* A simulated system answers with fewer failures than the real one. */
+static void system_request(Inference *s, const PrincipalScope *scope, unsigned effect,
+                           unsigned reasons, unsigned simulated) {
+    type_effect_add(s->solver, scope->effects, 1u << effect, false);
+    if (scope->in_context) {
+        type_reason_add(s->solver, scope->effects, simulated_context(scope->context) ? simulated : reasons);
+        return;
+    }
+    unsigned certain = simulated_program(s->program) ? simulated : reasons;
+    type_effect_open(s->solver, scope->effects, reasons & ~certain);
+    type_reason_defer(s->solver, scope->effects, certain);
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
@@ -711,7 +747,9 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions);
 static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                                       PrincipalArguments *actual, Token *site, TypeTermId *args,
                                       unsigned depth, const PrincipalCallable *closure) {
-    PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = actual->effects};
+    PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = actual->effects,
+                               .context = scope ? scope->context : NULL,
+                               .in_context = scope ? scope->in_context : !s->program->contexts};
     bool default_dimensions = false;
     int visible = f->count - f->captures;
     if (closure)
@@ -1381,8 +1419,16 @@ static bool principal_capture_visible(void *context, Token *name) {
     return false;
 }
 
+/* A function value can be called in another context than the one naming it. */
+static PrincipalScope value_scope(const Inference *s, const PrincipalScope *scope) {
+    PrincipalScope anywhere = *scope;
+    anywhere.in_context = !s->program->contexts;
+    return anywhere;
+}
+
 static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (scope->contract) error(n->token, "contract requires a pure expression");
+    PrincipalScope anywhere = value_scope(s, scope);
     Function *original = lambda_function(scope->function->module, n->token);
     TypeTermId captures[MAX_ARGS];
     if (original->captures_resolved) {
@@ -1398,12 +1444,12 @@ static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node
             }
             captures[j] = value;
         }
-        return remember_callable(s, infer_function(s, original, scope, depth + 1, captures, NULL),
+        return remember_callable(s, infer_function(s, original, &anywhere, depth + 1, captures, NULL),
                                  original, captures, NULL);
     }
     Token *names[MAX_ARGS];
     int count = lambda_capture_names(original, principal_capture_visible, (void *)scope, names);
-    if (!count) return remember_callable(s, infer_function(s, original, scope, depth + 1, NULL, NULL),
+    if (!count) return remember_callable(s, infer_function(s, original, &anywhere, depth + 1, NULL, NULL),
                                         original, NULL, NULL);
     Function *f = allocate(sizeof(*f));
     *f = *original;
@@ -1432,7 +1478,7 @@ static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node
     f->count += count;
     f->captures = count;
     f->captures_resolved = true;
-    return remember_callable(s, infer_function(s, f, scope, depth + 1, captures, writable), f, captures, writable);
+    return remember_callable(s, infer_function(s, f, &anywhere, depth + 1, captures, writable), f, captures, writable);
 }
 
 static void add_application_argument(TypeTermId *arguments, TypeCallArgument *metadata,
@@ -1714,14 +1760,12 @@ static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope
     *tail = NULL;
     // Thread and task launches share the worker-call constraint graph:
     // arguments are evaluated here, the worker's outcome row stays
-    // detached, and worker effects are included at launch. Only the
-    // thread handle's success type is retained; join has its own fixed
-    // error contract rather than forwarding a task's flat outcomes.
-    Node launch = {.kind = SPAWN, .token = site, .a = &worker};
-    TypeTermId launched = expression_type(s, scope, &launch, depth + 1);
-    const TypeTerm *shape = type_term(s->solver, launched);
-    if (shape->kind != TASK_SHAPE) error(site, "expected a worker function or a lambda binding");
-    TypeTermId result = shape->result;
+    // detached, and worker effects are included at launch.
+    Node launch = {.kind = SPAWN, .mode = true, .token = site, .a = &worker};
+    TypeTermId handle = expression_type(s, scope, &launch, depth + 1);
+    const TypeTerm *shape = type_term(s->solver, handle);
+    if (shape->kind != THREAD_SHAPE) error(site, "expected a worker function or a lambda binding");
+    EffectRowId outcomes = shape->effects;
     unsigned options = 0;
     for (Node *option = arg; option; option = option->next) {
         Token *name = option->name;
@@ -1736,10 +1780,32 @@ static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope
         TypeTermId value = expression_type(s, scope, option->a, depth + 1);
         type_require_storage(s->solver, value, type_atom(s->solver, type, name), name, STORE_CONVERTIBLE);
     }
-    type_effect_add(s->solver, scope->effects, 1u << EFFECT_THREAD, true);
+    type_effect_add(s->solver, scope->effects, 1u << EFFECT_THREAD, false);
+    type_effect_open(s->solver, scope->effects, 0);
     type_reason_defer(s->solver, scope->effects, (1u << E_MEMORY) | (1u << E_DENIED) |
                       ((options & 1) ? (1u << E_LONG) | (1u << E_ENCODING) : 0));
-    return type_thread_shape(s->solver, result, site);
+    type_handle_reasons(s->solver, outcomes, scope->effects, PANIC_MASK | ERROR_MASK | ABSENT_MASK, site);
+    if (scope->statement == n && scope->in_threads) {
+        type_route_reasons(s->solver, outcomes, scope->threads, PANIC_MASK, ROUTE_ABANDON, site);
+        type_reason_leave(s->solver, scope->threads, (1u << E_PANICKED) | (1u << E_MEMORY));
+    }
+    return handle;
+}
+
+/* Only the launch itself can fail here. The task reports its own failures, and
+ * those of tasks it leaves behind, to its await or to its scheduler. */
+static TypeTermId principal_task(Inference *s, const PrincipalScope *scope, Node *spawn,
+                                 TypeTermId result, EffectRowId worker) {
+    EffectRowId task = type_effect_row(s->solver, spawn->token);
+    type_route_reasons(s->solver, worker, task, 0, ROUTE_REPORT, spawn->token);
+    bool abandoned = scope->statement == spawn;
+    // What abandons a handle in its scheduler's own function ends the
+    // scheduler too, and only a panic can take the place of that failure.
+    unsigned lost = !abandoned && scope->in_scheduler ? ERROR_MASK | ABSENT_MASK : 0;
+    type_route_reasons(s->solver, task, scope->effects, lost, abandoned ? ROUTE_ABANDON : ROUTE_HOLD, spawn->token);
+    type_effect_open(s->solver, scope->effects, 0);
+    type_reason_defer(s->solver, scope->effects, (1u << E_MEMORY) | (1u << E_DENIED));
+    return type_task_shape(s->solver, result, task, spawn->token);
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
@@ -1797,7 +1863,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             error(n->token, "unknown parameter or local-module function in principal inference");
         for (int j = 0; j < f->count; ++j)
             if (f->params[j].atomic) unsupported(n->token, "an atomic borrower as a first-class callable");
-        return remember_callable(s, named_type(s, scope, f, n->token, depth), f, NULL, NULL);
+        PrincipalScope anywhere = value_scope(s, scope);
+        return remember_callable(s, named_type(s, &anywhere, f, n->token, depth), f, NULL, NULL);
     }
     case LITERAL:
         if (is(n->token, "true") || is(n->token, "false")) return type_boolean();
@@ -2005,7 +2072,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             unsigned access = type_index_shape_many(s->solver, &left, 1, result, false, true,
                                                     scope->effects, scope->function->module, n->token);
             type_require_subtype(s->solver, right, access, n->token);
-            type_effect_add(s->solver, scope->effects, 0, true);
+            type_effect_open(s->solver, scope->effects, 0);
             return result;
         }
         bool first = true;
@@ -2141,7 +2208,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId result = type_variable(s->solver, n->token);
         TypeTermId expected = type_task_shape(s->solver, result, scope->effects, n->token);
         type_require_subtype(s->solver, task, expected, n->token);
-        type_effect_add(s->solver, scope->effects, 0, true);
+        type_effect_open(s->solver, scope->effects, scope->in_context ? 0 : 1u << E_MEMORY);
+        if (scope->in_context) type_reason_defer(s->solver, scope->effects, await_reasons(scope->context));
         return result;
     }
     case SPAWN: case METHOD: case CALL: {
@@ -2169,9 +2237,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     error(thread, "join expects one thread handle");
                 TypeTermId handle = expression_type(s, scope, n->b->a, depth + 1);
                 TypeTermId result = type_variable(s->solver, thread);
-                type_require_subtype(s->solver, handle, type_thread_shape(s->solver, result, thread), thread);
+                EffectRowId worker = type_effect_row(s->solver, thread);
+                type_require_subtype(s->solver, handle, type_thread_shape(s->solver, result, worker, thread), thread);
+                // A worker's panic arrives as Panicked.
+                type_handle_reasons(s->solver, worker, scope->effects, PANIC_MASK, thread);
                 type_reason_defer(s->solver, scope->effects, (1u << E_PANICKED) | (1u << E_MEMORY));
-                type_effect_add(s->solver, scope->effects, 0, true);
+                type_effect_open(s->solver, scope->effects, 0);
                 return result;
             }
         }
@@ -2189,11 +2260,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 quantity_conversion_effect(s->solver, duration, target, scope->effects);
                 type_require_storage(s->solver, duration, target, name, STORE_CONVERTIBLE);
             } else if (n->b) error(name, "clock reading takes no arguments");
-            type_effect_add(s->solver, scope->effects, 1u << (sleep ? EFFECT_SLEEP : EFFECT_TIME), s->program->contexts);
-            // A virtual context can discharge clock failures; real clocks
-            // or sleep calls retain the concrete operation's failure row.
-            if (s->program->contexts) type_reason_defer(s->solver, scope->effects, (1u << E_DENIED) | (1u << P_OVERFLOW));
-            else type_reason_add(s->solver, scope->effects, (1u << E_DENIED) | (1u << P_OVERFLOW));
+            system_request(s, scope, sleep ? EFFECT_SLEEP : EFFECT_TIME, (1u << E_DENIED) | (1u << P_OVERFLOW),
+                           sleep ? 1u << P_OVERFLOW : 0);
             return type_atom(s->solver, sleep ? VOID : instant_type(s->program, name), name);
         }
         Token *math = principal_math_member(scope, n);
@@ -2249,18 +2317,11 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             }
         }
         Token *random = principal_standard_call(scope, n, "stdlib", "rand");
-        if (random) {
-            if (n->b) error(random, "rand takes no arguments");
-            // The provider slot has a declared int result contract. Its
-            // installed implementation can change effects and outcomes;
-            // concrete context selection still resolves that open row.
-            if (s->program->contexts) {
-                type_effect_add(s->solver, scope->effects, 0, true);
-                type_reason_defer(s->solver, scope->effects, 1u << E_RANDOM);
-            } else {
-                type_effect_add(s->solver, scope->effects, 1u << EFFECT_RANDOM, false);
-                type_reason_add(s->solver, scope->effects, 1u << E_RANDOM);
-            }
+        if (random && n->b) error(random, "rand takes no arguments");
+        Function *provider = spawn ? NULL : request_provider(s, scope, n, random);
+        if (random && !provider) {
+            if (!provider_unknown(s, scope, RANDOM_SLOT))
+                system_request(s, scope, EFFECT_RANDOM, 1u << E_RANDOM, 0);
             return type_atom(s->solver, I32, random);
         }
         // Primitive numeric parsing and stdin acquisition have declared
@@ -2318,7 +2379,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             unsigned reasons = ABSENT_MASK | (1u << E_READ) | (1u << E_LONG);
             if (read_number) reasons |= (1u << E_INTEGER) | (1u << E_DENIED) | (1u << E_REVOKED);
             else reasons |= 1u << E_MEMORY;
-            type_reason_add(s->solver, scope->effects, reasons);
+            if (slot_provided(s->program, IO_SLOT)) type_effect_open(s->solver, scope->effects, ~0u);
+            else type_reason_add(s->solver, scope->effects, reasons);
             type_effect_add(s->solver, scope->effects, (1u << EFFECT_READ) | (read_text ? 1u << EFFECT_ALLOC : 0), false);
             return type_atom(s->solver, read_text ? STR | TAINT : typed_read ? primitive : I32, site);
         }
@@ -2376,7 +2438,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_reason_defer(s->solver, scope->effects, 1u << E_MEMORY);
             return type_format_operation(s->solver, value, STR, scope->function->module, n->a->token);
         }
-        if (principal_standard_call(scope, n, "stdio", "print"))
+        if (!provider && principal_standard_call(scope, n, "stdio", "print"))
             return principal_output_call(s, scope, n, depth);
         if (builtin_named(scope->function, scope->locals, n, "disjoint")) {
             Node *arg = n->b;
@@ -2472,7 +2534,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         int variant;
         Record *aggregate = aggregate_target(scope, n, &variant);
         if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
-        Function *named = plain_call(scope->function, scope->locals, n);
+        Function *named = provider ? provider : plain_call(scope->function, scope->locals, n);
         if (named && !spawn && named->yields && !named->member && !named->test && !named->implicit &&
             (n->kind == CALL ? !named->receiver : named->receiver != NULL)) {
             if (n->kind == METHOD) expression_type(s, scope, n->a, depth + 1);
@@ -2586,11 +2648,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId callable = named && !deferred ? type_function(s->solver, args, count, result, effects, n->token) :
             type_function_application(s->solver, args, metadata, count, result, effects, n->token);
         type_require_subtype(s->solver, callee, callable, n->token);
-        if (spawn) {
-            type_handle_reasons(s->solver, effects, scope->effects, PANIC_MASK | ERROR_MASK | ABSENT_MASK, spawn->token);
-            type_effect_add(s->solver, scope->effects, 0, true);
-            return type_task_shape(s->solver, result, effects, spawn->token);
-        }
+        if (spawn) return spawn->mode ? type_thread_shape(s->solver, result, effects, spawn->token) :
+                                        principal_task(s, scope, spawn, result, effects);
         type_effect_include(s->solver, effects, scope->effects, n->token);
         return result;
     }
@@ -3409,16 +3468,8 @@ static unsigned principal_output_call(Inference *inference, const PrincipalScope
         TypeTermId call = type_function_application(inference->solver, args, metadata, count, result, scope->effects, n->token);
         type_require_subtype(inference->solver, arrow, call, n->token);
     }
-    if (context_has_io_override(inference->program)) {
-        // The contextual provider can have a different effect/outcome
-        // signature. Until lexical context dispatch is represented in the
-        // solver, do not assert that the system writer will execute.
-        type_effect_add(inference->solver, scope->effects, 0, true);
-        type_reason_defer(inference->solver, scope->effects, 1u << E_WRITE);
-    } else {
-        type_effect_add(inference->solver, scope->effects, 1u << EFFECT_WRITE, false);
-        type_reason_add(inference->solver, scope->effects, 1u << E_WRITE);
-    }
+    if (!provider_unknown(inference, scope, IO_SLOT))
+        system_request(inference, scope, EFFECT_WRITE, 1u << E_WRITE, 0);
     return type_atom(inference->solver, VOID, n->token);
 }
 
@@ -3426,6 +3477,7 @@ static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, u
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
+    scope.statement = n;
     TypeTermId term = expression_type(s->inference, &scope, n, depth + 1);
     const TypeTerm *shape = type_term(s->inference->solver, term);
     *complete = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
@@ -4078,43 +4130,86 @@ static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, N
     return collect_flow(&symbolic_driver, &driver, driver.scope.function, bindings, body, depth, loops);
 }
 
+/* Workers left to a scope report when it ends, but only at an end without a
+ * failure of its own. */
+static PrincipalRoute scope_end(ResultFlow flow) {
+    return flow.returned || !flow.complete ? ROUTE_REPORT : ROUTE_MAY_REPORT;
+}
+
+static ResultFlow symbolic_thread_scope(SymbolicDriver *driver, const FlowBinding *bindings, Node *n,
+                                        unsigned depth, unsigned loops) {
+    TypeSolver *solver = driver->inference->solver;
+    PrincipalScope outer = driver->scope;
+    driver->scope.threads = type_effect_row(solver, n->token);
+    driver->scope.in_threads = true;
+    ResultFlow flow = collect_flow(&symbolic_driver, driver, outer.function, bindings, n->a->a, depth + 1, loops);
+    type_route_reasons(solver, driver->scope.threads, outer.effects, 0, scope_end(flow), n->token);
+    type_effect_open(solver, outer.effects, 0);
+    driver->scope.threads = outer.threads;
+    driver->scope.in_threads = outer.in_threads;
+    return flow;
+}
+
+static void symbolic_count(SymbolicDriver *driver, const FlowBinding *bindings, Node *count, unsigned depth) {
+    if (count->kind == LITERAL) return;
+    PrincipalScope scope = driver->scope;
+    scope.locals = bindings;
+    TypeSolver *solver = driver->inference->solver;
+    TypeTermId value = expression_type(driver->inference, &scope, count, depth + 1);
+    type_require_storage(solver, value, type_atom(solver, I32, count->token), count->token, STORE_CONVERTIBLE);
+}
+
+static void symbolic_setting(SymbolicDriver *driver, const FlowBinding *bindings, const Binding *b, unsigned depth) {
+    const Node *count = b->expression ? b->expression->b : NULL;
+    if (b->kind == HANDLER_SLOT || (b->kind == AUTHORITY_SLOT && b->expression->kind != IDENT))
+        type_effect_open(driver->inference->solver, driver->scope.effects, ~0u);
+    if ((b->kind == SCHED_SLOT && !b->simulated_threads && count) || (b->kind == ALLOC_SLOT && b->region == SCOPE_NODE))
+        symbolic_count(driver, bindings, count->a, depth);
+    if (b->kind != BUDGET_SLOT) return;
+    // The work allowance's credit and lexical linear capability are
+    // constrained here, before the concrete checker accounts for consumption.
+    Node *fuel = work_allowance_input(b->expression);
+    if (fuel->kind != IDENT) {
+        symbolic_fuel_credit(driver, bindings, fuel, depth);
+        return;
+    }
+    const FlowBinding *binding = local_binding(bindings, fuel->token);
+    if (!binding || !binding->fuel) error(fuel->token, "budget needs a Fuel or Budget binding");
+    for (const PrincipalFuelUse *use = driver->fuel_uses; use; use = use->outer)
+        if (use->binding == binding) error(fuel->token, "work allowance '%s' is already active", fuel->token->text);
+    PrincipalFuelUse *use = allocate(sizeof(*use));
+    *use = (PrincipalFuelUse){.binding = binding, .outer = driver->fuel_uses};
+    driver->fuel_uses = use;
+}
+
 static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings, Node *n,
                                        unsigned depth, unsigned loops) {
     SymbolicDriver *driver = state;
     Inference *s = driver->inference;
     if (!n->a || n->a->kind != BLOCK || n->a->mode)
         unsupported(n->token, "this apply body in principal inference");
-    if (n->kind == THREAD_SCOPE) {
-        type_effect_add(s->solver, driver->scope.effects, 0, true);
-        type_reason_defer(s->solver, driver->scope.effects, (1u << E_PANICKED) | (1u << E_MEMORY));
-        return collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
-                            n->a->a, depth + 1, loops);
+    if (n->kind == THREAD_SCOPE) return symbolic_thread_scope(driver, bindings, n, depth, loops);
+    const PrincipalFuelUse *fuel = driver->fuel_uses;
+    PrincipalScope outer = driver->scope;
+    Scope *settings = context_scope(s->program, n);
+    for (const Binding *b = settings->bindings; b; b = b->next) symbolic_setting(driver, bindings, b, depth);
+    driver->scope.context = bind_scope(s->program, outer.context, settings);
+    type_reason_defer(s->solver, outer.effects, scope_reasons(driver->scope.context, settings));
+    type_effect_open(s->solver, outer.effects, 0);
+    bool scheduler = scope_scheduler(driver->scope.context, settings) != NULL;
+    // A simulated test keeps its own scheduler in place of any other.
+    bool installed = outer.in_context || !simulated_program(s->program);
+    if (scheduler) {
+        driver->scope.effects = type_effect_row(s->solver, n->token);
+        driver->scope.in_scheduler = installed;
     }
-    // The installed handlers still have open effect rows, but the work
-    // allowance's credit and lexical linear capability are constrained
-    // here, before the concrete checker accounts for consumption.
-    const PrincipalFuelUse *outer = driver->fuel_uses;
-    Scope *scope = context_scope(s->program, n);
-    for (Binding *b = scope->bindings; b; b = b->next) {
-        if (b->kind != BUDGET_SLOT) continue;
-        Node *fuel = work_allowance_input(b->expression);
-        if (fuel->kind == IDENT) {
-            const FlowBinding *binding = local_binding(bindings, fuel->token);
-            if (!binding || !binding->fuel)
-                error(fuel->token, "budget needs a Fuel or Budget binding");
-            for (const PrincipalFuelUse *use = driver->fuel_uses; use; use = use->outer)
-                if (use->binding == binding)
-                    error(fuel->token, "work allowance '%s' is already active", fuel->token->text);
-            PrincipalFuelUse *use = allocate(sizeof(*use));
-            *use = (PrincipalFuelUse){.binding = binding, .outer = driver->fuel_uses};
-            driver->fuel_uses = use;
-        } else symbolic_fuel_credit(driver, bindings, fuel, depth);
-        type_reason_defer(s->solver, driver->scope.effects, 1u << E_BUDGET);
-    }
-    type_effect_add(s->solver, driver->scope.effects, 0, true);
-    ResultFlow flow = collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
-                                   n->a->a, depth + 1, loops);
-    driver->fuel_uses = outer;
+    ResultFlow flow = collect_flow(&symbolic_driver, driver, outer.function, bindings, n->a->a, depth + 1, loops);
+    if (scheduler) type_route_reasons(s->solver, driver->scope.effects, outer.effects, 0,
+                                      installed ? scope_end(flow) : ROUTE_MAY_REPORT, n->token);
+    driver->scope.effects = outer.effects;
+    driver->scope.context = outer.context;
+    driver->scope.in_scheduler = outer.in_scheduler;
+    driver->fuel_uses = fuel;
     return flow;
 }
 
@@ -4126,8 +4221,9 @@ static ResultFlow symbolic_parallel_scope(void *state, const FlowBinding *bindin
         unsupported(n->token, "this parallel iteration in principal inference");
     // The iteration and reduction share the lexical storage constraints.
     // Chunk scheduling, disjointness and overflow are checked concretely;
-    // no workers are started when the interval is proved empty.
-    type_effect_add(solver, driver->scope.effects, 0, true);
+    // no workers are started when the interval is proved empty. Its
+    // workers cannot fail with records.
+    type_effect_open(solver, driver->scope.effects, ~TYPED_FAILURES);
     type_reason_defer(solver, driver->scope.effects, (1u << E_MEMORY) | (1u << E_DENIED) | (1u << P_OVERFLOW));
     Node iteration = *n->a, initializer;
     if (iteration.kind == FOR && iteration.a && iteration.a->kind == ASSIGN && !iteration.a->mode) {
@@ -4249,6 +4345,18 @@ static bool supported_principal_rule(const TypeRule *rule) {
 
 static unsigned declared_reasons(const Function *f);
 
+/* A declared signature bounds what its implementations fail with, but not
+ * what they leave to their caller's scheduler. */
+static void contract_reasons(Inference *s, EffectRowId effects, const Function *f, Token *site) {
+    unsigned reasons = declared_reasons(f);
+    bool records = f->outcome_row.count > (size_t)__builtin_popcount(f->reason_mask) ||
+                   !(~reasons & ERROR_MASK) || !(~reasons & PANIC_MASK);
+    type_effect_open(s->solver, effects, reasons | (records ? TYPED_FAILURES : 0));
+    if (s->program->contexts) type_tasks_open(s->solver, effects);
+    type_reason_limit(s->solver, effects, reasons, site);
+    type_payload_limit(s->solver, effects, f->outcome_row);
+}
+
 static void principal_method_bound(Inference *s, unsigned receiver, const TypeRule *rule,
                                    const Function *f, Token *site, unsigned depth) {
     TypeTermId params[MAX_ARGS];
@@ -4256,9 +4364,7 @@ static void principal_method_bound(Inference *s, unsigned receiver, const TypeRu
         params[j] = concrete_shape(s, f->params[j].type, rule->module, site, depth + 1);
     TypeTermId result = concrete_shape(s, f->result, rule->module, site, depth + 1);
     EffectRowId effects = type_effect_row(s->solver, site);
-    type_effect_add(s->solver, effects, 0, true);
-    type_reason_limit(s->solver, effects, declared_reasons(f), site);
-    type_payload_limit(s->solver, effects, f->outcome_row);
+    contract_reasons(s, effects, f, site);
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, effects, f->constraint->allowed, site);
     unsigned arrow = type_function(s->solver, params, (unsigned)f->count, result, effects, site);
@@ -4540,6 +4646,23 @@ static unsigned declared_reasons(const Function *f) {
     return reasons;
 }
 
+static void enter_function(Inference *s, PrincipalScope *scope) {
+    if (!s->program->contexts) {
+        scope->in_context = true;
+        return;
+    }
+    const PrincipalScope *caller = scope->parent;
+    scope->in_context = caller && caller->in_context;
+    scope->context = scope->in_context ? caller->context : NULL;
+    if (!scope->in_context || caller->function)
+        scope->context = function_context(s->program, scope->function, scope->context);
+    scope->entered = scope->context;
+    unsigned reasons = entry_reasons(s->program, scope->function, scope->context, scope->in_context);
+    if (!reasons) return;
+    type_effect_open(s->solver, scope->effects, scope->in_context ? 0 : reasons);
+    if (scope->in_context) type_reason_defer(s->solver, scope->effects, reasons);
+}
+
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
                                unsigned depth, const TypeTermId *captures, const bool *capture_writable) {
     if (depth >= PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
@@ -4556,6 +4679,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     TypeTermId *cycle = allocate(sizeof(*cycle));
     PrincipalScope scope = {.function = f, .parent = parent, .cycle = cycle, .dimensions = dimensions,
                             .effects = type_effect_row(s->solver, f->name)};
+    scope.outcomes = scope.effects;
+    enter_function(s, &scope);
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
     if (f->result || f->outcomes || (f->scheme && f->scheme->result)) {
@@ -4744,9 +4869,7 @@ static TypeTermId callable_shape_formals(Inference *s, const TypeRule *view, Mod
     }
     TypeTermId result = generic_component(s, signature->result, scope, site, depth + 1, formals);
     EffectRowId effects = type_effect_row(s->solver, site);
-    type_effect_add(s->solver, effects, 0, true);
-    type_reason_limit(s->solver, effects, declared_reasons(signature), site);
-    type_payload_limit(s->solver, effects, signature->outcome_row);
+    contract_reasons(s, effects, signature, site);
     if (signature->constraint && signature->constraint->effects)
         type_effect_limit(s->solver, effects, signature->constraint->allowed, site);
     TypeTermId value = type_function(s->solver, params, (unsigned)signature->count, result, effects, site);
@@ -5014,7 +5137,7 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_keyword_fallbacks(s->solver, infer_keyword_fallback, s);
     type_infer_database(s->solver, infer_database_operation, s);
     type_solve(s->solver);
-    if (s->concrete) type_close_payload_bindings(s->solver);
+    if (s->concrete && s->program->has_typed_failures) type_close_payload_bindings(s->solver);
     if (s->concrete)
         for (const PrincipalKeywordFallback *entry = s->keyword_fallbacks; entry; entry = entry->next)
             if (!type_term(s->solver, entry->requirement)->indexed)
@@ -5068,13 +5191,14 @@ static bool principal_closure_seed(Inference *s, TypeTermId result, Context *con
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
                        Context *context, TypeSolver *solver, bool *recursive) {
     Inference s = {.solver = solver, .program = p, .concrete = true};
+    const PrincipalScope instance = {.context = context, .in_context = true};
     TypeTermId captures[MAX_ARGS];
     int visible = f->count - f->captures;
     for (int j = 0; j < f->captures; ++j) {
         Token *site = f->params[visible + j].name;
         captures[j] = concrete_shape(&s, args[visible + j], f->module, site, 0);
     }
-    TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0,
+    TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, &instance, 0,
                                                         f->captures ? captures : NULL, NULL));
     Type bindings[MAX_ARGS] = {0};
     for (unsigned j = 0; j < scheme.count; ++j) {
@@ -5138,8 +5262,8 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     return result;
 }
 
-void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings) {
-    (void)call_shape(p, f, args, bindings, NULL, type_solver(), NULL);
+void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings, Context *context) {
+    (void)call_shape(p, f, args, bindings, context, type_solver(), NULL);
 }
 
 typedef struct {
@@ -5289,6 +5413,40 @@ static void print_dimension(const Inference *s, const DimensionExpression *expr)
     }
 }
 
+typedef enum { FAILS_HERE, FAILS_AFTER_PROOF, FAILS_IN_TASKS } FailureLine;
+
+static bool printed_on(FailureLine line, PrincipalReasons arrival) {
+    if (line == FAILS_IN_TASKS) return arrival.left;
+    return line == FAILS_HERE ? arrival.known : arrival.deferred && !arrival.known;
+}
+
+static void print_failures(const Inference *s, EffectRowId row, FailureLine line) {
+    const char *const headings[] = {"reasons", "deferred reasons", "reasons left to the scheduler"};
+    unsigned codes = line == FAILS_HERE ? type_reasons(s->solver, row) & ~ABSENT_MASK :
+                     line == FAILS_IN_TASKS ? type_left_reasons(s->solver, row) : type_deferred_reasons(s->solver, row);
+    const TypeOutcomeTerm *payloads = type_payloads(s->solver, row);
+    bool any = codes != 0;
+    for (const TypeOutcomeTerm *item = payloads; item; item = item->next) any |= printed_on(line, item->arrival);
+    if (!any) return;
+    printf("  %s", headings[line]);
+    for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code)
+        if (codes & (1u << code)) printf(" %s(%s)", code < P_COUNT ? "panic" : "err", reason_name(code));
+    if (codes & ABSENT_MASK) printf(" none");
+    for (const TypeOutcomeTerm *item = payloads; item; item = item->next) {
+        Type exact = type_single_atom(s->solver, item->payload);
+        bool printed = !printed_on(line, item->arrival);
+        if (exact) for (const TypeOutcomeTerm *prior = payloads; prior != item; prior = prior->next)
+            printed |= prior->family == item->family && printed_on(line, prior->arrival) &&
+                       type_single_atom(s->solver, prior->payload) == exact;
+        if (printed) continue;
+        printf(" %s(", item->family == PANIC ? "panic" : "err");
+        if (exact) printf("%s", type_string(exact));
+        else print_shape(s, item->payload);
+        printf(")");
+    }
+    printf("%s\n", line == FAILS_AFTER_PROOF ? " (requires later proof)" : "");
+}
+
 void principal_type(Program *p, const char *name) {
     prepare_atomics(p);
     Function *f = principal_select(p, name);
@@ -5377,34 +5535,9 @@ void principal_type(Program *p, const char *name) {
         if (outcomes & PANIC) printf(" panic");
         printf("\n");
     }
-    const TypeOutcomeTerm *payloads = type_payloads(s->solver, type->effects);
-    if ((reasons & (PANIC_MASK | ERROR_MASK)) || payloads) {
-        printf("  reasons");
-        for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code)
-            if (reasons & (1u << code))
-                printf(" %s(%s)", code < P_COUNT ? "panic" : "err", reason_name(code));
-        for (const TypeOutcomeTerm *item = payloads; item; item = item->next) {
-            Type exact = type_single_atom(s->solver, item->payload);
-            bool duplicate = false;
-            if (exact) for (const TypeOutcomeTerm *prior = payloads; prior != item; prior = prior->next)
-                duplicate |= prior->family == item->family && type_single_atom(s->solver, prior->payload) == exact;
-            if (duplicate) continue;
-            printf(" %s(", item->family == PANIC ? "panic" : "err");
-            if (exact) printf("%s", type_string(exact));
-            else print_shape(s, item->payload);
-            printf(")");
-        }
-        printf("\n");
-    }
-    unsigned deferred = type_deferred_reasons(s->solver, type->effects);
-    if (deferred) {
-        printf("  deferred reasons");
-        for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code)
-            if (deferred & (1u << code))
-                printf(" %s(%s)", code < P_COUNT ? "panic" : "err", reason_name(code));
-        if (deferred & ABSENT_MASK) printf(" none");
-        printf(" (requires later proof)\n");
-    }
+    print_failures(s, type->effects, FAILS_HERE);
+    print_failures(s, type->effects, FAILS_AFTER_PROOF);
+    print_failures(s, type->effects, FAILS_IN_TASKS);
     for (const TypeEquality *same = type_equalities(s->solver); same; same = same->next) {
         printf("  same ");
         print_shape(s, same->edge.lower);

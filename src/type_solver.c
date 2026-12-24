@@ -35,6 +35,7 @@ typedef struct {
 typedef struct EffectFlow {
     EffectRowId into;
     unsigned handled, replaced, replacement;
+    PrincipalRoute route;
     OutcomeRow handled_payloads;
     struct EffectFlow *next;
 } EffectFlow;
@@ -48,7 +49,8 @@ typedef struct {
     EffectFlow *uses;
     Token *limit, *reason_limit;
     TypedEffect *typed;
-    unsigned mask, allowed, reasons, deferred_reasons, allowed_reasons, hidden;
+    PrincipalReasons reasons;
+    unsigned mask, allowed, allowed_reasons;
     bool open;
 } EffectRow;
 
@@ -413,11 +415,16 @@ void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open) {
 
 void type_effect_open(TypeSolver *s, EffectRowId row, unsigned hidden) {
     s->rows[row].open = true;
-    s->rows[row].hidden |= hidden;
+    s->rows[row].reasons.hidden |= hidden;
+    if (!(~hidden & (TYPED_FAILURES | ERROR_MASK | PANIC_MASK))) type_tasks_open(s, row);
 }
 
 unsigned type_hidden_reasons(const TypeSolver *s, EffectRowId row) {
-    return s->rows[row].hidden;
+    return s->rows[row].reasons.hidden;
+}
+
+unsigned type_left_reasons(const TypeSolver *s, EffectRowId row) {
+    return s->rows[row].reasons.left;
 }
 
 void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId row) {
@@ -426,23 +433,27 @@ void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId ro
     s->call_effects = call;
 }
 
-static void effect_flow(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
-                        unsigned replaced, unsigned replacement, OutcomeRow payloads, Token *site) {
-    if (from == into) return;
+static void effect_flow(TypeSolver *s, EffectRowId from, EffectFlow flow, Token *site) {
+    if (from == flow.into) return;
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
-    EffectFlow *flow = allocate(sizeof(*flow));
-    *flow = (EffectFlow){.into = into, .handled = handled, .replaced = replaced, .replacement = replacement, .handled_payloads = payloads,
-                         .next = s->rows[from].uses};
-    s->rows[from].uses = flow;
+    flow.next = s->rows[from].uses;
+    s->rows[from].uses = allocate(sizeof(flow));
+    *s->rows[from].uses = flow;
 }
 
 void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
-    effect_flow(s, from, into, handled, 0, 0, (OutcomeRow){0}, site);
+    effect_flow(s, from, (EffectFlow){.into = into, .handled = handled}, site);
 }
 
 void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
                           unsigned replaced, unsigned replacement, Token *site) {
-    effect_flow(s, from, into, replaced, replaced, replacement, (OutcomeRow){0}, site);
+    effect_flow(s, from, (EffectFlow){.into = into, .handled = replaced, .replaced = replaced,
+                                      .replacement = replacement}, site);
+}
+
+void type_route_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
+                        PrincipalRoute route, Token *site) {
+    effect_flow(s, from, (EffectFlow){.into = into, .handled = handled, .route = route}, site);
 }
 
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
@@ -460,24 +471,25 @@ const TypeOutcomeTerm *type_payloads(const TypeSolver *s, EffectRowId row) {
 
 unsigned type_payload_families(const TypeSolver *s, EffectRowId row) {
     unsigned families = 0;
-    for (const TypeOutcomeTerm *a = type_payloads(s, row); a; a = a->next) families |= a->family;
+    for (const TypeOutcomeTerm *a = type_payloads(s, row); a; a = a->next)
+        if (a->arrival.known) families |= a->family;
     return families;
 }
 
-static bool add_payload(TypeSolver *s, EffectRow *row, unsigned family, TypeTermId payload, Token *site) {
+static bool add_payload(TypeSolver *s, EffectRow *row, TypeOutcomeTerm item) {
     TypedEffect *typed = typed_effect(row);
-    for (const TypeOutcomeTerm *a = typed->alternatives; a; a = a->next)
-        if (a->family == family && a->payload == payload) return false;
-    if (++s->work > SOLVER_WORK) error(site, "typed outcome row work limit reached");
-    TypeOutcomeTerm *a = allocate(sizeof(*a));
-    *a = (TypeOutcomeTerm){payload, family, site, typed->alternatives};
-    typed->alternatives = a;
+    for (TypeOutcomeTerm *a = typed->alternatives; a; a = a->next)
+        if (a->family == item.family && a->payload == item.payload) return principal_merge(&a->arrival, item.arrival);
+    if (++s->work > SOLVER_WORK) error(item.site, "typed outcome row work limit reached");
+    item.next = typed->alternatives;
+    typed->alternatives = allocate(sizeof(item));
+    *typed->alternatives = item;
     return true;
 }
 
 void type_payload_add(TypeSolver *s, EffectRowId row, unsigned family, TypeTermId payload, Token *site) {
     if (family != ERROR && family != PANIC) fatal("invalid symbolic outcome family");
-    add_payload(s, &s->rows[row], family, payload, site);
+    add_payload(s, &s->rows[row], (TypeOutcomeTerm){.payload = payload, .family = family, .arrival.known = true, .site = site});
 }
 
 void type_payload_limit(TypeSolver *s, EffectRowId row, OutcomeRow allowed) {
@@ -504,11 +516,21 @@ TypeTermId type_payload_binding(TypeSolver *s, EffectRowId row, unsigned family,
 
 void type_handle_payloads(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
                           OutcomeRow payloads, Token *site) {
-    effect_flow(s, from, into, handled, 0, 0, payloads, site);
+    effect_flow(s, from, (EffectFlow){.into = into, .handled = handled, .handled_payloads = payloads}, site);
 }
 
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons) {
-    s->rows[row].reasons |= reasons;
+    s->rows[row].reasons.known |= reasons;
+}
+
+void type_reason_leave(TypeSolver *s, EffectRowId row, unsigned reasons) {
+    s->rows[row].reasons.left |= reasons;
+}
+
+/* The code behind this row may leave tasks to its caller's scheduler. */
+void type_tasks_open(TypeSolver *s, EffectRowId row) {
+    s->rows[row].open = true;
+    s->rows[row].reasons.maybe_left |= ~0u;
 }
 
 void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
@@ -517,17 +539,17 @@ void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *
 }
 
 unsigned type_reasons(const TypeSolver *s, EffectRowId row) {
-    return s->rows[row].reasons;
+    return s->rows[row].reasons.known;
 }
 
 /* Guard-related outcomes depend on later value/resource proofs. Keep them
    separate from established reasons, including when a handler forwards them. */
 void type_reason_defer(TypeSolver *s, EffectRowId row, unsigned reasons) {
-    s->rows[row].deferred_reasons |= reasons;
+    s->rows[row].reasons.deferred |= reasons;
 }
 
 unsigned type_deferred_reasons(const TypeSolver *s, EffectRowId row) {
-    return s->rows[row].deferred_reasons & ~s->rows[row].reasons;
+    return s->rows[row].reasons.deferred & ~s->rows[row].reasons.known;
 }
 
 void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
@@ -538,7 +560,7 @@ void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open) {
     *open = s->rows[row].open || type_deferred_reasons(s, row);
     const EffectRow *r = &s->rows[row];
-    return r->mask | ((r->reasons & PANIC_MASK) || (type_payload_families(s, row) & PANIC) ? 1u << EFFECT_PANIC : 0);
+    return r->mask | ((r->reasons.known & PANIC_MASK) || (type_payload_families(s, row) & PANIC) ? 1u << EFFECT_PANIC : 0);
 }
 
 // A variable-edge saturated graph includes every lower alternative, even
@@ -576,19 +598,32 @@ static bool payload_caught(OutcomeRow patterns, unsigned family, Type payload) {
     return false;
 }
 
-static bool forward_payload(TypeSolver *s, EffectRow *into, const EffectFlow *flow,
-                            const TypeOutcomeTerm *item) {
-    unsigned mask = family_mask(item->family);
-    if ((flow->handled & mask) == mask) {
-        if ((flow->replaced & mask) == mask && (flow->replacement & ~into->reasons)) {
-            into->reasons |= flow->replacement;
-            return true;
+static bool add_text(EffectRow *into, PrincipalReasons arrival, unsigned reasons) {
+    return principal_merge(&into->reasons, (PrincipalReasons){
+        arrival.known ? reasons : 0, arrival.deferred ? reasons : 0, arrival.hidden ? reasons : 0,
+        arrival.left ? reasons : 0, arrival.maybe_left ? reasons : 0});
+}
+
+static bool forward_payload(TypeSolver *s, EffectRow *into, const EffectFlow *flow, TypeOutcomeTerm item) {
+    unsigned mask = family_mask(item.family);
+    bool handled = (flow->handled & mask) == mask, grew = false;
+    Type exact = type_single_atom(s, item.payload);
+    if (handled || (exact && payload_caught(flow->handled_payloads, item.family, exact))) {
+        PrincipalReasons met = principal_handle(item.arrival, ~0u, 0, 0);
+        if (handled && (flow->replaced & mask) == mask) {
+            PrincipalReasons caught = {item.arrival.known, item.arrival.deferred, item.arrival.hidden, 0, 0};
+            grew = add_text(into, principal_route(caught, flow->route), flow->replacement);
         }
-        return false;
+        item.arrival = met;
     }
-    Type exact = type_single_atom(s, item->payload);
-    if (exact && payload_caught(flow->handled_payloads, item->family, exact)) return false;
-    return add_payload(s, into, item->family, item->payload, item->site);
+    item.arrival = principal_route(item.arrival, flow->route);
+    return (principal_any(item.arrival) && add_payload(s, into, item)) || grew;
+}
+
+static bool forward_text(EffectRow *into, const EffectFlow *flow, PrincipalReasons reasons) {
+    reasons = principal_handle(reasons, flow->handled, flow->replaced, flow->replacement);
+    if (!(~flow->handled & (ERROR_MASK | PANIC_MASK))) reasons.hidden &= ~TYPED_FAILURES;
+    return principal_merge(&into->reasons, principal_route(reasons, flow->route));
 }
 
 static bool payload_allowed(const EffectRow *row, unsigned family, Type payload) {
@@ -624,17 +659,18 @@ static void check_payload_limit(TypeSolver *s, const EffectRow *row, const TypeO
               item->family == PANIC ? "panic" : "err", exact ? type_string(exact) : "unresolved payload");
 }
 
-static void resolve_payload(TypeSolver *s, EffectRow *row, unsigned family, TypeTermId term, Token *site) {
+static void resolve_payload(TypeSolver *s, EffectRow *row, TypeOutcomeTerm item, TypeTermId term) {
     Type exact = type_single_atom(s, term);
     if (exact == NEVER) return;
     if (string(exact)) {
         // Preserve the existing native diagnostic string variant. The
         // semantic custom-record row does not conflate it with a Type id.
-        if (text_view_type(exact)) error(site, "a string failure requires whole text; use copy(view)");
-        row->reasons |= 1u << (family == PANIC ? P_CUSTOM : E_CUSTOM);
+        if (text_view_type(exact)) error(item.site, "a string failure requires whole text; use copy(view)");
+        add_text(row, item.arrival, 1u << (item.family == PANIC ? P_CUSTOM : E_CUSTOM));
         return;
     }
-    add_payload(s, row, family, term, site);
+    item.payload = term;
+    add_payload(s, row, item);
 }
 
 static void resolve_payload_rows(TypeSolver *s) {
@@ -647,7 +683,7 @@ static void resolve_payload_rows(TypeSolver *s) {
             TypeTermId term = item->payload;
             Type exact = type_single_atom(s, term);
             if (exact || s->nodes[term].term.kind != VARIABLE_SHAPE) {
-                resolve_payload(s, row, item->family, term, item->site);
+                resolve_payload(s, row, *item, term);
                 continue;
             }
             // Multiple concrete lower alternatives are separate effects,
@@ -661,10 +697,10 @@ static void resolve_payload_rows(TypeSolver *s) {
                 if (!candidate) residual = true;
                 else {
                     concrete = true;
-                    resolve_payload(s, row, item->family, lower, item->site);
+                    resolve_payload(s, row, *item, lower);
                 }
             }
-            if (!concrete || residual) resolve_payload(s, row, item->family, term, item->site);
+            if (!concrete || residual) resolve_payload(s, row, *item, term);
         }
     }
 }
@@ -680,8 +716,7 @@ static void propagate_effect_rows(TypeSolver *s) {
     bool *pending = capacity <= TYPE_RELATION_TERMS ? local_pending : allocate((size_t)capacity * sizeof(*pending));
     unsigned head = 0, length = 0;
     for (EffectRowId id = 0; id < s->row_count; ++id) {
-        if (!s->rows[id].mask && !s->rows[id].reasons && !s->rows[id].deferred_reasons && !s->rows[id].open &&
-            !type_payloads(s, id)) continue;
+        if (!s->rows[id].mask && !principal_any(s->rows[id].reasons) && !s->rows[id].open && !type_payloads(s, id)) continue;
         queue[length++] = id;
         pending[id] = true;
     }
@@ -693,24 +728,13 @@ static void propagate_effect_rows(TypeSolver *s) {
         const EffectRow *from = &s->rows[id];
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
-            PrincipalReasons reasons = principal_forward_reason_pair((PrincipalReasons){from->reasons, from->deferred_reasons},
-                                                flow->handled, flow->replaced, flow->replacement);
-            unsigned mask = from->mask;
-            bool payload_changed = false;
-            if (from->typed) for (const TypeOutcomeTerm *item = from->typed->alternatives; item; item = item->next)
-                payload_changed |= forward_payload(s, into, flow, item);
-            unsigned hidden = principal_forward_reasons(from->hidden & ~TYPED_FAILURES, flow->handled,
-                                                        flow->replaced, flow->replacement);
-            if (~flow->handled & (ERROR_MASK | PANIC_MASK)) hidden |= from->hidden & TYPED_FAILURES;
-            if (!payload_changed && !(mask & ~into->mask) && !(reasons.known & ~into->reasons) &&
-                !(reasons.deferred & ~into->deferred_reasons) && !(hidden & ~into->hidden) &&
-                (!from->open || into->open)) continue;
-            into->mask |= mask;
-            into->reasons |= reasons.known;
-            into->deferred_reasons |= reasons.deferred;
+            bool grew = (from->mask & ~into->mask) || (from->open && !into->open);
+            for (const TypeOutcomeTerm *item = type_payloads(s, id); item; item = item->next)
+                grew |= forward_payload(s, into, flow, *item);
+            grew |= forward_text(into, flow, from->reasons);
+            into->mask |= from->mask;
             into->open |= from->open;
-            into->hidden |= hidden;
-            if (pending[flow->into]) continue;
+            if (!grew || pending[flow->into]) continue;
             pending[flow->into] = true;
             queue[(head + length++) % capacity] = flow->into;
         }
@@ -752,17 +776,30 @@ static void open_unresolved_effects(TypeSolver *s) {
     propagate_effect_rows(s);
 }
 
+static bool established(TypeSolver *s, const TypeOutcomeTerm *payloads, const TypeOutcomeTerm *item) {
+    Type exact = type_single_atom(s, item->payload);
+    for (const TypeOutcomeTerm *a = payloads; a; a = a->next)
+        if (a->family == item->family && (a->arrival.known || a->arrival.deferred) &&
+            (a == item || (exact && type_single_atom(s, a->payload) == exact))) return true;
+    return false;
+}
+
 static void bind_payload(TypeSolver *s, PayloadBinding *binding) {
-    const EffectRow *row = &s->rows[binding->row];
-    binding->hidden = row->hidden & (TYPED_FAILURES | (family_mask(binding->family) & ~binding->named));
-    if (row->typed) for (const TypeOutcomeTerm *item = row->typed->alternatives; item; item = item->next) {
+    const PrincipalReasons *reasons = &s->rows[binding->row].reasons;
+    const TypeOutcomeTerm *payloads = type_payloads(s, binding->row);
+    binding->hidden = reasons->hidden & (TYPED_FAILURES | (family_mask(binding->family) & ~binding->named));
+    for (const TypeOutcomeTerm *item = payloads; item; item = item->next) {
         if (item->family != binding->family) continue;
         Type exact = type_single_atom(s, item->payload);
         if (exact == NEVER || (exact && payload_caught(binding->patterns, item->family, exact))) continue;
+        if (!established(s, payloads, item)) {
+            if (item->arrival.hidden) binding->hidden |= TYPED_FAILURES;
+            continue;
+        }
         binding->typed = true;
         type_require_subtype(s, item->payload, binding->term, item->site);
     }
-    if ((row->reasons | row->deferred_reasons) & family_mask(binding->family) & ~binding->named) binding->text = true;
+    if ((reasons->known | reasons->deferred) & family_mask(binding->family) & ~binding->named) binding->text = true;
     if (binding->text) type_require_subtype(s, type_atom(s, STR, binding->site), binding->term, binding->site);
 }
 
@@ -802,9 +839,9 @@ static void check_effect_rows(TypeSolver *s) {
         if (row->limit && violation)
             error(row->limit, "effect '%s' exceeds the principal effect bound",
                   effect_name((unsigned)__builtin_ctz(violation)));
-        if (row->typed) for (const TypeOutcomeTerm *item = row->typed->alternatives; item; item = item->next)
-            check_payload_limit(s, row, item);
-        unsigned unhandled = row->reasons & ~row->allowed_reasons;
+        for (const TypeOutcomeTerm *item = type_payloads(s, id); item; item = item->next)
+            if (item->arrival.known) check_payload_limit(s, row, item);
+        unsigned unhandled = row->reasons.known & ~row->allowed_reasons;
         if (row->reason_limit && unhandled) {
             Reason reason = (Reason)__builtin_ctz(unhandled);
             const char *family = reason < P_COUNT ? "panic" : reason < R_ABSENT ? "err" : "none";
@@ -2277,6 +2314,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         type_require_store(s, key, table.key, site);
         if (!member && !writable) type_reason_add(s, effects, ABSENT_MASK);
         TypeTermId item = member ? type_boolean() : table.item;
+        if (member) type_effect_open(s, effects, TEXT_FAILURES);
         if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
         type_require_subtype(s, item, result, site);
         return true;
@@ -2286,6 +2324,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         Module *scope = index->scope;
         TypeTermId text = type_atom(s, base, site);
         TypeTermId predicate = type_operator(s, CONTAINS, key, text, true, scope, site);
+        type_operator_lowered(s, effects);
         s->nodes[id].term.indexed = true;
         type_require_subtype(s, predicate, result, site);
         return true;
@@ -2303,6 +2342,9 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         TypeTermId item = receiver->kind == LIST_SHAPE ? receiver->result :
                           type_atom(s, element(receiver->atom) | (receiver->atom & TAINT), site);
         if (member) {
+            // Comparing records can call an operator with failures of its own.
+            Type exact = type_single_atom(s, item);
+            type_effect_open(s, effects, exact && builtin_operand(exact) ? TEXT_FAILURES : ~0u);
             type_require_store(s, key, item, site);
             type_require_subtype(s, type_boolean(), result, site);
         } else {
@@ -2843,7 +2885,9 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         if (b->term.kind == THREAD_SHAPE) {
             if (a->term.kind != THREAD_SHAPE)
                 error(bound.site, "join expects a thread handle in principal inference");
+            EffectRowId outcomes = a->term.effects, expected = b->term.effects;
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
+            type_effect_include(s, outcomes, expected, bound.site);
             continue;
         }
         if (b->term.kind == TASK_SHAPE) {
@@ -3378,9 +3422,10 @@ TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId ef
     return id;
 }
 
-TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, Token *site) {
+TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site) {
     TypeTermId id = shape(s, THREAD_SHAPE, site);
     s->nodes[id].term.result = result;
+    s->nodes[id].term.effects = effects;
     s->nodes[id].term.field = site;
     return id;
 }

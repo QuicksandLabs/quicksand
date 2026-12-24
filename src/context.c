@@ -70,7 +70,8 @@ struct Contexts {
     int count, capacity;
     Context *active;
     Transition *transitions;
-    bool budget, io_override;
+    unsigned provided; // slots that some scope gives a provider
+    bool budget, simulated;
 };
 
 static const char *const slot_names[] = {"rand", "alloc", "io", "budget", "authority", "cpu", "sched"};
@@ -315,7 +316,8 @@ void prepare_contexts(Program *p) {
             }
             validate_provider(scope, b);
             if (b->kind == BUDGET_SLOT) all->budget = true;
-            if (b->kind == IO_SLOT && b->source) all->io_override = true;
+            if (b->simulated_threads) all->simulated = true;
+            if (b->kind == IO_SLOT ? b->source != NULL : b->provider != NULL) all->provided |= 1u << b->kind;
         }
     }
     for (Module *m = p->modules; m; m = m->next) {
@@ -324,10 +326,6 @@ void prepare_contexts(Program *p) {
             for (Mock *mock = f->constraint->mocks; mock; mock = mock->next) validate_mock(p, m, mock);
         }
     }
-}
-
-bool context_has_io_override(Program *p) {
-    return p->contexts && p->contexts->io_override;
 }
 
 static Binding *qualified(Context *c, Scope *scope, unsigned slot) {
@@ -362,7 +360,7 @@ static Context *intern_context(Contexts *all, Context *candidate) {
     return result;
 }
 
-static Context *bind_scope(Program *p, Context *base, Scope *scope) {
+Context *bind_scope(Program *p, Context *base, Scope *scope) {
     if (!scope) return base;
     Contexts *all = p->contexts;
     for (Transition *t = all->transitions; t; t = t->next)
@@ -575,8 +573,6 @@ static Binding *handler_choice(Context *c, Token *operation) {
     return b;
 }
 
-static Context *bind_scope(Program *p, Context *base, Scope *scope);
-
 Function *perform_arm(Check *s, Node *n, HandlerExit *saved) {
     Binding *b = NULL;
     HandlerArm *arm = s->program->contexts ? handler_arm(s->context, n->name, &b) : NULL;
@@ -779,14 +775,71 @@ static void watch_guard(Check *s, Guard *guard) {
     open_handler(s, NULL, guard->failed, 0);
 }
 
+static unsigned guard_reasons(unsigned kind) {
+    unsigned reasons = 1u << (kind == SCOPE_FUEL ? E_BUDGET : kind == SCOPE_AUTHORITY ? E_DENIED : E_MEMORY);
+    return placed_scope(kind) ? reasons | (1u << E_DENIED) : reasons;
+}
+
+/* The scheduler that scope itself installs, given the context of its body. */
+Binding *scope_scheduler(Context *inside, Scope *scope) {
+    Binding *b = selected(inside, SCHED_SLOT);
+    Binding *local = b && scope ? scope->bindings : NULL;
+    while (local && local != b) local = local->next;
+    return local;
+}
+
+/* What entering scope can fail with, given the context of its body. */
+unsigned scope_reasons(Context *inside, Scope *scope) {
+    unsigned reasons = scope_scheduler(inside, scope) ? (1u << E_MEMORY) | (1u << E_DENIED) : 0;
+    Binding *region = NULL;
+    for (Binding *b = scope->bindings; b; b = b->next) {
+        if (b->kind == AUTHORITY_SLOT) reasons |= guard_reasons(SCOPE_AUTHORITY);
+        if (b->kind == BUDGET_SLOT) reasons |= guard_reasons(SCOPE_FUEL);
+        if (b->kind == ALLOC_SLOT && !b->target) region = installed(inside, scope);
+    }
+    return region ? reasons | guard_reasons(region->region) : reasons;
+}
+
+/* What a call to f can fail with before its body starts. */
+unsigned entry_reasons(Program *p, Function *f, Context *context, bool known) {
+    unsigned reasons = f->module->defaults ? scope_reasons(context, f->module->defaults) : 0;
+    bool charged = p->contexts && p->contexts->budget && (!known || selected(context, BUDGET_SLOT));
+    return charged ? reasons | guard_reasons(SCOPE_FUEL) : reasons;
+}
+
+/* A task run by another thread hands over the heap its result lives in. */
+unsigned await_reasons(Context *context) {
+    Binding *b = selected(context, SCHED_SLOT);
+    return b && !b->simulated_threads && b->expression->b ? 1u << E_MEMORY : 0;
+}
+
+bool simulated_context(Context *context) {
+    Binding *b = selected(context, SCHED_SLOT);
+    return b && b->simulated_threads;
+}
+
+bool simulated_program(Program *p) {
+    return p->contexts && p->contexts->simulated;
+}
+
+/* The function that answers here instead of the system. */
+Function *slot_provider(Context *context, unsigned slot, Token *name) {
+    Binding *b = selected(context, slot);
+    if (slot != IO_SLOT) return b ? b->provider : NULL;
+    return b && b->source ? resolve_public(b->source, name) : NULL;
+}
+
+bool slot_provided(Program *p, unsigned slot) {
+    return p->contexts && (p->contexts->provided & (1u << slot));
+}
+
 static void enter_guard(Check *s, Token *t, unsigned kind, Ref arg, Variable *borrowed) {
     Guard *guard = allocate(sizeof(Guard));
     int node = slots(s, t, 2);
     *guard = (Guard){.kind = kind, .node = node, .boundary = s->instance->slots, .borrowed = borrowed};
     open_guard(s, t, guard);
     Instruction *op = emit(s, t, ENTER_SCOPE, node, arg.slot, node + 1, kind);
-    op->reasons = 1u << (kind == SCOPE_FUEL ? E_BUDGET : kind == SCOPE_AUTHORITY ? E_DENIED : E_MEMORY);
-    if (placed_scope(kind)) op->reasons |= 1u << E_DENIED;
+    op->reasons = guard_reasons(kind);
     fallible(s, op, ERROR);
     watch_guard(s, guard);
 }
@@ -910,12 +963,8 @@ static SchedulerTasks *scheduler_tasks(Instance *i, Token *site) {
 }
 
 static void install_scheduler(Check *s, Scope *scope, Ref count) {
-    if (!scope) return;
-    Binding *b = selected(s->context, SCHED_SLOT);
+    Binding *b = scope_scheduler(s->context, scope);
     if (!b) return;
-    Binding *local = scope->bindings;
-    while (local && local != b) local = local->next;
-    if (!local) return;
     Token *site = b->slot;
     if (s->program->library) unsupported(site, "scheduler in a C library");
     if (restricted_task(s))

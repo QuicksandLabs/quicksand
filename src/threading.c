@@ -252,7 +252,7 @@ static Ref await_task(Check *s, Node *n, Binding *scheduler) {
     Instruction *op = emit(s, n->token, TASK_AWAIT, dst, handle.slot, 0, worker->result);
     op->callee = worker;
     op->region_boundary = region_boundary(s);
-    if (!scheduler->simulated_threads && scheduler->expression->b) op->reasons = 1u << E_MEMORY;
+    op->reasons = await_reasons(s->context);
     fallible(s, op, 0);
     Ref result = reference(dst, worker->result);
     result.access = worker->function->result_access;

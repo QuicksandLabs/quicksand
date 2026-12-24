@@ -645,6 +645,12 @@ static Node *argument_list(Parser *p, bool reduction, bool braces) {
     return head;
 }
 
+/* err("text") and err(f"...") cannot carry a record. */
+static bool text_failure(const Node *args) {
+    const Node *payload = args ? args->a : NULL;
+    return payload && (payload->kind == INTERPOLATE || (payload->kind == LITERAL && payload->token->kind == STRING));
+}
+
 static Node *arguments(Parser *p, bool reduction) {
     return argument_list(p, reduction, false);
 }
@@ -1303,6 +1309,8 @@ static Node *expression(Parser *p, int minimum) {
             Node *n = node(CALL, t);
             n->a = left;
             n->b = arguments(p, left->kind == IDENT && is(left->token, "sum"));
+            if (left->kind == IDENT && one_of(left->token, "err panic") && !text_failure(n->b))
+                p->program->has_typed_failures = true;
             left = n;
         } else if (take(p, ".") || take(p, "->")) {
             Node *n = node(METHOD, t);
@@ -2505,6 +2513,7 @@ static void result_type(Parser *p, Function *f) {
                     uint16_t duplicate;
                     if (outcome_row_tag((OutcomeRow){alternatives, count}, alternative, &duplicate))
                         error(t, "duplicate outcome type");
+                    p->program->has_typed_failures = true;
                 }
                 if (count == capacity) {
                     capacity *= 2;
