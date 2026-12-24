@@ -3148,6 +3148,7 @@ typedef struct {
     void (*row_layout)(void *, unsigned, Node *, Token *);
     void (*objective)(void *, const FlowBinding *, Node *, unsigned);
     bool (*excluded_condition)(void *, const FlowBinding *, Node *);
+    unsigned (*view_initializer)(void *, const FlowBinding *, Node *, unsigned);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -3367,17 +3368,20 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
                 driver->reject(name, "this local binding in principal inference");
                 return (ResultFlow){0};
             }
-            unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
+            bool view_literal = driver->view_initializer && n->type && view_list(n->type) &&
+                !callable_view_rule(list_leaf(n->type)) && n->b->kind == ARRAY;
+            unsigned type = view_literal ? driver->view_initializer(driver_state, bindings, n, depth) :
+                driver->expression(driver_state, bindings, n->b, depth, true);
             if (type == flow_unknown) return (ResultFlow){0};
-            if (n->type) {
+            if (n->type && !view_literal) {
                 type = driver->annotation(driver_state, type, n->type, n->b, name);
                 if (type == flow_unknown) return (ResultFlow){0};
-            } else {
+            } else if (!view_literal) {
                 type = driver->freeze(driver_state, type, name);
             }
             if (n->row_layout && driver->row_layout) driver->row_layout(driver_state, type, n->b, name);
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
-            *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = (n->mode == 0 || n->mode == 2) && !constant_name(name),
+            *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = !view_literal && (n->mode == 0 || n->mode == 2) && !constant_name(name),
                                     .constant = n->mode != 2 && (!n->type || n->type == I32) ? n->b : NULL,
                                    .text_readonly = n->type && !n->text_access};
             bindings = entry;
@@ -4484,13 +4488,48 @@ static bool symbolic_excluded_condition(void *state, const FlowBinding *bindings
     return !p->contexts && !p->trials && builtin_named(driver->scope.function, bindings, n, "chaos");
 }
 
+static void principal_bound(Inference *s, TypeTermId value, const TypeRule *rule, Token *site, unsigned depth);
+
+/* The literal creates a list of borrowed receiver packets, not an
+ * invariant mutable list of the original classes. Validate each
+ * nominal source and its exact interface contract independently;
+ * the ordinary borrow checker still owns all source lifetimes. */
+static unsigned symbolic_view_initializer(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+    SymbolicDriver *driver = state;
+    Inference *s = driver->inference;
+    PrincipalScope scope = driver->scope;
+    scope.locals = locals;
+    Type view_type = element(n->type);
+    Record *view = record(view_type), *base = view->view_of;
+    if (n->mode == 2 || n->mode == 3) error(n->a->token,"a dynamic view is a read-only borrow");
+    for (Node *item = n->b->a; item; item = item->next) {
+        if (item->kind != IDENT && item->kind != INDEX)
+            error(item->token,"a stored dynamic view needs a named receiver");
+        TypeTermId source = expression_type(s,&scope,item,depth+1);
+        TypeTermId target = type_atom(s->solver,view_type,item->token);
+        if (base->interface) {
+            type_require_storage(s->solver,source,target,item->token,STORE_INTERFACE_BORROW);
+            Type actual = type_single_atom(s->solver,source);
+            Record *record_type = record(actual);
+            if (!record_type || !record_type->view_of)
+                principal_bound(s,source,base->interface,item->token,depth+1);
+        } else type_require_storage(s->solver,source,target,item->token,STORE_DYNAMIC_BORROW);
+    }
+    if (n->b->a) {
+        type_effect_add(s->solver,scope.effects,1u<<EFFECT_ALLOC,false);
+        type_reason_add(s->solver,scope.effects,1u<<E_MEMORY);
+    }
+    return type_atom(s->solver,n->type,n->a->token);
+}
+
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
     symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope,
-    symbolic_fuel_binding, symbolic_discard, symbolic_row_layout, symbolic_observation, symbolic_excluded_condition
+    symbolic_fuel_binding, symbolic_discard, symbolic_row_layout, symbolic_observation, symbolic_excluded_condition,
+    symbolic_view_initializer
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,

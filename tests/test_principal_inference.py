@@ -976,6 +976,39 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_view_list_literal_borrows_each_nominal_receiver(self):
+        source="""
+interface Entry { int id() }
+class A { id() { return 1 } }
+class B { id() { return 2 } }
+empty() heap(0,static) { list(dyn Entry) xs=[]; return xs.len() }
+one() heap(0) { a=A(); list(dyn Entry) xs=[a]; return xs.len() }
+both() {
+    a=A()
+    b=B()
+    list(dyn Entry) xs=[a,b,a]
+    return xs[0].id()+xs[1].id()+xs[-1].id()
+}
+duplicate(dyn Entry v) { list(dyn Entry) xs=[v,v]; return xs[0].id()+xs[1].id() }
+a=A()
+print(empty(),both(),duplicate(a))
+match one() { err(OutOfMemory e)=>print(e) ok(_)=>assert false }
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for name in (b"empty",b"one",b"both",b"duplicate"):
+            self.assertIn(name+b": algebraic result int",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"0 4 2\nOutOfMemory\n")
+        self.command("build","--no-type-seed")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+        for invalid in (source.replace("class B { id() { return 2 } }",'class B { id() { return "x" } }'),
+                        source.replace("xs=[a,b,a]","xs=[A(),b,a]"),
+                        source.replace("list(dyn Entry) xs=[a,b,a]","mut list(dyn Entry) xs=[a,b,a]")):
+            self.source(invalid)
+            self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_true_bounded_loop_has_no_normal_fallthrough(self):
         source="""
 waitfree claim(atomic int *p) {

@@ -527,6 +527,16 @@ void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId ro
             if (value != NEVER && (!from || !to || !to->view_of || to->view_of->interface ||
                 (value & TAINT) || !derives(from, to->view_of)))
                 error(bound->site, "cannot borrow %s as %s in principal inference", type_string(value), type_string(storage));
+        } else if (bound->kind == STORE_INTERFACE_BORROW) {
+            Record *from = record(value), *to = record(storage);
+            // A borrowed interface packet is constructed only from a
+            // nominal receiver or a compatible existing view. Its
+            // structural/nominal method constraints are separate edges.
+            if (value != NEVER && (!from || from->type != unqualified(value) ||
+                pointer_type(value) || (value & LIST) || from->capability || !to || !to->view_of ||
+                !to->view_of->interface || (value & TAINT) ||
+                (from->view_of && !derives(from->view_of,to->view_of))))
+                error(bound->site,"cannot borrow %s as %s in principal inference",type_string(value),type_string(storage));
         } else if (bound->kind != STORE_CONVERTIBLE && text_view_type(value) && string(storage) &&
                    !text_view_type(storage)) {
             const char *message = bound->kind == STORE_REASON ? "a string failure requires whole text" :
