@@ -1480,7 +1480,7 @@ static Ref pull_paused(Check *s, Token *site, Variable *variable) {
     invoke_values(s, &call, step, (Ref){0}, args);
     Ref state = field_ref(variable->ref, frame_record(f)->fields[FRAME_STATE]);
     for (unsigned j = 0; j < 8 && f->abort_bindings[j]; ++j) {
-        Binding *b = active_abort(s, f->abort_operations[j]);
+        Binding *b = active_abort(s, site, f->abort_operations[j]);
         if (!b) continue;
         Label *running = label();
         Ref aborted = constant(s, site, I64, FRAME_ABORTED - j);
