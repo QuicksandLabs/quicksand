@@ -976,6 +976,39 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_true_bounded_loop_has_no_normal_fallthrough(self):
+        source="""
+waitfree claim(atomic int *p) {
+    while true bound(4) {
+        n=p->load()
+        if p->cas(n,n+1) { return n }
+    }
+}
+escape(bool flag) {
+    while true bound(4) {
+        if flag { break }
+        return 3
+    }
+    return 7
+}
+waitfree seek(bool flag) { while true bound(2) { if flag { return 3 } } }
+main() {
+    atomic int cell
+    print(claim(&cell),claim(&cell),cell.load(),escape(true),escape(false),seek(true))
+    match seek(false) { panic(LoopBoundExceeded e)=>print(e) ok(_)=>assert false }
+}
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"claim: algebraic result int",b"main: algebraic result void",b"escape: algebraic result int",b"seek: algebraic result int"):
+            self.assertIn(entry,report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"0 1 2 7 3 3\nLoopBoundExceeded\n")
+        self.command("build","--no-type-seed")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+
     def test_principal_dependent_method_satisfies_structural_bound(self):
         source="""
 generic T

@@ -3199,6 +3199,24 @@ static bool principal_block(Node *n) {
     return n->mode > 0 && labels == (unsigned)n->mode;
 }
 
+/* A literally true bounded loop without a normal escape cannot
+ * contribute a fallthrough success value. Conservatively reject any
+ * break or label transfer in its body (even nested control flow) and
+ * bound the analysis work. The concrete loop checker still proves the
+ * termination bound and emits LoopBoundExceeded when necessary. */
+static bool loop_has_normal_escape(Node *body, unsigned depth, unsigned *budget) {
+    if (depth >= PRINCIPAL_DEPTH) return true;
+    for (Node *n = body; n; n = n->next) {
+        if (!*budget) return true;
+        --*budget;
+        if (n->kind == BREAK || n->kind == GOTO || n->kind == GOTO_LABEL) return true;
+        Node *children[] = {n->a,n->b,n->c,n->d,n->bound,n->invariants};
+        for (unsigned j = 0; j < sizeof(children)/sizeof(*children); ++j)
+            if (children[j] && loop_has_normal_escape(children[j],depth+1,budget)) return true;
+    }
+    return false;
+}
+
 static ResultFlow collect_flow_inner(const FlowDriver *, void *, Function *,
                                      const FlowBinding *, Node *, unsigned, unsigned);
 
@@ -3499,7 +3517,14 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
                 ResultFlow step = collect_flow(driver, driver_state, function, loop_scope, n->c, depth + 1, 0);
                 if (!step.valid) return (ResultFlow){0};
             }
-            // A loop can run zero times or exit through break; it is not itself a return.
+            // Ordinary loops may run zero times or exit through break.
+            // A literal-true bounded loop with no normal escape has
+            // only its explicit return paths or a typed bound failure.
+            if (n->kind == WHILE && n->bound && loop.returned &&
+                n->b->kind == LITERAL && is(n->b->token,"true")) {
+                unsigned budget = 4096;
+                if (!loop_has_normal_escape(n->d->a,0,&budget)) flow.complete = true;
+            }
         } else if (loops && (n->kind == BREAK || n->kind == CONTINUE)) {
             flow.complete = true;
         } else if (n->kind == IF && !n->mode && principal_block(n->b) &&
