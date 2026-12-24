@@ -92,8 +92,7 @@ static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
     if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
         indirect_call(e, fn->name, i->args[0]);
-    if (fn->stack || fn->recursion)
-        r_unsupported(e, fn->name, "explicit resource limits");
+    if (fn->stack) e->guard = true;
     Record *result = flat_record(i->result);
     if (i->receiver_result ||
         (result ? i->results != value_slots(i->result) :
@@ -671,6 +670,13 @@ static void assign(Risc *e, RFunction *f) {
     }
     for (int j = 1; j < n; ++j)
         if (f->slots[j].array_count) f->slots[j].offset = f->slots[f->slots[j].array_root].offset;
+    Function *fn = f->instance->function;
+    if (fn->stack) f->limit_slot = 8 * words++;
+    if (fn->recursion) {
+        if (e->depth_at + 8 > e->depth_end) fatal("unplanned recursion limit");
+        f->depth_at = (unsigned)e->depth_at;
+        e->depth_at += 8;
+    }
     f->frame = (words * 8 + 15) & ~15u;
     e->program->risc[f->instance->ordinal].frame = f->frame;
 }
@@ -784,8 +790,58 @@ static void preserve(Risc *e, RFunction *f, bool restore) {
         r_memory(e, restore, 8, (RRegister)(RR_S0 + k), RR_SP, 8 * (f->outgoing + k + 1));
 }
 
+static void limit_checks(Risc *e, RFunction *f) {
+    Function *fn = f->instance->function;
+    if (fn->recursion) {
+        Reason reason = fn->reason_mask & (1u << E_DEEP) ? E_DEEP : P_DEPTH;
+        r_global(e, RR_T1, f->depth_at);
+        r_memory(e, true, 8, RR_T2, RR_T1, 0);
+        r_load(e, RR_T0, fn->depth_limit);
+        r_branch(e, RC_AT_LEAST, RR_T2, RR_T0, r_failure(e, fn->name, reason));
+    }
+    if (fn->stack) {
+        Label *keep = r_label();
+        r_step(e, RR_T1, RR_SP, -(int)fn->stack_limit);
+        r_branch(e, RC_AT_LEAST, RR_T1, RR_LIMIT, keep);
+        r_move(e, RR_T1, RR_LIMIT);
+        r_bind(e, keep);
+        r_step(e, RR_T0, RR_SP, -(int)f->frame);
+        r_branch(e, RC_BELOW, RR_T0, RR_T1, r_failure(e, fn->name, P_STACK));
+    }
+}
+
+static void enter_limits(Risc *e, RFunction *f) {
+    Function *fn = f->instance->function;
+    if (fn->stack) {
+        Label *keep = r_label();
+        r_memory(e, false, 8, RR_LIMIT, RR_SP, f->limit_slot);
+        r_step(e, RR_T1, RR_SP, (int)f->frame - (int)fn->stack_limit);
+        r_branch(e, RC_BELOW, RR_T1, RR_LIMIT, keep);
+        r_move(e, RR_LIMIT, RR_T1);
+        r_bind(e, keep);
+    }
+    if (fn->recursion) {
+        r_global(e, RR_T1, f->depth_at);
+        r_memory(e, true, 8, RR_T2, RR_T1, 0);
+        r_step(e, RR_T2, RR_T2, 1);
+        r_memory(e, false, 8, RR_T2, RR_T1, 0);
+    }
+}
+
+static void leave_limits(Risc *e, RFunction *f) {
+    Function *fn = f->instance->function;
+    if (fn->stack) r_memory(e, true, 8, RR_LIMIT, RR_SP, f->limit_slot);
+    if (fn->recursion) {
+        r_global(e, RR_T1, f->depth_at);
+        r_memory(e, true, 8, RR_T2, RR_T1, 0);
+        r_step(e, RR_T2, RR_T2, -1);
+        r_memory(e, false, 8, RR_T2, RR_T1, 0);
+    }
+}
+
 void r_prologue(Risc *e, RFunction *f) {
     e->landing = NULL;
+    limit_checks(e, f);
     if (f->frame > MAX_STACK) {
         r_jump(e, r_failure(e, f->instance->function->name, P_STACK));
     } else if (f->frame && e->guard) {
@@ -795,6 +851,7 @@ void r_prologue(Risc *e, RFunction *f) {
         r_move(e, RR_SP, RR_T0);
     } else if (f->frame) r_step(e, RR_SP, RR_SP, -(int)f->frame);
     preserve(e, f, false);
+    enter_limits(e, f);
     for (int j = 0; j < f->instance->arguments; ++j) {
         bool single = unqualified(f->arg_types[j]) == F32;
         if (f->args[j].fp) {
@@ -839,6 +896,7 @@ void r_epilogue(Risc *e, RFunction *f) {
     r_bind(e, &f->success);
     if (e->recover) r_success(e);
     r_bind(e, &f->leave);
+    leave_limits(e, f);
     preserve(e, f, true);
     if (f->frame) r_step(e, RR_SP, RR_SP, (int)f->frame);
     r_return(e);
