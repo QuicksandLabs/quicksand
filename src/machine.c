@@ -1008,6 +1008,34 @@ static void get_view_span(Encoder *e, Instruction *op) {
     frame_access(e, 0x89, AX, destination + sizeof(uintptr_t));
 }
 
+static void get_nested_span(Encoder *e, Instruction *op) {
+    unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+    position(e, op, source);
+    memory(e, 0x8b, DX, source);
+    encode(e, 0x48, 0xc1, 0xe1, 4);
+    encode(e, 0x48, 0x8b);
+    element_address(e, AX, DX, 0, ALLOCATION_HEADER);
+    bool take = e->function->storage[op->dst].unique_owner;
+    if (!take) {
+        Label *empty = allocate(sizeof(Label));
+        encode(e, 0x48, 0x85, 0xc0);
+        branch(e, 0x84, empty);
+        encode(e, 0x48, 0x83, 0xc0, ALLOCATION_HEADER);
+        mark(e, empty);
+    }
+    frame_access(e, 0x89, AX, destination);
+    encode(e, 0x48, 0x8b);
+    element_address(e, AX, DX, 0, ALLOCATION_HEADER + sizeof(uintptr_t));
+    frame_access(e, 0x89, AX, destination + sizeof(uintptr_t));
+    if (take) {
+        encode(e, 0x31, 0xc0);
+        encode(e, 0x48, 0x89);
+        element_address(e, AX, DX, 0, ALLOCATION_HEADER);
+        encode(e, 0x48, 0x89);
+        element_address(e, AX, DX, 0, ALLOCATION_HEADER + sizeof(uintptr_t));
+    }
+}
+
 static unsigned get(Encoder *e, Instruction *op) {
     if (op->op == GET && e->function->storage[op->a].header_list_home) {
         unsigned base = displacement(e, op->a);
@@ -1971,6 +1999,10 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         encode(e, 0x48, 0x8b, 0x40, op->imm * 8);
         break;
     case GET: case ROW_GET: case ITER_LOAD: case NODE_LOAD:
+        if (op->op == GET && native_nested_list_home(e->function->storage[op->a])) {
+            get_nested_span(e, op);
+            return;
+        }
         if (op->op == GET && out.text_home == TEXT_HOME_SPAN && e->function->storage[op->a].view_list_home) {
             get_view_span(e, op);
             return;

@@ -1850,6 +1850,41 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->reasons) check(e, op->target);
         return;
     }
+    if (native_nested_list_home(e->function->storage[op->dst])) {
+        if (op->op == DROP || op->op == COPY) {
+            address(e, DI, op->dst);
+            if (op->op == COPY) {
+                if (!native_nested_list_home(e->function->storage[op->a]) ||
+                    (!transfer && op->a != op->dst && !op->inactive))
+                    fatal("nested list copy must transfer ownership");
+                address(e, SI, op->a);
+            }
+            invoke_helper(e, op, op->op == COPY ? rt_move_nested_list : rt_drop_nested_list);
+            return;
+        }
+        if (op->op == NEW_LIST || op->op == APPEND) {
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            if (op->op == NEW_LIST) load_constant(e, DX, list_reserve((unsigned)op->imm));
+            else {
+                Storage item = e->function->storage[op->a];
+                if (!item.list_home || !item.unique_owner || item.borrowed_list || item.slice_home)
+                    fatal("nested list item escaped unique scalar-list ownership");
+                address(e, DX, op->a);
+            }
+            invoke_helper(e, op, op->op == NEW_LIST ? rt_new_nested_list : rt_push_nested_list);
+            if (op->reasons) check(e, op->target);
+            return;
+        }
+        fatal("unsupported native nested list operation");
+    }
+    if (op->op == GET && native_nested_list_home(e->function->storage[op->a])) {
+        Storage child = e->function->storage[op->dst];
+        if (!child.borrowed_list && !child.unique_owner) fatal("nested list read requires a static owner or borrow");
+        machine_op(e, op);
+        return;
+    }
     if (e->function->storage[op->dst].header_list_home) {
         bool static_cells = e->function->storage[op->dst].header_list_static;
         if (e->function->storage[op->dst].header_list_alias) {
@@ -4194,7 +4229,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->unique_whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots + i->owned_text_table_slots) + i->borrowed_span_words;
+    unsigned text_slots = i->whole_slots + i->unique_whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots + i->nested_list_slots + i->owned_text_table_slots) + i->borrowed_span_words;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -4294,6 +4329,14 @@ static void function(Encoder *e, Instance *i) {
             helper(e, rt_release_header_list_frame);
             context(e);
         }
+        if (i->nested_list_slots) {
+            unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots,
+                i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots);
+            frame_access(e, 0x8d, DI, offset);
+            load_constant(e, SI, i->nested_list_slots);
+            helper(e, rt_release_nested_list_frame);
+            context(e);
+        }
         if (i->owned_text_table_slots) {
             for (int j = i->arguments + 1; j < i->slots; ++j) {
                 Storage slot = i->storage[j];
@@ -4307,7 +4350,7 @@ static void function(Encoder *e, Instance *i) {
         bool unique_only = i->unique_whole_slots && !i->full_slots && !i->whole_slots &&
                            !i->packed_slots && !i->view_list_slots;
         unsigned unique_offset = (unsigned)whole_slot_offset(i->full_slots,
-            i->whole_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots + i->owned_text_table_slots));
+            i->whole_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots + i->nested_list_slots + i->owned_text_table_slots));
         if (i->unique_whole_slots && !unique_only) {
             frame_access(e, 0x8d, DI, unique_offset);
             load_constant(e, SI, i->unique_whole_slots);

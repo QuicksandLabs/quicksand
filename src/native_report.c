@@ -530,6 +530,11 @@ void native_report(Program *p, Instance *i) {
             if (op->op == ROW_GET && !op->native) name = "read plain aggregate through native scalar row packet";
             else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
         }
+        if (op->op == APPEND && i->storage && native_nested_list_home(i->storage[op->dst]))
+            name = "transfer native nested scalar-list owner";
+        if (op->op == GET && i->storage && native_nested_list_home(i->storage[op->a]))
+            name = i->storage[op->dst].unique_owner ? "take last-use native nested scalar-list owner" :
+                   "borrow native nested scalar-list span";
         if (op->op == INSERT && i->storage && i->storage[op->dst].header_list_home)
             name = "insert native string-header cell without retaining";
         if (op->op == SORT && i->storage && i->storage[op->dst].header_list_home)

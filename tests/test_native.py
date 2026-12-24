@@ -1530,6 +1530,55 @@ print(wide_find(utf16("𐐨")),wide_find(utf16("z")) ?? -1)
             for helper in (b"<rt_find>",b"<rt_count>",b"<rt_compare>"):
                 self.assertNotIn(helper,asm)
 
+    def test_native_nested_scalar_list_borrow_and_last_use_transfer(self):
+        self.source("""
+noinline measure(int i,int j) {
+    xs=[[1,2],[3,4,5]]
+    print(xs.len(),xs[i].len(),xs[i][j])
+}
+noinline empty() {
+    list(list(int)) xs=[[],[6]]
+    print(xs[0].len(),xs[-1][0])
+}
+measure(0,1)
+measure(1,2)
+empty()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"2 2 2\n2 3 5\n0 6\n")
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_new_nested_list>",b"<rt_push_nested_list>",b"<rt_release_nested_list_frame>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_append>",b"<rt_get>",b"<rt_new_packed>",b"<rt_move_packed>"):
+                self.assertNotIn(helper,asm)
+            lower=self.command("lower",*flags).stdout
+            self.assertIn(b"borrow native nested scalar-list span",lower)
+            self.assertIn(b"take last-use native nested scalar-list owner",lower)
+            layout=self.command("layout",*flags).stdout
+            self.assertRegex(layout,rb"list\(list\(int\)\).*native owner 16 bytes.*stride 16.*statically owned")
+        self.source("""
+noinline flags(int i) { list(list(bool)) xs=[[true,false],[false,true]]; print(xs[i][0]) }
+noinline numbers(int i) { list(list(int64)) xs=[[4294967296,4294967297],[-4294967296,-4294967297]]; print(xs[i][1]) }
+noinline real(int i) { list(list(double)) xs=[[1.5,2.5],[3.25,4.5]]; print(xs[i][0]) }
+flags(0)
+flags(1)
+numbers(0)
+numbers(1)
+real(1)
+""")
+        self.assertEqual(self.command("run").stdout,b"true\nfalse\n4294967297\n-4294967297\n3.25\n")
+        self.assertNotIn(b"<rt_get>",self.command("build","--asm","--no-cache").stdout)
+        for outer,inner in ((2,0),(1,3)):
+            self.source(f"""
+noinline broken(int i,int j) {{
+    xs=[[1,2],[3,4,5]]
+    print(xs[i][j])
+}}
+broken({outer},{inner})
+""")
+            self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+
     def test_native_header_list_insert_moves_only_unique_cells(self):
         self.source("""
 noinline insert_static(int index) {

@@ -1379,7 +1379,7 @@ static void reset_argument_storage(Instance *i) {
     if (!i->storage) return;
     i->storage = NULL;
     i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots =
-        i->borrowed_span_words = i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->owned_text_table_slots = i->call_stack_bytes = 0;
+        i->borrowed_span_words = i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->nested_list_slots = i->owned_text_table_slots = i->call_stack_bytes = 0;
     i->reads_cpu = 0;
 }
 
@@ -1584,7 +1584,7 @@ void select_typed_arguments(Program *p) {
         if ((i->typed_arguments || typed_result_used) && i->storage) {
             i->storage = NULL;
             i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots = i->borrowed_span_words =
-            i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->owned_text_table_slots = i->call_stack_bytes = 0;
+            i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->nested_list_slots = i->owned_text_table_slots = i->call_stack_bytes = 0;
             i->reads_cpu = 0;
         }
     }
@@ -2182,6 +2182,20 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         Type type = instruction_type(op->imm);
+        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
+            mark_list_width(&ranges[op->a], element_bytes(element(element(type))));
+            layout_root(ranges, op->a);
+            continue;
+        }
+        if (op->op == GET && native_nested_list_home(fn->storage[op->a])) {
+            Range *r = &ranges[op->dst];
+            r->list_create = true;
+            r->list_borrowed = fn->storage[op->dst].borrowed_list;
+            mark_list_width(r, element_bytes(element(element(type))));
+            layout_root(ranges, op->dst);
+            pin_layout(ranges, op->b, 1, true);
+            continue;
+        }
         bool numeric_list = scalar_list(type);
         unsigned width = numeric_list ? element_bytes(element(type)) : 0;
         if (op->op == STACK_ARGS && numeric_list && !op->contract &&
@@ -3042,6 +3056,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (packed_reduction(op)) {
                 ranges[op->a].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (op->op == GET && native_nested_list_home(fn->storage[op->a])) {
+                ranges[op->dst].pinned = ranges[op->a].pinned = true;
+                touch(&ranges[op->b], pc, block, weight, false);
+            } else if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
+                ranges[op->dst].pinned = ranges[op->a].pinned = true;
             } else if (op->op == GET && fn->storage[op->a].view_list_home) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
                 touch(&ranges[op->b], pc, block, weight, false);
@@ -4155,6 +4174,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!packed_reduction(op) || (!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].header_list_home && !fn->storage[op->a].fixed_array)) return false;
             break;
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
+            if (op->op == GET && native_nested_list_home(fn->storage[op->a]) &&
+                (fn->storage[op->dst].borrowed_list || fn->storage[op->dst].unique_owner)) break;
             if (text_read_shape(op) && op->native && whole_storage(fn, op->a)) break;
             if ((!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].header_list_home && !fn->storage[op->a].fixed_array) || !op->native) return false;
             break;
@@ -4522,7 +4543,7 @@ static bool unique_list_result_edge(Instruction *op) {
 }
 
 static bool local_packed_owner(Storage slot) {
-    return slot.list_home && !slot.borrowed_list && !slot.slice_home && slot.packed && !native_table_home(slot);
+    return slot.list_home && !slot.borrowed_list && !slot.slice_home && slot.packed && !native_table_home(slot) && !native_nested_list_home(slot);
 }
 
 static bool packed_owner_transfer(Instruction *op) {
@@ -5265,6 +5286,7 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
                     op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
                     op->op == GET || op->op == PRINT || op->op == FIND || op->op == COUNT ||
                     op->op == REDUCE || op->op == COMPARE || (op->op == POINTER_VIEW && op->native_cell);
+        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst]) && a) continue;
         bool mutation = plain && !op->c && ((op->native && (op->op == APPEND || op->op == SET)) ||
                         packed_mutation_list(op));
         bool extension = packed_extension(op) && dst && a;
@@ -5851,6 +5873,181 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
                 fn->storage[get->a].header_list_static ? TEXT_HOME_STATIC : TEXT_HOME_OWNED;
     }
     return selected;
+}
+
+typedef struct {
+    Instruction *producer, *consumer, *last_read;
+    Type type;
+    int born, last;
+    bool blocked, dropped, take;
+} NestedItemUse;
+
+static bool nested_item_read(Instruction *op, Type type) {
+    return op->op == LENGTH || op->op == CHECK_INDEX ||
+           (op->op == GET && instruction_type(op->imm) == type && !op->c) ||
+           (packed_reduction(op) && instruction_type(op->imm) == type) ||
+           (op->op == PRINT && instruction_type(op->imm) == type && !(op->imm & END_PRINT));
+}
+
+static void nested_item_uses(NestedItemUse *items, int slots, int first, int count,
+                             Instruction *op, int pc, bool primary) {
+    for (int j = first; j && j < slots && j - first < count; ++j) {
+        NestedItemUse *item = &items[j];
+        if (!item->producer) continue;
+        if (!item->born || item->dropped || !primary || count != 1) {
+            item->blocked = true;
+            continue;
+        }
+        if (item->producer->op == NEW_LIST) {
+            if (item->consumer || op->op != APPEND || !nested_scalar_list_type(instruction_type(op->imm)) ||
+                element(instruction_type(op->imm)) != item->type || op->b || op->c) item->blocked = true;
+            else item->consumer = op;
+        } else if (!nested_item_read(op, item->type)) item->blocked = true;
+        item->last_read = op;
+        item->last = pc;
+    }
+}
+
+static bool nested_clean_drop(Instruction *drop, int slot, Instruction *previous) {
+    return drop && drop->op == DROP && drop->dst == slot && !drop->target && !drop->inactive &&
+           !drop->pins && !drop->reasons && drop->profile == previous->profile;
+}
+
+static bool nested_read_closed(Instance *fn, TextOrigin *groups, NestedItemUse *item, Instruction *get) {
+    if (item->blocked || item->producer != get || item->last <= item->born) return false;
+    bool take = nested_clean_drop(get->next, get->a, get) &&
+                nested_clean_drop(item->last_read->next, get->dst, item->last_read);
+    int root = text_origin_root(groups, get->a), pc = item->born;
+    for (Instruction *op = get->next; op && pc < item->last; op = op->next) {
+        ++pc;
+        if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
+            op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
+        if (take) continue;
+        if ((op->op == POP || op->op == REMOVE) && text_origin_root(groups, op->a) == root) return false;
+        for (int j = op->dst; j && j < fn->slots && j - op->dst < argument_outputs(op); ++j)
+            if (text_origin_root(groups, j) == root) return false;
+    }
+    item->take = take;
+    return true;
+}
+
+static void nested_list_homes(Instance *fn, Range *ranges) {
+    if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
+        fn->tail_slots || fn->tail_loop) return;
+    bool any = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->resource || op->tail || op->pins || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
+            op->op == EXIT_SCOPE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
+            op->op == UNWIND_DUTIES || op->op == OPEN_NODES) return;
+        any |= op->op == NEW_LIST && nested_scalar_list_type(instruction_type(op->imm));
+    }
+    if (!any) return;
+    size_t n = (size_t)fn->slots;
+    TextOrigin *groups = allocate(n * sizeof(*groups));
+    NestedItemUse *items = allocate(n * sizeof(*items));
+    Type *types = allocate(n * sizeof(*types));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        Type type = instruction_type(op->imm);
+        if (op->op == COPY && nested_scalar_list_type(type) && op->a > fn->arguments && op->dst > fn->arguments)
+            text_origin_link(groups, op->a, op->dst);
+        if (op->dst <= fn->arguments) continue;
+        if ((op->op == NEW_LIST && scalar_list_type(type)) ||
+            (op->op == GET && nested_scalar_list_type(type) && op->a > fn->arguments && !op->c)) {
+            NestedItemUse *item = &items[op->dst];
+            if (item->producer) item->blocked = true;
+            else {
+                item->producer = op;
+                item->type = op->op == GET ? element(type) : type;
+            }
+        }
+    }
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        if (op->op == DROP) {
+            if (items[op->dst].born) items[op->dst].dropped = true;
+            continue;
+        }
+        for (int j = op->dst; j && j < fn->slots && j - op->dst < argument_outputs(op); ++j) {
+            NestedItemUse *item = &items[j];
+            if (!item->producer) continue;
+            if (item->producer == op) {
+                if (op->inactive || op->contract || item->born) item->blocked = true;
+                item->born = pc;
+            } else if (item->producer->op != NEW_LIST || op->op != APPEND ||
+                       instruction_type(op->imm) != item->type || op->b || op->c || op->contract ||
+                       !item->born || item->consumer || item->dropped) item->blocked = true;
+        }
+        int bn = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        nested_item_uses(items, fn->slots, op->a, argument_inputs(op), op, pc, true);
+        nested_item_uses(items, fn->slots, op->b, bn, op, pc, false);
+        nested_item_uses(items, fn->slots, op->c, cn, op, pc, false);
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        Type type = instruction_type(op->imm);
+        bool nested = nested_scalar_list_type(type);
+        if (nested && op->op == COPY && op->a > fn->arguments && op->dst > fn->arguments &&
+            !op->b && !op->c && packed_owner_transfer(op)) {
+            groups[op->dst].defined = true;
+            continue;
+        }
+        if (nested && op->op == NEW_LIST && op->dst > fn->arguments && !op->inactive &&
+            !op->contract && !op->a && !op->b && !op->c) {
+            groups[op->dst].whole = groups[op->dst].defined = true;
+            int root = text_origin_root(groups, op->dst);
+            if (types[root] && types[root] != type) groups[root].blocked = true;
+            types[root] = type;
+            continue;
+        }
+        if (nested && op->op == APPEND && op->a > fn->arguments && !op->b && !op->c) {
+            NestedItemUse *child = &items[op->a];
+            Instruction *drop = op->next;
+            if (!child->blocked && child->consumer == op && drop && drop->op == DROP &&
+                drop->dst == op->a && !drop->target && !drop->inactive && !drop->pins &&
+                drop->profile == op->profile) continue;
+        }
+        bool read = op->op == LENGTH || op->op == CHECK_INDEX ||
+                    (nested && op->op == GET && nested_read_closed(fn, groups, &items[op->dst], op));
+        int bn = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        fixed_block_range(groups, fn->slots, op->dst, argument_outputs(op));
+        if (!read) fixed_block_range(groups, fn->slots, op->a, argument_inputs(op));
+        fixed_block_range(groups, fn->slots, op->b, bn);
+        fixed_block_range(groups, fn->slots, op->c, cn);
+    }
+    for (int j = 1; j < fn->slots; ++j)
+        if (j <= fn->arguments || fn->storage[j].header_list_home || fn->storage[j].view_list_home ||
+            fn->storage[j].text_home || compact_list_storage(&fn->storage[j]) || fn->storage[j].fixed_array)
+            groups[j].blocked = true;
+    text_origin_finish(groups, fn->slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) if (text_origin_whole(groups, j)) {
+        fn->storage[j].list_home = fn->storage[j].unique_owner = fn->storage[j].packed = true;
+        fn->storage[j].nested_list_home = true;
+        fn->storage[j].table_kind = types[text_origin_root(groups, j)];
+        ranges[j].pinned = true;
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
+            Storage *child = &fn->storage[op->a];
+            child->list_home = child->unique_owner = child->packed = true;
+            child->slice_width = element_bytes(element(items[op->a].type));
+            ranges[op->a].pinned = true;
+        } else if (op->op == GET && native_nested_list_home(fn->storage[op->a])) {
+            Storage *child = &fn->storage[op->dst];
+            unsigned width = element_bytes(element(items[op->dst].type));
+            if (items[op->dst].take) {
+                child->list_home = child->unique_owner = child->packed = true;
+                child->slice_width = width;
+            } else borrowed_list_layout(child, width);
+            ranges[op->dst].pinned = true;
+        }
+    }
 }
 
 /* An explicitly typed small-result leaf can return the exact payload and
@@ -8071,6 +8268,8 @@ void assign_storage(Instance *fn, Program *program) {
                       view_list_homes(fn, ranges);
     bool header_lists = program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                         header_list_homes(fn, ranges);
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
+        nested_list_homes(fn, ranges);
     if (fn->row_plan) {
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
             if (fn->row_plan[j].list_home) {
@@ -8101,6 +8300,17 @@ void assign_storage(Instance *fn, Program *program) {
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
         whole_text_borrow_homes(fn);
         unique_whole_text_homes(fn, program->proof_budget);
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
+            Storage child = fn->storage[op->a];
+            if (!child.list_home || !child.unique_owner || child.borrowed_list || child.slice_home)
+                fatal("native nested list source lost its unique owner");
+        }
+        if (op->op == GET && native_nested_list_home(fn->storage[op->a]) &&
+            (!fn->storage[op->dst].list_home ||
+             (!fn->storage[op->dst].borrowed_list && !fn->storage[op->dst].unique_owner)))
+            fatal("native nested list read lost its statically selected layout");
     }
     if (header_lists) for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == GET && fn->storage[op->a].header_list_home &&
@@ -8199,7 +8409,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (native_table_owns_text(fn->storage[j])) continue;
+        if (native_table_owns_text(fn->storage[j]) || native_nested_list_home(fn->storage[j])) continue;
         if (!(fn->storage[j].list_home && fn->storage[j].unique_owner) &&
             (!fn->storage[j].view_list_home || !fn->storage[j].view_list_unique) &&
             (!fn->storage[j].header_list_home || !fn->storage[j].header_list_static || fn->storage[j].header_list_alias)) continue;
@@ -8214,13 +8424,19 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!native_nested_list_home(fn->storage[j])) continue;
+        fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots,
+            fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots + fn->header_list_slots + fn->nested_list_slots++);
+        fn->storage[j].zero_offset = !fn->storage[j].offset;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!native_table_owns_text(fn->storage[j]) || fn->storage[j].borrowed_list) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots,
-            fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots + fn->header_list_slots + fn->owned_text_table_slots++);
+            fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots + fn->header_list_slots + fn->nested_list_slots + fn->owned_text_table_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     unsigned typed_words = fn->whole_slots + 2 * (fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots +
-                                                fn->header_list_slots + fn->owned_text_table_slots);
+                                                fn->header_list_slots + fn->nested_list_slots + fn->owned_text_table_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home != TEXT_HOME_OWNED || !fn->storage[j].unique_owner) continue;
         fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->unique_whole_slots++);

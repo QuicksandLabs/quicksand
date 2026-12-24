@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "header_list_api.h"
+#include "nested_list_api.h"
 #include "task_reason.h"
 #include "argument_layout.h"
 #include "text_repeat_layout.h"
@@ -2381,6 +2382,44 @@ static void unique_header_lists(State *s) {
     assert(s->heap == baseline);
 }
 
+static void native_nested_lists(State *s) {
+    size_t baseline = s->heap, prior = *heap_limit(s);
+    PackedList outer = {0}, child = {0}, moved = {0};
+    assert(!rt_new_nested_list(s, &outer, 1));
+    assert(!rt_new_unique_packed(s, &child, LIST | I32));
+    assert(!rt_push_unique_packed(s, &child, 41, LIST | I32));
+    assert(!rt_push_unique_packed(s, &child, 42, LIST | I32));
+    Allocation *first = child.allocation;
+    first->references = 43;
+    assert(!rt_push_nested_list(s, &outer, &child) && !child.allocation && !child.length);
+    PackedList stored;
+    memcpy(&stored, outer.allocation->data, sizeof(stored));
+    assert(stored.allocation == first && stored.length == 2);
+    assert(first->references == 43);
+    size_t capacity = payload_bytes(outer.allocation) / sizeof(PackedList);
+    while (outer.length < capacity) assert(!rt_push_nested_list(s, &outer, &child));
+    assert(!rt_new_unique_packed(s, &child, LIST | I64));
+    assert(!rt_push_unique_packed(s, &child, 17, LIST | I64));
+    Allocation *second = child.allocation;
+    second->references = 47;
+    size_t used = s->heap;
+    Allocation *original = outer.allocation;
+    *heap_limit(s) = used;
+    assert(rt_push_nested_list(s, &outer, &child) == ERROR && s->problem == E_MEMORY);
+    assert(outer.allocation == original && outer.length == capacity &&
+           child.allocation == second && child.length == 1 && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(!rt_push_nested_list(s, &outer, &child) && !child.allocation && !child.length);
+    assert(outer.length == capacity + 1 && second->references == 47);
+    rt_move_nested_list(&moved, &outer);
+    assert(!outer.allocation && !outer.length && moved.length == capacity + 1);
+    memcpy(&stored, moved.allocation->data + capacity*sizeof(PackedList), sizeof(stored));
+    assert(stored.allocation == second && stored.length == 1);
+    rt_drop_nested_list(&moved);
+    assert(!moved.allocation && !moved.length && s->heap == baseline);
+}
+
 static void native_header_insert(State *s) {
     size_t baseline = s->heap, prior = *heap_limit(s);
     PackedList list = {0};
@@ -4645,6 +4684,7 @@ int main(void) {
     unique_header_lists(&s);
     native_header_sort(&s);
     native_header_insert(&s);
+    native_nested_lists(&s);
     unique_plain_rows(&s, 1);
     unique_plain_rows(&s, 0);
     unique_plain_rows(&s, 4);

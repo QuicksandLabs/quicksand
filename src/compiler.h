@@ -574,7 +574,7 @@ enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TE
 #include "table_result_mode.h"
 
 typedef struct {
-    unsigned offset : 28, unique_owner : 1, header_list_home : 1, header_list_static : 1, header_list_alias : 1;
+    unsigned offset : 27, unique_owner : 1, header_list_home : 1, header_list_static : 1, header_list_alias : 1, nested_list_home : 1;
     uint8_t reg;
     uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, view_list_home : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
@@ -594,9 +594,21 @@ typedef struct {
     };
 } Storage;
 
+_Static_assert(MAX_STACK < (1u << 27), "native frame offsets fit compiler storage metadata");
+
 /* Tables and packed scalar sequences share the two-word statically unique
  * home, but their payload layouts and operations are distinct. The type
  * exists only in compiler storage metadata. */
+static inline bool nested_scalar_list_type(Type type) {
+    Type leaf = list_leaf(type);
+    return list_depth(type) == 2 && !pointer_type(type) && !table_type(type) &&
+           (integer(leaf) || floating(leaf) || unqualified(leaf) == BOOL);
+}
+
+static inline Type native_nested_list_home(Storage slot) {
+    return slot.nested_list_home ? slot.table_kind : UNKNOWN;
+}
+
 static inline bool static_header_list_alias(Storage slot) {
     return slot.header_list_home && slot.header_list_static && slot.header_list_alias && slot.table_anchor;
 }
@@ -733,7 +745,7 @@ struct Instance {
     int *whole_text_borrows;
     struct WholeTextLoanPlan *whole_text_plan;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, nested_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

@@ -309,7 +309,8 @@ static void collection_layout(Program *p, Instance *i, bool advice) {
         Type list = instruction_type(op->imm);
         Storage home = i->storage ? i->storage[op->dst] : (Storage){0};
         unsigned header = home.header_list_home || home.list_home || home.slice_home ? 16 : SLOT_SIZE;
-        unsigned cell = home.header_list_home ? (unsigned)sizeof(uintptr_t) : element_bytes(element(list));
+        unsigned cell = native_nested_list_home(home) ? 2u * (unsigned)sizeof(uintptr_t) :
+                        home.header_list_home ? (unsigned)sizeof(uintptr_t) : element_bytes(element(list));
         printf("%s   %s:%u   %s %u bytes   alignment 8   stride %u%s\n",
                type_string(list), op->token->source->path, op->token->line,
                home.header_list_home || home.list_home || home.slice_home ? "native owner" : "legacy descriptor",
