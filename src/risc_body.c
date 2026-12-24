@@ -388,6 +388,7 @@ static bool next_label(Instruction *op) {
 
 static void instruction(Risc *e, RFunction *f, Instruction *op) {
     e->landing = op->target ? op->target : &f->leave;
+    if (op->op == COPY && op->dst && f->slots[op->dst].word_alias) return;
     if (!f->calls && op->dst && f->slots[op->dst].fp && r_direct_real(e, f, op)) return;
     switch (op->op) {
     case LABEL:

@@ -8,7 +8,7 @@ enum { R_REAL_FRAME = 496, R_TEXT_FRAME = 304, R_SEARCH_FRAME = 48 };
 typedef struct {
     uint64_t bits;
     unsigned offset, uses;
-    uint32_t array_count, array_root, span_root;
+    uint32_t array_count, array_root, span_root, word_alias;
     Type array_type, span_type;
     uint8_t reg, fp, real, definitions, packet_reads;
     bool constant, written, pair, addressed, array_indirect, array_packet;

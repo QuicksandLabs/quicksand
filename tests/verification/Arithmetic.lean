@@ -392,7 +392,7 @@ theorem checkedJoinLength_correct (limit length : Nat) (parts : List Nat)
     · have nextBound : length + part ≤ limit := by omega
       simp only [checkedJoinLength, if_pos step, List.sum_cons]
       rw [ih (length + part) nextBound]
-      rw [Nat.add_assoc]
+      rw [Nat.add_assoc] <;> rfl
     · have exceeds : ¬ length + (part + rest.sum) ≤ limit := by omega
       simp [checkedJoinLength, step, exceeds]
 
@@ -1063,3 +1063,25 @@ theorem nativeLoanFallthrough (first last pc : Nat)
     (inside : first < pc ∧ pc < last) :
     (first < pc + 1 ∧ pc + 1 < last) ∨ pc + 1 = last := by
   omega
+
+-- Native immutable-home coalescing: every non-exit edge leaving the
+-- definition or a later instruction stays strictly past the definition.
+-- Consequently a root proved single-write by the backend cannot be
+-- executed again on any finite trace, however many copies it contains.
+def nativePastDefinition (d p : Nat) : List Nat → Prop
+  | [] => True
+  | q :: tail => (d ≤ p → d < q) ∧ nativePastDefinition d q tail
+
+theorem nativeImmutableRootNoSecondDefinition (d p : Nat) (tail : List Nat)
+    (edges : nativePastDefinition d p tail) (atRoot : d ≤ p) :
+    ∀ q ∈ tail, d < q := by
+  induction tail generalizing p with
+  | nil => simp
+  | cons q rest ih =>
+    change (d ≤ p → d < q) ∧ nativePastDefinition d q rest at edges
+    have past := edges.1 atRoot
+    intro x mem
+    simp only [List.mem_cons] at mem
+    rcases mem with rfl | mem
+    · exact past
+    · exact ih q edges.2 (Nat.le_of_lt past) x mem

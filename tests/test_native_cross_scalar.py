@@ -249,8 +249,8 @@ match bounds(5) { ok(v) => print(v) panic(e) => print(e) }
                 self.expect(target, expected)
                 stack = self.command("stack", "--target=" + target).stdout
                 self.assertIn(b"sum5: frame 0 bytes", stack)
-                self.assertIn(b"relay: frame 48 bytes", stack)
-                self.assertIn(b"calc: frame 112 bytes", stack)
+                self.assertIn(b"relay: frame 32 bytes", stack)
+                self.assertIn(b"calc: frame 64 bytes", stack)
                 lower = self.command("lower", "--target=" + target).stdout
                 self.assertIn(b"one-word fixed-array argument, static extent", lower)
                 relay = listing.split(b"\nrelay:\n", 1)[1].split(b"\nsum5:\n", 1)[0]

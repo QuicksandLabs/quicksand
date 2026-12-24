@@ -80,6 +80,9 @@ def commands(tool, large):
         yield [*checked, "tests/verification/heap.c"]
         yield [*checked, "tests/verification/rows.c"]
         yield [*checked, "tests/verification/frames.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(14 if large else 12), "--quiet", "--multi-property",
+               "-D", f"ALIAS_PCS={6 if large else 5}", "tests/verification/risc_copy_alias.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
                str(6 if large else 5), "--quiet", "-D", f"ORIGIN_SLOTS={4 if large else 3}", "tests/verification/text_origins.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",

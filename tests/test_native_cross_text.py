@@ -119,6 +119,33 @@ print(report(p),leaf(p))
                     self.build(target)
                     self.expect(target,expected)
 
+    def test_coalesced_native_copies_keep_loop_snapshots(self):
+        source = """
+noinline show(str text,int start,int n) {
+    stable=text[start:]
+    alias=stable
+    prior=text[0:0]
+    int previous=0
+    for i in 1..n {
+        old=prior
+        number=previous
+        current=text[i:]
+        prior=current
+        previous=i*2
+        print(alias,old,current,number,previous,sep="|")
+    }
+    print(alias,prior)
+}
+show("abcdef",2,4)
+"""
+        self.source(source)
+        want = b"cdef||bcdef|0|2\ncdef|bcdef|cdef|2|4\ncdef|cdef|def|4|6\ncdef|def|ef|6|8\ncdef ef\n"
+        self.assertEqual(self.command("run").stdout,want)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target)
+                self.expect(target,want)
+
     def test_strip_byte_sets_in_contiguous_views(self):
         rng = random.Random(42608)
         source = ["""

@@ -2,10 +2,12 @@
 #include "direct_array_layout.h"
 #include "product_packet.h"
 #include "risc_packet.h"
+#include "risc_copy_alias.h"
 #include "text_loan.h"
 #include "generic.h"
 #include "risc_float.h"
 #include "native_ops.h"
+#include "instruction_slots.h"
 #include "unit.h"
 
 _Noreturn void r_unsupported(Risc *e, Token *site, const char *feature) {
@@ -524,6 +526,74 @@ static void prove_scalar_spans(Risc *e, RFunction *f) {
     }
 }
 
+/* Coalesce copies of an immutable native word/span with its original
+ * home. A single textual definition is not enough inside a loop: the
+ * root must be outside all back-edge intervals (or an unmodified formal).
+ * Copies may themselves execute repeatedly, because their root cannot
+ * change. Pointer-addressed frames use the ordinary independent homes. */
+static void coalesce_immutable_words(RFunction *f) {
+    Instance *body = native_body(f->instance);
+    if (f->instance->pointers || f->instance->resources || body->pointers || body->resources) return;
+    int operations = 0, n = body->slots;
+    bool copies = false;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++operations;
+        if (op->op == POINTER_ADDRESS || op->op == POINTER_VIEW || op->op == POINTER_STORE ||
+            op->op == POINTER_SET) return;
+        copies |= op->op == COPY && op->a && op->dst != op->a &&
+                  (integer(op->imm) || unqualified(op->imm) == BOOL || string(op->imm));
+    }
+    if (!copies) return;
+    Instruction **code = allocate(((size_t)operations + 1) * sizeof(*code));
+    int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
+    int *definitions = allocate((size_t)n * sizeof(*definitions));
+    unsigned char *writes = allocate((size_t)n);
+    for (int j = 1; j <= f->instance->arguments; ++j) writes[j] = 1;
+    int pc = 0;
+    for (Instruction *op = f->first; op; op = op->next) {
+        code[++pc] = op;
+        if (op->op == LABEL) op->target->position = (size_t)pc;
+        if (omitted_check(op) || !op->dst || op->op == DROP || op->op == IF_TAG ||
+            op->op == IF_REASON || (op->op == COPY && op->dst == op->a)) continue;
+        int count = instruction_output_slots(op);
+        if (op->dst <= 0 || op->dst >= n || count < 0 || count > n - op->dst)
+            return;
+        for (int j = 0; j < count; ++j) {
+            int slot = op->dst + j;
+            if (writes[slot] < 2) ++writes[slot];
+            definitions[slot] = pc;
+        }
+    }
+    for (pc = 1; pc <= operations; ++pc) {
+        Instruction *op = code[pc];
+        if (!op->target || op->op == LABEL || omitted_check(op)) continue;
+        size_t target = op->target->position;
+        if (!target || target > (size_t)operations || code[target]->op != LABEL || code[target]->target != op->target)
+            return;
+        if (target <= (size_t)pc) rewind[target] = pc;
+    }
+    text_loan_rewinds(rewind, operations);
+    for (pc = 1; pc <= operations; ++pc) {
+        Instruction *op = code[pc];
+        if (omitted_check(op) || op->op != COPY || op->a <= 0 || op->dst <= 0 ||
+            op->a == op->dst || op->dst <= f->instance->arguments ||
+            op->a >= n || op->dst >= n || op->target || op->reasons || op->resource || op->pins ||
+            !(integer(op->imm) || unqualified(op->imm) == BOOL || string(op->imm))) continue;
+        RSlot *dst = f->slots + op->dst, *source = f->slots + op->a;
+        unsigned root = source->word_alias ? source->word_alias : (unsigned)op->a;
+        RSlot *owner = f->slots + root;
+        int def = definitions[root];
+        bool formal = root <= (unsigned)f->instance->arguments;
+        if (writes[op->dst] != 1 || !risc_immutable_root(writes[root], formal, def, pc, rewind[def]) ||
+            !owner->written || !dst->written || root == (unsigned)op->dst ||
+            dst->addressed || owner->addressed || dst->array_count || owner->array_count ||
+            dst->span_type || owner->span_type || dst->constant || dst->pair != owner->pair ||
+            dst->real || owner->real) continue;
+        dst->word_alias = root;
+        owner->uses += dst->uses;
+    }
+}
+
 static void assign(Risc *e, RFunction *f) {
     // A move may share one payload only when both slot definitions are
     // unique. A later reinitialization must not overwrite the moved value.
@@ -534,6 +604,7 @@ static void assign(Risc *e, RFunction *f) {
     }
     for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
     prove_scalar_spans(e, f);
+    coalesce_immutable_words(f);
     int n = native_body(f->instance)->slots;
     for (int j = 1; j < n; ++j)
         if (f->slots[j].array_packet && f->slots[j].uses != 2)
@@ -553,7 +624,7 @@ static void assign(Risc *e, RFunction *f) {
         for (int j = 1; j < n; ++j) {
             RSlot *slot = f->slots + j;
             if (!slot->uses || slot->reg || slot->fp || slot->constant || slot->addressed ||
-                next + slot->pair >= limit) continue;
+                slot->word_alias || next + slot->pair >= limit) continue;
             if (!best || slot->uses > best->uses) best = slot;
         }
         if (!best) break;
@@ -564,7 +635,7 @@ static void assign(Risc *e, RFunction *f) {
     unsigned words = f->outgoing + f->saved + f->calls;
     for (int j = 1; j < n; ++j) {
         RSlot *slot = f->slots + j;
-        if (slot->reg || slot->fp || slot->constant || (!slot->uses && !slot->written)) continue;
+        if (slot->reg || slot->fp || slot->constant || slot->word_alias || (!slot->uses && !slot->written)) continue;
         if (slot->array_count && slot->array_root != (unsigned)j) continue;
         if (slot->array_count && !slot->array_indirect) {
             size_t payload_words;
@@ -581,8 +652,18 @@ static void assign(Risc *e, RFunction *f) {
             words += 1 + slot->pair;
         }
     }
-    for (int j = 1; j < n; ++j)
-        if (f->slots[j].array_count) f->slots[j].offset = f->slots[f->slots[j].array_root].offset;
+    for (int j = 1; j < n; ++j) {
+        RSlot *slot = f->slots + j;
+        if (slot->array_count) slot->offset = f->slots[slot->array_root].offset;
+        if (slot->word_alias) {
+            RSlot owner = f->slots[slot->word_alias];
+            if (owner.word_alias || owner.fp) fatal("invalid immutable native word home");
+            slot->reg = owner.reg;
+            slot->offset = owner.offset;
+            slot->constant = owner.constant;
+            slot->bits = owner.bits;
+        }
+    }
     f->frame = (words * 8 + 15) & ~15u;
     e->program->risc[f->instance->ordinal].frame = f->frame;
 }
