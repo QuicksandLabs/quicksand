@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: before: no alloc
 noinline before(int a[3],int b[3]) {
     return a!=b

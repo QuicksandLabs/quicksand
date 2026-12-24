@@ -380,6 +380,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         break;
     case COUNT: case FIND: case SUBSTRING: {
         Type type = instruction_type(op->imm);
+        RSlot source = f->slots[op->a];
+        Type fixed = source.array_count ? source.array_type : source.span_type;
+        if (op->op != SUBSTRING && fixed && op->b) {
+            Type item = element(fixed);
+            if (!integer(item) && unqualified(item) != BOOL) r_unsupported(e, op->token, "this sequence search");
+            note(f, op->a);
+            note(f, op->b);
+            break;
+        }
         if (op->op != SUBSTRING && !string(type)) r_unsupported(e, op->token, "this sequence search");
         if (op->op == COUNT && !op->b) break;
         bool wide = op->op == SUBSTRING ? (op->imm & WIDE_TEXT) != 0 : wide_string(type);

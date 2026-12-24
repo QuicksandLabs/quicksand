@@ -264,6 +264,39 @@ static void fixed_cell(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 0, dst);
 }
 
+static void fixed_array_search(Risc *e, RFunction *f, Instruction *op) {
+    RSlot array = f->slots[op->a];
+    Type item = element(array.array_count ? array.array_type : array.span_type);
+    unsigned width = element_bytes(item), bits = width * 8;
+    bool uns = unsigned_type(item) || unqualified(item) == BOOL, count = op->op == COUNT;
+    Label *loop = r_label(), *next = r_label(), *done = r_label();
+    r_move(e, RR_T4, r_read(e, f, op->b, 0, RR_T4));
+    r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
+    if (array.array_count) r_load(e, RR_T1, array.array_count);
+    else r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
+    r_load(e, RR_T2, 0);
+    Label *absent = count ? done : r_label();
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, absent);
+    r_bind(e, loop);
+    r_memory(e, true, width, RR_T3, RR_T0, 0);
+    if (!uns && width < 8) r_extend(e, RR_T3, RR_T3, bits, false);
+    r_branch(e, RC_NE, RR_T3, RR_T4, next);
+    if (!count) r_jump(e, done);
+    else r_step(e, RR_T2, RR_T2, 1);
+    r_bind(e, next);
+    r_step(e, RR_T0, RR_T0, (int)width);
+    if (!count) r_step(e, RR_T2, RR_T2, 1);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
+    if (!count) {
+        r_bind(e, absent);
+        if (op->reasons & ABSENT_MASK) r_jump(e, r_failure(e, op->token, R_ABSENT));
+        else r_load(e, RR_T2, (uint64_t)-1);
+    }
+    r_bind(e, done);
+    r_write(e, f, op->dst, 0, RR_T2);
+}
+
 static void fixed_array_reduce(Risc *e, RFunction *f, Instruction *op) {
     RSlot array = f->slots[op->a];
     Type item = element(array.array_count ? array.array_type : array.span_type);
@@ -556,7 +589,9 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case VIEW: r_view(e, f, op); break;
     case COUNT: case FIND: case SUBSTRING:
-        if (op->op == COUNT && !op->b) count_byte(e, f, op);
+        if (op->op != SUBSTRING && op->b && (f->slots[op->a].array_count || f->slots[op->a].span_type))
+            fixed_array_search(e, f, op);
+        else if (op->op == COUNT && !op->b) count_byte(e, f, op);
         else r_search(e, f, op);
         break;
     case STRING_OP: r_text_method(e, f, op); break;

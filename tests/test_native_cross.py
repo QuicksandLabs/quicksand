@@ -222,6 +222,40 @@ demo() {
 demo()
 """, "8 8 9 9 5\ntrue false 9 15\n3 false 300 -10 true 9 299 -10\n(15, 19) (40, 42)\n(19, true, 2) (42, true, 8)\n(false, true) true\nIntegerOverflow\n9\n")
 
+    def test_fixed_array_search(self):
+        self.output("""
+noinline probe(int8 values[5], int8 needle) {
+    return values.count(needle), values.index(needle) ?? -1
+}
+noinline wide(uint16 values[3], uint16 needle) { return values.index(needle) ?? 99, values.count(needle) }
+noinline flags(bool values[4]) { return values.count(true), values.index(false) ?? -1 }
+sample(int8 n) {
+    int8 values[5] = [n, -3, 7, -3, n]
+    uint16 big[3] = [65535, 7, 65535]
+    bool marks[4] = [true, true, false, true]
+    return probe(values, -3), probe(values, n), probe(values, 100), wide(big, 65535), wide(big, 3), flags(marks)
+}
+print(sample(5))
+print(sample(-3))
+""", "((2, 1), (2, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n((4, 0), (4, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n")
+
+    def test_fixed_array_equality(self):
+        self.output("""
+noinline same(int8 a[3], int8 b[3]) {
+    if (a == b) { return 1 }
+    if (a != b) { return 2 }
+    return 3
+}
+sample(int8 n) {
+    int8 a[3] = [n, -2, 3]
+    int8 b[3] = [5, -2, 3]
+    bool c[2] = [true, false]
+    bool d[2] = [true, n == 5]
+    return same(a, b), a == b, c == d, c != d
+}
+print(sample(5), sample(4))
+""", "(1, true, false, true) (2, false, true, false)\n")
+
     def test_handler_state_lives_in_global_cells(self):
         self.output("""
 class Clock {
