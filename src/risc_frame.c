@@ -96,7 +96,7 @@ static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
     if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
         indirect_call(e, fn->name, i->args[0]);
-    if (fn->stack || fn->heap || fn->recursion)
+    if (fn->stack || fn->recursion)
         r_unsupported(e, fn->name, "explicit resource limits");
     Record *result = frame_packet_record(unit_storage(i->result));
     if (i->receiver_result ||
