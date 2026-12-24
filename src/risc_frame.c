@@ -862,6 +862,7 @@ void r_prepare(Risc *e) {
     p->risc = allocate((size_t)p->instance_count * sizeof(*p->risc));
     for (Instance *i = p->instances; i; i = i->next)
         if (i->retained) signature(e, i);
+    if (e->text_outcomes) r_prepare_outcome_headers(e);
     for (Instance *i = p->instances; i; i = i->next)
         if (i->retained) assign(e, r_callee(e, i));
     peaks(e);

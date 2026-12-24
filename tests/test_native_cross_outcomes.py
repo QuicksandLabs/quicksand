@@ -432,3 +432,204 @@ noinline report(int n) {
 report(5)
 report(-5)
 """, "105 111\n16\n-5 1\n")
+
+    def test_text_fields(self):
+        self.output("""struct Named {
+    int code
+    str name
+}
+struct Pair {
+    str left
+    str right
+}
+int err(Named | Pair) find(int k, str who) {
+    if k == 0 { return err(Named(12, "missing")) }
+    if k == 1 { return err(Pair("a", "")) }
+    if k == 2 { return err(Named(-1, who)) }
+    if k == 3 { return err(Pair(who, "tail")) }
+    return k
+}
+int err(Named | Pair) panic outer(int k) { return find(k, "héllo") + 1 }
+for k in 0..4 {
+    match outer(k) {
+        ok(v) => print("ok", v)
+        err(Named n) => print(n.code, n.name, n.name.len())
+        err(Pair p) => print(p.left, "|", p.right, "|")
+    }
+}
+""", '12 missing 7\na |  |\n-1 héllo 6\nhéllo | tail |\nok 5\n')
+
+    def test_failures_beside_records_passed_by_value(self):
+        self.output("""struct Pair {
+    int a
+    float b
+}
+struct Named {
+    str name
+    int at
+}
+struct Bad {
+    int code
+    float when
+}
+noinline Pair err(Bad) panic(IntegerOverflow) step(Pair p, int by) {
+    if by == 3 { return err(Bad(p.a, p.b)) }
+    return Pair(p.a + by, p.b * 2.0)
+}
+noinline Named err(Bad | Named) panic(IntegerOverflow) label(Named n, Pair p, int by) {
+    if by == 5 { return err(Named(n.name, by)) }
+    let q = step(p, by)
+    return Named(n.name, n.at + q.a)
+}
+report(int by) {
+    match label(Named("widget", 10), Pair(by, 1.5), by) {
+        ok(n) => print("ok", n.name, n.at)
+        err(Bad b) => print("bad", b.code, b.when)
+        err(Named n) => print("named", n.name, n.at)
+    }
+}
+report(1)
+report(3)
+report(5)
+report(7)
+""", "ok widget 12\nbad 3 1.5\nnamed widget 5\nok widget 24\n")
+        self.output("""struct Wide {
+    int a
+    int b
+    int c
+    int d
+    int e
+    str f
+}
+noinline Wide err(Wide) panic(IntegerOverflow) grow(Wide w, int by) {
+    if by == 2 { return err(Wide(w.e, w.d, w.c, w.b, w.a, w.f)) }
+    return Wide(w.a + by, w.b, w.c, w.d, w.e, w.f)
+}
+noinline int err(Wide) panic(IntegerOverflow) twice(Wide w, int by) {
+    let x = grow(w, by)
+    let y = grow(x, by + 1)
+    return y.a * 100 + y.e
+}
+report(int by) {
+    match twice(Wide(1, 2, 3, 4, 5, "wide"), by) {
+        ok(n) => print("ok", n)
+        err(Wide w) => print("err", w.a, w.b, w.c, w.d, w.e, w.f)
+    }
+}
+report(0)
+report(1)
+report(2)
+""", "ok 205\nerr 5 4 3 2 2 wide\nerr 5 4 3 2 1 wide\n")
+        self.uncaught("""struct Bad {
+    int code
+    str why
+}
+struct Pair {
+    int a
+    int b
+}
+noinline Pair err(Bad) panic(IntegerOverflow) step(Pair p, int by) {
+    if by == 3 { return err(Bad(p.a + p.b, "three")) }
+    return Pair(p.a + by, p.b)
+}
+let one = step(Pair(1, 2), 1)
+print(one.a, one.b)
+let two = step(one, 3)
+print(two.a, two.b)
+""", "2 2\n", "err at line 10: Bad {code=4, why=three}\n")
+
+    def test_uncaught_text(self):
+        self.uncaught("""struct Name {
+    str text
+    int n
+}
+int err(Name) f(int n) {
+    if n > 2 { return err(Name("two words", n)) }
+    return n
+}
+print(f(3))
+""", '',
+                      'err at line 6: Name {text=two words, n=3}\n')
+
+    def test_uncaught_large_nested_payload(self):
+        self.uncaught("""struct Point {
+    int x
+    int y
+}
+struct Big {
+    long a
+    Point p
+    double b
+    long d
+    Point q
+    float f
+    long e
+    bool last
+    str why
+}
+int err(Big) f(int n) {
+    if n > 2 { return err(Big(-1, Point(2, -3), 4.5, 7000000000, Point(-8, 9), 0.25, 11, false, "because")) }
+    return n
+}
+print(f(3))
+""", '',
+                      'err at line 17: Big {a=-1, p.x=2, p.y=-3, b=4.5, d=7000000000, q.x=-8, q.y=9, f=0.25, e=11, last=false, why=because}\n')
+
+
+    def test_static_utf16_outcomes_in_calls_and_root_diagnostics(self):
+        source = """struct Wide { utf16 message; int code }
+noinline int err(Wide) fail(utf16 message,int code) {
+    if code<0 {return err(Wide(message,code))}
+    return code
+}
+noinline int err(Wide) forward(int n) {
+    return fail(utf16("é𐐨"),n)
+}
+match forward(-3) {ok(v)=>print(v) err(Wide b)=>print(b.message,b.code)}
+"""
+        self.output(source, "é𐐨 -3\n")
+        self.uncaught(source + "print(forward(-4))\n", "é𐐨 -3\n",
+                      "err at line 3: Wide {message=é𐐨, code=-4}\n")
+
+    def test_static_text_outcome_refuses_unproved_subview_header(self):
+        self.source("""struct Bad {str message}
+noinline int err(Bad | OutOfMemory) panic fail(str message) {
+    return err(Bad(copy(message[1:])))
+}
+match fail("abc") {ok(v)=>print(v) err(Bad b)=>print(b.message)}
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.command("build","--target="+target,status=1)
+                self.assertIn(b"typed string outcome without a proven static whole header",result.stderr)
+
+    def test_static_text_outcome_header_is_emitted_only_for_required_origins(self):
+        self.source("""struct Bad {str message}
+noinline int err(Bad) make(str message,int n) {
+    if n<0 {return err(Bad(message))}
+    return n
+}
+print("ordinary-literal-without-header")
+match make("required-header", -3) {ok(v)=>print(v) err(Bad b)=>print(b.message)}
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image = self.build(target,"--no-cache")[0]
+                header = b"required-header"
+                ordinary = b"ordinary-literal-without-header"
+                pos = image.index(header)
+                self.assertEqual(struct.unpack_from("<Q", image, pos-8)[0],len(header))
+                self.assertNotEqual(struct.unpack_from("<Q", image,image.index(ordinary)-8)[0],len(ordinary))
+                self.expect(target,b"ordinary-literal-without-header\nrequired-header\n")
+
+    def test_static_header_proof_checks_all_call_origins(self):
+        self.source("""struct Bad {str message}
+noinline int err(Bad) fail(str message) {return err(Bad(message))}
+match fail("abc") {ok(v)=>print(v) err(Bad b)=>print(b.message)}
+let other=copy("def"[1:])
+match fail(other) {ok(v)=>print(v) err(Bad b)=>print(b.message)}
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.command("build","--target="+target,status=1)
+                self.assertIn(b"typed string outcome without a proven static whole header",result.stderr)

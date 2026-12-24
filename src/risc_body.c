@@ -2,14 +2,23 @@
 #include "risc_float.h"
 #include "native_ops.h"
 #include "listing.h"
+#include "heap_layout.h"
 
 static void literal(Risc *e, RFunction *f, Instruction *op) {
     size_t width = op->op == TEXT16 ? 2 : 1;
-    if (width == 2 && (e->data.size & 1)) append(&e->data, "", 1);
+    bool header = r_outcome_header_needed(f, op->dst);
+    if (header) {
+        uint64_t zero = 0, count = op->imm;
+        if (e->data.size % TEXT_PREFIX) append(&e->data, &zero, TEXT_PREFIX - e->data.size % TEXT_PREFIX);
+        append(&e->data, &count, TEXT_PREFIX);
+    } else if (width == 2 && (e->data.size & 1)) append(&e->data, "", 1);
     RRegister data = r_destination(f, op->dst, RR_T0);
     r_address(e, data, e->data.size);
     append(&e->data, op->text, op->imm * width);
-    if (!op->imm) append(&e->data, "", 1);
+    if (header || !op->imm) {
+        uint16_t zero = 0;
+        append(&e->data, &zero, header ? width : 1);
+    }
     r_write(e, f, op->dst, 0, data);
     r_load(e, RR_T1, op->imm);
     r_write(e, f, op->dst, 1, RR_T1);

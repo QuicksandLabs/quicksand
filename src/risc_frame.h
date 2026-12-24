@@ -27,6 +27,8 @@ typedef struct RFunction {
     Label entry, success, leave;
     RSlot *slots;
     RArgument *args;
+    size_t header_base, header_result;
+    uint8_t *header_origins;
     unsigned incoming, outgoing, saved, frame, result_words, limit_slot, depth_at;
     unsigned outcome_bytes, outcome_at, outcome_return_bytes, outcome_return_at;
     bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
@@ -105,6 +107,9 @@ void r_function(Risc *e, RFunction *f);
 void r_startup(Risc *e);
 void r_runtime(Risc *e);
 void r_prepare_outcomes(Risc *e);
+void r_prepare_outcome_headers(Risc *e);
+bool r_outcome_header_proven(RFunction *f, int slot);
+bool r_outcome_header_needed(RFunction *f, int slot);
 unsigned r_outcome_wide_bytes(OutcomeRow row);
 void r_observe_outcome(Risc *e, RFunction *f, Instruction *op);
 void r_fail_outcome(Risc *e, RFunction *f, Instruction *op);

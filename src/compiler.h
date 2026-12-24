@@ -1137,6 +1137,7 @@ int value_slots(Type type);
 size_t layout_size(Type type, bool alignment);
 bool plain_outcome_payload(Type type);
 bool native_outcome_payload_supported(Type type);
+bool risc_outcome_payload_supported(Type type);
 bool managed_outcome_payload(Type type);
 unsigned native_outcome_field_offset(Type type, int field);
 OutcomePayload native_outcome_payload_layout(Type type);

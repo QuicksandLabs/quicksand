@@ -3,6 +3,7 @@
 #include "listing.h"
 #include "unit.h"
 #include "risc_outcome_layout.h"
+#include "heap_layout.h"
 
 typedef struct {
     Type type;
@@ -18,6 +19,12 @@ typedef struct {
 
 static void outcome_cells(Buffer *cells, Type type, int slot, unsigned pos, const char *name, bool hidden) {
     hidden |= (type & TAINT) != 0;
+    if (string(type)) {
+        ROutcomeCell cell = {.type = type, .slot = slot, .offset = pos, .bytes = TEXT_PREFIX,
+                             .name = hidden ? NULL : name};
+        append(cells, &cell, sizeof(cell));
+        return;
+    }
     Type scalar = unit_storage(type);
     if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) {
         ROutcomeCell cell = {.type = scalar, .slot = slot, .offset = pos,
@@ -79,8 +86,9 @@ void r_prepare_outcomes(Risc *e) {
             for (size_t j = 0; j < rows[k].count; ++j) {
                 OutcomeAlternative item = rows[k].items[j];
                 if (!item.payload) continue;
-                if (!plain_outcome_payload(item.payload))
-                    r_unsupported(e, i->function->name, "a managed typed failure payload");
+                if (!risc_outcome_payload_supported(item.payload))
+                    r_unsupported(e, i->function->name, "this managed typed failure payload");
+                e->text_outcomes |= managed_outcome_payload(item.payload);
                 if (native_outcome_payload_layout(item.payload).bytes > MAX_STACK - 16)
                     error(i->function->name, "typed failure payload exceeds the native stack limit");
                 uint16_t tag;
@@ -110,15 +118,26 @@ void r_observe_outcome(Risc *e, RFunction *f, Instruction *op) {
         if (op->op == FAIL && !cells[j].bytes) continue;
         RSlot *slot = f->slots + first + cells[j].slot;
         ++slot->uses;
-        if (op->op == FAIL) continue;
-        if (slot->array_count || slot->span_type || slot->pair) fatal("typed outcome overwrites incompatible native storage");
+        if (op->op == FAIL) {
+            if (string(cells[j].type) && !r_outcome_header_proven(f, first + cells[j].slot))
+                r_unsupported(e, op->token, "typed string outcome without a proven static whole header");
+            continue;
+        }
+        bool text = string(cells[j].type);
+        if (slot->array_count || slot->span_type || (slot->pair && !text))
+            fatal("typed outcome overwrites incompatible native storage");
         slot->constant = false;
         slot->written = true;
+        if (text) slot->static_text = slot->pair = true;
     }
 }
 
 static RRegister payload_bits(Risc *e, RFunction *f, int first, ROutcomeCell cell, RRegister scratch) {
     RRegister value = r_read(e, f, first + cell.slot, 0, scratch);
+    if (string(cell.type)) {
+        r_step(e, scratch, value, -TEXT_PREFIX);
+        return scratch;
+    }
     if (unqualified(cell.type) != F32) return value;
     unsigned real = r_temporary_float(e, 0);
     r_to_float(e, real, value, true);
@@ -244,8 +263,16 @@ void r_catch_outcome(Risc *e, RFunction *f, Instruction *op) {
         bool wide = wide_payload(type);
         if (wide) r_outcome_address(e, f, RR_T2);
         const ROutcomeCell *cells = (const ROutcomeCell *)(const void *)out.cells.data;
-        for (size_t j = 0; j < out.cells.size / sizeof(*cells); ++j)
-            r_write(e, f, op->dst + cells[j].slot, 0, unpack_cell(e, cells[j], wide, RR_T2, RR_A0));
+        for (size_t j = 0; j < out.cells.size / sizeof(*cells); ++j) {
+            ROutcomeCell cell = cells[j];
+            RRegister value = unpack_cell(e, cell, wide, RR_T2, RR_A0);
+            if (string(cell.type)) {
+                r_memory(e, true, 8, RR_T1, value, 0);
+                r_step(e, RR_T0, value, TEXT_PREFIX);
+                r_write(e, f, op->dst + cell.slot, 0, RR_T0);
+                r_write(e, f, op->dst + cell.slot, 1, RR_T1);
+            } else r_write(e, f, op->dst + cell.slot, 0, value);
+        }
     }
     r_success(e);
 }
@@ -301,7 +328,13 @@ static void report_number(Risc *e, RRegister value, bool uns) {
 
 static void report_cell(Risc *e, ROutcomeCell cell, bool wide) {
     RRegister value = unpack_cell(e, cell, wide, RR_SP, RR_S0);
-    if (integer(cell.type)) report_number(e, value, unsigned_type(cell.type));
+    if (string(cell.type)) {
+        r_memory(e, true, 8, RR_A2, value, 0);
+        r_step(e, RR_A1, value, TEXT_PREFIX);
+        r_load(e, RR_A0, 2);
+        if (wide_string(cell.type)) e->prints_wide = true;
+        r_call(e, wide_string(cell.type) ? &e->wide_writer : &e->writer);
+    } else if (integer(cell.type)) report_number(e, value, unsigned_type(cell.type));
     else if (floating(cell.type)) {
         r_move(e, RR_A0, value);
         r_load(e, RR_A1, unqualified(cell.type) == F32);

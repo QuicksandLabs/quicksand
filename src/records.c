@@ -293,6 +293,17 @@ bool native_outcome_payload_supported(Type type) {
     return true;
 }
 
+bool risc_outcome_payload_supported(Type type) {
+    if (plain_outcome_payload(type)) return true;
+    if (!native_outcome_payload_supported(type)) return false;
+    if (string(type)) return !text_view_type(type);
+    Record *r = record(type);
+    if (!r) return false;
+    for (int j = 0; j < r->count; ++j)
+        if (!risc_outcome_payload_supported(r->fields[j].type)) return false;
+    return true;
+}
+
 bool managed_outcome_payload(Type type) {
     return string(type) || native_outcome_scalar_list(type) ||
            (!plain_outcome_payload(type) && native_outcome_payload_supported(type));

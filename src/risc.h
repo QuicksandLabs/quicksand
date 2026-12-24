@@ -46,7 +46,7 @@ typedef struct Risc {
     struct RFailure *failures;
     size_t startup_end, helper_start, globals_at, depth_at, depth_end;
     bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
-    bool searches[2], prints_wide, reports, reports_real;
+    bool searches[2], prints_wide, reports, reports_real, text_outcomes;
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {

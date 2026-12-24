@@ -844,7 +844,7 @@ void analyze(Program *program) {
     if (program->has_tasks) resolve_tasks(program);
     if (program->has_native_task_outcomes && program->has_failure_destroyers)
         program->has_native_cleanup_outcomes = true;
-    for (Instance *i = program->instances; i && !program->has_native_managed_outcomes; i = i->next) {
+    for (Instance *i = program->instances; program->arch == ARCH_AMD64 && i && !program->has_native_managed_outcomes; i = i->next) {
         OutcomeRow rows[] = {i->outcome_active, i->outcome_result, i->function->outcome_row};
         for (unsigned k = 0; k < sizeof(rows) / sizeof(*rows) && !program->has_native_managed_outcomes; ++k)
             for (size_t j = 0; j < rows[k].count; ++j)
