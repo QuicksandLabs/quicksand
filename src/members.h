@@ -51,6 +51,7 @@ void operator_declaration(Function *f, unsigned code, bool hidden);
 void add_overload(Function *first, Function *f);
 Type member_parameter(Function *f, Type receiver, int index);
 void validate_properties(Record *r);
+Function *find_property_declaration(Record *r, Token *name, unsigned code);
 const char *operator_name(unsigned code);
 const char *member_suffix(Function *f);
 

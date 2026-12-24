@@ -281,13 +281,13 @@ Ref user_operation(Check *s, Token *t, unsigned code, Ref a, Ref b) {
     return negate ? math_op(s, t, NOT, result, (Ref){0}) : result;
 }
 
-static Function *property(Record *r, Token *name, unsigned code) {
+Function *find_property_declaration(Record *r, Token *name, unsigned code) {
     if (!r || !name) return NULL;
     if (r->interface) {
         for (TypeMember *m = r->interface->members; m; m = m->next) {
             Function *f = m->signature;
             if (accessor(f) && f->member->code == code && is(name, f->member->source->text))
-                return interface_method(r, f->name);
+                return f;
         }
         return NULL;
     }
@@ -296,6 +296,11 @@ static Function *property(Record *r, Token *name, unsigned code) {
             if (f->member->code == code && is(name, f->member->source->text)) return f;
     }
     return NULL;
+}
+
+static Function *property(Record *r, Token *name, unsigned code) {
+    Function *f = find_property_declaration(r, name, code);
+    return f && r->interface ? interface_method(r, f->name) : f;
 }
 
 static void visible(Check *s, Token *site, Function *f) {

@@ -2128,7 +2128,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned receiver = expression_type(s, scope, indirect ? n->a->a : n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
         TypeTermId field = indirect ? type_pointer_field(s->solver, n->name, scope->function->module, result, false) :
-                                      type_field(s->solver, n->name, scope->function->module, result, false);
+                                      type_member_read(s->solver, n->name, scope->function->module, result, scope->effects);
         type_require_subtype(s->solver, receiver, field, n->name);
         if (indirect) type_effect_add(s->solver, scope->effects, 0, true);
         return result;

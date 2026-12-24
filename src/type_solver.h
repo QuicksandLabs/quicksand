@@ -145,6 +145,7 @@ TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, cons
                                      unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_keyword_field(TypeSolver *s, Token *name, TypeTermId result, EffectRowId effects);
 TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
+TypeTermId type_member_read(TypeSolver *s, Token *name, Module *scope, TypeTermId result, EffectRowId effects);
 TypeTermId type_pointer_pattern(TypeSolver *s, Type pattern, TypeTermId pointee, Token *site);
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
 TypeTermId type_pointer_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);

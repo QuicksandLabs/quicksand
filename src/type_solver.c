@@ -1197,6 +1197,19 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
     return f;
 }
 
+/* Dynamic callers use the selected contract's defaults, not those
+ * declared by an override. Literal defaults have no latent evaluation
+ * effects; parse them in the declared parameter representation. */
+static bool method_literal_default(const TypeOperation *op, Function *method, unsigned offset, unsigned position) {
+    Node *value = method->params[offset + position].value;
+    if (!value || !literal(value) || is(value->token, "none")) return false;
+    Type target = method_parameter(op, method, offset, position);
+    Literal parsed = parse_literal(value, target, UNKNOWN);
+    if (!principal_subtype(parsed.type, target, value->token))
+        error(value->token, "incompatible method default in principal inference");
+    return true;
+}
+
 static Type text_method_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
     bool edge = is(op->method, "startswith") || is(op->method, "endswith");
     bool trim = is(op->method, "strip") || is(op->method, "lstrip") || is(op->method, "rstrip");
@@ -1444,6 +1457,8 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
             TypeTermId target = type_atom(s, method_parameter(op, f, offset, j), op->site);
             type_require_subtype(s, op->arguments[j], target, op->site);
         }
+        for (unsigned j = op->count; j + offset < (unsigned)f->count; ++j)
+            (void)method_literal_default(op, f, offset, j);
     }
     return f->result;
 }
@@ -1854,7 +1869,7 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
         Type receiver = type_single_atom(s, op->left);
         Function *method = method_signature(op, receiver, &offset);
         if (!method || method->result || method->implicit || !offset ||
-            (unsigned)method->count != offset + op->count) return NULL;
+            (unsigned)method->count < offset + op->count || method->count > MAX_ARGS) return NULL;
         args[0] = receiver;
         for (unsigned j = 0; j < op->count; ++j) {
             const TypeTerm *arg = type_term(s, op->arguments[j]);
@@ -1864,7 +1879,11 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
             if (!actual || !principal_subtype(actual, target, op->site)) return NULL;
             args[offset + j] = target;
         }
-        *count = offset + op->count;
+        for (unsigned j = op->count; j + offset < (unsigned)method->count; ++j) {
+            if (!method_literal_default(op, method, offset, j)) return NULL;
+            args[offset + j] = method_parameter(op, method, offset, j);
+        }
+        *count = (unsigned)method->count;
         return method;
     }
     *count = op->binary ? 2u : 1u;
@@ -2335,7 +2354,40 @@ static bool solve_pointer_access(TypeSolver *s, const TypeTerm *from, TypeTermId
     return true;
 }
 
+/* A source member read may be a property invocation, unlike a
+ * structural field requirement or an addressable writable field. Use
+ * exactly the shared concrete accessor lookup, then the ordinary
+ * method constraints, including dispatch effects and typed results. */
+static bool solve_property_read(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
+    if (!request->member || request->writable ||
+        (from->kind != ATOM_SHAPE && from->kind != RECORD_SHAPE)) return false;
+    Type receiver = from->atom;
+    if (!receiver || pointer_type(receiver) || (receiver & LIST) || table_type(receiver)) return false;
+    Record *r = record(receiver);
+    if (!r) return false;
+    Record *base = r->view_of ? r->view_of : r;
+    Function *getter = find_property_declaration(base, request->field, PROPERTY_GET);
+    if (!getter) {
+        if (find_property_declaration(base, request->field, PROPERTY_SET))
+            error(site, "write-only property '%s'", request->field->text);
+        return false;
+    }
+    Module *scope = request->scope;
+    TypeTermId result = request->result;
+    EffectRowId effects = request->effects;
+    if (private_name(getter->name) && (r->view_of || getter->module != scope))
+        error(site, "private property '%s'", request->field->text);
+    TypeTermId source = type_atom(s, receiver, site), unused = 0;
+    TypeTermId value = type_method_operation(s, source, &unused, 0, scope, getter->name, site);
+    type_method_read_only(s, true);
+    type_operator_effect_row(s, effects);
+    type_effect_add(s, effects, 0, true);
+    type_require_subtype(s, value, result, site);
+    return true;
+}
+
 static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
+    if (solve_property_read(s, from, request, site)) return true;
     if (from->kind != ATOM_SHAPE) return false;
     Record *r = record(from->atom);
     if (!r || (r->type != from->atom && !(vector_type(from->atom) && r->type == unqualified(from->atom))) ||
@@ -3253,6 +3305,13 @@ TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId resu
     t->scope = scope;
     t->writable = write;
     t->result = result;
+    return id;
+}
+
+TypeTermId type_member_read(TypeSolver *s, Token *name, Module *scope, TypeTermId result, EffectRowId effects) {
+    TypeTermId id = type_field(s, name, scope, result, false);
+    s->nodes[id].term.member = true;
+    s->nodes[id].term.effects = effects;
     return id;
 }
 

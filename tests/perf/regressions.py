@@ -1678,6 +1678,23 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "principal-dynamic-property-default": Case(f"""
+dyn class Reader {{ read(int pos=1) {{return pos}} }}
+class Local extends Reader {{ read(int pos=3) {{return pos}} }}
+interface Measure {{ int get value() }}
+class A {{int x;get value(){{return x}}}}
+class B {{get value(){{return 9}}}}
+noinline measure(dyn Reader r,list(dyn Measure) ms,int n) {{
+    wrap int total=0
+    for i in 1..n {{
+        total+=(wrap int)(r.read()+ms[i & 1].value)
+    }}
+    return total & 2147483647
+}}
+a=A(3)
+b=B()
+print(measure(Local(),[a,b],{loops}))
+""",f"{10*((loops+1)//2)+4*(loops//2)}\n".encode()),
         "native-header-list-mutate-live-loan": Case(f"""
 noinline measure(int n) {{
     wrap int total=0

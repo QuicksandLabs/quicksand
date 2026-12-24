@@ -1096,6 +1096,59 @@ print(ignore("abc"),consume([1,2,3]))
         ):
             self.assertIn(b"cannot discard a linear value",self.report(invalid,"bad",1).stderr)
 
+    def test_property_reads_use_the_shared_accessor_contract(self):
+        source="""
+interface Measure { int get value() }
+class A { int x; get value() { return x } }
+class B { get value() { return 9 } }
+read(dyn Measure m) { return m.value }
+both(list(dyn Measure) ms) { return ms[0].value, read(ms[1]) }
+dyn class Item {
+    int x
+    int panic get twice() ensures result == old(x) + old(this).x { return x + x }
+}
+twice(dyn Item a) {return a.twice}
+class Plain {int x;get triple(){return this.x*3}}
+plain(Plain p){return p.triple,p.x}
+a=A(3)
+b=B()
+print(both([a,b]),both([b,a]),twice(Item(4)),plain(Plain(3)))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"read: algebraic result int",b"both: algebraic result (int, int)",
+                      b"twice: algebraic result int",b"plain: algebraic result (int, int)"):
+            self.assertIn(entry,report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"(3, 9) (9, 3) 8 (9, 3)\n")
+        self.command("build","--no-cache","--no-type-seed")
+        baseline=(self.work/"main").read_bytes()
+        self.command("build","--no-cache","--require-algebraic-result")
+        self.assertEqual((self.work/"main").read_bytes(),baseline)
+        invalid="class A {int x;set value(int v){this.x=v}}\nbad(A a){return a.value}"
+        self.assertIn(b"write-only property",self.report(invalid,"bad",1).stderr)
+
+    def test_dynamic_method_default_keeps_contract_representation(self):
+        source="""
+dyn class Reader { read(int pos=1) {return pos} }
+class Local extends Reader {
+    read(int pos=3) {if pos<0 {return err("invalid")};return pos}
+}
+default_read(dyn Reader r) {return r.read()}
+checked(dyn Reader r,int pos) {return match r.read(pos) {ok(n)=>n err(_)=>-1}}
+print(Local().read(),default_read(Local()),checked(Local(),-5),checked(Reader(),-5))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"default_read: algebraic result int",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"3 1 -1 -5\n")
+        self.command("build","--no-cache","--no-type-seed")
+        baseline=(self.work/"main").read_bytes()
+        self.command("build","--no-cache","--require-algebraic-result")
+        self.assertEqual((self.work/"main").read_bytes(),baseline)
+        invalid="class R {read(uint8 pos=256){return pos}}\nbad(R r){return r.read()}"
+        self.assertIn(b"literal does not fit uint8",self.report(invalid,"bad",1).stderr)
+
     def test_observations_are_typed_without_runtime_effects(self):
         source="""
 positive(int n) {return n>0}
