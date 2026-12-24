@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: sample: no bounds check
 sample(int n) {
     int values[4] = [2,4,6,8]

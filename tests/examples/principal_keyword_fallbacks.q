@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: fallback: no alloc
 fallback() { print("fallback"); return 3 }
 pick(..kw opts) { return opts.value ?? fallback() }

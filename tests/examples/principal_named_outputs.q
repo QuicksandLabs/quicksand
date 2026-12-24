@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: bounds: no alloc
 (int lo, int hi) bounds(int n) {
     lo=0

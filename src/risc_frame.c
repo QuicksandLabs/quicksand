@@ -45,14 +45,48 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
     r_unsupported(e, site, format("calling a %s value", callable_view_rule(view)->name->text));
 }
 
+static Record *flat_record(Type type) {
+    type = unit_storage(type);
+    Record *r = pointer_type(type) ? NULL : record(type);
+    if (!r || r->callable || r->view_of || r->capability || r->borrows || r->links || !r->flat || vector_type(type) ||
+        value_slots(type) < 1)
+        return NULL;
+    for (int k = 0; k < r->slots; ++k) {
+        Type part = unit_storage(r->flat[k]);
+        if (part == UNION_SLOT || (!scalar_word(part) && !string(part))) return NULL;
+    }
+    return r;
+}
+
+static void place_argument(Risc *e, RFunction *f, int j, Type type, bool pair, unsigned *gp, unsigned *fp,
+                           unsigned *stack) {
+    f->arg_types[j] = type;
+    if (floating(type)) f->uses_real = true;
+    if (floating(type) && *fp < 8) f->args[j] = (RArgument){(*fp)++, true};
+    else if (floating(type) && e->arm) f->args[j].index = 8 + (*stack)++;
+    else {
+        if (e->arm && *gp == 7 && pair) ++*gp;
+        if (*gp < 8) {
+            f->args[j].index = *gp;
+            *gp += 1 + pair;
+            if (*gp > 8) ++*stack;
+        } else {
+            f->args[j].index = 8 + *stack;
+            *stack += 1 + pair;
+        }
+    }
+}
+
 static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
     if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
         indirect_call(e, fn->name, i->args[0]);
     if (fn->stack || fn->heap || fn->recursion)
         r_unsupported(e, fn->name, "explicit resource limits");
-    if (i->arguments != fn->count || i->results != 1 || i->receiver_result ||
-        (!basic(i->result) && i->result != VOID && i->result != NEVER))
+    Record *result = flat_record(i->result);
+    if (i->receiver_result ||
+        (result ? i->results != value_slots(i->result) :
+                  i->results != 1 || (!basic(i->result) && i->result != VOID && i->result != NEVER)))
         r_unsupported(e, fn->name, "this function signature");
     if (i->pointers && i->pointers->links) r_unsupported(e, fn->name, "linked nodes");
     if (i->needs_cleanup || i->thread_entry || i->entry_dispatch)
@@ -61,42 +95,48 @@ static void signature(Risc *e, Instance *i) {
     f->instance = i;
     f->first = native_order(native_body(i));
     f->slots = allocate((size_t)native_body(i)->slots * sizeof(*f->slots));
-    f->args = allocate((size_t)fn->count * sizeof(*f->args));
+    f->args = allocate((size_t)(i->arguments + 1) * sizeof(*f->args));
+    f->arg_types = allocate((size_t)(i->arguments + 1) * sizeof(Type));
+    f->result_words = 0;
+    for (int k = 0; result && k < result->slots; ++k) f->result_words += 1 + string(unit_storage(result->flat[k]));
     unsigned gp = 0, fp = 0, stack = 0;
+    int at = 0;
     for (int j = 0; j < fn->count; ++j) {
         Type type = unit_storage(i->args[j]);
+        Record *flat = basic(type) ? NULL : flat_record(type);
+        if (flat) {
+            if (at + flat->slots > i->arguments) r_unsupported(e, fn->params[j].name, "this argument type");
+            for (int k = 0; k < flat->slots; ++k, ++at) {
+                Type part = unit_storage(flat->flat[k]);
+                bool pair = string(part);
+                if (!pair) part = unqualified(part);
+                f->slots[at + 1] = (RSlot){.written = true, .pair = pair, .real = floating(part) ? part : 0};
+                place_argument(e, f, at, part, pair, &gp, &fp, &stack);
+            }
+            continue;
+        }
         uint32_t count = parameter_shape(i, j);
         size_t payload_words = 0;
         bool array = count && r_fixed_array_type(type) && !fn->params[j].copy &&
                      direct_array_words(count, element_bytes(element(type)), &payload_words);
         if (!basic(type) && !array) r_unsupported(e, fn->params[j].name, "this argument type");
+        if (at >= i->arguments) r_unsupported(e, fn->name, "this function signature");
         bool by_value = array && payload_words <= 2;
         bool pair = string(type) || (by_value && payload_words == 2);
-        f->slots[j + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
+        f->slots[at + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
         if (array) {
-            RSlot *slot = f->slots + j + 1;
+            RSlot *slot = f->slots + at + 1;
             slot->array_count = count;
             slot->array_type = type;
-            slot->array_root = (unsigned)j + 1;
+            slot->array_root = (unsigned)at + 1;
             slot->array_indirect = !by_value;
             slot->addressed = by_value;
         }
-        if (floating(type)) f->uses_real = true;
-        if (floating(type) && fp < 8) f->args[j] = (RArgument){fp++, true};
-        else if (floating(type) && e->arm) f->args[j].index = 8 + stack++;
-        else {
-            if (e->arm && gp == 7 && pair) ++gp;
-            if (gp < 8) {
-                f->args[j].index = gp;
-                gp += 1 + pair;
-                if (gp > 8) ++stack;
-            } else {
-                f->args[j].index = 8 + stack;
-                stack += 1 + pair;
-            }
-        }
+        place_argument(e, f, at, type, pair, &gp, &fp, &stack);
+        ++at;
     }
-    f->incoming = stack;
+    if (at != i->arguments) r_unsupported(e, fn->name, "this function signature");
+    f->incoming = stack > f->result_words ? stack : f->result_words;
 }
 
 static void note(RFunction *f, int slot) {
@@ -221,6 +261,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         return;
     case FINISH:
         note(f, op->a);
+        for (int k = 1; op->a && f->result_words && k < record(unit_storage(f->instance->result))->slots; ++k)
+            note(f, op->a + k);
         return;
     case TEXT: case TEXT16: pair = true; break;
     case VIEW: {
@@ -392,6 +434,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         f->calls = true;
         pair = string(op->callee->result);
+        Record *returned = callee->result_words ? record(unit_storage(op->callee->result)) : NULL;
+        for (int k = 1; op->dst && returned && k < returned->slots; ++k) {
+            RSlot *part = f->slots + op->dst + k;
+            part->written = true;
+            part->constant = false;
+            part->pair |= string(unit_storage(returned->flat[k]));
+            ++part->uses;
+        }
+        if (returned) pair = string(unit_storage(returned->flat[0]));
         break;
     }
     case ATOMIC_OP: {
@@ -701,7 +752,7 @@ void r_prologue(Risc *e, RFunction *f) {
     } else if (f->frame) r_step(e, RR_SP, RR_SP, -(int)f->frame);
     preserve(e, f, false);
     for (int j = 0; j < f->instance->arguments; ++j) {
-        bool single = unqualified(unit_storage(f->instance->args[j])) == F32;
+        bool single = unqualified(f->arg_types[j]) == F32;
         if (f->args[j].fp) {
             if (f->slots[j + 1].fp) continue;
             r_from_float(e, RR_T0, r_argument_float(e, f->args[j].index), single);
@@ -781,7 +832,7 @@ static RRegister fixed_argument_word(Risc *e, RFunction *f, int slot, unsigned p
 void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     RFunction *callee = r_callee(e, op->callee);
     for (int j = 0; j < op->callee->arguments; ++j) {
-        bool single = unqualified(unit_storage(op->callee->args[j])) == F32;
+        bool single = unqualified(callee->arg_types[j]) == F32;
         if (callee->args[j].fp) {
             unsigned reg = r_argument_float(e, callee->args[j].index);
             r_to_float(e, reg, r_read(e, f, op->a + j, 0, RR_T0), single);
@@ -806,6 +857,16 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     r_call(e, &callee->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);
     if (!op->dst || op->discarded || op->callee->result == VOID) return;
+    if (callee->result_words) {
+        Record *r = record(unit_storage(op->callee->result));
+        unsigned word = 0;
+        for (int k = 0; k < r->slots; ++k)
+            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word) {
+                r_memory(e, true, 8, RR_T0, RR_SP, 8 * word);
+                r_write(e, f, op->dst + k, part, RR_T0);
+            }
+        return;
+    }
     Type result = unqualified(unit_storage(op->callee->result));
     if (floating(result)) {
         r_from_float(e, RR_T0, r_argument_float(e, 0), result == F32);
@@ -815,7 +876,13 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
 }
 
 void r_result(Risc *e, RFunction *f, Instruction *op) {
-    if (op->a) {
+    if (op->a && f->result_words) {
+        Record *r = record(unit_storage(f->instance->result));
+        unsigned word = 0;
+        for (int k = 0; k < r->slots; ++k)
+            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word)
+                r_memory(e, false, 8, r_read(e, f, op->a + k, part, RR_T0), RR_SP, f->frame + 8 * word);
+    } else if (op->a) {
         Type type = unqualified(unit_storage(f->instance->result));
         if (floating(type)) r_copy_real(e, f, op->a, r_argument_float(e, 0), type == F32);
         else r_move(e, RR_A0, r_read(e, f, op->a, 0, RR_T0));

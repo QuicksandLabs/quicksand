@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: relay: no alloc
 relay(...args, ..kw opts) { print(...args, ...opts) }
 run() {

@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: scan: no alloc
 inline inspect(int xs[3], int at) { return xs[at]+xs.sum() }
 scan(int n) {

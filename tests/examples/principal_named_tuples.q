@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: options: no alloc
 options(int n) { return (step=n, value=2) }
 combine(int value, int step=9) { return value*10+step }

@@ -138,6 +138,58 @@ match small.add(120) { panic(reason) => print(reason) }
 print(small.load())
 """, "8 8 9 9 5\ntrue false 9 15\n3 false 300 -8 4\ntrue false 299 9 -8 7 true\nIntegerOverflow\n9\n")
 
+    def test_plain_records_pass_and_return_by_value(self):
+        self.output("""
+struct Point {
+    int x
+    float y
+}
+struct Big {
+    int a
+    int b
+    float c
+    int8 d
+    Point p
+    Point q
+    bool e
+    int f
+    float g
+    int h
+}
+noinline make(int n) { return Big(n, n * 2, 0.25, 3, Point(n + 1, 1.5), Point(n + 2, 2.5), true, 9, 0.75, 11) }
+noinline total(Big big, int extra, float scale) {
+    return big.a + big.b + big.d + big.p.x + big.q.x + big.f + big.h + extra + (int) (big.c + big.p.y + big.q.y + big.g + scale)
+}
+noinline bump(Big big) {
+    mut out = big
+    out.q.y += 1.0
+    out.h += 100
+    return out
+}
+noinline pair(Point a, Point b, Point c, Point d, Point e, int tail) { return a.x + b.x + c.x + d.x + e.x + tail + (int) (a.y + e.y) }
+leaf(Point p) { return Point(p.x * 3, p.y * 2.0) }
+let b = make(5)
+print(total(b, 7, 0.75))
+let c = bump(b)
+print(c.q.y, c.h, c.e, c.d)
+print(pair(Point(1, 0.5), Point(2, 0.5), Point(3, 0.5), Point(4, 0.5), Point(5, 1.5), 6))
+let l = leaf(Point(4, 1.25))
+print(l.x, l.y)
+""", "63\n3.5 111 true 3\n23\n12 2.5\n")
+
+    def test_records_with_text_fields_pass_by_value(self):
+        self.output("""
+struct Tag {
+    str name
+    int n
+    float w
+}
+noinline label(Tag t, str suffix) { return Tag(t.name, t.n + 1, t.w * 2.0) }
+noinline show(Tag t) { print(t.name, t.n, t.w) }
+let t = label(Tag("box", 3, 0.5), "x")
+show(t)
+""", "box 4 1.0\n")
+
     def test_handler_state_lives_in_global_cells(self):
         self.output("""
 class Clock {
