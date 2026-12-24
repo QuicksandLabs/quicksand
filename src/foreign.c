@@ -312,12 +312,13 @@ static void prepare(Instance *i, ForeignExport *code) {
         }
     }
     if (pointers && !checked) error(f->name, "C pointer validation requires err(BadValue)");
-    if (code->scalar || simple) {
+    code->word_packet = i->typed_plain_packet && i->typed_arguments;
+    if (code->scalar || (simple && code->word_packet)) {
         code->reserve = code->scalar ? foreign_reserve(i->args, f->count, unit_storage) : 40;
         return;
     }
     unsigned slots = (unsigned)(i->arguments + i->results);
-    code->reserve = sizeof(ForeignFrame) + slots * SLOT_SIZE;
+    code->reserve = code->word_packet ? (unsigned)native_outcome_export_reserve(slots) : (unsigned)sizeof(ForeignFrame) + slots * SLOT_SIZE;
     code->bytes = sizeof(ForeignPlan) + pointers * sizeof(ForeignBuffer) + slots * sizeof(ForeignField);
     ForeignPlan *plan = code->plan = allocate(code->bytes);
     plan->arguments = i->arguments;

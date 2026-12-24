@@ -656,6 +656,7 @@ static void arguments(Encoder *e, Instance *i, unsigned stack) {
     for (int j = 0; j < i->arguments; ++j) {
         unsigned src = places[j];
         unsigned reg = i->storage[j + 1].reg;
+        if (!reg && !e->scalar_slots[j + 1].index && !e->scalar_slots[j + 1].xmm) continue;
         if (src >= ARG_SSE || reg == src) continue;
         if (reg) pending[count++] = (Transfer){.dst = reg, .src = src};
         else frame_access(e, 0x89, src, displacement(e, j + 1));
@@ -663,6 +664,7 @@ static void arguments(Encoder *e, Instance *i, unsigned stack) {
     transfer(e, pending, count);
     for (int j = 0; j < i->arguments; ++j) {
         unsigned src = places[j];
+        if (!i->storage[j + 1].reg && !e->scalar_slots[j + 1].index && !e->scalar_slots[j + 1].xmm) continue;
         if (src < ARG_SSE) continue;
         bool single = unqualified(unit_storage(argument_type(i, j))) == F32;
         if (src < ARG_STACK) {

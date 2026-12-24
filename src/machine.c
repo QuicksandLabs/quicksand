@@ -2041,7 +2041,14 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         branch(e, 0x84, e->leave);
         unsigned base = alternate ? DX : 13;
         int count = value_slots(op->imm);
-        if (!op->split_result && count > 4) {
+        if (e->function->typed_plain_packet) {
+            if (op->a) for (int j = 0; j < count; ++j) {
+                unsigned value = operand(e, AX, op->a + j, true);
+                rex(e, true, value, base);
+                byte(e, 0x89);
+                element_address(e, value, base, -1, (unsigned)j * sizeof(uint64_t));
+            }
+        } else if (!op->split_result && count > 4) {
             frame_access(e, 0x8d, SI, displacement(e, op->a));
             load_constant(e, CX, 0);
             Label *loop = allocate(sizeof(Label));

@@ -528,11 +528,11 @@ static void row_literal(Encoder *e, Instruction *op) {
 
 unsigned displacement(Encoder *e, int slot) {
     if (slot < 0 || slot >= e->function->slots) fatal("invalid frame slot");
+    if (e->scalar && slot) return scalar_offset(e, slot);
     unsigned offset = e->function->storage[slot].offset;
     if ((!slot && !e->function->full_slots) ||
         (!offset && slot && !e->function->storage[slot].zero_offset) || offset >= e->function->frame_bytes)
         fatal("unavailable native frame slot");
-    if (e->scalar && slot) return scalar_offset(e, slot);
     return offset;
 }
 
@@ -877,7 +877,7 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
 static bool typed_register_packet(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
     unsigned words = callee->typed_register_arguments;
-    if (!words || typed_product_result_mask(callee)) return false;
+    if (!words || typed_result_packet(callee)) return false;
     if (op->pins || op->dispatch || op->tail) fatal("invalid typed register packet");
     int slot = op->a;
     if (callee->arguments == 1) {
@@ -3552,7 +3552,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     case FINISH:
-        if (op->a && typed_product_result_mask(e->function)) {
+        if (op->a && typed_result_packet(e->function)) {
             // The caller owns a flat payload of native words. An ignored
             // result has no storage and needs no destruction for static text.
             result_address(e);
@@ -3852,7 +3852,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             bool forward_product = forwarded_product_finish(e, op) != NULL;
             if (op->native_product_forward && !forward_product)
                 fatal("proved product forwarding escaped its native return");
-            bool product = typed_product_result_mask(op->callee) && op->dst && !forward_product;
+            bool product = typed_result_packet(op->callee) && op->dst && !forward_product;
             unsigned reserve = argument_bytes + (product ? (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results) : 0);
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
                 fatal("invalid typed argument frame");
@@ -3894,7 +3894,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     encode(e, 0x48, 0x8d);
                     address_bytes(e, SP, SI, argument_bytes);
                 } else if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result ||
-                            op->callee->typed_piece_result || typed_product_result_mask(op->callee)) && !op->dst)
+                            op->callee->typed_piece_result || typed_result_packet(op->callee)) && !op->dst)
                     load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
@@ -3907,6 +3907,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             else encode(e, 0x48, 0x89, 0xe2);
             typed_call_destination(e, op->callee);
             call_instance(e, op->callee);
+            if (product && op->pins) preserve_pins(e, op->pins, true);
             if (product) {
                 Label *failed = allocate(sizeof(Label));
                 encode(e, 0x85, 0xc0);
@@ -3936,7 +3937,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
-            if (op->pins) preserve_pins(e, op->pins, true);
+            if (op->pins && !product) preserve_pins(e, op->pins, true);
             typed_call_tag(e, op->callee);
             finish_typed_call(e, op);
             typed_register_success(e, op);
@@ -5458,9 +5459,13 @@ static void foreign_wrapper(Encoder *e, Instance *i, ForeignExport *code, Buffer
             patch(e)->label = e->resolve_cpu;
         } else encode(e, 0x45, 0x31, 0xc0);
     }
-    unsigned detect = e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_foreign :
-                      e->reads_cpu & DETECT_PROCESSOR ? rt_processor_foreign : rt_dispatch_foreign;
-    helper(e, code->typed_plan ? rt_typed_foreign : i->reads_cpu ? detect : rt_foreign);
+    unsigned detect = code->word_packet ?
+        (e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_word_foreign :
+         e->reads_cpu & DETECT_PROCESSOR ? rt_processor_word_foreign : rt_dispatch_word_foreign) :
+        (e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_foreign :
+         e->reads_cpu & DETECT_PROCESSOR ? rt_processor_foreign : rt_dispatch_foreign);
+    helper(e, code->typed_plan ? rt_typed_foreign : i->reads_cpu ? detect :
+              code->word_packet ? rt_word_foreign : rt_foreign);
     if (code->floating) floating_mode(e, true, 0);
     if (code->typed_plan ? code->typed_plan->memory : code->plan->memory) {
         encode(e, 0x48, 0x8b);

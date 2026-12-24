@@ -40,20 +40,32 @@ static bool valid_buffers(Boundary call, unsigned char **failure) {
     return valid;
 }
 
-static bool read_arguments(Boundary call, Value *arguments) {
-    const ForeignPlan *plan = call.plan;
-    const ForeignField *fields = foreign_fields(plan);
-    for (unsigned j = 0; j < plan->arguments; ++j) {
-        ForeignField field = fields[j];
-        const unsigned char *base = field.indirect ? pointer(call, field.word) :
-                                    (const unsigned char *)word(call, field.word);
-        Value v = load_cell(base + field.offset, field.type);
-        if (field.type == BOOL && v.bits > 1) {
-            if (plan->checked) return false;
-            v.bits &= 1;
-        }
-        arguments[j] = v;
+static bool read_word(Boundary call, ForeignField field, uint64_t *out) {
+    const unsigned char *base = field.indirect ? pointer(call, field.word) :
+                                (const unsigned char *)word(call, field.word);
+    uint64_t bits = scalar_cell_bits(base + field.offset, field.type);
+    if (field.type == BOOL && bits > 1) {
+        if (call.plan->checked) return false;
+        bits &= 1;
     }
+    *out = bits;
+    return true;
+}
+
+static bool read_arguments(Boundary call, Value *arguments) {
+    const ForeignField *fields = foreign_fields(call.plan);
+    for (unsigned j = 0; j < call.plan->arguments; ++j) {
+        uint64_t bits;
+        if (!read_word(call, fields[j], &bits)) return false;
+        arguments[j] = number(bits);
+    }
+    return true;
+}
+
+static bool read_word_arguments(Boundary call, uint64_t *arguments) {
+    const ForeignField *fields = foreign_fields(call.plan);
+    for (unsigned j = 0; j < call.plan->arguments; ++j)
+        if (!read_word(call, fields[j], &arguments[j])) return false;
     return true;
 }
 
@@ -69,6 +81,17 @@ static void write_result(Boundary call, const Value *result) {
         if (field.type == VOID) continue;
         unsigned char *base = field.indirect ? pointer(call, field.word) : destination(call);
         store_cell(base + field.offset, result[j], field.type);
+    }
+}
+
+static void write_word_result(Boundary call, const uint64_t *result) {
+    const ForeignPlan *plan = call.plan;
+    const ForeignField *fields = foreign_fields(plan) + plan->arguments;
+    for (unsigned j = 0; j < plan->results; ++j) {
+        ForeignField field = fields[j];
+        if (field.type == VOID) continue;
+        unsigned char *base = field.indirect ? pointer(call, field.word) : destination(call);
+        store_scalar_cell(base + field.offset, result[j], field.type);
     }
 }
 
@@ -139,6 +162,67 @@ void rt_processor_foreign(Entry entry, ForeignFrame *frame, const uint64_t *stac
 void rt_machine_foreign(Entry entry, ForeignFrame *frame, const uint64_t *stack, const ForeignPlan *plan,
                         CpuResolver resolve, MachineSnapshot *snapshot) {
     detected(entry, (Boundary){frame, stack, plan}, resolve, snapshot, snapshot_machine);
+}
+
+/* Native C exports use a flat array of scalar words, even when the
+ * external System V result is a split or indirect record. The compiler
+ * chooses this entry ABI; the packet contains no Value or ownership data. */
+static void invoke_words(WordEntry entry, Boundary call, Machine *machine, uintptr_t *targets) {
+    const ForeignPlan *plan = call.plan;
+    uint64_t *args = (uint64_t *)(void *)(call.frame + 1);
+    uint64_t *result = args + plan->arguments;
+    unsigned char *failure = NULL;
+    call.frame->result[0] = call.frame->result[1] = 0;
+    bool valid = valid_buffers(call, &failure);
+    if (!entry) {
+        returned(call, plan->wrong_thread, plan->line, failure);
+        return;
+    }
+    if (!valid || !read_word_arguments(call, args)) {
+        returned(call, outcome_tag_index(ERROR, plan->order[E_BAD_VALUE]), plan->line, failure);
+        return;
+    }
+    State state = {.limit = MAX_HEAP, .machine = machine,
+                   .facilities = machine ? machine->facilities : 0, .targets = targets};
+    for (unsigned j = 0; j < plan->results; ++j) result[j] = 0;
+    int status = entry(&state, result, args);
+#ifdef QS_THREADS
+    if (state.parallel) state.stop_parallel(&state);
+#endif
+    unsigned tag = 0;
+    if (status == OK) write_word_result(call, result);
+    else if (status == NONE) tag = plan->outcomes == NONE ? 1 : OUTCOME_NONE_TAG;
+    else tag = outcome_tag_index((unsigned)status, plan->order[state.problem]);
+    returned(call, tag, state.line, failure);
+    release_reason_payload(&state.reason);
+    release_reason_payload(&state.secondary.reason);
+    shutdown_heap(&state);
+}
+
+void rt_word_foreign(WordEntry entry, ForeignFrame *frame, const uint64_t *stack, const ForeignPlan *plan) {
+    invoke_words(entry, (Boundary){frame, stack, plan}, NULL, NULL);
+}
+
+static void detected_words(WordEntry entry, Boundary call, CpuResolver resolve, MachineSnapshot *snapshot,
+                           void (*probe)(Machine *)) {
+    Machine machine;
+    if (entry) library_machine(&machine, snapshot, probe, resolve);
+    invoke_words(entry, call, entry ? &machine : NULL, snapshot->targets);
+}
+
+void rt_dispatch_word_foreign(WordEntry entry, ForeignFrame *frame, const uint64_t *stack, const ForeignPlan *plan,
+                              CpuResolver resolve, MachineSnapshot *snapshot) {
+    detected_words(entry, (Boundary){frame, stack, plan}, resolve, snapshot, NULL);
+}
+
+void rt_processor_word_foreign(WordEntry entry, ForeignFrame *frame, const uint64_t *stack, const ForeignPlan *plan,
+                               CpuResolver resolve, MachineSnapshot *snapshot) {
+    detected_words(entry, (Boundary){frame, stack, plan}, resolve, snapshot, snapshot_processor);
+}
+
+void rt_machine_word_foreign(WordEntry entry, ForeignFrame *frame, const uint64_t *stack, const ForeignPlan *plan,
+                             CpuResolver resolve, MachineSnapshot *snapshot) {
+    detected_words(entry, (Boundary){frame, stack, plan}, resolve, snapshot, snapshot_machine);
 }
 
 /* Native typed outcome exports receive ordinary scalar words. The payload

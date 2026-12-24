@@ -82,7 +82,7 @@ typedef struct ForeignExport {
     NativeOutcomePlan *typed_plan;
     unsigned bytes, reserve;
     uint8_t gp, fp, result[2];
-    bool floating, inplace, scalar;
+    bool floating, inplace, scalar, word_packet;
 } ForeignExport;
 
 _Static_assert(sizeof(ForeignFrame) % 16 == 8, "host call alignment");

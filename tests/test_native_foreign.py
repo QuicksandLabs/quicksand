@@ -119,6 +119,29 @@ double(m) ninth(double(m) a, double(m) b, double(m) c, double(m) d, double(m) e,
                 result = self.command("verify", library, "--file", "main.q", status=1)
                 self.assertIn(b"export stack frame differs", result.stderr)
 
+    def test_source_verifier_recomputes_native_record_packet(self):
+        library, _, listing = self.library("""
+struct Pair { int64 x; double y }
+Pair echo(Pair p) { return p }
+""")
+        self.assertIn(b"<rt_word_foreign>", listing)
+        self.assertNotIn(b"<rt_foreign>", listing)
+        file = self.work / library
+        image = bytearray(file.read_bytes())
+        directory, = struct.unpack_from("<Q", image, 40)
+        count, = struct.unpack_from("<H", image, 60)
+        sections = [struct.unpack_from("<IIQQQQIIQQ", image, directory + i*64) for i in range(count)]
+        symbols, = [section for section in sections if section[1] == 11]
+        offset, = struct.unpack_from("<Q", image, symbols[4] + symbols[9] + 8)
+        # 136-byte external ABI frame plus four native 8-byte words.
+        self.assertEqual(image[offset:offset+7], b"\x48\x81\xec\xa8\x00\x00\x00")
+        for reserve in (152, 264):
+            with self.subTest(reserve=reserve):
+                struct.pack_into("<I", image, offset+3, reserve)
+                file.write_bytes(image)
+                result = self.command("verify", library, "--file", "main.q", status=1)
+                self.assertIn(b"export stack frame differs", result.stderr)
+
     def test_small_records_nested_layout_and_return_register_classes(self):
         declarations = """
 struct DD { double x; double y }
@@ -139,6 +162,8 @@ Floats reverse3(Floats f) { return Floats(f.z, f.y, f.x) }
             with self.subTest(mode=mode):
                 library, header, listing = self.library(declarations, mode, check_cache=True)
                 self.assertIn("} pieces_value;", header)
+                self.assertIn(b"<rt_word_foreign>", listing)
+                self.assertNotIn(b"<rt_foreign>", listing)
                 self.assertIn(b"stmxcsr", listing)
                 self.assertIn(b"ldmxcsr", listing)
                 self.host(library, """
@@ -249,7 +274,9 @@ Cube? err(InvalidInteger | BadValue) panic(IntegerOverflow) create(int n) {
 """
         for mode in ("archive", "shared"):
             with self.subTest(mode=mode):
-                library, header, _ = self.library(declarations, mode, check_cache=True)
+                library, header, listing = self.library(declarations, mode, check_cache=True)
+                self.assertIn(b"<rt_word_foreign>", listing)
+                self.assertNotIn(b"<rt_foreign>", listing)
                 self.assertIn("uint16_t coords(int64_t *restrict a, int64_t *restrict b, int32_t *restrict c,", header)
                 self.assertIn("uint16_t expand(Cube *out, expand_failure *restrict failure, const Cube *, float);", header)
                 self.assertIn("uint16_t create(Cube *restrict out,", header)
@@ -491,6 +518,8 @@ double portable(double a) target(v2, default) { return a if cpu.here.page.size =
                 library, _, listing = self.library(source, mode, check_cache=True)
                 self.assertIn(b"cpuid", listing)
                 self.assertIn(b"rt_export_owner", listing)
+                self.assertIn(b"word_foreign", listing)
+                self.assertNotIn(b"<rt_foreign>", listing)
                 self.host(library, """
 retained_result first = retained((Pair){2, -3.25});
 assert(first.tag == RETAINED_OK && first.value.ok.a == 2 && first.value.ok.b == -3.25);
@@ -550,7 +579,8 @@ int64 edge(int a,int b,int c,int d,int e,int f,int8 g,int16 h,int i,int64 j) {
         for extra in ("", guard, ""):
             with self.subTest(extra=extra):
                 library, _, listing = self.library(source + extra, check_cache=True)
-                self.assertEqual(b"rt_foreign" in listing, bool(extra))
+                self.assertEqual(b"rt_word_foreign" in listing, bool(extra))
+                self.assertNotIn(b"rt_foreign", listing)
                 self.assertNotIn(b"rt_export:", listing)
                 calls = """
 assert(scale(2.5, 4.0f) == 10.0);

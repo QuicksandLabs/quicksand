@@ -375,7 +375,7 @@ static bool symbols(File f, const Directory *d, ArchiveIndex index, const ImageS
         bool frame = reserve <= MAX_STACK && reserve >= sizeof(ForeignFrame) + SLOT_SIZE &&
                      !((reserve - sizeof(ForeignFrame)) % SLOT_SIZE);
         bool typed_frame = reserve >= sizeof(ForeignFrame) &&
-                           reserve <= native_outcome_export_reserve(MAX_ARGS) &&
+                           reserve <= native_outcome_export_reserve(2 * MAX_ARGS) &&
                            !((reserve - sizeof(ForeignFrame)) % 16);
         if (!direct && !frame && !typed_frame) return invalid(f, at_entry + 3, "invalid export stack frame");
         if (source) {
@@ -389,6 +389,8 @@ static bool symbols(File f, const Directory *d, ArchiveIndex index, const ImageS
             size_t required = abi->scalar
                 ? foreign_reserve(entries->args, entries->function->count, source->storage)
                 : abi->typed_plan ? native_outcome_export_reserve((unsigned)entries->arguments)
+                : abi->plan && abi->word_packet
+                    ? native_outcome_export_reserve((unsigned)(entries->arguments + entries->results))
                 : abi->plan ? sizeof(ForeignFrame) + (size_t)(entries->arguments + entries->results) * SLOT_SIZE : 40;
             if (reserve != required || abi->reserve != required)
                 return invalid(f, at_entry + 3, "export stack frame differs from source declaration");

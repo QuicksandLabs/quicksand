@@ -644,18 +644,18 @@ int rt_machine_launch(Entry entry, const char *test, unsigned mode, Launch layou
     return detected_launch(entry, test, mode, layout, &machine, targets, resolve);
 }
 
-static uint64_t export_result(Entry entry, const int32_t *input, unsigned count,
+static uint64_t export_result(WordEntry entry, const int32_t *input, unsigned count,
                               const unsigned char *order, unsigned outcomes, Machine *machine,
                               uintptr_t *targets) {
     State state = {.limit = MAX_HEAP, .machine = machine,
                    .facilities = machine ? machine->facilities : 0, .targets = targets};
-    Value args[6] = {0}, result = {0};
-    for (unsigned i = 0; i < count; ++i) args[i] = number((uint64_t)(int64_t)input[i]);
+    uint64_t args[6] = {0}, result = 0;
+    for (unsigned i = 0; i < count; ++i) args[i] = (uint64_t)(int64_t)input[i];
     int status = entry(&state, &result, args);
 #ifdef QS_THREADS
     if (state.parallel) state.stop_parallel(&state);
 #endif
-    uint64_t answer = (uint32_t)result.bits;
+    uint64_t answer = (uint32_t)result;
     if (outcomes) answer <<= 32;
     if (status == NONE) answer = outcomes == NONE ? 1 : 0x4000;
     if (status == PANIC) {
@@ -663,7 +663,6 @@ static uint64_t export_result(Entry entry, const int32_t *input, unsigned count,
     }
     release_reason_payload(&state.reason);
     release_reason_payload(&state.secondary.reason);
-    release(result);
     shutdown_heap(&state);
     return answer;
 }
@@ -676,12 +675,12 @@ bool rt_export_owner(uintptr_t *slot) {
     return owner && current == owner;
 }
 
-uint64_t rt_export(Entry entry, const int32_t *input, unsigned count,
+uint64_t rt_export(WordEntry entry, const int32_t *input, unsigned count,
                    const unsigned char *order, unsigned outcomes) {
     return export_result(entry, input, count, order, outcomes, NULL, NULL);
 }
 
-uint64_t rt_dispatch_export(Entry entry, const int32_t *input, unsigned count,
+uint64_t rt_dispatch_export(WordEntry entry, const int32_t *input, unsigned count,
                             const unsigned char *order, unsigned outcomes, MachineSnapshot *snapshot,
                             CpuResolver resolve) {
     Machine machine;
@@ -689,7 +688,7 @@ uint64_t rt_dispatch_export(Entry entry, const int32_t *input, unsigned count,
     return export_result(entry, input, count, order, outcomes, &machine, snapshot->targets);
 }
 
-uint64_t rt_processor_export(Entry entry, const int32_t *input, unsigned count,
+uint64_t rt_processor_export(WordEntry entry, const int32_t *input, unsigned count,
                              const unsigned char *order, unsigned outcomes, MachineSnapshot *snapshot,
                              CpuResolver resolve) {
     Machine machine;
@@ -697,7 +696,7 @@ uint64_t rt_processor_export(Entry entry, const int32_t *input, unsigned count,
     return export_result(entry, input, count, order, outcomes, &machine, snapshot->targets);
 }
 
-uint64_t rt_machine_export(Entry entry, const int32_t *input, unsigned count,
+uint64_t rt_machine_export(WordEntry entry, const int32_t *input, unsigned count,
                            const unsigned char *order, unsigned outcomes, MachineSnapshot *snapshot,
                            CpuResolver resolve) {
     Machine machine;

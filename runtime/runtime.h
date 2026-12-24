@@ -135,6 +135,7 @@ typedef struct {
 } Request;
 
 typedef int (*Entry)(State *, Value *, Value *);
+typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
 typedef int (*TailEntry)(State *, Value *, Value *, Value *);
 
 #ifdef QS_THREADS

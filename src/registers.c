@@ -334,6 +334,10 @@ static bool product_result_call(Instruction *op) {
            !op->pins && !op->resource && !inline_call(op);
 }
 
+static bool word_result_call(Instruction *op) {
+    return product_result_call(op) || (direct_argument_edge(op) && op->callee->typed_plain_packet && op->dst);
+}
+
 static bool table_result_call(Instruction *op) {
     return direct_argument_edge(op) && op->callee->typed_table_result && op->dst;
 }
@@ -2062,10 +2066,79 @@ bool typed_argument_flow_candidates(Program *p) {
     return false;
 }
 
+static bool foreign_word_leaf(Type type) {
+    return abi_scalar(unit_storage(type));
+}
+
+static bool foreign_word_type(Type type) {
+    return foreign_word_leaf(type) || product_packet_record(type, foreign_word_leaf) != NULL;
+}
+
+static bool foreign_word_signature(Instance *i) {
+    if (typed_outcome_body(i) || i->function->receiver || i->receiver_result || i->thread_entry ||
+        i->tail_slots || i->tail_loop || i->recursive || i->function->inlining == INLINE_CALL ||
+        i->arguments > MAX_ARGS || i->results > MAX_ARGS) return false;
+    int slots = 0;
+    for (int j = 0; j < i->function->count; ++j) {
+        if (!foreign_word_type(i->args[j]) || i->function->params[j].shape) return false;
+        slots += value_slots(i->args[j]);
+    }
+    return slots == i->arguments && (i->result == VOID || i->result == NEVER ||
+           (foreign_word_type(i->result) && value_slots(i->result) == i->results));
+}
+
+static bool disable_foreign_words(Instance *i) {
+    if (!i->typed_plain_packet) return false;
+    i->typed_plain_packet = i->typed_arguments = false;
+    return true;
+}
+
+static void select_foreign_words(Program *p) {
+    if (p->coverage) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!foreign_word_signature(i)) continue;
+        i->typed_plain_packet = i->typed_arguments = true;
+    }
+    bool changed;
+    do {
+        changed = false;
+        // A native C entry and its processor variants must agree on
+        // the packet. Unsupported dynamic or tail edges keep the older
+        // convention until their whole component has been migrated.
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (i->entry_dispatch) {
+                bool all = i->typed_plain_packet;
+                for (size_t j = 0; j < i->entry_dispatch->count; ++j)
+                    all &= i->entry_dispatch->targets[j]->typed_plain_packet;
+                if (!all) {
+                    changed |= disable_foreign_words(i);
+                    for (size_t j = 0; j < i->entry_dispatch->count; ++j)
+                        changed |= disable_foreign_words(i->entry_dispatch->targets[j]);
+                }
+            }
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup) changed |= disable_foreign_words(r->cleanup);
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (direct_argument_edge(op)) continue;
+                if (op->callee) changed |= disable_foreign_words(op->callee);
+                for (size_t j = 0; j < target_count(op); ++j)
+                    changed |= disable_foreign_words(target_at(op, j));
+            }
+        }
+    } while (changed);
+    for (Instance *i = p->instances; i; i = i->next) {
+        bool inspect = foreign_word_signature(i);
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->callee && foreign_word_signature(op->callee)) inspect = true;
+        if (inspect) reset_argument_storage(i);
+    }
+}
+
 void select_typed_arguments(Program *p) {
     // Typed C adapters send scalar words directly. Do not introduce a
     // generic Value argument packet to transport the new result ABI.
     if (p->arch == ARCH_AMD64 && p->library) {
+        select_foreign_words(p);
         for (Instance *i = p->instances; i; i = i->next) {
             if (!typed_outcome_return(i)) continue;
             bool scalar = true;
@@ -3926,6 +3999,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             ++block;
             continue;
         }
+        if (fn->typed_plain_packet && op->op == FINISH && op->a) {
+            for (int j = 0; j < fn->results; ++j) touch(&ranges[op->a + j], pc, block, weight, false);
+            ++block;
+            continue;
+        }
         if (op->native && op->op == FINISH && !op->split_result && record(op->imm)) {
             if (fn->compact_call && scalar_aggregate_result(fn)) {
                 for (int j = 0; j < fn->results; ++j) touch(&ranges[op->a + j], pc, block, weight, false);
@@ -4041,7 +4119,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->native_product_forward) {
                     // The callee writes directly into our caller's packet.
                     // There is no result range in this frame.
-                } else if (product_result_call(op)) {
+                } else if (word_result_call(op)) {
                     Record *record_type = record(op->callee->result);
                     outgoing += (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results);
                     if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
@@ -5482,7 +5560,7 @@ static void outgoing_frames(Instance *fn) {
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
         else if (op->op == INVOKE && op->callee->typed_arguments && !typed_argument_direct(fn, op))
             bytes = (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee), (size_t)op->callee->arguments);
-        if (product_result_call(op)) bytes += (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results);
+        if (word_result_call(op)) bytes += (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results);
         if (maximum < bytes) maximum = bytes;
     }
     fn->call_stack_bytes = maximum;

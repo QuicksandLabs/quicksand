@@ -5,6 +5,8 @@
 
 void rt_foreign(Entry, ForeignFrame *, const uint64_t *, const ForeignPlan *);
 
+void rt_word_foreign(WordEntry, ForeignFrame *, const uint64_t *, const ForeignPlan *);
+
 typedef struct {
     int16_t count;
     uint64_t value;
@@ -28,10 +30,32 @@ static int packed(State *s, Value *out, Value *args) {
     return OK;
 }
 
-void foreign_tests(void) {
+static int packed_words(State *s, uint64_t *out, const uint64_t *args) {
+    assert(args[0] == (uint64_t)(int64_t)-7);
+    assert(args[1] == UINT64_MAX);
+    assert(!out[0] && !out[1]);
+    ++calls;
+    if (!args[2]) {
+        s->line = 39;
+        s->problem = P_INDEX;
+        return PANIC;
+    }
+    out[0] = args[1];
+    out[1] = args[3];
+    return OK;
+}
+
+static void call_foreign(bool native, bool entry, ForeignFrame *frame,
+                         const uint64_t *stack, const ForeignPlan *plan) {
+    if (native) rt_word_foreign(entry ? packed_words : NULL, frame, stack, plan);
+    else rt_foreign(entry ? packed : NULL, frame, stack, plan);
+}
+
+static void check_foreign(bool native) {
+    calls = 0;
     enum { COUNT = 4, EXTRA = 2, SLOTS = COUNT + EXTRA };
     unsigned pointers = 3;
-    ForeignFrame *frame = calloc(1, sizeof(*frame) + SLOTS * sizeof(Value));
+    ForeignFrame *frame = calloc(1, sizeof(*frame) + SLOTS * (native ? sizeof(uint64_t) : sizeof(Value)));
     ForeignPlan *plan = calloc(1, sizeof(*plan) + pointers * sizeof(ForeignBuffer) + SLOTS * sizeof(ForeignField));
     assert(frame && plan);
     plan->arguments = COUNT;
@@ -62,7 +86,7 @@ void foreign_tests(void) {
     frame->words[FOREIGN_FP] = UINT64_C(0xffffffff00000001);
     for (unsigned flag = 0; flag < 256; ++flag) {
         input.enabled = (unsigned char)flag;
-        rt_foreign(packed, frame, &stack, plan);
+        call_foreign(native, true, frame, &stack, plan);
         unsigned tag = !flag ? 0xc004 : flag == 1 ? 0 : 0x8002;
         assert(frame->result[0] == tag);
         assert(line == (flag < 2 ? 39u : 11u));
@@ -71,21 +95,26 @@ void foreign_tests(void) {
     }
     assert(calls == 2);
     input.enabled = 1;
-    rt_foreign(NULL, frame, &stack, plan);
+    call_foreign(native, false, frame, &stack, plan);
     assert(frame->result[0] == 0xc009 && line == 11);
     for (unsigned offset = 0; offset < sizeof(input); ++offset) {
         frame->words[0] = (uintptr_t)&input + offset;
-        rt_foreign(packed, frame, &stack, plan);
+        call_foreign(native, true, frame, &stack, plan);
         assert(frame->result[0] == 0x8002 && line == 11);
     }
     frame->words[0] = (uintptr_t)result;
     for (unsigned offset = 0; offset < sizeof(result); ++offset) {
         frame->words[1] = (uintptr_t)result + offset;
-        rt_foreign(packed, frame, &stack, plan);
+        call_foreign(native, true, frame, &stack, plan);
         assert(frame->result[0] == 0x8002);
         assert(result[0] == UINT64_MAX && result[1] == UINT64_MAX);
     }
     assert(calls == 2);
     free(frame);
     free(plan);
+}
+
+void foreign_tests(void) {
+    check_foreign(false);
+    check_foreign(true);
 }

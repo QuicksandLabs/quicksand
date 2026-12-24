@@ -2,6 +2,7 @@
 #include "argument_layout.h"
 #include "rest_pack_layout.h"
 #include <assert.h>
+#include "foreign.h"
 
 #ifndef PACKET_SLOTS
 #define PACKET_SLOTS 8
@@ -167,5 +168,26 @@ int main(void) {
     unsigned pad = typed_frame_padding(saved, register_result);
     assert(pad == 0 || pad == 8);
     assert((8 + save_bytes + pad) % 16 == 0);
+    // Externally spilled register/stack cells precede native word inputs
+    // and results. Check the exact production reserve for all supported
+    // packet sizes and both kinds of indexed accesses.
+    unsigned input_count = (unsigned)(nondet_uint64_t() % 65);
+    unsigned result_count = (unsigned)(nondet_uint64_t() % 65);
+    size_t reserve = native_outcome_export_reserve(input_count + result_count);
+    size_t argument_end = sizeof(ForeignFrame) + typed_argument_offset(input_count);
+    size_t result_end = argument_end + typed_argument_offset(result_count);
+    assert(reserve == sizeof(ForeignFrame) + typed_argument_bytes(input_count + result_count));
+    assert(reserve >= result_end && reserve - result_end < 16);
+    assert(reserve % 16 == 8);
+    unsigned input_index = (unsigned)(nondet_uint64_t() % 65);
+    unsigned result_index = (unsigned)(nondet_uint64_t() % 65);
+    if (input_index < input_count) {
+        size_t at = sizeof(ForeignFrame) + typed_argument_offset(input_index);
+        assert(at >= sizeof(ForeignFrame) && at + sizeof(uint64_t) <= argument_end);
+    }
+    if (result_index < result_count) {
+        size_t at = argument_end + typed_argument_offset(result_index);
+        assert(at >= argument_end && at + sizeof(uint64_t) <= result_end);
+    }
     return 0;
 }
