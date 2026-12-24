@@ -5,6 +5,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef enum { PACKET_SCALAR, PACKET_TEXT, PACKET_LIST } PacketLeafKind;
+
+/* Add one flattened, statically classified leaf. Text and lists have
+ * disjoint layout bits; an out-of-range or already classified managed slot must not change
+ * either mask. No ownership state is encoded in the emitted packet. */
+static inline bool packet_add_leaf(uint64_t *text, uint64_t *lists, unsigned slot, PacketLeafKind kind) {
+    if (slot >= 64 || kind > PACKET_LIST) return false;
+    uint64_t bit = UINT64_C(1) << slot;
+    if ((*text | *lists) & bit) return false;
+    if (kind == PACKET_TEXT) *text |= bit;
+    else if (kind == PACKET_LIST) *lists |= bit;
+    return true;
+}
+
 static inline bool packet_mask_has_range(uint64_t mask, unsigned first, unsigned count) {
     if (!first || first > 64 || !count) return false;
     unsigned available = 65u - first;

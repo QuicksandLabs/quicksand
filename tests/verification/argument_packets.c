@@ -31,6 +31,23 @@ int main(void) {
             assert(part * pack_width <= pack_saved - used * pack_width);
         }
     }
+    // A flattened field can extend an existing scalar/text/list packet at
+    // any slot (including slot 63); invalid indices leave both masks intact.
+    uint64_t before_text = nondet_uint64_t();
+    uint64_t before_lists = nondet_uint64_t() & ~before_text;
+    uint64_t leaf_text = before_text, leaf_lists = before_lists;
+    unsigned leaf_slot = (unsigned)(nondet_uint64_t() & 127);
+    PacketLeafKind kind = (PacketLeafKind)(nondet_uint64_t() & 3);
+    bool added = packet_add_leaf(&leaf_text, &leaf_lists, leaf_slot, kind);
+    bool valid_leaf = leaf_slot < 64 && kind <= PACKET_LIST &&
+        !((before_text | before_lists) & (UINT64_C(1) << leaf_slot));
+    assert(added == valid_leaf);
+    if (added) {
+        uint64_t bit = UINT64_C(1) << leaf_slot;
+        assert(leaf_text == (before_text | (kind == PACKET_TEXT ? bit : 0)));
+        assert(leaf_lists == (before_lists | (kind == PACKET_LIST ? bit : 0)));
+        assert(!(leaf_text & leaf_lists));
+    } else assert(leaf_text == before_text && leaf_lists == before_lists);
     uint64_t mask = nondet_uint64_t() & ((UINT64_C(1) << PACKET_SLOTS) - 1);
     uint64_t fixed = nondet_uint64_t() & mask;
     uint64_t text = nondet_uint64_t() & ~mask & ((UINT64_C(1) << PACKET_SLOTS) - 1);

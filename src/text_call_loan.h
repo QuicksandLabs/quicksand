@@ -3,7 +3,7 @@
 
 #include "compiler.h"
 
-bool borrowed_text_result_candidates(Program *program);
+bool typed_argument_flow_candidates(Program *program);
 
 /* A direct borrowed text result has one or more read-only text parameter
  * origins, as established by the frontend. Convert source-parameter bits

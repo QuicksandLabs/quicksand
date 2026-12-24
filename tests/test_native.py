@@ -1128,7 +1128,7 @@ consume()
         self.assertEqual(self.command("run", stdin="é𐐨é\n".encode()).stdout,
                          b"false true true 2 true 0\nfalse false false 0 false -1\ntrue false true\n")
 
-    def test_legacy_aggregate_text_predicates_use_typed_spans(self):
+    def test_native_aggregate_text_predicates_use_whole_headers(self):
         self.source(r"""
 struct Bytes { str text; str query }
 struct Wide { utf16 text; utf16 query }
@@ -1156,11 +1156,72 @@ inspect_wide(Wide("",""))
             self.assertEqual(self.command("run", "--target="+target).stdout, expected)
             listing = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
             for helper in (b"compare", b"affix", b"find", b"count", b"contains"):
-                self.assertIn(b"<rt_" + helper + b"_text_span", listing)
-                self.assertIn(b"<rt_" + helper + b"_wide_span>", listing)
+                self.assertIn(b"<rt_" + helper + b"_whole", listing)
+                self.assertIn(b"<rt_" + helper + b"_whole16>", listing)
+                self.assertNotIn(b"<rt_" + helper + b"_text_span", listing)
+            report = self.command("lower", "--target="+target).stdout
+            for name in (b"inspect", b"inspect_wide"):
+                self.assertIn(b"noinline " + name + b", typed argument frame ABI", report)
             for helper in (b"rt_find_text", b"rt_count_text", b"rt_compare_text", b"rt_substring", b"rt_affix"):
                 for suffix in (b"", b"16", b"_auto", b"_target"):
                     self.assertNotIn(b"<" + helper + suffix + b">", listing)
+
+    def test_flat_mixed_aggregate_borrowed_arguments(self):
+        self.source("""
+dataclass Data { tainted str text; list(int) xs }
+dataclass Packet { int flag; Data data; tainted utf16 wide }
+noinline measure(Packet p) {
+    return p.flag + p.data.text.len() + p.data.xs[1] + p.wide.len()
+}
+noinline relay(Packet p) { return measure(p) }
+run() {
+    p = Packet(7,Data(read_line(stdin),[2,3,5]),utf16(read_line(stdin)))
+    tainted int64 total = 0
+    for i in 1..10 { total += relay(p) }
+    print(total,p.data.text,p.data.xs[0],p.wide)
+}
+run()
+""")
+        for target in ("v1","v3"):
+            flags = ("--target="+target,)
+            self.assertEqual(self.command("run", *flags, stdin="abc\né𐐨\n".encode()).stdout,
+                             "160 abc 2 é𐐨\n".encode())
+            report = self.command("lower", *flags).stdout
+            for name in (b"measure",b"relay"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI", report)
+            listing = self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_drop_unique_packed>",b"<rt_drop_unique_whole_text>"):
+                self.assertIn(helper,listing)
+            for helper in (b"<rt_copy_whole_text>",b"<rt_drop_whole_text>",b"<rt_copy>",b"<rt_drop>"):
+                self.assertNotIn(helper,listing)
+        self.source("""
+dataclass Payload { tainted str_view text; int n }
+noinline read(Payload p) { print(p.text,p.n,p.text[1:]) }
+noinline relay(Payload p) { read(p) }
+run() {
+    text = read_line(stdin)
+    p = Payload(text[1:4],7)
+    relay(p)
+    print(text)
+}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"abcdef\n").stdout,b"bcd 7 cd\nabcdef\n")
+        report = self.command("lower").stdout
+        for name in (b"read",b"relay"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, 16-byte borrowed text span", report)
+        self.source("""
+dataclass Payload { tainted str text; list(int) xs }
+noinline edit(copy Payload p) { p.xs.append(9); print(p.text,p.xs) }
+run() {
+    p = Payload(read_line(stdin),[1,2])
+    edit(p)
+    print(p.text,p.xs)
+}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"abc [1, 2, 9]\nabc [1, 2]\n")
+        self.assertNotIn(b"noinline edit, typed argument frame ABI",self.command("lower").stdout)
 
     def test_native_wide_text_call_headers_and_results(self):
         self.source("""
@@ -1839,8 +1900,9 @@ show(Input("ababa","ab","x"))
             report = self.command("lower",*flags).stdout
             self.assertIn(b"replace into native whole-text header",report)
             listing = self.command("build","--asm","--no-cache",*flags).stdout
-            self.assertIn(b"<rt_unique_replace_spans",listing)
-            self.assertIn(b"<rt_count_text_span",listing)
+            self.assertIn(b"<rt_unique_replace_whole",listing)
+            self.assertIn(b"<rt_count_whole",listing)
+            self.assertNotIn(b"<rt_unique_replace_spans",listing)
             self.assertNotIn(b"<rt_store_replaced_spans",listing)
             self.assertNotIn(b"<rt_drop_whole_text>",listing)
         self.source("""

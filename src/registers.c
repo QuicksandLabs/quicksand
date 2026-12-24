@@ -265,11 +265,40 @@ static bool candidate_list_slot(Instance *i, int slot) {
            (i->typed_list_arguments & (UINT64_C(1) << (slot - 1)));
 }
 
+/* Only ordinary product records can be flattened into a borrowing packet.
+ * Every child must have the same transparent layout contract. Dynamic
+ * dispatch, union payloads, custom destruction and inline storage require
+ * their own ABI, not a reinterpretation of these leaves. */
+static Record *native_packet_record(Type type) {
+    if (vector_type(type) || pointer_type(type)) return NULL;
+    Record *r = record(type);
+    if (!r || !r->count || r->slots > MAX_ARGS || r->tag_type || r->base || r->has_subclass || r->dynamic ||
+        r->view_of || r->view || r->capability || r->destroyers || r->worker || r->task ||
+        r->callable || r->inline_sizes || r->borrows || r->links || r->pool || r->view_capture)
+        return NULL;
+    for (int j = 0; j < r->count; ++j) {
+        Type field = r->fields[j].type;
+        if (abi_scalar(field) || string(field) || scalar_list_type(field)) continue;
+        if (!native_packet_record(field)) return NULL;
+    }
+    return r;
+}
+
+static bool managed_packet_record(const Record *r) {
+    if (!r) return false;
+    for (int j = 0; j < r->slots; ++j)
+        if (!abi_scalar(r->flat[j])) return true;
+    return false;
+}
+
 static Type packet_argument_type(Instance *i, int slot) {
     for (int j = 0; j < i->function->count; ++j) {
         Type type = i->args[j];
         int count = value_slots(type);
-        if (slot < count) return count == 1 ? type : UNKNOWN;
+        if (slot < count) {
+            Record *r = native_packet_record(type);
+            return r ? r->flat[slot] : count == 1 ? type : UNKNOWN;
+        }
         slot -= count;
     }
     return UNKNOWN;
@@ -1188,7 +1217,18 @@ static bool frame_argument_types(Instance *i) {
             lists |= UINT64_C(1) << slots++;
             continue;
         }
-        Record *r = record(type);
+        Record *r = native_packet_record(type);
+        if (managed_packet_record(r) && !i->resources && !i->needs_cleanup) {
+            if (r->slots > 64 - slots) return false;
+            for (int k = 0; k < r->slots; ++k, ++slots) {
+                Type leaf = r->flat[k];
+                PacketLeafKind kind = string(leaf) ? PACKET_TEXT : scalar_list_type(leaf) ? PACKET_LIST : PACKET_SCALAR;
+                if (kind == PACKET_SCALAR && !abi_scalar(leaf)) return false;
+                if (!packet_add_leaf(&whole, &lists, (unsigned)slots, kind)) return false;
+            }
+            continue;
+        }
+        r = record(type);
         if (!r || !plain_result(type) || r->has_subclass || r->bytes > 16) return false;
         slots += r->slots;
     }
@@ -1660,11 +1700,15 @@ static void select_word_task_packets(Program *p) {
         p->task_word_packets = TASK_RUNTIME_MIXED_VALUES;
 }
 
-bool borrowed_text_result_candidates(Program *p) {
+bool typed_argument_flow_candidates(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions) return false;
-    for (Instance *i = p->instances; i; i = i->next)
-        if (i != p->main && text_result_signature(i) && text_result_loan_arguments(i)) return true;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i == p->main) continue;
+        if (text_result_signature(i) && text_result_loan_arguments(i)) return true;
+        for (int j = 0; j < i->function->count; ++j)
+            if (managed_packet_record(native_packet_record(i->args[j]))) return true;
+    }
     return false;
 }
 
@@ -1689,8 +1733,14 @@ void select_typed_arguments(Program *p) {
     bool any_result = false, text_views = false, text_signatures = false;
     for (Instance *i = p->instances; i && !text_signatures; i = i->next) {
         text_signatures = string(i->result);
-        for (int j = 0; j < i->function->count && !text_signatures; ++j)
-            text_signatures = string(i->args[j]);
+        for (int j = 0; j < i->function->count && !text_signatures; ++j) {
+            Type type = i->args[j];
+            text_signatures = string(type);
+            Record *r = native_packet_record(type);
+            if (r)
+                for (int k = 0; k < r->slots && !text_signatures; ++k)
+                    text_signatures = string(r->flat[k]);
+        }
     }
     if (text_signatures)
         for (Instance *i = p->instances; i && !text_views; i = i->next)

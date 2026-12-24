@@ -491,6 +491,33 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-flat-mixed-record-call": Case(f"""
+dataclass Packet {{ int flag; tainted str text; list(int) xs }}
+noinline measure(Packet p) {{return p.flag+p.text.len()+p.xs[1]}}
+noinline relay(Packet p) {{return measure(p)}}
+run() {{
+    p=Packet(7,read_line(stdin),[2,3,5])
+    tainted int64 total=0
+    for i in 1..{loops} {{total+=relay(p)}}
+    print(total,p.text,p.xs[0])
+}}
+run()
+""",f"{13*loops} abc 2\n".encode(),b"abc\n"),
+        "native-flat-wide-view-record-call": Case(f"""
+dataclass Data {{ tainted str_view raw; tainted utf16_view wide }}
+dataclass Packet {{ int flag; Data data }}
+noinline measure(Packet p) {{return p.flag+p.data.raw.len()+p.data.wide.len()+p.data.wide[0]}}
+noinline relay(Packet p) {{return measure(p)}}
+run() {{
+    raw=read_line(stdin)
+    wide=utf16(read_line(stdin))
+    p=Packet(7,Data(raw[1:],wide[1:]))
+    tainted int64 total=0
+    for i in 1..{loops} {{total+=relay(p)}}
+    print(total,raw,wide)
+}}
+run()
+""",f"{110*loops} xabc yabc\n".encode(),b"xabc\nyabc\n"),
         "native-multi-borrowed-view-result": Case(f"""
 noinline choose(tainted str a,tainted str b,tainted bool left) {{if left {{return a[1:]}}; return b[1:]}}
 a=read_line(stdin)
