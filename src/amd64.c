@@ -3867,7 +3867,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             adjust_frame(e, packet_reserve, true);
             e->temporary_stack = packet_reserve;
             for (int j = 0; j < worker->arguments; ++j) {
-                load_scalar(e, AX, op->a + j);
+                if (typed_text_argument(worker, j)) {
+                    unsigned home = e->function->storage[op->a + j].text_home;
+                    if (home != TEXT_HOME_LITERAL && home != TEXT_HOME_STATIC)
+                        fatal("native worker string argument lacks its static header home");
+                    whole_text_pointer(e, AX, op->a + j);
+                } else load_scalar(e, AX, op->a + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
             }
@@ -3910,7 +3915,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         e->temporary_stack = reserve;
         if (worker->thread_word_packet) {
             for (int j = 0; j < worker->arguments; ++j) {
-                load_scalar(e, AX, op->a + j);
+                if (typed_text_argument(worker, j)) {
+                    unsigned home = e->function->storage[op->a + j].text_home;
+                    if (home != TEXT_HOME_LITERAL && home != TEXT_HOME_STATIC)
+                        fatal("native worker string argument lacks its static header home");
+                    whole_text_pointer(e, AX, op->a + j);
+                } else load_scalar(e, AX, op->a + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
             }

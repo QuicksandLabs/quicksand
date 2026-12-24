@@ -392,6 +392,40 @@ apply (sched=Scheduler(threads=3)) {
         self.assertIn(b"start OS thread, native handle, native word packet",report)
         self.assertIn(b"noinline worker, typed argument frame ABI",report)
 
+    def test_static_text_worker_arguments_share_native_headers(self):
+        source = """
+noinline worker(str s,int n) {if n<0 {panic(s)}; return s.len()+n}
+noinline width(utf16 s) {return s.len()}
+apply (sched=Scheduler(threads=3)) {
+    for i in 0..2 {
+        name="alpha" if i==0 else "β"
+        a=spawn worker(name,7)
+        b=thread.start(worker,"beta",9)
+        w=spawn width(utf16("𐐨"))
+        print(worker("gamma",2),await a,join(b),await w)
+    }
+    bad=spawn worker("literal reason",-1)
+    match await bad {panic(e)=>print(e)}
+}
+"""
+        self.source(source)
+        expected="7 12 13 2\n7 9 13 2\n7 9 13 2\nliteral reason\n".encode()
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"spawn task, scalar word packet",report)
+        self.assertIn(b"static reason header",report)
+        self.assertIn(b"start OS thread, native handle, native word packet",report)
+        self.assertIn(b"static text headers",report)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_task_spawn_managed_raw>",asm)
+        self.assertNotIn(b"\nrt_thread_start:",asm)
+        dynamic=source.replace('name="alpha" if i==0 else "β"','name="alpha"+str(i) if i==0 else "β"')
+        self.source(dynamic)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected.replace(b"7 12",b"7 13",1))
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"start OS thread, native handle\n",report)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }
