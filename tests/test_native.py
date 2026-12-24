@@ -3484,6 +3484,7 @@ scan(3)
             expected.append(f"{root} {sorted(root + root[1:4])} {sorted(root[1:5] + root)} "
                             f"{sorted(root[step:] * 2, reverse=True)}")
         output = ("\n".join(expected) + "\n").encode()
+        self.assertEqual(self.command("run", "--check-principal", "scan").stdout, output)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout

@@ -2482,6 +2482,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId args[MAX_ARGS];
         TypeCallArgument metadata[MAX_ARGS];
         unsigned count = 0;
+        bool order_reverse = false;
         bool deferred = named && deferred_named_spread(scope, named, n, closure);
         if (named && !deferred) {
             count = named_arguments(s, scope, named, callee, n, args, depth, closure);
@@ -2490,7 +2491,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 remember_callable(s, callee, named, closure ? closure->captures : NULL, closure ? closure->writable : NULL);
             count = application_arguments(s, scope, n, args, metadata, depth);
         } else {
+            bool list_order = (is(n->name, "sort") || is(n->name, "sorted")) &&
+                (!measure || type_plain_list(measure)) && !principal_method(s, callee, n->name);
             for (Node *arg = n->b; arg; arg = arg->next) {
+                if (list_order && arg->name && is(arg->name, "reverse") && !arg->mode && arg->a->kind != SPREAD) {
+                    order_reverse = true;
+                    TypeTermId direction = expression_type(s, scope, arg->a, depth + 1);
+                    type_require_subtype(s->solver, direction, type_atom(s->solver, BOOL | TAINT, arg->token), arg->token);
+                    continue;
+                }
                 if (arg->name || arg->mode || arg->a->kind == SPREAD || count == MAX_ARGS)
                     unsupported(arg->token, "these arguments in principal inference");
                 args[count++] = expression_type(s, scope, arg->a, depth + 1);
@@ -2515,6 +2524,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             result = type_method_operation(s->solver, callee, args, count, scope->function->module,
                                                     n->name, n->token);
             type_method_read_only(s->solver, !principal_writable_root(scope, n->a));
+            if (order_reverse) type_method_reverse_option(s->solver);
             type_operator_effect_row(s->solver, scope->effects);
             return result;
         }

@@ -5254,11 +5254,31 @@ match deny(original) {
         self.assertEqual(self.command("run", "--check-principal", "copy_sorted").stdout,
                          b"-1 [-1, 2, 4, 4] [4, -1, 4, 2]\nno memory [4, -1, 4, 2]\n")
 
-    def test_sorted_does_not_drop_allocation_or_claim_options(self):
+    def test_principal_sort_reverse_option_preserves_layout_and_effects(self):
+        source = """
+descending(list(int8) values) { return values.sorted(reverse=true) }
+mutate(list(int8) values) {
+    mut data = copy(values)
+    data.sort(reverse=true)
+    return data
+}
+list(int8) values = [3,1,2]
+print(descending(values), mutate(values), values)
+"""
+        for name in ("descending", "mutate"):
+            report = self.report(source, name).stdout
+            self.assertIn(b"effects alloc", report)
+            self.assertIn(b"reasons err(OutOfMemory)", report)
+            self.assertEqual(self.command("run", "--check-principal", name).stdout,
+                             b"[3, 2, 1] [3, 2, 1] [3, 1, 2]\n")
+        self.source("bad(list(int) values, bool direction) { return values.sorted(reverse=direction) }\nprint(bad([1,2],true))")
+        self.assertIn(b"reverse must be true or false at compile time", self.command("check", status=1).stderr)
+
+    def test_sorted_preserves_allocations_and_checks_ordering(self):
         bad = self.report("list(int) bad(list(int) values) { return values.sorted() }", "bad", 1)
         self.assertIn(b"an outcome exceeds the principal outcome bound", bad.stderr)
-        source = "bad(list(int) values) { return values.sorted(reverse = true) }"
-        self.assertIn(b"unsupported feature", self.report(source, "bad", 1).stderr)
+        source = "bad(list(int) values) { return values.sorted(reverse = 7) }"
+        self.assertIn(b"incompatible types", self.report(source, "bad", 1).stderr)
         source = "bad(list(list(int)) rows) { return rows.sorted() }\nprint(bad([[2], [1]]))"
         self.source(source)
         rejected = self.command("check", "--check-principal", "bad", status=1)

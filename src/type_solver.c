@@ -974,6 +974,11 @@ void type_method_read_only(TypeSolver *s, bool read_only) {
     s->last_operation->read_only = read_only;
 }
 
+void type_method_reverse_option(TypeSolver *s) {
+    if (!s->last_operation || !s->last_operation->method) fatal("invalid reverse option constraint");
+    s->last_operation->reverse_option = true;
+}
+
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context) {
     s->overload_inference = inference;
     s->overload_context = context;
@@ -1202,6 +1207,7 @@ static Type table_method_representation(TypeSolver *s, const TypeOperation *op, 
 
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = type_single_atom(s, op->left);
+    if (op->reverse_option && (!type_plain_list(receiver) || op->requirement)) return UNKNOWN;
     if (vector_type(receiver) && !op->requirement) {
         bool mask = mask_type(receiver);
         if (is(op->method, "dot") && !mask) {
@@ -1717,6 +1723,7 @@ static Function *body_operator_candidate(const TypeSolver *s, const TypeOperatio
 
 static Function *body_operation_candidate(const TypeSolver *s, const TypeOperation *op, Type *args,
                                           unsigned *count) {
+    if (op->reverse_option) return NULL;
     if (op->index_read || op->index_write) {
         Type receiver = type_single_atom(s, op->left), indices[MAX_ARGS];
         Node *literals[MAX_ARGS] = {0};
@@ -1849,7 +1856,7 @@ static bool solve_structural_table_method(TypeSolver *s, TypeOperation *op) {
 }
 
 static bool solve_callable_field_method(TypeSolver *s, TypeOperation *op) {
-    if (!op->method || op->requirement || !s->projection_inference) return false;
+    if (!op->method || op->requirement || op->reverse_option || !s->projection_inference) return false;
     Type receiver = type_single_atom(s, op->left);
     if (!receiver || pointer_type(receiver) || list_depth(receiver) || table_type(receiver)) return false;
     Record *r = record(receiver);
