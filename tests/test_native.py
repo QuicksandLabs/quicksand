@@ -1872,7 +1872,7 @@ snapshot()
 """)
         self.assertEqual(self.command("run",stdin=b"z\na\n").stdout,b"z a\n")
 
-    def test_aggregate_replacement_native_products_or_typed_spans(self):
+    def test_legacy_aggregate_replacement_reads_typed_spans(self):
         source=r"""
 struct Bytes { str text; str query; str replacement }
 struct Wide { utf16 text; utf16 query; utf16 replacement }
