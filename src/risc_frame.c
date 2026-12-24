@@ -10,14 +10,24 @@ _Noreturn void r_unsupported(Risc *e, Token *site, const char *feature) {
     error(site, "%s is unavailable on %s", feature, arch_name(e->program->arch));
 }
 
-Label *r_failure(Risc *e, Token *site, Reason reason) {
+static Label *failure_exit(Risc *e, RFailure exit) {
     RFailure *last = e->failures;
-    if (last && last->token == site && last->reason == reason && last->landing == e->landing)
-        return &last->label;
+    if (last && last->token == exit.token && last->reason == exit.reason && last->tag == exit.tag &&
+        last->landing == e->landing) return &last->label;
     RFailure *failure = allocate(sizeof(*failure));
-    *failure = (RFailure){.token = site, .reason = reason, .landing = e->landing, .next = last};
+    exit.landing = e->landing;
+    exit.next = last;
+    *failure = exit;
     e->failures = failure;
     return &failure->label;
+}
+
+Label *r_failure(Risc *e, Token *site, Reason reason) {
+    return failure_exit(e, (RFailure){.token = site, .reason = reason});
+}
+
+Label *r_typed_failure(Risc *e, Token *site, uint16_t tag) {
+    return failure_exit(e, (RFailure){.token = site, .tag = tag});
 }
 
 static bool scalar_word(Type type) {
@@ -242,6 +252,10 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case LABEL: case JUMP: return;
     case IF_REASON: case IF_TAG: case CATCH: case PROPAGATE:
         e->recover = f->calls = f->handlers = true;
+        if (typed_outcome_payload(op)) {
+            r_observe_payload(e, f, op);
+            return;
+        }
         if (op->op != CATCH || !op->dst) return;
         pair = true;
         break;
@@ -250,6 +264,10 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         note(f, op->b);
         return;
     case FAIL:
+        if (typed_outcome_payload(op)) {
+            r_observe_payload(e, f, op);
+            return;
+        }
         if (!op->imm || op->imm >= R_COUNT || !!op->a != (op->imm == P_CUSTOM || op->imm == E_CUSTOM))
             r_unsupported(e, op->token, "this explicit failure");
         if (op->a || op->target) e->recover = true;

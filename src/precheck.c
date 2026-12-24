@@ -1,5 +1,6 @@
 #include "check.h"
 #include "range.h"
+#include "outcomes.h"
 
 static void fail_precheck(Check *s, Token *site) {
     Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
@@ -11,8 +12,7 @@ static void require_option(Check *s, Token *site, Node *part) {
     emit(s, part->name, CHECK_SCOPE, 0, 0, 0, CHECK_OPTION);
     Label *outer = s->handler, *present = label(), *absent = label();
     unsigned handled = s->handled;
-    s->handler = label();
-    s->handled |= ABSENT_MASK;
+    open_handler(s, NULL, label(), ABSENT_MASK);
     Ref payload = value(s, part->a, UNKNOWN);
     jump(s, site, JUMP, 0, present);
     bind_label(s, s->handler);

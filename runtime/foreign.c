@@ -170,7 +170,7 @@ void rt_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stac
     if (plan->register_result)
         result = ((NativeOutcomeRegisterEntry)entry)(&state, &success, arguments, 0, payload);
     else {
-        result.tag = ((NativeOutcomeIndirectEntry)entry)(&state, &success, arguments, 0, payload);
+        result.tag = (uint32_t)((NativeOutcomeIndirectEntry)entry)(&state, &success, arguments, 0, payload);
         result.payload = success;
     }
     uint16_t tag;

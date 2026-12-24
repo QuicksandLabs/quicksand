@@ -59,7 +59,9 @@ static bool observe(Capture *g, Instruction *op, int depth) {
         if (g->repeated && op->a > op->dst) escape(g, op->a, value_slots(op->imm));
         return alias(g, op->dst, op->a, value_slots(op->imm));
     case VIEW: case TEXT_REPEAT: return alias(g, op->dst, op->a, 1);
-    case FAIL: escape(g, op->a, 1); break;
+    case FAIL:
+        escape(g, op->a, typed_outcome_payload(op) ? value_slots(typed_outcome_payload(op)) : 1);
+        break;
     case STRING_OP:
         switch (op->imm & 255) {
         case STRIP: case RSTRIP: case LSTRIP: case VALIDATE: return alias(g, op->dst, op->a, 1);

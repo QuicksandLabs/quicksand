@@ -70,7 +70,7 @@ typedef struct TypeOperation {
     const Type *selected_args;
     unsigned selected_count;
     EffectRowId evaluation;
-    bool has_evaluation;
+    bool has_evaluation, lowered;
     Token *method;
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
@@ -206,7 +206,16 @@ void type_default_atom(TypeSolver *s, TypeTermId term, Type atom);
 void type_check_same(TypeSolver *s, bool concrete);
 const TypeEquality *type_equalities(const TypeSolver *s);
 EffectRowId type_effect_row(TypeSolver *s, Token *site);
+enum {
+    TYPED_FAILURES = 1u << R_OK,
+    TEXT_FAILURES = PANIC_MASK | (1u << E_MEMORY) | (1u << E_ENCODING),
+    TABLE_FAILURES = TEXT_FAILURES | (1u << E_RANDOM)
+};
 void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open);
+void type_effect_open(TypeSolver *s, EffectRowId row, unsigned hidden);
+unsigned type_hidden_reasons(const TypeSolver *s, EffectRowId row);
+void type_operator_lowered(TypeSolver *s, EffectRowId row);
+void type_close_payload_bindings(const TypeSolver *s);
 void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId row);
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site);
 void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site);
@@ -215,7 +224,9 @@ void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons);
 void type_payload_add(TypeSolver *s, EffectRowId row, unsigned family, TypeTermId payload, Token *site);
 void type_payload_limit(TypeSolver *s, EffectRowId row, OutcomeRow allowed);
-void type_payload_family_binding(TypeSolver *s, EffectRowId row, unsigned family, Token *site);
+void type_payload_patterns(TypeSolver *s, EffectRowId row, OutcomeRow caught);
+TypeTermId type_payload_binding(TypeSolver *s, EffectRowId row, unsigned family, unsigned named,
+                                OutcomeRow patterns, Token *site);
 void type_handle_payloads(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
                           OutcomeRow payloads, Token *site);
 const TypeOutcomeTerm *type_payloads(const TypeSolver *s, EffectRowId row);

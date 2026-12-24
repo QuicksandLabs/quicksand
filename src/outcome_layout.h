@@ -15,8 +15,26 @@ enum {
     OUTCOME_PANIC_TAG = 0xc000,
     OUTCOME_INDEX_MASK = 0x3fff,
     OUTCOME_FAMILY_MASK = 0xc000,
-    OUTCOME_LIMIT = 1 << 14
+    OUTCOME_LIMIT = 1 << 14,
+    OUTCOME_CELL = 8,
+    OUTCOME_OWNED_SHIFT = 16,
+    OUTCOME_OWNED_CELLS = 48,
+    OUTCOME_ROWS = 256
 };
+
+static inline bool outcome_owned_cell(uint32_t offset, unsigned *cell) {
+    if (offset % OUTCOME_CELL || offset / OUTCOME_CELL >= OUTCOME_OWNED_CELLS) return false;
+    *cell = offset / OUTCOME_CELL;
+    return true;
+}
+
+static inline uint64_t outcome_owned_bit(unsigned cell) {
+    return UINT64_C(1) << (OUTCOME_OWNED_SHIFT + cell);
+}
+
+static inline uint64_t outcome_status_owned(uint64_t status) {
+    return status >> OUTCOME_OWNED_SHIFT;
+}
 
 typedef struct {
     Type payload;
@@ -146,6 +164,24 @@ static inline bool outcome_register_cell(unsigned width, unsigned offset) {
 typedef struct {
     uint32_t bytes, alignment;
 } OutcomePayload;
+
+typedef enum { OUTCOME_SCALAR, OUTCOME_TEXT, OUTCOME_LIST, OUTCOME_COUNT } OutcomeCellKind;
+
+typedef struct {
+    Type type;
+    int slot;
+    uint32_t offset;
+    OutcomeCellKind kind;
+} OutcomeField;
+
+typedef struct OutcomeFields {
+    OutcomeField *items;
+    const uint32_t *starts;
+    size_t count;
+    OutcomePayload layout;
+    uint64_t managed;
+    bool leaf, beyond;
+} OutcomeFields;
 
 typedef struct {
     uint32_t bytes, alignment, payload_offset, payload_bytes;

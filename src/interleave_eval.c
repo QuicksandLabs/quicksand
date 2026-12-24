@@ -168,7 +168,7 @@ static void call(Model *m, ModelActor *a, Instruction *op) {
 }
 
 static void evaluate(Model *m, ModelActor *a, ModelFrame *f, Instruction *op) {
-    if (typed_outcome_payload(op) || (op->op == INVOKE && typed_outcome_return(op->callee)))
+    if (typed_outcome_payload(op) || (op->op == INVOKE && typed_outcome_call(op)))
         error(op->token, "interleaving model does not yet model typed outcome payloads");
     ModelValue *v = f->slots;
     Type type = instruction_type(op->imm);

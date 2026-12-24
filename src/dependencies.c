@@ -36,7 +36,7 @@ static void follow(Worklist *work, Instance *caller, Instance *target, bool acti
     if (!target->no_calls) enqueue(work, target);
 }
 
-static void reachability(Program *p, Worklist *work) {
+static void follow_calls(Program *p, Worklist *work) {
     for (Instance *i = p->instances; i; i = i->next)
         if (!i->no_calls && (i->reachable || i->retained || i->used)) enqueue(work, i);
     while (work->head != work->tail) {
@@ -48,6 +48,27 @@ static void reachability(Program *p, Worklist *work) {
             for (size_t j = 0; j < target_count(op); ++j) follow(work, caller, target_at(op, j), !op->inactive);
         }
     }
+}
+
+static bool superseded(const Instance *i) {
+    if (i->reachable || i->used) return false;
+    for (const Instance *other = i->function->specializations; other; other = other->sibling)
+        if (other->reachable) return true;
+    return false;
+}
+
+static void reachability(Program *p, Worklist *work) {
+    bool *retained = allocate(((size_t)p->instance_count + 1) * sizeof(*retained));
+    for (Instance *i = p->instances; i; i = i->next) {
+        retained[i->ordinal] = i->retained;
+        i->retained = false;
+    }
+    follow_calls(p, work);
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->superseded = retained[i->ordinal] && superseded(i);
+        i->retained = retained[i->ordinal] && !i->superseded;
+    }
+    follow_calls(p, work);
 }
 
 static void propagate(Worklist *work, Instance *callee, Caller via) {

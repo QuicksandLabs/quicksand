@@ -85,10 +85,12 @@ static void add(Requirements *requirements, RequiredMember member) {
 static const char *signature(ExplicitScope *scope, Function *f, Instance *i) {
     Type result = i ? i->result : f->result;
     unsigned outcomes = f->outcomes | (i ? i->outcomes : 0);
-    unsigned reasons = i ? i->reason_mask : f->reason_mask;
-    if ((f->outcomes & ERROR) && !(f->reason_mask & ERROR_MASK)) reasons &= ~ERROR_MASK;
-    if ((f->outcomes & PANIC) && !(f->reason_mask & PANIC_MASK)) reasons &= ~PANIC_MASK;
-    const char *shape = explicit_shape(scope, result, outcomes, reasons | f->reason_mask);
+    Failures failures = i ? instance_failures(i) : (Failures){f->reason_mask, f->outcome_row};
+    for (unsigned family = ERROR; family <= PANIC; family *= 2)
+        if ((f->outcomes & family) && !outcome_row_family_count(f->outcome_row, family))
+            failures = without_family(failures, family);
+    failures.reasons |= f->reason_mask;
+    const char *shape = explicit_shape(scope, result, outcomes, failures);
     if (!shape || f->scheme || f->rest || f->keywords) return NULL;
     for (Node *clause = f->contracts; clause; clause = clause->next)
         if (is(clause->token, "requires")) return NULL;

@@ -28,8 +28,9 @@ static bool same_failure(TrialCase *best, TrialRun *run) {
         result.problem != prior.problem || result.line != prior.line ||
         result.secondary != prior.secondary || result.secondary_problem != prior.secondary_problem ||
         result.secondary_line != prior.secondary_line || result.secondary_length != prior.secondary_length ||
-        result.reason != prior.reason) return false;
-    return !best->reason.size || !memcmp(best->reason.data, run->reason, best->reason.size);
+        result.outcome != prior.outcome || (!prior.outcome && result.reason != prior.reason)) return false;
+    size_t skip = prior.outcome ? prior.reason : 0, rest = best->reason.size - skip;
+    return !rest || !memcmp(best->reason.data + skip, run->reason + (prior.outcome ? result.reason : 0), rest);
 }
 
 static bool finished_shrinking(Shrink *search) {

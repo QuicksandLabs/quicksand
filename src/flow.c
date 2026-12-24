@@ -1164,6 +1164,10 @@ static int owners(Graph *g, Instance *fn, bool include_linear) {
             for (int k = 0; k < n; ++k)
                 if (managed_type(r ? r->flat[k] : type) && !g->index[i->dst + k])
                     g->index[i->dst + k] = ++count;
+        } else if (i->op == CATCH && typed_outcome_payload(i) && i->dst) {
+            Record *r = record(typed_outcome_payload(i));
+            for (int k = 0; k < r->slots; ++k)
+                if (managed_type(r->flat[k]) && !g->index[i->dst + k]) g->index[i->dst + k] = ++count;
         } else if (i->dst && managed(i) && !g->index[i->dst]) g->index[i->dst] = ++count;
     }
     if (!include_linear) {
@@ -1589,6 +1593,11 @@ static void text_storage(Instance *fn, Graph *g) {
                 break;
             case FINISH: case BORROW_VIEW: case KEEP_ALIVE:
                 if (op->a) for (int k = 0; k < value_slots(op->imm); ++k) escape(input + k);
+                break;
+            case FAIL:
+                escape(input);
+                for (int k = typed_outcome_payload(op) ? value_slots(typed_outcome_payload(op)) : 0; k > 1; --k)
+                    escape(input + k - 1);
                 break;
             case DB_WRITE:
                 for (int k = 0; k < (int)op->imm; ++k) escape(slots + op->b + k);

@@ -101,6 +101,7 @@ struct Node {
     union {
         uint8_t alignment;
         uint8_t text_access;
+        bool unread;
     };
     union {
         int8_t preference;
@@ -204,6 +205,7 @@ struct Record {
     struct Capability *capability;
     struct Implementation *implements;
     struct TypeRule *interface;
+    const struct OutcomeFields *outcome_fields;
     Record *next;
 };
 
@@ -324,11 +326,13 @@ struct Dispatch {
     Function *contract;
     Record *base;
     Context *context;
+    uint64_t text_views;
     unsigned index, profile;
     Label *adapter;
     size_t count;
     Instance **targets;
     Record **receivers;
+    OutcomeRow *outcomes;
     Dispatch *next;
 };
 
@@ -376,6 +380,8 @@ enum { BOTH_PATHS, ONLY_JUMP, ONLY_NEXT };
 
 struct Label {
     size_t position;
+    Label *outer;
+    unsigned catches;
     int block;
     bool bound : 1, detached : 1, resume : 1, counted : 1, interleave : 1, incoming : 1, hoist : 1, bounded_loop : 1;
     uint8_t alignment;
@@ -438,6 +444,8 @@ struct Instruction {
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
     uint8_t form, cell_type, slice_plan, row_slice_plan;
     bool native_owner_move;
+    uint8_t seen_reasons;
+    uint16_t seen_outcomes;
     union {
         int region_boundary;
         unsigned scratch;
@@ -725,7 +733,9 @@ struct Instance {
     const char *principal_gap;
     unsigned outcomes, reason_mask;
     OutcomeRow outcome_result, outcome_active;
-    unsigned typed_return_mask, legacy_custom_mask;
+    OutcomeRow *shared_outcomes;
+    unsigned typed_return_mask, legacy_custom_mask, possible_reasons, reasons_epoch;
+    bool reasons_visiting;
     unsigned outcome_tag_offset, outcome_payload_offset;
     bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
@@ -733,7 +743,7 @@ struct Instance {
     ContextUse *uses;
     Unhandled *unhandled;
     int slots, arguments, results;
-    bool active, recursive, reachable, retained, used, exported, external_variant;
+    bool active, recursive, reachable, retained, superseded, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
     bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_text_unique_result, typed_list_result, typed_list_unique_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
     uint16_t tail_slots;
@@ -766,6 +776,18 @@ static inline bool typed_outcome_row(OutcomeRow row) {
 
 static inline bool typed_outcome_return(const Instance *i) {
     return typed_outcome_row(i->outcome_result) || typed_outcome_row(i->function->outcome_row);
+}
+
+static inline OutcomeRow outcome_result_row(const Instance *i) {
+    return i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
+}
+
+static inline unsigned plain_reasons(const Instance *i) {
+    return i->reason_mask & ~(i->typed_return_mask & ~i->legacy_custom_mask);
+}
+
+static inline OutcomeRow native_outcome_row(const Instance *i) {
+    return i->shared_outcomes ? *i->shared_outcomes : outcome_result_row(i);
 }
 
 static inline bool typed_outcome_body(const Instance *i) {
@@ -912,6 +934,7 @@ typedef struct {
     struct Catalog *catalogs;
     struct TypeCheck *type_checks;
     struct InterfaceSlot *pending_slots;
+    unsigned reasons_epoch;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
     bool has_context, has_views, has_invariants, has_tasks;
@@ -973,6 +996,18 @@ static inline unsigned call_reasons(Instruction *op, Instance *callee) {
 
 static inline bool target_group(Instruction *op) {
     return op->op == GROUP_EXIT || op->op == SCHED_CLOSE || (op->op == TASK_AWAIT && op->group);
+}
+
+static inline bool typed_outcome_call(const Instruction *op) {
+    return op->dispatch ? op->dispatch->outcomes != NULL : typed_outcome_return(op->callee);
+}
+
+static inline OutcomeRow native_call_row(const Instruction *op) {
+    return op->dispatch ? *op->dispatch->outcomes : native_outcome_row(op->callee);
+}
+
+static inline bool outcome_register_call(const Instruction *op) {
+    return !op->dispatch && op->callee->outcome_register;
 }
 
 static inline size_t target_count(Instruction *op) {
@@ -1054,7 +1089,18 @@ Type tuple_type(Token *t, Field *fields, int count);
 int value_slots(Type type);
 size_t layout_size(Type type, bool alignment);
 bool plain_outcome_payload(Type type);
+Type built_in_failure(Module *module, Token *name, unsigned family);
 OutcomePayload native_outcome_payload_layout(Type type);
+const OutcomeFields *outcome_fields(Type type);
+bool outcome_row_owns(OutcomeRow row);
+
+typedef struct {
+    const char *name;
+    Type type;
+    unsigned offset;
+} FailureField;
+
+void failure_fields(Buffer *fields, Type type, unsigned offset, const char *name);
 size_t field_bytes(Field field, bool alignment);
 size_t field_order(const Record *r, int *order);
 Record *const *record_types(unsigned *count);
@@ -1064,6 +1110,7 @@ void layout_hints(Program *p);
 const char *record_name(Record *r);
 bool large_value(Type type);
 bool derives(Record *actual, Record *base);
+bool outcome_matches(Type pattern, Type payload);
 Record *view_root(Record *r);
 Function *find_method(Record *r, Token *name);
 Type view_type(Record *r);

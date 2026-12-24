@@ -166,7 +166,7 @@ bool trial_execute(TrialSuite *suite, TrialTest *test, TrialRequest request, con
                           TRIAL_MORE | TRIAL_TRUNCATED) ||
         !valid_status(result->status) || !valid_status(result->secondary) ||
         (!result->secondary && (result->secondary_length || (result->flags & TRIAL_MORE))) ||
-        (!result->status && (result->secondary || result->reason || result->notes)) ||
+        (!result->status && (result->secondary || result->reason || result->notes || result->outcome)) ||
         result->problem >= R_COUNT || result->secondary_problem >= R_COUNT ||
         (result->site && result->site >= test->count) ||
         !trial_receive(suite, run->draws, result->draws * sizeof(TrialDraw)) ||

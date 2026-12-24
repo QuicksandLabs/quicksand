@@ -3,6 +3,7 @@
 #include "native_output.h"
 #include "native_placement.h"
 #include <elf.h>
+#include <unistd.h>
 
 enum {
     LINUX_WRITE = 64, LINUX_EXIT = 93, LINUX_SIGACTION = 134, LINUX_SIGPIPE = 13,
@@ -32,7 +33,7 @@ static void writer(Risc *e) {
     list_region(e->program, e->writer.position, e->code.size, "rt_output");
 }
 
-static void message(Risc *e, unsigned fd, const void *bytes, size_t length) {
+void r_message(Risc *e, unsigned fd, const void *bytes, size_t length) {
     size_t at = e->data.size;
     append(&e->data, bytes, length);
     r_load(e, RR_A0, fd);
@@ -42,7 +43,7 @@ static void message(Risc *e, unsigned fd, const void *bytes, size_t length) {
 }
 
 static void report(Risc *e, const char *text) {
-    message(e, 2, text, strlen(text));
+    r_message(e, 2, text, strlen(text));
     r_load(e, RR_A0, 1);
     r_jump(e, &e->exit);
 }
@@ -72,7 +73,7 @@ static void direct(Risc *e, Output *head, unsigned status) {
     for (Output *o = head; o; o = o->next) {
         if (!o->bytes.size) continue;
         size_t at = e->data.size;
-        message(e, 1, o->bytes.data, o->bytes.size);
+        r_message(e, 1, o->bytes.data, o->bytes.size);
         r_branch(e, RC_EQ, RR_A0, RR_ZERO, &o->resume);
         report(e, format("err at line %u: WriteFailed\n", o->token->line));
         r_bind(e, &o->resume);
@@ -89,8 +90,23 @@ static void direct(Risc *e, Output *head, unsigned status) {
     e->program->footprint.direct = true;
 }
 
+void r_output_entry(Risc *e, Label *print, Label *report, bool prints, bool reports) {
+    if (!prints || !reports) {
+        r_bind(e, prints ? print : report);
+        return;
+    }
+    Label *start = r_label();
+    r_bind(e, report);
+    r_load(e, RR_T4, STDERR_FILENO);
+    r_jump(e, start);
+    r_bind(e, print);
+    r_load(e, RR_T4, STDOUT_FILENO);
+    r_bind(e, start);
+}
+
 static void decimal_output(Risc *e) {
-    r_bind(e, &e->decimal);
+    size_t entry = e->code.size;
+    r_output_entry(e, &e->decimal, &e->report_decimal, e->prints, e->reports);
     Label *next = r_label(), *write = r_label(), *positive = r_label();
     r_step(e, RR_SP, RR_SP, -32);
     r_memory(e, false, 8, RR_LR, RR_SP, 24);
@@ -113,7 +129,8 @@ static void decimal_output(Risc *e) {
     r_step(e, RR_T3, RR_T3, -1);
     r_memory(e, false, 1, RR_T1, RR_T3, 0);
     r_bind(e, write);
-    r_load(e, RR_A0, 1);
+    if (e->prints && e->reports) r_move(e, RR_A0, RR_T4);
+    else r_load(e, RR_A0, e->reports ? STDERR_FILENO : STDOUT_FILENO);
     r_move(e, RR_A1, RR_T3);
     r_step(e, RR_A2, RR_SP, 24);
     r_binary(e, SUB, RR_A2, RR_A2, RR_T3);
@@ -121,7 +138,7 @@ static void decimal_output(Risc *e) {
     r_memory(e, true, 8, RR_LR, RR_SP, 24);
     r_step(e, RR_SP, RR_SP, 32);
     r_return(e);
-    list_region(e->program, e->decimal.position, e->code.size, "rt_decimal");
+    list_region(e->program, entry, e->code.size, "rt_decimal");
 }
 
 static void map_stack(Risc *e) {
@@ -167,6 +184,14 @@ void r_startup(Risc *e) {
 static void failure_result(Risc *e, RFailure *failure) {
     Reason reason = failure->reason;
     unsigned line = failure->token->line;
+    if (failure->tag) {
+        r_load(e, RR_A5, line);
+        r_load(e, RR_A6, failure->tag);
+        r_load(e, RR_A7, outcome_tag_family(failure->tag));
+        if (failure->landing) r_jump(e, failure->landing);
+        else r_return(e);
+        return;
+    }
     unsigned tag = reason == R_ABSENT ? NONE : reason < P_COUNT ? PANIC : ERROR;
     const char *prefix = tag == NONE ? format("none at line %u", line) :
                          format("%s at line %u: ", tag == PANIC ? "panic" : "err", line);
@@ -212,7 +237,11 @@ static void failures(Risc *e) {
         list_data(e->program, pos, e->data.size, "failure", failure->token);
     }
     r_bind(e, &e->failed);
-    if (e->recover) r_move(e, RR_A1, RR_A3);
+    Label *done = r_label();
+    if (e->recover) {
+        r_report_outcome(e, done);
+        r_move(e, RR_A1, RR_A3);
+    }
     r_load(e, RR_A0, 2);
     r_call(e, &e->writer);
     if (e->recover) {
@@ -221,9 +250,10 @@ static void failures(Risc *e) {
         r_load(e, RR_A0, 2);
         r_call(e, &e->writer);
         size_t first = e->data.size;
-        message(e, 2, "\n", 1);
+        r_message(e, 2, "\n", 1);
         list_data(e->program, first, e->data.size, "newline", NULL);
     }
+    r_bind(e, done);
     r_load(e, RR_A0, 1);
     r_jump(e, &e->exit);
     list_region(e->program, start, e->code.size, "rt_terminate");
@@ -232,8 +262,8 @@ static void failures(Risc *e) {
 void r_runtime(Risc *e) {
     e->helper_start = e->code.size;
     if (e->failures || e->recover) failures(e);
-    if (e->prints) decimal_output(e);
-    if (e->prints_real) r_real_output(e);
+    if (e->prints || e->reports) decimal_output(e);
+    if (e->prints_real || e->reports_real) r_real_output(e);
     if (e->prints_wide) r_wide_output(e);
     for (unsigned j = 0; j < 2; ++j)
         if (e->searches[j]) r_search_helper(e, j + 1);
@@ -246,15 +276,17 @@ Buffer risc_executable(Program *p) {
     if (p->coverage || p->testing || p->sections)
         fatal("instrumentation, test execution and custom sections are unavailable on %s", arch_name(p->arch));
     Risc e = {.program = p, .arm = p->arch == ARCH_AARCH64};
+    Output *head = NULL;
+    unsigned status;
+    bool constant = static_output(p, &head, &status);
+    if (!constant) r_reserve_payload(&e);
     unsigned char elf[sizeof(Elf64_Ehdr) + 3 * sizeof(Elf64_Phdr)] = {0};
     append(&e.code, elf, sizeof(elf) - (p->global_bytes ? 0 : sizeof(Elf64_Phdr)));
     char *mark = format("qs unverified %s", arch_name(p->arch));
     append(&e.data, mark, strlen(mark) + 1);
     list_data(p, 0, e.data.size, "profile", NULL);
     size_t entry = e.code.size;
-    Output *head = NULL;
-    unsigned status;
-    if (static_output(p, &head, &status)) direct(&e, head, status);
+    if (constant) direct(&e, head, status);
     else {
         r_prepare(&e);
         r_startup(&e);

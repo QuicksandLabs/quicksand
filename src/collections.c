@@ -762,9 +762,9 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     } else if (!range && stable && !s->resumable && read_only_iteration(end->next, entry, base, index)) {
         begin->op = ITER_BEGIN;
         begin->a = base.slot;
-        if (string(base.type)) begin->imm = base.type;
+        if (string(base.type)) begin->imm = physical_text_leaf(base.type);
         end->op = ITER_END;
-        end->imm = base.type;
+        end->imm = physical_text_leaf(base.type);
         entry->imm = I64 | (EQ << 8);
         for (Instruction *op = entry->next; op; op = op->next)
             if (op->op == GET && op->b == index.slot) op->op = ITER_LOAD;

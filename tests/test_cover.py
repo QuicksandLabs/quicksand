@@ -406,3 +406,83 @@ test "proved" { assert checked(4) == 5 }
         self.assertNotIn((2, ""), source(report))
         sql = "select hits,witness from coverage where proof is not null and outcome='assert'"
         self.assertEqual(self.query(sql), [{"hits": None, "witness": None}])
+
+    def test_typed_failures_are_counted_by_type(self):
+        self.source("""struct Bad { int code; str why }
+struct Worse { int level }
+check(int n) {
+    if n > 5 { err(Bad(n, "x" + str(n))) }
+    if n == 4 { err(Worse(n)) }
+    if n == 3 { err("three") }
+    if n == 2 { panic(Worse(n)) }
+    return n
+}
+use(int n) { return check(n) + 1 }
+recover(int n) {
+    return match use(n) {
+        ok(v) => v
+        err(Bad b) => b.code * 10
+        err(Worse w) => w.level * 100
+        err(e) => e.len()
+        panic(Worse w) => w.level * 1000
+        panic(p) => -1
+    }
+}
+test "all" {
+    assert recover(1) == 2
+    assert recover(7) == 70
+    assert recover(8) == 80
+    assert recover(4) == 400
+    assert recover(3) == 5
+    assert recover(2) == 2000
+}
+""")
+        report = self.report()
+        calls = {r["outcome"]: r["hits"] for r in entries(report, "call", "recover")}
+        self.assertEqual(calls, {"ok": 1, "err.OutOfMemory": 0, "err.str": 1, "err.Bad": 2, "err.Worse": 1,
+                                 "panic.Worse": 1})
+        handlers = {r["outcome"]: r["hits"] for r in entries(report, "handler", "recover")}
+        self.assertEqual({k: v for k, v in handlers.items() if k.startswith("matched")},
+                         {"matched ok": 1, "matched err.Bad": 2, "matched err.Worse": 1, "matched err": 1,
+                          "matched panic.Worse": 1, "matched panic": 0})
+        raised = {(r["line"], r["outcome"]): r["hits"] for r in entries(report, "check", "check")}
+        self.assertEqual({k: v for k, v in raised.items() if "Bad" in k[1] or "Worse" in k[1]},
+                         {(4, "err.Bad"): 2, (5, "err.Worse"): 1, (7, "panic.Worse"): 1})
+
+    def test_typed_failures_through_dynamic_inlined_and_unrolled_code(self):
+        self.source("""struct Bad { int code; list(int) xs }
+struct Worse { int level }
+dyn class Shape { int err panic area(int n) { return n } }
+class Square extends Shape { int err panic area(int n) { if n > 9 { err(Bad(n, [n])) }; return n * n } }
+class Line extends Shape { int err panic area(int n) { if n > 5 { err(Worse(n)) }; return 0 } }
+measure(dyn Shape s, int n) { return s.area(n) }
+inline small(int n) { if n == 0 { err(Worse(1)) }; return n }
+sum(list(int) xs) {
+    t = 0
+    unroll(2) for x in xs { t += small(x) }
+    return t
+}
+swallow(int n) {
+    match small(n) { ok(v) => return v err(e) => return 9 }
+}
+test "shapes" {
+    a = Square()
+    b = Line()
+    assert (match measure(a, 3) { ok(v) => v err(_) => 0 panic(_) => 0 }) == 9
+    assert (match measure(a, 12) { ok(v) => v err(Bad x) => x.xs[0] err(_) => 0 panic(_) => 0 }) == 12
+    assert (match measure(b, 6) { ok(v) => v err(Worse x) => x.level + 100 err(_) => 0 panic(_) => 0 }) == 106
+}
+test "sums" {
+    assert sum([1, 2, 3]) == 6
+    assert (match sum([1, 2, 0, 5]) { ok(v) => v err(Worse w) => -w.level panic(_) => 0 }) == -1
+    assert swallow(0) == 9
+    assert swallow(4) == 4
+}
+""")
+        report = self.report()
+        calls = {r["outcome"]: r["hits"] for r in entries(report, "call", "measure")}
+        self.assertEqual((calls["ok"], calls["err.Bad"], calls["err.Worse"]), (1, 1, 1))
+        inner = entries(report, "check", "small")
+        self.assertEqual({r["outcome"]: r["hits"] for r in inner}, {"err.Worse": 2})
+        self.assertEqual(entries(report, "instance", "small")[0]["hits"], 8)
+        self.assertEqual(entries(report, "result", "small")[0]["hits"], 6)

@@ -65,6 +65,7 @@ typedef struct TrialSuite TrialSuite;
 void trial_prepare(Program *p);
 unsigned trial_slots(Program *p, unsigned slots);
 TrialHeader trial_header(Program *p, Instance *i);
+unsigned trial_slot(Program *p);
 int trial_control(Program *p, bool redirect, int output, Buffer *capture, size_t limit);
 bool trial_child(Program *p);
 int run_trials(Program *p, Buffer image, bool redirect);

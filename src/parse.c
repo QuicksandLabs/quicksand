@@ -712,12 +712,14 @@ static Node *array(Parser *p, Token *t) {
 }
 
 static OutcomeAlternative reason_alternative(Parser *p, unsigned outcome) {
-    for (Reason reason = P_OVERFLOW; reason < R_ABSENT; ++reason) {
-        if ((family_mask(outcome) & (1u << reason)) && take(p, reason_name(reason)))
-            return (OutcomeAlternative){.builtin = reason, .family = outcome};
-    }
     Token *site = p->at;
-    Type payload = parse_type(p);
+    Type payload = built_in_failure(p->module, site, outcome);
+    if (payload) {
+        ++p->at;
+        return payload < 256 ? (OutcomeAlternative){.builtin = (Reason)payload, .family = outcome} :
+                               (OutcomeAlternative){.payload = payload, .family = outcome};
+    }
+    payload = parse_type(p);
     if (payload < 256 || !record(payload) || open_type(payload))
         error(site, "a named outcome alternative requires a concrete record type");
     return (OutcomeAlternative){.payload = payload, .family = outcome};
@@ -852,12 +854,18 @@ static Node *match(Parser *p, Token *t, bool statement) {
             else if (is(arm->token, "_")) closed = true;
         }
         expect(p, "=>");
+        Token *start = p->at;
         if (!statement) arm->a = expression(p, 1);
         else if (is(p->at, "{")) arm->a = block(p);
         else {
             ++p->arm;
             arm->a = simple(p);
             --p->arm;
+        }
+        if (arm->name && !m->type) {
+            arm->unread = true;
+            for (Token *use = start; use < p->at && arm->unread; ++use)
+                arm->unread = use->kind != NAME || !is(use, arm->name->text);
         }
         *tail = arm;
         tail = &arm->next;

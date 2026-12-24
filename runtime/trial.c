@@ -1,6 +1,9 @@
 #include "launch.h"
 #include "trial_layout.h"
 #include "sim.h"
+#include "outcome_entry.h"
+#include "outcome_report.h"
+#include "task_reason.h"
 #include "unicode.h"
 
 struct Trial {
@@ -12,7 +15,7 @@ struct Trial {
     uintptr_t *trace;
     TrialDraw supplied[TRIAL_DRAWS], draws[TRIAL_DRAWS];
     uint64_t events[TRIAL_EVENTS];
-    unsigned char notes[TRIAL_NOTES], required[TRIAL_PROBES];
+    unsigned char notes[TRIAL_NOTES], required[TRIAL_PROBES], message[TRIAL_MESSAGE + 1];
     unsigned char matched[4 * TRIAL_DRAWS];
     unsigned budgets[TRIAL_DRAWS];
     uint64_t observations[];
@@ -424,6 +427,31 @@ void rt_trial_operation(State *s, Value *dest, Value *a, Value *b, uint64_t sche
             trial->notes[trial->result.notes++] = '\n';
         } else trial_error(trial, site, TRIAL_EXHAUSTED);
     } else trial_draw(trial, dest, a, b, schema);
+}
+
+int rt_trial_typed(State *s, const NativeRootPlan *plan, uintptr_t entry, unsigned slot) {
+    Trial *trial = (Trial *)s->targets[slot];
+    if (plan->stack_extra > s->stack_limit) return failure(s, P_STACK);
+    s->stack_limit -= plan->stack_extra;
+    _Alignas(16) unsigned char scratch[plan->payload_bytes ? plan->payload_bytes : 1];
+    NativeOutcomePair result = {0};
+    uint64_t success = 0;
+    if (plan->register_result) result = ((NativeOutcomeRegisterEntry)entry)(s, &success, NULL, 0, scratch);
+    else result.tag = ((NativeOutcomeIndirectEntry)entry)(s, &success, NULL, 0, scratch);
+    s->stack_limit += plan->stack_extra;
+    uint32_t status = (uint32_t)result.tag;
+    if (status < OUTCOME_ERROR_TAG) return (int)status;
+    const unsigned char *payload = plan->register_result ? (const unsigned char *)&result.payload : scratch;
+    Report report = {.text = trial->message, .limit = sizeof(trial->message)};
+    report_failure(&report, plan, (uint16_t)status, payload, true);
+    release_outcome_cells(payload, outcome_status_owned(result.tag));
+    ReasonPayload reason;
+    if (!reason_payload_from_value(bytes(trial->message, (int64_t)report.length), &reason)) return 125;
+    replace_reason_payload(&s->reason, reason);
+    trial->result.outcome = (uint16_t)status;
+    s->tag = outcome_tag_family((uint16_t)status);
+    s->problem = s->tag == PANIC ? P_CUSTOM : E_CUSTOM;
+    return (int)s->tag;
 }
 
 static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *machine,

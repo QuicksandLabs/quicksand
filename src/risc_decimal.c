@@ -1,13 +1,15 @@
 #include "risc_frame.h"
 #include "risc_float.h"
 #include "listing.h"
+#include <unistd.h>
 
 enum {
-    SAVED_LINK = 10 * 8, LIMBS = SAVED_LINK + 8, LIMB_COUNT = 86,
+    SAVED_LINK = 10 * 8, LIMBS = SAVED_LINK + 8, LIMB_COUNT = 86, DESTINATION = R_REAL_FRAME - 8,
     END_DIGITS = R_REAL_FRAME - 32, BASE = 1000000000
 };
 
 _Static_assert(LIMBS + 4 * LIMB_COUNT + 20 <= END_DIGITS, "decimal scratch frame");
+_Static_assert(sizeof("-1.7976931348623157e+308") - 1 <= DESTINATION - END_DIGITS, "longest decimal text");
 
 static void quotient(Risc *e, RRegister q, RRegister remainder, RRegister x, RRegister d) {
     r_binary(e, R_UDIV, q, x, d);
@@ -366,9 +368,12 @@ static void saved(Risc *e, bool restore) {
 void r_real_output(Risc *e) {
     Label *write = r_label(), *wide = r_label(), *convert = r_label();
     Label *expand = r_label(), *sci = r_label();
-    r_bind(e, &e->real);
+    size_t entry = e->code.size;
+    bool either = e->prints_real && e->reports_real;
+    r_output_entry(e, &e->real, &e->report_real, e->prints_real, e->reports_real);
     r_step(e, RR_SP, RR_SP, -R_REAL_FRAME);
     saved(e, false);
+    if (either) r_memory(e, false, 8, RR_T4, RR_SP, DESTINATION);
     r_step(e, RR_S9, RR_SP, END_DIGITS);
     classify(e, write);
     r_branch(e, RC_EQ, RR_A1, RR_ZERO, wide);
@@ -388,14 +393,15 @@ void r_real_output(Risc *e) {
     r_bind(e, sci);
     scientific(e);
     r_bind(e, write);
-    r_load(e, RR_A0, 1);
+    if (either) r_memory(e, true, 8, RR_A0, RR_SP, DESTINATION);
+    else r_load(e, RR_A0, e->reports_real ? STDERR_FILENO : STDOUT_FILENO);
     r_step(e, RR_A1, RR_SP, END_DIGITS);
     r_binary(e, SUB, RR_A2, RR_S9, RR_A1);
     r_call(e, &e->writer);
     saved(e, true);
     r_step(e, RR_SP, RR_SP, R_REAL_FRAME);
     r_return(e);
-    list_region(e->program, e->real.position, e->code.size, "rt_real");
+    list_region(e->program, entry, e->code.size, "rt_real");
     r_bind(e, expand);
     split_limbs(e);
     scale_limbs(e);

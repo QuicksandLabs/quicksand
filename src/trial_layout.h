@@ -119,6 +119,7 @@ typedef struct {
     uint32_t version, index, message, status, problem, line, flags, site;
     uint32_t draws, notes, reason, events, divergence, observations, tasks;
     uint32_t secondary, secondary_problem, secondary_line, secondary_length;
+    uint32_t outcome;
 } TrialResult;
 
 static inline uint64_t trial_order(Type t, uint64_t bits) {

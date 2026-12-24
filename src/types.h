@@ -153,35 +153,40 @@ static inline unsigned family_mask(unsigned tag) {
     return tag == PANIC ? PANIC_MASK : tag == ERROR ? ERROR_MASK : tag == NONE ? ABSENT_MASK : 0;
 }
 
+#define REASON_NAMES(X) \
+    X(P_OVERFLOW, "IntegerOverflow") \
+    X(P_ZERO, "DivisionByZero") \
+    X(P_SHIFT, "InvalidShift") \
+    X(P_CAST, "CastOutOfRange") \
+    X(P_ASSERT, "AssertionFailed") \
+    X(P_LOOP, "LoopBoundExceeded") \
+    X(P_STACK, "StackOverflow") \
+    X(P_INDEX, "OutOfBounds") \
+    X(P_DEPTH, "RecursionLimitExceeded") \
+    X(P_PRE, "PreconditionFailed") \
+    X(P_POST, "PostconditionFailed") \
+    X(P_INVARIANT, "InvariantFailed") \
+    X(P_PRECHECK, "PrecheckFailed") \
+    X(E_MEMORY, "OutOfMemory") \
+    X(E_ENCODING, "InvalidEncoding") \
+    X(E_SEPARATOR, "EmptySeparator") \
+    X(E_WRITE, "WriteFailed") \
+    X(E_READ, "ReadFailed") \
+    X(E_DEEP, "TooDeep") \
+    X(E_LONG, "TooLong") \
+    X(E_INTEGER, "InvalidInteger") \
+    X(E_RANDOM, "RandomFailed") \
+    X(E_BUDGET, "OverBudget") \
+    X(E_DENIED, "Denied") \
+    X(E_REVOKED, "Revoked") \
+    X(E_PANICKED, "Panicked") \
+    X(E_BAD_VALUE, "BadValue")
+
 static inline const char *reason_name(Reason p) {
     switch (p) {
-    case P_OVERFLOW: return "IntegerOverflow";
-    case P_ZERO: return "DivisionByZero";
-    case P_SHIFT: return "InvalidShift";
-    case P_CAST: return "CastOutOfRange";
-    case P_ASSERT: return "AssertionFailed";
-    case P_LOOP: return "LoopBoundExceeded";
-    case P_STACK: return "StackOverflow";
-    case P_INDEX: return "OutOfBounds";
-    case P_DEPTH: return "RecursionLimitExceeded";
-    case P_PRE: return "PreconditionFailed";
-    case P_POST: return "PostconditionFailed";
-    case P_INVARIANT: return "InvariantFailed";
-    case P_PRECHECK: return "PrecheckFailed";
-    case E_MEMORY: return "OutOfMemory";
-    case E_ENCODING: return "InvalidEncoding";
-    case E_SEPARATOR: return "EmptySeparator";
-    case E_WRITE: return "WriteFailed";
-    case E_READ: return "ReadFailed";
-    case E_DEEP: return "TooDeep";
-    case E_LONG: return "TooLong";
-    case E_INTEGER: return "InvalidInteger";
-    case E_RANDOM: return "RandomFailed";
-    case E_BUDGET: return "OverBudget";
-    case E_DENIED: return "Denied";
-    case E_REVOKED: return "Revoked";
-    case E_PANICKED: return "Panicked";
-    case E_BAD_VALUE: return "BadValue";
+#define REASON_NAME(reason, name) case reason: return name;
+    REASON_NAMES(REASON_NAME)
+#undef REASON_NAME
     case R_ABSENT: return "";
     default: return "str";
     }
