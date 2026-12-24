@@ -2903,6 +2903,7 @@ typedef struct {
     bool (*fuel_binding)(void *, const FlowBinding *, Node *, unsigned, FlowBinding *);
     bool (*discard)(void *, const FlowBinding *, Node *, unsigned, bool *);
     void (*row_layout)(void *, unsigned, Node *, Token *);
+    void (*objective)(void *, const FlowBinding *, Node *, unsigned);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -3143,6 +3144,8 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
         } else if (n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound && !n->row_layout &&
                    n->a->kind == IDENT && is(n->a->token, "_") && driver->discard) {
             if (!driver->discard(driver_state, bindings, n->b, depth, &flow.complete)) return (ResultFlow){0};
+        } else if (n->kind == OBJECTIVE && driver->objective) {
+            driver->objective(driver_state, bindings, n, depth);
         } else if (n->kind == EVAL && driver->evaluate) {
             if (!driver->evaluate(driver_state, bindings, n->a, depth, &flow.complete)) return (ResultFlow){0};
         } else if (n->kind == ASSERT && driver->predicate_clause) {
@@ -3406,10 +3409,65 @@ static unsigned principal_output_call(Inference *inference, const PrincipalScope
     return type_atom(inference->solver, VOID, n->token);
 }
 
+static bool principal_track(const PrincipalScope *scope, Node *n) {
+    if (n->kind != METHOD || !is(n->name, "track") || n->a->kind != IDENT ||
+        !is(n->a->token, "sim") || scope_parameter(scope->function, n->a->token) >= 0 ||
+        local_binding(scope->locals, n->a->token)) return false;
+    for (Import *import = scope->function->module->imports; import; import = import->next)
+        if (is(import->alias, "sim")) return false;
+    return true;
+}
+
+static Node *principal_observation_argument(Node *n, const char *name) {
+    Node *arg = n->b;
+    if (!arg || arg->next || arg->name || arg->a->kind == SPREAD)
+        error(n->token, "%s expects one positional argument", name);
+    return arg->a;
+}
+
+/* Projection expressions are checked in an isolated pure effect row.
+ * They never contribute to an ordinary function's runtime effects;
+ * the concrete coverage pass additionally proves totality and layout. */
+static void symbolic_observation(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+    SymbolicDriver *s = state;
+    TypeSolver *solver = s->inference->solver;
+    PrincipalScope scope = s->scope;
+    scope.locals = locals;
+    scope.contract = P_ASSERT;
+    scope.effects = type_effect_row(solver, n->token);
+    type_effect_limit(solver, scope.effects, 0, n->token);
+    type_reason_limit(solver, scope.effects, 0, n->token);
+    if (n->kind == METHOD) {
+        Node *value = principal_observation_argument(n, "sim.track");
+        TypeTermId term = expression_type(s->inference, &scope, value, depth + 1);
+        type_require_value(solver, term, VALUE_OBSERVABLE, value->token);
+        return;
+    }
+    Node *target = n->a;
+    if (target->kind == CALL && target->a->kind == IDENT &&
+        (is(target->a->token, "min") || is(target->a->token, "max")))
+        target = principal_observation_argument(target, target->a->token->text);
+    TypeTermId measured = expression_type(s->inference, &scope, target, depth + 1);
+    type_require_value(solver, measured, VALUE_OBJECTIVE, target->token);
+    if (n->b) {
+        TypeTermId key = expression_type(s->inference, &scope, n->b, depth + 1);
+        type_require_value(solver, key, VALUE_OBSERVATION_KEY, n->b->token);
+    }
+    if (n->c) {
+        TypeTermId limit = expression_type(s->inference, &scope, n->c, depth + 1);
+        type_require_storage(solver, limit, measured, n->c->token, STORE_CONVERTIBLE);
+    }
+}
+
 static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool *complete) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
+    if (principal_track(&scope, n)) {
+        symbolic_observation(state, locals, n, depth);
+        *complete = false;
+        return true;
+    }
     TypeTermId term = expression_type(s->inference, &scope, n, depth + 1);
     const TypeTerm *shape = type_term(s->inference->solver, term);
     *complete = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
@@ -4076,7 +4134,7 @@ static const FlowDriver symbolic_driver = {
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
     symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope,
-    symbolic_fuel_binding, symbolic_discard, symbolic_row_layout
+    symbolic_fuel_binding, symbolic_discard, symbolic_row_layout, symbolic_observation
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -5439,7 +5497,11 @@ void principal_type(Program *p, const char *name) {
         printf("\n");
     }
     for (const TypeValueRequirement *entry = type_value_requirements(s->solver); entry; entry = entry->next) {
-        printf(entry->kind == VALUE_DISCARDABLE ? "  discardable " : "  row list ");
+        const char *kind = entry->kind == VALUE_DISCARDABLE ? "discardable" :
+                           entry->kind == VALUE_ROW_LAYOUT ? "row list" :
+                           entry->kind == VALUE_OBSERVABLE ? "observable" :
+                           entry->kind == VALUE_OBSERVATION_KEY ? "observation key" : "numeric objective";
+        printf("  %s ", kind);
         print_shape(s, entry->value);
         printf("\n");
     }

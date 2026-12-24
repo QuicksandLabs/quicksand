@@ -54,7 +54,9 @@ typedef struct TypeStore {
     unsigned latent_row_plus_one;
 } TypeStore;
 
-typedef enum { VALUE_DISCARDABLE, VALUE_ROW_LAYOUT } TypeValueRequirementKind;
+typedef enum {
+    VALUE_DISCARDABLE, VALUE_ROW_LAYOUT, VALUE_OBSERVABLE, VALUE_OBSERVATION_KEY, VALUE_OBJECTIVE
+} TypeValueRequirementKind;
 typedef struct TypeValueRequirement {
     TypeTermId value;
     Token *site;

@@ -6,6 +6,7 @@
 #include "type_relation_sparse.h"
 #include "principal_effects.h"
 #include "principal_spread.h"
+#include "sample_layout.h"
 #include "check.h"
 #include "effects.h"
 #include "quantity.h"
@@ -353,6 +354,24 @@ const TypeValueRequirement *type_value_requirements(const TypeSolver *s) {
     return s->value_requirements;
 }
 
+static unsigned observation_fields(Type type, bool key, Token *site, unsigned depth) {
+    if (depth >= MAX_DEPTH) error(site, "observation tuple nesting limit reached");
+    type = unqualified(type);
+    Record *r = record(type);
+    if (r && r->tuple) {
+        unsigned count = 0;
+        for (int j = 0; j < r->count && count <= SAMPLE_FIELDS; ++j)
+            count += observation_fields(r->fields[j].type, key, site, depth + 1);
+        return count;
+    }
+    if (sequence(type) || table_type(type)) {
+        if (key) error(site, "use an explicit scalar projection for a collection grouping key");
+        return 1;
+    }
+    if ((r && r->tag_type) || type == BOOL || integer(type) || floating(type)) return 1;
+    error(site, "cannot observe %s without an explicit projection", type_string(type));
+}
+
 static void check_value_bound(TypeSolver *s, TypeTermId value, const TypeValueRequirement *entry) {
     const TypeTerm *term = type_term(s, value);
     Type concrete = type_single_atom(s, value);
@@ -366,6 +385,20 @@ static void check_value_bound(TypeSolver *s, TypeTermId value, const TypeValueRe
                            term->kind == FUNCTION_SHAPE || term->kind == RECORD_SHAPE ||
                            term->kind == TUPLE_SHAPE)))
             error(entry->site, "a layout annotation requires a list of records or tuples");
+    } else if (entry->kind == VALUE_OBJECTIVE) {
+        if (concrete && concrete != NEVER && !integer(unqualified(concrete)) && !floating(unqualified(concrete)))
+            error(entry->site, "target expects a numeric expression");
+    } else if (entry->kind == VALUE_OBSERVABLE || entry->kind == VALUE_OBSERVATION_KEY) {
+        bool key = entry->kind == VALUE_OBSERVATION_KEY;
+        if (concrete && concrete != NEVER) {
+            unsigned count = observation_fields(concrete, key, entry->site, 0);
+            if (count > SAMPLE_FIELDS - (unsigned)key)
+                error(entry->site, "an observation supports at most %u fields", SAMPLE_FIELDS);
+        } else if (key && (term->kind == LIST_SHAPE || term->kind == TABLE_SHAPE))
+            error(entry->site, "use an explicit scalar projection for a collection grouping key");
+        else if (term->kind == THREAD_SHAPE || term->kind == TASK_SHAPE ||
+                 term->kind == GENERATOR_SHAPE || term->kind == FUNCTION_SHAPE)
+            error(entry->site, "cannot observe this value without an explicit projection");
     }
 }
 

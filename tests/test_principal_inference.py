@@ -1096,6 +1096,38 @@ print(ignore("abc"),consume([1,2,3]))
         ):
             self.assertIn(b"cannot discard a linear value",self.report(invalid,"bad",1).stderr)
 
+    def test_observations_are_typed_without_runtime_effects(self):
+        source="""
+positive(int n) {return n>0}
+observe(int n) {
+    sim.track(n)
+    sim.track((n,positive(n)))
+    target max(n) by positive(n) until 4
+    return n
+}
+print(observe(1))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"observe: algebraic result int",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"1\n")
+        projection=self.report(source,"observe").stdout
+        for requirement in (b"observable",b"numeric objective",b"observation key"):
+            self.assertIn(requirement,projection)
+        self.assertNotIn(b"effects io",projection)
+        self.command("build","--no-cache","--require-algebraic-result")
+        measured=(self.work/"main").read_bytes()
+        self.source(source.replace("sim.track(n)","").replace("sim.track((n,positive(n)))","").replace("target max(n) by positive(n) until 4",""))
+        self.command("build","--no-cache","--require-algebraic-result")
+        self.assertEqual((self.work/"main").read_bytes(),measured)
+        for invalid,reason in (
+            ("bad(){target true}",b"target expects a numeric expression"),
+            ("bad(){sim.track((1,2,3,4,5,6,7,8,9))}",b"at most 8 fields"),
+            ('bad(){target 1 by "key"}',b"scalar projection"),
+        ):
+            self.assertIn(reason,self.report(invalid,"bad",1).stderr)
+
     def test_row_layout_annotations_keep_logical_list_constraints(self):
         source = """
 dataclass Entry {int8 x; int y; int8 z}
