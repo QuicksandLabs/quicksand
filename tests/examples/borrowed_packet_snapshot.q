@@ -1,5 +1,12 @@
 // TARGETS: x86-64
-// CHECK: <rt_copy_packed
+// CHECK-FN: run
+// CHECK-NOT: <rt_copy_packed
+// CHECK: <rt_new_unique_packed
+// CHECK-NOT: <rt_copy_packed
+// CHECK: <rt_pop_packed
+// CHECK-NOT: <rt_copy_packed
+// CHECK: <rt_drop_unique_packed
+// CHECK-NOT: <rt_copy_packed
 noinline measure(list(int) values, int needle) { return values.sum() + needle }
 run(int n) {
     values = [n,n+1,n+2]
