@@ -1416,20 +1416,6 @@ match custom("separate") {panic(e)=>print(e)}
             warm=(self.work/"main").read_bytes()
             self.command("build","--no-cache",*flags)
             self.assertEqual((self.work/"main").read_bytes(),warm)
-            # A single dynamically owned caller must reject the static
-            # header proof and invalidate unchanged show's machine code.
-            self.source(custom_source+"""
-n=read_int(stdin)
-match custom(str(n)) {panic(e)=>print(e)}
-""")
-            self.assertEqual(self.command("run",*flags,stdin=b"123\n").stdout,expected+b"separate\n123\n")
-            asm=self.command("build","--asm",*flags).stdout
-            self.assertIn(b"<rt_catch>",asm)
-            self.assertNotIn(b"<rt_catch_static_header_span>",asm)
-            self.assertNotIn(b"<rt_catch_code_span>",asm)
-            warm=(self.work/"main").read_bytes()
-            self.command("build","--no-cache",*flags)
-            self.assertEqual((self.work/"main").read_bytes(),warm)
             self.source(source)
             self.command("build",*flags)
             self.assertEqual((self.work/"main").read_bytes(),cold)
@@ -1444,6 +1430,40 @@ print(recover(0),recover(3))
         self.assertIn(b"<rt_catch>",asm)
         self.assertIn(b"<rt_reason_view_code>",asm)
         self.assertNotIn(b"<rt_catch_code_span>",asm)
+
+    def test_builtin_and_static_reason_span_cache_rejects_dynamic_caller(self):
+        source="""
+noinline divide(int n) {return 10%n}
+noinline show() {
+    match divide(0) {ok(v)=>print(v) panic(e)=>print(e,e.len())}
+}
+show()
+noinline custom(str msg) {panic(msg)}
+match custom("separate") {panic(e)=>print(e)}
+"""
+        expected=b"DivisionByZero 14\nseparate\n"
+        for target in ("v1","v4"):
+            flags=("--target="+target,)
+            self.source(source)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_catch_static_header_span>",asm)
+            cold=(self.work/"main").read_bytes()
+            self.source(source+"""
+n=read_int(stdin)
+match custom(str(n)) {panic(e)=>print(e)}
+""")
+            self.assertEqual(self.command("run",*flags,stdin=b"123\n").stdout,expected+b"123\n")
+            asm=self.command("build","--asm",*flags).stdout
+            self.assertIn(b"<rt_catch>",asm)
+            self.assertNotIn(b"<rt_catch_static_header_span>",asm)
+            self.assertNotIn(b"<rt_catch_code_span>",asm)
+            warm=(self.work/"main").read_bytes()
+            self.command("build","--no-cache",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),warm)
+            self.source(source)
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
 
     def test_static_header_family_catches_share_native_immutable_spans(self):
         source="""

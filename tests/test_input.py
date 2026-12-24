@@ -466,7 +466,7 @@ match fail(read_int(stdin)) { panic(e) => print(e) }
         self.assertIn(b"<rt_fail_move_header>",listing)
         self.assertIn(b"<rt_catch>",listing)
         self.assertNotIn(b"<rt_catch_static_header_span>",listing)
-        self.assertNotIn(b"<rt_fail>",listing)
+        self.assertNotIn(b"<rt_fail>",self.command("build","--asm").stdout)
 
     def test_descriptor_free_scalar_limit_and_failure(self):
         self.source("""
