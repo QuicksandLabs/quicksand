@@ -4201,6 +4201,20 @@ static unsigned symbolic_tail_result(void *state, const FlowBinding *locals, Nod
     SymbolicDriver *driver = state;
     Function *caller = driver->scope.function;
     Function *callee = plain_call(caller, locals, n->a);
+    // A known nominal receiver has a statically selected method just as
+    // a plain function name has a statically selected declaration. Infer
+    // the full method application below, not a separate result shortcut.
+    if (!callee && n->a->kind == METHOD && is(n->a->token, ".") && n->a->a->kind == IDENT) {
+        Token *name = n->a->a->token;
+        const FlowBinding *local = local_binding(locals, name);
+        int parameter = scope_parameter(caller, name);
+        Type type = local ? type_single_atom(driver->inference->solver, local->type) :
+                            parameter >= 0 ? caller->params[parameter].type : UNKNOWN;
+        Record *receiver = record(type);
+        if (!receiver && !local && caller->receiver && is(name, "this")) receiver = caller->receiver;
+        if (receiver && !receiver->dynamic && !receiver->interface && !receiver->view_of)
+            callee = find_method(receiver, n->a->name);
+    }
     if (!callee) unsupported(n->token, "this tail target in principal inference");
     for (int j = 0; j < callee->count; ++j)
         if (callee->params[j].atomic) error(n->token, "become cannot forward linear or borrowed arguments");
@@ -4311,7 +4325,7 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
                                        unsigned depth, unsigned loops) {
     SymbolicDriver *driver = state;
     Inference *s = driver->inference;
-    if (!n->a || n->a->kind != BLOCK || n->a->mode)
+    if (!principal_block(n->a))
         unsupported(n->token, "this apply body in principal inference");
     if (n->kind == THREAD_SCOPE) {
         type_effect_add(s->solver, driver->scope.effects, 0, true);

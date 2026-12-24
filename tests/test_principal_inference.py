@@ -175,6 +175,36 @@ print(identify(Item(1,"a")),identify(Item(2,3)))
         self.assertIn(b"only be implemented in its declaring file",
                       self.command("check","--require-algebraic-result",status=1).stderr)
 
+    def test_metered_label_blocks_and_nominal_tail_methods(self):
+        source = """
+run() {
+    apply (budget = Fuel(4)) {
+again:
+        print(1)
+        goto [again,stop][0]
+stop:
+        return
+    }
+}
+dataclass X {
+    int x
+    y(int n) { return x+n }
+    go(int n) { become this.y(n) }
+}
+match run() { err(OverBudget e) => print(e) }
+a = X(4)
+print(a.go(10))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout,
+                         b"1\n1\nOverBudget\n14\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        report = self.report(source, "run").stdout
+        self.assertIn(b"OverBudget", report)
+
     def test_goto_selectors_and_label_flow_have_algebraic_constraints(self):
         source = """
 generic T
