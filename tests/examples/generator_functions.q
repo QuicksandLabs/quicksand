@@ -27,3 +27,4 @@ for x in fib(10) {
     print(x)
 }
 print(total_even([1, 2, 3, 4, 5, 6]))
+print(sum(x * x for x in evens([1, 2, 3, 4])), [x for x in fib(6) if x % 2 == 1])

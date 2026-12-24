@@ -122,6 +122,8 @@ typedef struct YieldLoop {
     Type item;
     bool typed;
     struct YieldLoop *outer;
+    void (*each)(struct Check *s, struct YieldLoop *y, Ref item);
+    void *data;
 } YieldLoop;
 
 typedef struct RowEdit RowEdit;
@@ -521,6 +523,8 @@ void bind_range_generator(Check *s, Node *assignment);
 Ref next_range_generator(Check *s, Node *n, Variable *variable);
 bool iterate_stored_generator(Check *s, Node *loop);
 bool iterate_yielding_call(Check *s, Node *loop);
+Function *yielding_function(Check *s, Node *call);
+void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y);
 Ref yield_to_loop(Check *s, Node *perform);
 bool generator_return(Check *s, Node *n);
 Ref perform_call(Check *s, Node *n);
