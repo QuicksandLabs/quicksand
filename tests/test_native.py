@@ -3236,6 +3236,36 @@ print(values.index(false) ?? -1, values.count(true), false in values, false not 
         self.assertIn(b"<rt_index_packed_f64>", asm)
         self.assertIn(b"<rt_count_packed_bool>", asm)
 
+    def test_scalar_search_comparison_extrema_in_aggregate_fields(self):
+        self.source("""
+struct Bag { list(int8) xs; list(double) ys }
+noinline inspect(Bag b,int8 needle,Bag other) {
+    print(b.xs.min() ?? -99,b.xs.max() ?? -99,b.xs.index(needle) ?? -1,b.xs.count(needle))
+    print(needle in b.xs,needle not in b.xs,b.xs==other.xs,b.xs!=other.xs)
+    print(b.ys.min() ?? 0.0,b.ys.max() ?? 0.0)
+}
+noinline check(int n) {
+    Bag a=Bag([(int8)i for i in 1..n],[1.5,-2.25])
+    Bag b=Bag([(int8)1,(int8)5],[])
+    inspect(a,(int8)2,b)
+    inspect(b,(int8)3,a)
+}
+check(3)
+check(0)
+""")
+        expected=(b"1 3 1 1\ntrue false false true\n-2.25 1.5\n"
+                  b"1 5 -1 0\nfalse true false true\n0.0 0.0\n"
+                  b"-99 -99 -1 0\nfalse true false true\n-2.25 1.5\n"
+                  b"1 5 -1 0\nfalse true false true\n0.0 0.0\n")
+        for target in ("v1","v2","v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run","--target="+target).stdout,expected)
+                listing=self.command("build","--target="+target,"--asm","--no-cache").stdout
+                for helper in (b"rt_compare_cc_i8",b"rt_index_packed_i8",b"rt_count_packed_i8",b"rt_extreme_packed_i8",b"rt_extreme_packed_f64"):
+                    self.assertIn(b"<"+helper+b">",listing)
+                for helper in (b"rt_compare_numbers",b"rt_extreme",b"rt_find_number",b"rt_count_number"):
+                    self.assertNotIn(b"<"+helper+b">",listing)
+
     def test_scalar_list_extrema_and_absent_views(self):
         self.output("""
 scan(int n, int step) {
@@ -3426,9 +3456,10 @@ run(2)
         self.output(source.replace("needle not in xs)", "needle not in xs)\n    xs.append(0)"),
                     "1 2 true false\n-1 0 false true\n")
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_find_number>", asm)
-        self.assertIn(b"<rt_count_number>", asm)
-        self.assertIn(b"<rt_compare_numbers>", asm)
+        self.assertIn(b"<rt_index_packed_i32>", asm)
+        self.assertIn(b"<rt_count_packed_i32>", asm)
+        for legacy in (b"rt_find_number",b"rt_count_number",b"rt_compare_numbers"):
+            self.assertNotIn(b"<"+legacy+b">",asm)
 
     def test_dynamic_slice_from_static_and_last_use_transfer(self):
         self.source("""

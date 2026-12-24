@@ -741,14 +741,10 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
     }
     Type type = instruction_type(op->imm);
     Type item = element(type);
-    bool numeric = (type & LIST) && !sequence(item);
     switch (op->op) {
-    case COMPARE:
-        if (numeric || (string(type) && ((op->imm >> 8) & 255) == CONTAINS))
-            return rt_compare_numbers;
-        return rt_compare;
-    case FIND: return wide_string(type) ? rt_find_text16 : numeric ? rt_find_number : rt_find;
-    case COUNT: return wide_string(type) ? rt_count_text16 : numeric ? rt_count_number : rt_count;
+    case COMPARE: return rt_compare;
+    case FIND: return wide_string(type) ? rt_find_text16 : rt_find;
+    case COUNT: return wide_string(type) ? rt_count_text16 : rt_count;
     case SUBSTRING: return rt_substring16;
     case APPEND: return op->contract ? rt_view_append : fallback;
     case SET:
@@ -784,8 +780,8 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         fatal("invalid native print type");
     case TEXT_EXTEND: return op->imm & WIDE_TEXT ? rt_extend16 : fallback;
     case REDUCE: {
-        if (((op->imm >> 8) & 255) != SUM) return numeric ? rt_extreme : rt_extreme_text;
-        fatal("scalar sum must use a native contiguous packet");
+        if (((op->imm >> 8) & 255) != SUM && string(item)) return rt_extreme_text;
+        fatal("scalar reduction must use a native contiguous packet");
     }
     case SORT:
         switch (element_bytes(item)) {
@@ -2635,9 +2631,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (packed_comparison(op)) {
         Storage left = e->function->storage[op->a], right = e->function->storage[op->b];
-        bool raw = (left.fixed_array || left.borrowed_list || right.fixed_array || right.borrowed_list) &&
-                   (left.fixed_array || left.list_home || left.slice_home) &&
-                   (right.fixed_array || right.list_home || right.slice_home);
+        bool raw = left.fixed_array || left.borrowed_list || right.fixed_array || right.borrowed_list ||
+                   !(left.list_home || left.slice_home) || !(right.list_home || right.slice_home);
         if (raw) {
             Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
             if (item < BOOL || item > F64) fatal("non-scalar raw span comparison");
@@ -2682,8 +2677,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
     }
     int searched = packed_search_list(op);
-    if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home ||
-                     e->function->storage[searched].fixed_array)) {
+    if (searched) {
         if (inline_fixed_search(e, op, searched)) return;
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("non-scalar packed search");
@@ -2697,7 +2691,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         };
 #undef SEARCH_ENTRIES
         runtime_scalar_context(e, op, 0, packed_search_needle(op));
-        packed_span(e, searched);
+        Storage source = e->function->storage[searched];
+        if (source.fixed_array || source.list_home || source.slice_home) packed_span(e, searched);
+        else {
+            unsigned base = displacement(e, searched);
+            frame_access(e, 0x8b, SI, base);
+            frame_access(e, 0x8b, DX, base + 16);
+        }
         invoke_helper(e, op, routines[item - BOOL][op->op == COUNT]);
         if (op->op == FIND) {
             Label *found = allocate(sizeof(Label));
@@ -2712,10 +2712,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    bool native_sum = op->op == REDUCE && ((op->imm >> 8) & 255) == SUM && !op->b && !op->c &&
-                      (instruction_type(op->imm) & LIST) &&
-                      (integer(element(instruction_type(op->imm))) || floating(element(instruction_type(op->imm))));
-    if (op->op == REDUCE && (native_sum || e->function->storage[op->a].list_home ||
+    bool native_reduction = op->op == REDUCE && !op->b && !op->c &&
+                            (instruction_type(op->imm) & LIST) &&
+                            (integer(element(instruction_type(op->imm))) || floating(element(instruction_type(op->imm))));
+    if (op->op == REDUCE && (native_reduction || e->function->storage[op->a].list_home ||
                             e->function->storage[op->a].slice_home || e->function->storage[op->a].fixed_array)) {
         unsigned reduction = (unsigned)(op->imm >> 8) & 255;
         if ((reduction != SUM && reduction != MINIMUM && reduction != MAXIMUM) || op->b || op->c)

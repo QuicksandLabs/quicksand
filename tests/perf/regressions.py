@@ -1547,6 +1547,43 @@ int64 total = 0
 for i in 1..{loops} {{ total += measure("hé","llo",(i & 1)+2) }}
 print(total)
 """, f"{(loops // 2)*15 + (loops % 2)*9}\n".encode()),
+        "legacy-aggregate-scalar-sum": Case(f"""
+struct Bag {{ list(int) xs; list(int) ys }}
+noinline measure(Bag b) {{ return sum(b.xs)+sum(b.ys) }}
+run() {{
+    b=Bag([i for i in 1..32],[i for i in 1..16])
+    int64 total=0
+    for i in 1..{loops} {{ total+=measure(b) }}
+    print(total)
+}}
+run()
+""",f"{664*loops}\n".encode()),
+        "legacy-aggregate-scalar-split": Case(f"""
+struct Bag {{ list(int) xs; list(int) ys }}
+noinline measure(Bag b) {{ return sum(b.xs,split 4)+sum(b.ys,split 7) }}
+run() {{
+    b=Bag([i for i in 1..32],[i for i in 1..16])
+    int64 total=0
+    for i in 1..{loops} {{ total+=measure(b) }}
+    print(total)
+}}
+run()
+""",f"{664*loops}\n".encode()),
+        "legacy-aggregate-scalar-search": Case(f"""
+struct Bag {{ list(int) xs; list(int) ys }}
+noinline measure(Bag b,int n) {{
+    a=(b.xs.index(n) ?? -1)+b.xs.count(n)
+    c=(b.xs.min() ?? 0)+(b.xs.max() ?? 0)
+    return a+c+(1 if n in b.xs else 0)+(1 if b.xs!=b.ys else 0)
+}}
+run() {{
+    b=Bag([i for i in 1..32],[i for i in 1..16])
+    int64 total=0
+    for i in 1..{loops} {{ total+=measure(b,(i & 31)+1) }}
+    print(total)
+}}
+run()
+""",f"{35*loops+(loops//32)*528+sum((i&31)+1 for i in range(1,loops%32+1))}\n".encode()),
         "native-dead-text-alias-frames": Case(f"""
 noinline join(str a, str b) {{ return a+b }}
 noinline measure(str a, str b) {{

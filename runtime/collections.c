@@ -25,26 +25,6 @@ int compare_value(Type t, Value a, Value b) {
     return (a.length > b.length) - (a.length < b.length);
 }
 
-void rt_compare_numbers(State *s, Value *dst, Value *a, Value *b, unsigned info) {
-    (void)s;
-    Type type = element(info & 255);
-    Operator op = (info >> 8) & 255;
-    bool result;
-    if (op == CONTAINS) {
-        int64_t i = 0;
-        while (i < b->length && compare_numbers(type, a->bits, list_value(*b, i, type).bits)) ++i;
-        result = (i < b->length) != (info >> 16 != 0);
-    } else {
-        int order = 0;
-        int64_t length = a->length < b->length ? a->length : b->length;
-        for (int64_t i = 0; i < length && !order; ++i)
-            order = compare_numbers(type, list_value(*a, i, type).bits, list_value(*b, i, type).bits);
-        if (!order) order = (a->length > b->length) - (a->length < b->length);
-        result = relation(op, order);
-    }
-    replace(dst, number(result));
-}
-
 void rt_compare(State *s, Value *dst, Value *a, Value *b, unsigned info) {
     (void)s;
     Type type = instruction_type(info);
@@ -273,20 +253,6 @@ int rt_remove(State *s, Value *dst, Value *base, Value *index, unsigned flags) {
     unsigned char *start = data(*base) + pos * base->stride;
     __builtin_memmove(start, start + base->stride, (size_t)((base->length - pos) * base->stride));
     replace(dst, removed);
-    return OK;
-}
-
-int rt_extreme(State *s, Value *dst, Value *base, Value *unused, unsigned info) {
-    (void)unused;
-    Type type = element(info & 255);
-    int order = info >> 8 == MINIMUM ? 1 : -1;
-    if (!base->length) return failure(s, R_ABSENT);
-    uint64_t result = list_value(*base, 0, type).bits;
-    for (int64_t i = 1; i < base->length; ++i) {
-        uint64_t next = list_value(*base, i, type).bits;
-        if (compare_numbers(type, result, next) == order) result = next;
-    }
-    replace(dst, number(result));
     return OK;
 }
 

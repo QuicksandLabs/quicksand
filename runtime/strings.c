@@ -221,27 +221,6 @@ static int64_t occurrences(Value text, const Pattern *pattern) {
     return span_occurrences(span_of(text), pattern);
 }
 
-int rt_find_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
-    Type t = element(type);
-    for (int64_t i = 0; i < v->length; ++i) {
-        if (!compare_numbers(t, list_value(*v, i, t).bits, pattern->bits)) {
-            replace(dst, number((uint64_t)i));
-            return OK;
-        }
-    }
-    return failure(s, R_ABSENT);
-}
-
-int rt_count_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
-    (void)s;
-    Type t = element(type);
-    uint64_t hits = 0;
-    for (int64_t i = 0; i < v->length; ++i)
-        hits += !compare_numbers(t, list_value(*v, i, t).bits, pattern->bits);
-    replace(dst, number(hits));
-    return OK;
-}
-
 int rt_find(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
     for (int64_t i = 0; i < v->length; ++i) {
         if (!compare_value(element(type), list_value(*v, i, element(type)), *pattern)) {
