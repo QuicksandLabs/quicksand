@@ -559,6 +559,28 @@ tainted int64 total=0
 for i in 1..{loops} {{v=choose(a,b,(i&1)==0);total+=v.len()+v[0]}}
 print(total)
 """,f"{100*(loops//2)+103*((loops+1)//2)}\n".encode(),b"xabc\nydef\n"),
+        "native-caller-piece-result-split": Case(f"""
+noinline parts(tainted str text) {{return text[1:].split(",")}}
+noinline relay(tainted str text) {{return parts(text)}}
+text=read_line(stdin)
+tainted int64 total=0
+for i in 1..{loops} {{
+    p=relay(text)
+    total+=p.len()+p[0].len()+p[1].len()
+}}
+print(total)
+""",f"{8*loops}\n".encode(),b"xabc,def\n"),
+        "native-caller-piece-result-lines16": Case(f"""
+noinline parts(tainted utf16 text) {{return text[1:].lines()}}
+noinline relay(tainted utf16 text) {{return parts(text)}}
+text=utf16(read_line(stdin))+utf16("\\ndef")
+tainted int64 total=0
+for i in 1..{loops} {{
+    p=relay(text)
+    total+=p.len()+p[0].len()+p[1].len()
+}}
+print(total)
+""",f"{8*loops}\n".encode(),b"xabc\n"),
         "native-parameter-piece-list": Case(f"""
 noinline measure(tainted str text) {{
     p=text.split(",")

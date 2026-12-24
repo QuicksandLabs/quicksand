@@ -3524,7 +3524,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             Storage source = e->function->storage[op->a];
             if (e->function->typed_piece_result) {
                 if (!source.view_list_home || !source.view_list_borrowed_source ||
-                    !source.view_list_unique || source.view_list_alias) fatal("invalid static piece result");
+                    !source.view_list_unique || source.view_list_alias) fatal("invalid native piece result");
             } else if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed collection result");
             if (e->function->typed_list_unique_result && !source.unique_owner)
                 fatal("native scalar list result is not a unique owner");

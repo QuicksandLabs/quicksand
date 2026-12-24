@@ -8,6 +8,19 @@
 extern unsigned nondet_unsigned(void);
 
 int main(void) {
+    // A one-origin aggregate result uses exactly its declared flattened
+    // argument slot. Reject ambiguous, absent and out-of-range masks.
+    uint64_t mask = ((uint64_t)nondet_unsigned() << 32) | nondet_unsigned();
+    int base = (int)(nondet_unsigned() & INT_MAX);
+    int count = (int)(nondet_unsigned() % 65);
+    int slot = text_loan_single_slot(mask, base, count);
+    if (slot) {
+        assert(base > 0 && slot >= base && slot - base < count && slot - base < 64);
+        assert(mask == (UINT64_C(1) << (slot - base)));
+    } else if (mask && !(mask & (mask - 1))) {
+        int bit = __builtin_ctzll(mask);
+        assert(base <= 0 || bit >= count || base > INT_MAX - bit);
+    }
     // Two alternative owners may share one borrowed pointer/length only
     // when both owners are definitely live on every reachable input edge.
     unsigned char a0 = (unsigned char)(nondet_unsigned() % 3);

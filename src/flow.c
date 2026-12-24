@@ -1504,11 +1504,12 @@ static void drop_after(Instruction *after, int slot) {
     after->next = op;
 }
 
-enum { LOCAL_TEXT_VIEW = 1, LOCAL_TEXT_VIEWS = 2 };
+enum { LOCAL_TEXT_VIEW = 1, LOCAL_TEXT_VIEWS = 2, LOCAL_RESULT_VIEWS = 3 };
 
 static unsigned straight_text_loan(Instruction *op) {
     if (!op->a || !op->dst) return 0;
     if (text_result_loan_sources(op)) return LOCAL_TEXT_VIEW;
+    if (text_piece_result_loan_sources(op)) return LOCAL_RESULT_VIEWS;
     if (op->op == VIEW && string(instruction_type(op->imm)) && !op->c) return LOCAL_TEXT_VIEW;
     if (op->op != STRING_OP || !string(op->imm >> 8)) return 0;
     unsigned method = op->imm & 255;
@@ -1539,7 +1540,7 @@ static bool local_text_step(Instruction *op) {
         // can return aliases, update receivers or carry pointer duties are
         // not part of this local lifetime proof, except the explicit
         // single caller-origin loan handled below.
-        if (text_result_loan_sources(op)) return true;
+        if (any_text_result_loan_sources(op)) return true;
         if (!op->callee || op->dispatch || op->writes_receiver || inline_call(op) ||
             op->callee->pointers || op->callee->resources || op->callee->result_text_view ||
             op->callee->text_result_aliases) return false;
@@ -1616,7 +1617,7 @@ static void local_text_anchors(Graph *g, Instance *fn) {
         if (op->op == FINISH && op->a)
             for (int j = 0; j < value_slots(op->imm); ++j)
                 if (anchors[op->a + j]) return;
-        uint64_t call_sources = text_result_loan_sources(op);
+        uint64_t call_sources = any_text_result_loan_sources(op);
         if (op->op == INVOKE)
             for (int j = 0; j < call_inputs(op); ++j)
                 if (anchors[op->a + j] && !text_result_loan_has_source(op, call_sources, op->a + j)) return;
@@ -1653,7 +1654,7 @@ static void local_text_anchors(Graph *g, Instance *fn) {
                 if (extra) extra[op->dst] = extra[source];
             }
             kinds[op->dst] = (unsigned char)kind;
-        } else if (op->op == GET && kinds[op->a] == LOCAL_TEXT_VIEWS) {
+        } else if (op->op == GET && (kinds[op->a] == LOCAL_TEXT_VIEWS || kinds[op->a] == LOCAL_RESULT_VIEWS)) {
             anchors[op->dst] = anchors[op->a];
             if (extra) extra[op->dst] = extra[op->a];
             kinds[op->dst] = LOCAL_TEXT_VIEW;

@@ -224,7 +224,8 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
                           op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",
                           op->callee->typed_list_result ? ", packed list result" : "",
-                          op->callee->typed_piece_result ? ", unique static text piece result" : "",
+                          op->callee->typed_piece_result ? (op->callee->text_result_aliases ? ", unique caller-borrowed text piece result" :
+                          ", unique static text piece result") : "",
                           op->callee->typed_table_result == TABLE_RESULT_OWNED_TEXT ? ", unique native table result (owned text)" :
                           op->callee->typed_table_result == TABLE_RESULT_STATIC_TEXT ? ", unique native table result (static text)" :
                           op->callee->typed_table_result ? ", unique native table result" : "",

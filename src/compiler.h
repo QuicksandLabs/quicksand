@@ -1102,6 +1102,7 @@ bool native_unique_text_result_candidates(Program *program);
 void select_native_unique_text_results(Program *program);
 bool native_unique_list_result_candidates(Program *program);
 bool native_piece_result_candidates(Program *program);
+void prepare_native_piece_results(Program *program);
 void select_native_piece_results(Program *program);
 void select_native_unique_list_results(Program *program);
 void select_native_cells(Program *program);

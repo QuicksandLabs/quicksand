@@ -678,20 +678,22 @@ void analyze(Program *program) {
     resolve_stack_arguments(program);
     infer_table_result_loans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
-    bool post_flow_arguments = typed_argument_flow_candidates(program);
+    bool piece_results = native_piece_result_candidates(program);
+    bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program);
     if (!post_flow_arguments) select_typed_arguments(program);
     bool cells = projected_cell_candidates(program);
     bool tables = native_table_call_candidates(program);
     bool text_results = native_unique_text_result_candidates(program);
     bool list_results = native_unique_list_result_candidates(program);
-    bool piece_results = native_piece_result_candidates(program);
     if (cells || tables || text_results || list_results || piece_results || post_flow_arguments) {
         parallel(program, prepare_instance);
         if (post_flow_arguments) {
             // Borrowed results need exact scheduled owner deaths and
             // aggregate packets need the expanded per-leaf copies. Select
             // closed ABI components after flow, before frame layout, once.
+            if (piece_results) prepare_native_piece_results(program);
             select_typed_arguments(program);
+            if (piece_results) select_native_piece_results(program);
             cells = projected_cell_candidates(program);
             tables = native_table_call_candidates(program);
             text_results = native_unique_text_result_candidates(program);
@@ -701,7 +703,6 @@ void analyze(Program *program) {
         if (tables) select_native_table_calls(program);
         if (text_results) select_native_unique_text_results(program);
         if (list_results) select_native_unique_list_results(program);
-        if (piece_results) select_native_piece_results(program);
         parallel(program, finish_instance);
     } else parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);

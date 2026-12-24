@@ -2,6 +2,17 @@
 #define QS_TEXT_LOAN_H
 
 #include <stdbool.h>
+#include <stdint.h>
+#include <limits.h>
+
+/* A one-origin result borrows precisely one flattened packet slot. An
+ * absent, ambiguous or invalid bitmap cannot name a native owner home. */
+static inline int text_loan_single_slot(uint64_t mask, int first, int count) {
+    if (!mask || (mask & (mask - 1)) || first <= 0 || count <= 0) return 0;
+    int bit = __builtin_ctzll(mask);
+    if (bit >= count || first > INT_MAX - bit) return 0;
+    return first + bit;
+}
 
 /* Definite owner liveness across a forward control-flow join.
  * 0 is unreachable, 1 may be dead, 2 is definitely live. */

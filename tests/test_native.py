@@ -3360,6 +3360,93 @@ match fail() {err(e) => print(e)}
         self.source('noinline bad(){s=read_line(stdin);return s.split(",")}\nprint(bad()[0])')
         self.assertIn(b"cannot escape its local owner",self.command("check",status=1).stderr)
 
+    def test_unique_caller_borrowed_piece_results_and_loop_lifetimes(self):
+        self.source("""
+noinline parts(tainted str text) {return text[1:].split(",")}
+noinline relay(tainted str text) {return parts(text)}
+run() {
+    text=read_line(stdin)
+    tainted int64 total=0
+    for i in 1..20 {
+        p=relay(text)
+        total+=p.len()+p[0].len()+p[1].len()
+    }
+    print(total)
+}
+run()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"xabc,def\n").stdout,b"160\n")
+            report=self.command("lower",*flags).stdout
+            for name in (b"relay",b"parts"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI, unique caller-borrowed text piece result",report)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"rt_split_unique_view_list_span",b"rt_move_unique_packed",b"rt_release_unique_packed_frame"):
+                self.assertIn(b"<"+helper,listing)
+            for helper in (b"rt_move_whole_text",b"rt_copy_whole_text",b"rt_drop_whole_text",b"rt_result",
+                           b"rt_copy",b"rt_drop",b"rt_move_packed",b"rt_copy_packed",b"rt_drop_packed"):
+                self.assertNotIn(b"<"+helper+b">",listing)
+        self.source(r"""
+noinline parts(tainted utf16 text) {return text[1:].lines()}
+noinline relay(tainted utf16 text) {return parts(text)}
+run() {
+    text=utf16(read_line(stdin))+utf16("\nβ")
+    v=text[0:]
+    p=relay(v)
+    print(p.len(),p[0],p[-1],p.join(utf16("|")))
+}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"xabc\n").stdout,"2 abc β abc|β\n".encode())
+        report=self.command("lower").stdout
+        for name in (b"relay",b"parts"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, unique caller-borrowed text piece result, 16-byte borrowed text span",report)
+        self.source("""
+noinline choose(tainted str text,bool b) {if b {return text.split(",")};return "x,y".split(",")}
+run() {
+    s=read_line(stdin)
+    a=choose(s,true)
+    b=choose(s[1:],false)
+    print(a[0],b[0],b[1])
+    s[0]=(uint8)90
+    print(s)
+}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"abc,def\n").stdout,b"abc x y\nZbc,def\n")
+        self.assertIn(b"noinline choose, typed argument frame ABI, unique caller-borrowed text piece result",
+                      self.command("lower").stdout)
+        self.source("""
+noinline parts(tainted str text) {return text.split(",")}
+noinline lookup(tainted str text,int n) {p=parts(text);return p[n].len()}
+s=read_line(stdin)
+match lookup(s,3) {ok(v)=>print(v) panic(e)=>print(e)}
+match lookup(s,0) {ok(v)=>print(v) panic(e)=>print(e)}
+print(s)
+""")
+        self.assertEqual(self.command("run",stdin=b"abc,def\n").stdout,b"OutOfBounds\n3\nabc,def\n")
+        self.assertIn(b"noinline parts, typed argument frame ABI, unique caller-borrowed text piece result",
+                      self.command("lower").stdout)
+        self.source("""
+noinline parts(tainted str text) {return text.split(",")}
+noinline show(tainted str text) {print(text)}
+s=read_line(stdin)
+p=parts(s)
+show(p[0])
+print(parts(s)[1])
+""")
+        self.assertEqual(self.command("run",stdin=b"abc,def\n").stdout,b"abc\ndef\n")
+        self.assertNotIn(b"noinline parts, typed argument frame ABI",self.command("lower").stdout)
+        self.source("""
+noinline parts(tainted str text) {return text.split(",")}
+s=read_line(stdin)
+p=parts(s)
+s[0]=(uint8)90
+print(p[0])
+""")
+        self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
+
     def test_unique_packed_list_results_transfer_across_calls(self):
         self.source("""
 noinline make(int n) { return [n,n+1,n+2] }
