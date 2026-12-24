@@ -3,6 +3,7 @@
 #include "context_db.h"
 #include "native_ops.h"
 #include "type_relation_bits.h"
+#include "type_relation_sparse.h"
 #include "principal_effects.h"
 #include "principal_spread.h"
 #include "check.h"
@@ -13,7 +14,10 @@
 #include <string.h>
 #include <stdlib.h>
 
-enum { SOLVER_TYPES = TYPE_RELATION_TERMS, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
+// The inline relation remains small; only large graphs acquire a sparse
+// edge index. Keep an explicit resource ceiling rather than a 512-term
+// accidental language subset.
+enum { SOLVER_TYPES = 32768, SOLVER_EDGES = 131072, SOLVER_WORK = 1 << 22 };
 
 typedef struct {
     TypeTerm term;
@@ -77,6 +81,8 @@ typedef struct CallableEffect {
 struct TypeSolver {
     TypeSlot *nodes;
     Bound *edges;
+    uint64_t *sparse_edges;
+    unsigned sparse_count, sparse_capacity;
     EffectRow *rows;
     CallableEffect *call_effects;
     DeferredApplication *deferred_applications;
@@ -207,10 +213,46 @@ static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
     return id;
 }
 
+static bool solver_relation_seen(const TypeSolver *s, TypeTermId lower, TypeTermId upper) {
+    if (upper < TYPE_RELATION_TERMS)
+        return type_relation_seen(s->nodes[lower].seen, upper);
+    if (!s->sparse_capacity) return false;
+    uint64_t key = type_relation_key(lower, upper);
+    size_t at = type_relation_sparse_slot(s->sparse_edges, s->sparse_capacity, key);
+    return at < s->sparse_capacity && s->sparse_edges[at] == key;
+}
+
+static void solver_relation_mark(TypeSolver *s, TypeTermId lower, TypeTermId upper) {
+    if (upper < TYPE_RELATION_TERMS) {
+        type_relation_mark(s->nodes[lower].seen, upper);
+        return;
+    }
+    if (!s->sparse_capacity || s->sparse_count >= s->sparse_capacity / 2) {
+        unsigned capacity = s->sparse_capacity ? s->sparse_capacity * 2 : 1024;
+        uint64_t *keys = allocate((size_t)capacity * sizeof(*keys));
+        for (unsigned j = 0; j < s->sparse_capacity; ++j) {
+            uint64_t key = s->sparse_edges[j];
+            if (!key) continue;
+            size_t at = type_relation_sparse_slot(keys, capacity, key);
+            if (at >= capacity) fatal("invalid sparse type relation growth");
+            keys[at] = key;
+        }
+        s->sparse_edges = keys;
+        s->sparse_capacity = capacity;
+    }
+    uint64_t key = type_relation_key(lower, upper);
+    size_t at = type_relation_sparse_slot(s->sparse_edges, s->sparse_capacity, key);
+    if (at >= s->sparse_capacity) fatal("invalid sparse type relation insertion");
+    if (!s->sparse_edges[at]) {
+        s->sparse_edges[at] = key;
+        ++s->sparse_count;
+    }
+}
+
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site) {
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     TypeSlot *a = &s->nodes[lower], *b = &s->nodes[upper];
-    if (lower == upper || type_relation_seen(a->seen, upper)) return;
+    if (lower == upper || solver_relation_seen(s, lower, upper)) return;
     if (s->edge_count == SOLVER_EDGES) error(site, "type solver constraint limit reached");
     if (s->edge_count == s->edge_capacity) {
         unsigned capacity = s->edge_capacity * 2;
@@ -220,7 +262,7 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
         s->edges = edges;
         s->edge_capacity = capacity;
     }
-    type_relation_mark(a->seen, upper);
+    solver_relation_mark(s, lower, upper);
     unsigned edge = s->edge_count++;
     s->edges[edge] = (Bound){lower, upper, b->incoming, a->outgoing, site};
     a->outgoing = b->incoming = edge;
@@ -476,7 +518,8 @@ unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open) {
 // unknown effect tail if every such parameter is grounded in arrow bounds.
 static void solve_callable_effects(TypeSolver *s) {
     if (!s->call_effects) return;
-    bool grounded[SOLVER_TYPES] = {0};
+    bool local[TYPE_RELATION_TERMS] = {0};
+    bool *grounded = s->node_count <= TYPE_RELATION_TERMS ? local : allocate(s->node_count * sizeof(*grounded));
     for (unsigned e = 1; e < s->edge_count; ++e) {
         Bound edge = s->edges[e];
         if (s->nodes[edge.lower].term.kind == FUNCTION_SHAPE &&
@@ -596,8 +639,11 @@ static void solve_effect_rows(TypeSolver *s) {
     if (!s->row_count) return;
     /* Inclusion only adds known labels, deferred reason labels or an open tail. Cycles converge without
        treating an unbound callback as pure or executing any of its code. */
-    EffectRowId queue[SOLVER_TYPES];
-    bool pending[SOLVER_TYPES] = {0};
+    EffectRowId local_queue[TYPE_RELATION_TERMS];
+    bool local_pending[TYPE_RELATION_TERMS] = {0};
+    unsigned capacity = s->row_count ? s->row_count : 1;
+    EffectRowId *queue = capacity <= TYPE_RELATION_TERMS ? local_queue : allocate((size_t)capacity * sizeof(*queue));
+    bool *pending = capacity <= TYPE_RELATION_TERMS ? local_pending : allocate((size_t)capacity * sizeof(*pending));
     unsigned head = 0, length = 0;
     for (EffectRowId id = 0; id < s->row_count; ++id) {
         if (!s->rows[id].mask && !s->rows[id].reasons && !s->rows[id].deferred_reasons && !s->rows[id].open &&
@@ -607,7 +653,7 @@ static void solve_effect_rows(TypeSolver *s) {
     }
     while (length) {
         EffectRowId id = queue[head];
-        head = (head + 1) % SOLVER_TYPES;
+        head = (head + 1) % capacity;
         --length;
         pending[id] = false;
         const EffectRow *from = &s->rows[id];
@@ -627,7 +673,7 @@ static void solve_effect_rows(TypeSolver *s) {
             into->open |= from->open;
             if (pending[flow->into]) continue;
             pending[flow->into] = true;
-            queue[(head + length++) % SOLVER_TYPES] = flow->into;
+            queue[(head + length++) % capacity] = flow->into;
         }
     }
     for (EffectRowId id = 0; id < s->row_count; ++id) {

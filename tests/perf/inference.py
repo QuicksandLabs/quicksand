@@ -94,6 +94,11 @@ def workloads(scale):
         "annotated scalar storage": "pick(bool flag, int a, int b) { mut int x = a; if flag { x = b }; return x }\n"
         "flag = int.parse(read_line(stdin)) != 0\n" +
         "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(400 * scale)),
+        "large flat constraint graph": "grow(bool skip, wrap int x) { if !skip {\n" +
+        "\n".join(f"x += {n}" for n in range(721 * scale)) + "\n}; return x }\nprint(grow(true,3),grow(false,7))",
+        "many instantiated call constraints": "\n".join(
+            [f"noinline step{n}(int x) {{ return x+{n} }}" for n in range(min(1024 * scale, 2048))] +
+            ["main() {", "x=0"] + [f"x += step{n}(0)" for n in range(min(1024 * scale, 2048))] + ["print(x)", "}"]),
         "many distinct functions": "\n".join(f"choose{n}(flag, a, b) {{ return a if flag else b }}\n"
                                                f"print(choose{n}(true, {n}, {n + 1}))"
                                                for n in range(180 * scale)),

@@ -125,6 +125,25 @@ print(change(4),scan(),next_word(copy(r)),upgrade(a),s,r,a)
         self.source('bad() { let xs=[1,2]; for x in xs { x++ }; return xs }\nprint(bad())')
         self.command("check","--require-algebraic-result",status=1)
 
+    def test_large_constraint_graph_keeps_sparse_high_term_edges(self):
+        updates="\n".join(f"x += {i}" for i in range(721))
+        source=f"grow(bool skip, wrap int x) {{ if !skip {{ {updates} }}; return x }}\nprint(grow(true,3),grow(false,7))"
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"3 259567\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        count=1024
+        source="\n".join([f"noinline step{i}(int x) {{ return x+{i} }}" for i in range(count)]+
+            ["main() {","x=0"]+[f"x += step{i}(0)" for i in range(count)]+["print(x)","}"])
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"523776\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+
     def test_long_binary_spine_preserves_left_to_right_constraints(self):
         count=64
         params=", ".join(f"int x{i}" for i in range(count))
