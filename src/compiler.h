@@ -55,7 +55,7 @@ typedef enum {
     COMPTIME, CPU_DISPATCH, PRECHECK, RELEASE, TABLE_LITERAL, ISEL, SELECTION_BLOCK, ENCODING_BLOCK,
     SPREAD, OBJECTIVE, GOTO, GOTO_LABEL, BECOME, HOIST, UNSWITCH, APPLY, THREAD_SCOPE, TRANSACTION_BODY,
     PARALLEL_LOOP, SPAWN, AWAIT, ATOMIC_DECL, ADDRESS_OF, DEREFERENCE, NEW_NODE, PROPERTY, ASSUME, EVENT, NOTE, PIN_CASE, LAMBDA,
-    GENERATOR, FOR_CLAUSE
+    GENERATOR, FOR_CLAUSE, PERFORM
 } Kind;
 
 enum { BUILD_LIST, BUILD_DICT, BUILD_SET, BUILD_FLAT_DICT, BUILD_FLAT_SET };
@@ -158,9 +158,16 @@ typedef struct RefinementScope {
     Type *types;
 } RefinementScope;
 
+typedef struct HandlerArm {
+    Token *operation;
+    Function *function;
+    struct HandlerArm *next;
+} HandlerArm;
+
 struct Record {
     Token *name;
     Module *module;
+    HandlerArm *arms;
     struct Quantity *quantity;
     struct RecordApplication *application;
     Type type, *flat, tag_type;

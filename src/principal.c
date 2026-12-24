@@ -2105,6 +2105,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (indirect) type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
+    case PERFORM: {
+        if (scope->contract || scope->in_default) error(n->name, "a contract cannot perform an operation");
+        for (Node *arg = n->b; arg; arg = arg->next) {
+            if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "this operation argument in principal inference");
+            expression_type(s, scope, arg->a, depth + 1);
+        }
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return type_variable(s->solver, n->name);
+    }
     case AWAIT: {
         if (scope->contract || scope->in_default || !scope->early_return)
             error(n->token, "a task needs an executable body");

@@ -508,6 +508,7 @@ void bind_reverse_iterator(Check *s, Node *assignment);
 void bind_range_generator(Check *s, Node *assignment);
 Ref next_range_generator(Check *s, Node *n, Variable *variable);
 bool iterate_stored_generator(Check *s, Node *loop);
+Ref perform_call(Check *s, Node *n);
 Ref index_value(Check *s, Node *n, bool *relative);
 Ref loop_limit(Check *s, Node *bound, bool *bounded);
 void charge_iteration(Check *s, Node *bound, Ref remaining, bool count_work);

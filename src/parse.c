@@ -1072,6 +1072,13 @@ static Node *primary(Parser *p) {
         return n;
     }
     if (is(t, "become")) error(t, "become is only valid as a tail statement");
+    if (is(t, "perform") && ahead(p, 1)->kind == NAME && is(ahead(p, 2), "(")) {
+        ++p->at;
+        Node *n = node(PERFORM, p->at);
+        n->name = name(p, false);
+        n->b = arguments(p, false);
+        return n;
+    }
     if (take(p, "spawn") || take(p, "await")) {
         Node *n = node(is(t, "spawn") ? SPAWN : AWAIT, t);
         n->a = expression(p, 14);
@@ -1760,7 +1767,8 @@ static Scope *settings(Parser *p, Token *t, bool test) {
             p->function->all_variants = p->function->cpu_regions = p->program->cpu_regions = true;
             continue;
         }
-        b->kind = slot_index(b->slot);
+        b->kind = builtin_slot(b->slot) ? slot_index(b->slot) : HANDLER_SLOT;
+        if (b->kind == HANDLER_SLOT && b->scope) unsupported(first, "a named or scoped handler override");
         if ((b->kind == BUDGET_SLOT || b->kind == AUTHORITY_SLOT) && (b->scope || test))
             error(first, "a restriction cannot be overridden");
         expect(p, "=");
@@ -3204,6 +3212,83 @@ static void linear_header(Parser *p) {
     r->destroyers = head;
 }
 
+static bool resume_call(Node *n, Token *k) {
+    if (n && n->kind == EVAL) n = n->a;
+    return n && n->kind == CALL && n->a && n->a->kind == IDENT && !n->a->name && is(n->a->token, k->text) &&
+           !n->name;
+}
+
+static Node *resumed(Node *call) {
+    if (call->kind == EVAL) call = call->a;
+    Node *result = node(RETURN, call->token);
+    if (!call->b) return result;
+    if (call->b->next || call->b->name || call->b->a->kind == SPREAD)
+        error(call->token, "a continuation is resumed with at most one value");
+    result->a = call->b->a;
+    return result;
+}
+
+static Function **handler_arms(Parser *p, Record *r, Function **tail) {
+    Token *open = ++p->at;
+    expect(p, "{");
+    if (r->arms) error(open - 1, "duplicate handle block");
+    if (generic_record(r)) unsupported(open - 1, "a handle block in a generic record");
+    HandlerArm **arms = &r->arms;
+    while (!take(p, "}")) {
+        if (take(p, ";")) continue;
+        if (p->at->kind == END) error(open, "unclosed handle block");
+        Token *operation = name(p, false);
+        for (HandlerArm *other = r->arms; other; other = other->next)
+            if (is(other->operation, operation->text)) error(operation, "duplicate handler arm '%s'", operation->text);
+        Function *f = allocate(sizeof(Function));
+        f->start = operation;
+        f->module = p->module;
+        f->name = allocate(sizeof(Token));
+        *f->name = *operation;
+        f->name->text = format("%s.%s", r->name->text, operation->text);
+        f->name->length = (uint32_t)strlen(f->name->text);
+        Function *owner = p->function;
+        p->function = f;
+        if (!is(p->at, "(")) error(p->at, "expected '(' after the operation '%s'", operation->text);
+        parameters(p, f);
+        expect(p, ",");
+        Token *k = name(p, false);
+        expect(p, "=>");
+        Token *first = p->at;
+        Node *last;
+        if (is(p->at, "{")) {
+            f->body = block(p);
+            Node **at = &f->body->a;
+            while (*at && (*at)->next) at = &(*at)->next;
+            last = *at;
+            if (!resume_call(last, k)) unsupported(first, "a handler arm that does not end by resuming its continuation");
+            *at = resumed(last);
+        } else {
+            last = expression(p, 1);
+            if (!resume_call(last, k)) unsupported(first, "a handler arm that does not end by resuming its continuation");
+            f->body = node(BLOCK, first);
+            f->body->a = resumed(last);
+        }
+        f->end = p->at;
+        p->function = owner;
+        unsigned uses = 0;
+        for (Token *at = first; at < f->end; ++at) {
+            if (at->kind == NAME && is(at, k->text)) ++uses;
+            if (is(at, "return")) unsupported(at, "leaving a handler arm without resuming its continuation");
+        }
+        if (uses != 1) unsupported(k, "a continuation used other than as the arm's final resume");
+        HandlerArm *arm = allocate(sizeof(HandlerArm));
+        *arm = (HandlerArm){.operation = operation, .function = f};
+        *arms = arm;
+        arms = &arm->next;
+        *tail = f;
+        tail = &f->next;
+        terminate(p);
+    }
+    if (!r->arms) error(open, "a handle block needs at least one arm");
+    return tail;
+}
+
 static Function **record_body(Parser *p, Function **tail, bool hidden) {
     Token *kind = p->at++;
     Token *t = name(p, false);
@@ -3272,6 +3357,10 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
             *invariants = clause(p, true);
             invariants = &(*invariants)->next;
             terminate(p);
+            subject = NULL;
+        } else if (is(p->at, "handle") && is(ahead(p, 1), "{")) {
+            if (local) error(first, "a handle block cannot have a visibility modifier");
+            tail = handler_arms(p, r, tail);
             subject = NULL;
         } else if (is(p->at, "test") || example_header(p) || simulation_header(p)) {
             *tail = method = function(p, NULL, local, subject);

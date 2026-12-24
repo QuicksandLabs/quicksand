@@ -540,6 +540,25 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
     return invoke_bound(s, &call_node, f, receiver, values, NULL);
 }
 
+Ref perform_call(Check *s, Node *n) {
+    if (pure_clause(s)) error(n->name, "a contract cannot perform an operation");
+    Ref args[MAX_ARGS];
+    int count = 0;
+    for (Node *arg = n->b; arg; arg = arg->next) {
+        if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread operation arguments");
+        args[count] = value(s, arg->a, UNKNOWN);
+        if (linear(args[count].type)) unsupported(arg->token, "passing a linear value to a handler arm");
+        ++count;
+    }
+    HandlerExit saved;
+    Function *arm = perform_arm(s, n, &saved);
+    if (count != arm->count)
+        error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
+    Ref result = invoke_values(s, n, arm, (Ref){0}, args);
+    leave_handler_arm(s, saved);
+    return result;
+}
+
 static Token *hidden_token(Token *site, const char *text) {
     Token *name = allocate(sizeof(Token));
     *name = *site;

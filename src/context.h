@@ -4,6 +4,7 @@
 #include "compiler.h"
 
 enum { RANDOM_SLOT, ALLOC_SLOT, IO_SLOT, BUDGET_SLOT, AUTHORITY_SLOT, CPU_SLOT, SCHED_SLOT, SLOT_COUNT };
+enum { HANDLER_SLOT = SLOT_COUNT };
 
 typedef struct Binding Binding;
 typedef struct Mock Mock;
@@ -14,6 +15,8 @@ struct Binding {
     Scope *target;
     Node *expression;
     Function *provider;
+    Record *handler;
+    Scope *exit;
     Module *source;
     unsigned kind, region, capacity, cpu, simulated_threads;
     Token *threaded;
@@ -25,7 +28,7 @@ struct Binding {
 struct Scope {
     Module *module;
     Token *name, *token;
-    Binding *bindings;
+    Binding *bindings, *exit;
     bool test;
     int index;
 };
@@ -46,6 +49,14 @@ struct Constraint {
 Constraint *constraint(Program *p, Function *f);
 Scope *new_scope(Program *p, Module *module, Token *t);
 unsigned slot_index(Token *name);
+bool builtin_slot(Token *name);
+typedef struct {
+    Context *context;
+    void *path;
+} HandlerExit;
+
+Function *perform_arm(Check *s, Node *n, HandlerExit *saved);
+void leave_handler_arm(Check *s, HandlerExit saved);
 void prepare_contexts(Program *p);
 void check_mocks(Program *p, Instance *test);
 Instance *mock_contract(Program *p, Function *f, Type *args, int depth, Context *context, unsigned profile);
