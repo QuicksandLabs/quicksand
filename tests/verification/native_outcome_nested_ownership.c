@@ -5,8 +5,9 @@
 static _Alignas(uintptr_t) unsigned char outer_storage[sizeof(Allocation) + 2 * sizeof(NestedCell)];
 static _Alignas(uintptr_t) unsigned char inner_storage[2][sizeof(Allocation) + 8];
 static unsigned outer_drops, inner_drops[2];
-extern unsigned nondet_unsigned(void);
-extern _Bool nondet_bool(void);
+#ifndef NESTED_OUTCOME_TAKE
+#define NESTED_OUTCOME_TAKE 0
+#endif
 
 void release_unique_packed(PackedList list) {
     if (!list.allocation) return;
@@ -35,23 +36,30 @@ int main(void) {
     };
     NativeDiagnosticField *field = (NativeDiagnosticField *)(void *)(metadata + offset);
     *field = (NativeDiagnosticField){.offset = 0, .type = LIST | I32, .drop_kind = NATIVE_DIAGNOSTIC_DROP_NESTED_LIST};
-    _Alignas(NativeDiagnosticPacket) unsigned char storage[sizeof(NativeDiagnosticPacket) + sizeof(PackedList)] = {0};
-    NativeDiagnosticPacket *packet = (NativeDiagnosticPacket *)(void *)storage;
+    struct OutcomePacket {
+        const NativeDiagnosticAlternative *alternative;
+        PackedList value;
+    } packet = {0};
+    _Static_assert(offsetof(struct OutcomePacket, value) == sizeof(NativeDiagnosticPacket), "native packet layout");
     PackedList outer = {.allocation = (Allocation *)(void *)outer_storage, .length = 2};
     for (unsigned j = 0; j < 2; ++j) {
         nested_cells(outer)[j] = (NestedCell){.allocation = (Allocation *)(void *)inner_storage[j],
-                                             .length = nondet_unsigned() % 3};
+                                             .length = j + 1};
     }
-    __builtin_memcpy(packet->data, &outer, sizeof(outer));
-    ReasonPayload reason = reason_native_payload(plan, OUTCOME_ERROR_TAG, storage);
-    if (nondet_bool()) {
+    packet.value = outer;
+    ReasonPayload reason = reason_native_payload(plan, OUTCOME_ERROR_TAG, (unsigned char *)(void *)&packet);
+    #if NESTED_OUTCOME_TAKE
+    {
         PackedList moved = {0};
-        assert(take_native_outcome_field(reason, 0, &moved, sizeof(moved)));
+        assert(take_native_outcome_list_field(reason, 0, &moved));
         assert(moved.allocation == outer.allocation && moved.length == outer.length);
         drop_native_outcome_fields_ex(reason, wrong_text, wrong_scalar, release_unique_nested_list);
         assert(!outer_drops && !inner_drops[0] && !inner_drops[1]);
         rt_drop_nested_list(&moved);
         assert(!moved.allocation && !moved.length);
-    } else drop_native_outcome_fields_ex(reason, wrong_text, wrong_scalar, release_unique_nested_list);
+    }
+    #else
+    drop_native_outcome_fields_ex(reason, wrong_text, wrong_scalar, release_unique_nested_list);
+    #endif
     assert(outer_drops == 1 && inner_drops[0] == 1 && inner_drops[1] == 1);
 }

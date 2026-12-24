@@ -488,7 +488,7 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     // retain and obscure the compiler's single-owner proof.
     bool plain_list = list_depth(input.type) == 1 && !view_list(input.type) &&
                       (integer(cell) || floating(cell) || unqualified(cell) == BOOL);
-    if (clone && (table_type(input.type) || plain_list)) {
+    if (clone && (table_type(input.type) || plain_list || nested_scalar_list_type(input.type))) {
         int dst = slots(s, name, 1);
         fallible(s, emit(s, name, CLONE, dst, input.slot, 0, input.type), ERROR);
         return reference(dst, input.type);

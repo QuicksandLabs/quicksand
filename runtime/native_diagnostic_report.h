@@ -72,15 +72,13 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         native_diagnostic_piece(out, "=", 1);
         #if QS_DIAGNOSTIC_LISTS
         if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST) {
-            PackedList list;
-            __builtin_memcpy(&list, payload + f.offset, sizeof(list));
+            PackedList list = native_outcome_list_field(packet, f.offset);
             native_diagnostic_scalar_list(out, list, element(f.type));
             continue;
         }
         #if QS_DIAGNOSTIC_NESTED_LISTS
         if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_NESTED_LIST) {
-            PackedList list;
-            __builtin_memcpy(&list, payload + f.offset, sizeof(list));
+            PackedList list = native_outcome_list_field(packet, f.offset);
             Type type = list_leaf(f.type);
             native_diagnostic_piece(out, "[", 1);
             for (size_t j = 0; j < list.length; ++j) {
@@ -94,8 +92,7 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         #endif
         #endif
         if (string(f.type)) {
-            const unsigned char *header;
-            __builtin_memcpy(&header, payload + f.offset, sizeof(header));
+            const unsigned char *header = native_outcome_text_field(packet, f.offset);
             if (header) {
                 size_t length = whole_text_length(header);
                 const unsigned char *chars = header + TEXT_PREFIX;

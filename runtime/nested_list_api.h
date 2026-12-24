@@ -5,6 +5,7 @@
 
 int rt_new_nested_list(State *, PackedList *, unsigned);
 int rt_push_nested_list(State *, PackedList *, PackedList *);
+int rt_clone_nested_list(State *, PackedList *, const PackedList *, Type);
 int rt_set_nested_list(State *, PackedList *, PackedList *, uint64_t, unsigned);
 int rt_insert_nested_list(State *, PackedList *, PackedList *, uint64_t, unsigned);
 int rt_pop_nested_list(State *, PackedList *, PackedList *);

@@ -632,6 +632,22 @@ _Static_assert(MAX_STACK < (1u << 27), "native frame offsets fit compiler storag
 /* Tables and packed scalar sequences share the two-word statically unique
  * home, but their payload layouts and operations are distinct. The type
  * exists only in compiler storage metadata. */
+static inline bool native_outcome_scalar_list(Type type) {
+    if (!(type & LIST)) return false;
+    Type item = element(type);
+    return integer(item) || floating(item) || unqualified(item) == BOOL;
+}
+
+static inline bool nested_scalar_list_type(Type type) {
+    Type leaf = list_leaf(type);
+    return list_depth(type) == 2 && !pointer_type(type) && !table_type(type) &&
+           (integer(leaf) || floating(leaf) || unqualified(leaf) == BOOL);
+}
+
+static inline bool native_outcome_list_payload(Type type) {
+    return native_outcome_scalar_list(type) || nested_scalar_list_type(type);
+}
+
 static inline int nested_list_store_operand(Instruction *op) {
     if (!nested_scalar_list_type(instruction_type(op->imm)) || op->c || path_indices(op)) return 0;
     if (op->op == APPEND && !op->b) return op->a;

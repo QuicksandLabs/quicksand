@@ -31,18 +31,21 @@ int main(void) {
     };
     NativeDiagnosticField *field = (NativeDiagnosticField *)(void *)(metadata + offset);
     *field = (NativeDiagnosticField){.offset = 0, .type = LIST | I32, .drop_kind = NATIVE_DIAGNOSTIC_DROP_LIST};
-    _Alignas(NativeDiagnosticPacket) unsigned char storage[sizeof(NativeDiagnosticPacket) + sizeof(PackedList)] = {0};
-    NativeDiagnosticPacket *packet = (NativeDiagnosticPacket *)(void *)storage;
+    struct OutcomePacket {
+        const NativeDiagnosticAlternative *alternative;
+        PackedList value;
+    } packet = {0};
+    _Static_assert(offsetof(struct OutcomePacket, value) == sizeof(NativeDiagnosticPacket), "native packet layout");
     expected = nondet_unsigned();
     PackedList list = {.allocation = &allocation, .length = expected};
-    __builtin_memcpy(packet->data, &list, sizeof(list));
-    ReasonPayload reason = reason_native_payload(plan, OUTCOME_ERROR_TAG, storage);
+    packet.value = list;
+    ReasonPayload reason = reason_native_payload(plan, OUTCOME_ERROR_TAG, (unsigned char *)(void *)&packet);
     PackedList moved = {0}, empty = list;
-    assert(take_native_outcome_field(reason, 0, &moved, sizeof(moved)));
+    assert(take_native_outcome_list_field(reason, 0, &moved));
     assert(moved.allocation == &allocation && moved.length == expected);
-    assert(take_native_outcome_field(reason, 0, &empty, sizeof(empty)));
+    assert(take_native_outcome_list_field(reason, 0, &empty));
     assert(!empty.allocation && !empty.length);
-    assert(!take_native_outcome_field(reason, 1, &empty, sizeof(empty)));
+    assert(!take_native_outcome_list_field(reason, 1, &empty));
     drop_native_outcome_fields(reason, release_text, release_list);
     assert(!released);
     release_list(moved);

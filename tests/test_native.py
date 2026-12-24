@@ -1708,6 +1708,24 @@ broken({index})
 """)
             self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
 
+    def test_native_nested_scalar_list_explicit_clone_is_independent(self):
+        self.source("""
+noinline visit(int n) {
+    mut xs=[[n,n+1],[n+2,n+3]]
+    let ys=copy(xs)
+    xs[0]=[n+10]
+    print(sum(ys[0]),sum(xs[0]),ys[1][0])
+}
+visit(3)
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"7 13 5\n")
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_clone_nested_list>",asm)
+            self.assertNotIn(b"<rt_clone>",asm)
+            self.assertNotIn(b"<rt_copy_packed>",asm)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

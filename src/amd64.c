@@ -2185,6 +2185,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             invoke_helper(e, op, op->op == COPY ? rt_move_nested_list : rt_drop_nested_list);
             return;
         }
+        if (op->op == CLONE) {
+            if (!native_nested_list_home(e->function->storage[op->a])) fatal("nested list clone lacks native source");
+            if (op->reasons) location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, rt_clone_nested_list);
+            if (op->reasons) check(e, op->target);
+            return;
+        }
         int source = nested_list_store_operand(op);
         if (op->op == NEW_LIST || source) {
             location(e, op->token);

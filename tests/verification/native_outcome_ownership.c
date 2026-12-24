@@ -37,12 +37,14 @@ int main(void) {
     fields[1] = (NativeDiagnosticField){.offset=8, .name_length=0, .type=STR, .drop_kind=NATIVE_DIAGNOSTIC_DROP_TEXT};
     fields[2] = (NativeDiagnosticField){.offset=16, .name_length=4, .type=I32};
     fields[3] = (NativeDiagnosticField){.offset=24, .name_length=8, .type=STR};
-    _Alignas(NativeDiagnosticPacket) unsigned char storage[40] = {0};
-    NativeDiagnosticPacket *packet = (NativeDiagnosticPacket *)(void *)storage;
-    unsigned char *first = a, *second = b, *static_header = immortal;
-    __builtin_memcpy(packet->data, &first, WHOLE_SLOT_SIZE);
-    __builtin_memcpy(packet->data + 8, &second, WHOLE_SLOT_SIZE);
-    __builtin_memcpy(packet->data + 24, &static_header, WHOLE_SLOT_SIZE);
+    struct OutcomePacket {
+        const NativeDiagnosticAlternative *alternative;
+        unsigned char *first, *second;
+        uint64_t scalar;
+        unsigned char *static_header;
+    } packet = {.first = a, .second = b, .static_header = immortal};
+    _Static_assert(offsetof(struct OutcomePacket, first) == sizeof(NativeDiagnosticPacket), "native packet layout");
+    unsigned char *storage = (unsigned char *)(void *)&packet;
     ReasonPayload reason = reason_native_payload(plan, OUTCOME_ERROR_TAG, storage);
     replace_native_reason(&reason, plan, OUTCOME_ERROR_TAG, storage);
     assert(reason.address == storage);

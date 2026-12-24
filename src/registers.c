@@ -8417,7 +8417,7 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next) {
         Type type = instruction_type(op->imm);
-        if (op->op == COPY && nested_scalar_list_type(type) && op->a > fn->arguments && op->dst > fn->arguments)
+        if ((op->op == COPY || op->op == CLONE) && nested_scalar_list_type(type) && op->a > fn->arguments && op->dst > fn->arguments)
             text_origin_link(groups, op->a, op->dst);
         if (op->dst <= fn->arguments) continue;
         bool fresh = op->op == NEW_LIST && scalar_list_type(type);
@@ -8484,8 +8484,8 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
         }
         Type type = instruction_type(op->imm);
         bool nested = nested_scalar_list_type(type);
-        if (nested && op->op == COPY && op->a > fn->arguments && op->dst > fn->arguments &&
-            !op->b && !op->c && packed_owner_transfer(op)) {
+        if (nested && (op->op == COPY || op->op == CLONE) && op->a > fn->arguments && op->dst > fn->arguments &&
+            !op->b && !op->c && (op->op == CLONE || packed_owner_transfer(op))) {
             groups[op->dst].defined = true;
             continue;
         }

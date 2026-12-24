@@ -42,14 +42,14 @@ void rt_native_outcome_take_text(State *s, unsigned char **out, unsigned offset)
 
 void rt_native_outcome_take_list(State *s, PackedList *out, unsigned offset) {
     PackedList list;
-    if (!take_native_outcome_field(s->reason, offset, &list, sizeof(list))) __builtin_trap();
+    if (!take_native_outcome_list_field(s->reason, offset, &list)) __builtin_trap();
     release_unique_packed(*out);
     *out = list;
 }
 
 void rt_native_outcome_take_nested_list(State *s, PackedList *out, unsigned offset) {
     PackedList list;
-    if (!take_native_outcome_field(s->reason, offset, &list, sizeof(list))) __builtin_trap();
+    if (!take_native_outcome_list_field(s->reason, offset, &list)) __builtin_trap();
     release_unique_nested_list(*out);
     *out = list;
 }

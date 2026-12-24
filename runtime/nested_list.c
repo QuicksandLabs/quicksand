@@ -39,3 +39,20 @@ int rt_push_nested_list(State *s, PackedList *list, PackedList *source) {
     *source = (PackedList){0};
     return OK;
 }
+
+int rt_clone_nested_list(State *s, PackedList *dst, const PackedList *src, Type type) {
+    PackedList copy = {0};
+    if (rt_new_nested_list(s, &copy, (unsigned)src->length)) return ERROR;
+    for (size_t j = 0; j < src->length; ++j) {
+        NestedCell cell = nested_cells(*src)[j];
+        PackedList item = {cell.allocation, cell.length}, child = {0};
+        if (rt_clone_unique_packed(s, &child, &item, element(type))) {
+            release_unique_nested_list(copy);
+            return ERROR;
+        }
+        nested_cells(copy)[copy.length++] = (NestedCell){child.allocation, child.length};
+    }
+    release_unique_nested_list(*dst);
+    *dst = copy;
+    return OK;
+}

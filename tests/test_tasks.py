@@ -1011,6 +1011,26 @@ apply(sched=Scheduler(threads=WORKERS)) {
         result=self.command("run",status=1)
         self.assertEqual(result.stderr,b"err at line 3: Bad {numbers=[[-3, -2], [-1, 0]], code=-3}\n")
 
+    def test_native_nested_list_explicit_copy_into_outcome(self):
+        self.source("""struct Bad {list(list(int)) numbers;str message}
+noinline worker(int n) {
+    mut xs=[[n,n+1],[n+2]]
+    let copied=copy(xs)
+    xs[0]=[7]
+    print(xs[0][0])
+    return err(Bad(copied,f"at {n}"))
+}
+match worker(-3) {
+    ok(_)=>print("ok")
+    err(Bad b)=>print(sum(b.numbers[0]),sum(b.numbers[1]),b.message)
+    err(_)=>print("other")
+}
+""")
+        self.assertEqual(self.command("run").stdout,b"7\n-5 -1 at -3\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_clone_nested_list>",asm)
+        self.assertIn(b"<rt_native_outcome_take_nested_list>",asm)
+
     def test_native_nested_list_primary_secondary_and_discard(self):
         self.source("""struct Bad {list(list(int)) numbers;int code}
 struct Panic {list(list(int)) numbers;int code}

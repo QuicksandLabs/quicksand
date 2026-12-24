@@ -2784,6 +2784,18 @@ noinline measure(int n) {{
 }}
 print(measure({loops}))
 """,f"{3*loops}\n".encode()),
+        "native-nested-scalar-list-clone": Case("""
+noinline visit(int n) {
+    mut xs=[[n,n+1],[n+2,n+3]]
+    let ys=copy(xs)
+    xs[0]=[n+10]
+    return sum(ys[0])+sum(xs[0])
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)visit(i)}
+print(total)
+""",f"{3*loops*(loops+1)//2+11*loops}\n".encode(),f"{loops}\n".encode()),
         "native-nested-scalar-list-mutation": Case(f"""
 noinline measure(int n) {{
     xs=[[1,2],[3,4],[5]]
