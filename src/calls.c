@@ -603,6 +603,7 @@ static void print_value(Check *s, Token *t, int display, Ref v) {
     if ((record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) || callable_view_rule(list_leaf(v.type)))
         error(t, "cannot print a function value");
     if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
+    if (generator_of(v.type)) error(t, "cannot print a generator, loop over it instead");
     v = refined_value(v);
     Quantity *q = quantity(v.type);
     if (q) {
@@ -1247,6 +1248,9 @@ Ref call(Check *s, Node *n, Type expected) {
             if (!i->qualified && i->module && is(name, i->alias->text)) error(name, "contract requires a pure expression");
     }
     if (f && operator_function(f) && !is(name, "floordiv")) return named_operation(s, n, (Ref){0}, f);
+    if (f && f->yields && !f->receiver && !f->member && !f->implicit && !f->test && !s->yielding && !s->resumable &&
+        !operation_handled(s, hidden_token(name, "Yield")))
+        return generator_value(s, n, f);
     if (f && !operator_function(f)) return invoke(s, n, f, (Ref){0});
     for (Import *i = s->module->imports; i; i = i->next) {
         if (i->qualified || !is(name, i->alias->text)) continue;
@@ -1538,6 +1542,7 @@ Ref method(Check *s, Node *n, Type expected) {
     if (named || list) {
         Variable *v = named ? lookup(s, n->a->token, false) : list;
         if (v && v->generator) return next_range_generator(s, n, v);
+        if (v && named && generator_of(v->ref.type)) return next_paused_generator(s, n, v);
         if (v && named && pool_layout(v->ref.type)) return reset_arena(s, n, v);
         if (v && v->atomic) return atomic_method(s, n, v, NULL);
         if (!v && named && s->module->atomics) {

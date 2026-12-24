@@ -2219,6 +2219,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     type_reason_add(s->solver, scope->effects, ABSENT_MASK);
                     return generator->result;
                 }
+                Function *paused = generator_of(type_single_atom(s->solver, local->type));
+                if (paused) {
+                    if (n->b) error(n->name, "a stored generator only supports .next() without arguments");
+                    type_reason_add(s->solver, scope->effects, ABSENT_MASK);
+                    return paused->yield_typed ? type_atom(s->solver, paused->yield_type, n->name)
+                                               : type_variable(s->solver, n->name);
+                }
             }
         }
         Token *random = principal_standard_call(scope, n, "stdlib", "rand");
@@ -2437,6 +2444,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Record *aggregate = aggregate_target(scope, n, &variant);
         if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
         Function *named = plain_call(scope->function, scope->locals, n);
+        if (named && !spawn && n->kind == CALL && named->yields && !named->receiver && !named->member && !named->test &&
+            !named->implicit) {
+            for (Node *arg = n->b; arg; arg = arg->next) expression_type(s, scope, arg->a, depth + 1);
+            prepare_generator(s->program, named, depth + 1);
+            return type_atom(s->solver, generator_type(named), n->token);
+        }
         if (!named && n->kind == CALL && n->a->kind == IDENT &&
             scope_parameter(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
             unsupported(n->token, "this named application in principal inference");

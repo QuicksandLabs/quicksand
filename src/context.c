@@ -486,6 +486,11 @@ static bool handled_outside(Check *s, Token *operation) {
     return here && here == entry;
 }
 
+bool operation_handled(Check *s, Token *operation) {
+    Binding *b = NULL;
+    return s->program->contexts && handler_arm(s->context, operation, &b);
+}
+
 void remember_call(Check *s, Function *original, Instance *callee) {
     if (!s->program->contexts) return;
     ContextUse *u = use(s);

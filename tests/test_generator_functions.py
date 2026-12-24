@@ -317,8 +317,47 @@ for x in g { print(x) }
         self.reject(source + "for x in down(3) { print(x) }\n", "a generator function that drives itself recursively")
         self.reject(source + "let g = down(3)\nfor x in g { print(x) }\n", "a stored generator that calls itself")
 
+    def test_generators_are_values(self):
+        self.output("""
+squares(int n) {
+    for i in 1..n { perform Yield(i * i) }
+}
+halves(float x) {
+    mut v = x
+    while (v > 0.2) {
+        perform Yield(v)
+        v = v / 2.0
+    }
+}
+pick(bool big) {
+    if (big) { return squares(4) }
+    return squares(2)
+}
+first_two(g) {
+    let h = g
+    let a = h.next() ?? 0
+    let b = h.next() ?? 0
+    return a + b
+}
+let small = pick(false)
+let big = pick(true)
+print(first_two(small), first_two(big))
+let it = big
+print(it.next() ?? -1)
+for x in it { print(x) }
+print(it.next() ?? -1)
+for x in pick(false) { print(x) }
+print(sum(x for x in halves(1.0)))
+let h = halves(2.0)
+print([v * 10.0 for v in h])
+""", "5 5\n1\n4\n9\n16\n-1\n1\n4\n1.75\n[20.0, 10.0, 5.0, 2.5]\n")
+
     def test_stored_generator_limits(self):
-        self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "a stored generator is only consumed by a for loop")
+        self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
+        self.reject("evens(list(int) xs) {\n    for x in xs { perform Yield(x) }\n}\nlet g = evens([1])\nlet h = g\n",
+                    "a stored generator that keeps a list or string argument is only consumed by a for loop or next()")
+        self.reject("evens(list(int) xs) {\n    for x in xs { perform Yield(x) }\n}\nshow(g) { for x in g { print(x) } }\n"
+                    "show(evens([1]))\n", "a generator value whose function takes something other than a declared number or bool")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
                     "for x in g { print(x) }\n", "a loop other than a counted range or a named list")
         self.reject("gen(int n) {\n    let xs = [n, 2]\n    for x in xs { perform Yield(x) }\n}\nlet g = gen(1)\n"
@@ -331,7 +370,7 @@ for x in g { print(x) }
     def test_generator_function_errors(self):
         self.reject("gen() {\n    perform Yield(1)\n    perform Yield(\"two\")\n}\nfor x in gen() { print(x) }\n",
                     "cannot convert str to int")
-        self.reject("gen() { perform Yield(1) }\ngen()\n", "no enclosing handler accepts 'Yield'")
+        self.reject("gen() { perform Yield(1) }\ngen()\n", "calling a generator function as a statement runs nothing")
         self.reject("gen(int n) { perform Yield(n) }\nfor x in gen(1, 2) { print(x) }\n", "'gen' takes 1 argument")
         self.reject("gen() { perform Yield(1, 2) }\nfor x in gen() { print(x) }\n",
                     "a generator yields exactly one value")
