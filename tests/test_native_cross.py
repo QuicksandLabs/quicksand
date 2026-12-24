@@ -239,6 +239,20 @@ print(sample(5))
 print(sample(-3))
 """, "((2, 1), (2, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n((4, 0), (4, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n")
 
+    def test_heap_limits_on_functions_that_do_not_allocate(self):
+        self.output("""
+noinline scale(int n) heap(0) {
+    mut total = 0
+    for i in 0..n { total += i * 3 }
+    return total
+}
+noinline pick(int code) heap(64, static) {
+    if (code > 2) { return code * 2 }
+    return -code
+}
+print(scale(4), pick(1), pick(5))
+""", "30 -1 10\n")
+
     def test_fixed_array_equality(self):
         self.output("""
 noinline same(int8 a[3], int8 b[3]) {
