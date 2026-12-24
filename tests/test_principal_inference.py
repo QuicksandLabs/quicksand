@@ -6,6 +6,47 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_dependent_methods_refinement_cast_and_text_join_results(self):
+        source = """
+generic T, N
+struct Packet {
+    T xs[N]
+    size() { return N }
+    write(T value) { xs[N-1] = value }
+    last() { return xs[N-1] }
+}
+generic T, N
+inspect(Packet(T,N) p) { return p.last(),p.size() }
+mutate(Packet(int,3) p) { p.write(9); return p.last() }
+type Name = str where self.len() > 0 && self.len() <= 8
+greet(Name n) { return f"<{n.upper()}> {n.len()} " + n + "!" }
+read(str s) { return (Name)s }
+length(str s) { return f"label={s}".len() }
+widen(str s) { return utf16(f"label={s}") }
+union Choice { A(); B(int value) }
+tag(Choice c) { return c.tag() }
+print(inspect(Packet([1,2])),inspect(Packet([3,4,5])),mutate(Packet([1,2,3])))
+print(greet("ana"),read("bee"),length("xyz"),tag(B(7)),widen("xyz"))
+match read("") {ok(v)=>print(v) panic(InvariantFailed _)=>print("empty refused")}
+"""
+        self.source(source)
+        expected = b"(2, 2) (5, 3) 9\n<ANA> 3 ana! bee 9 1 label=xyz\nempty refused\n"
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,expected)
+        report = self.command("check","--require-algebraic-result","--inference-all").stdout
+        for result in (b"inspect: algebraic result (int, int)",b"mutate: algebraic result int",
+                       b"greet: algebraic result str",b"read: algebraic result Name",
+                       b"length: algebraic result int",b"tag: algebraic result uint8",b"widen: algebraic result utf16"):
+            self.assertIn(result,report)
+        self.command("build","--no-type-seed","--no-cache")
+        old=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),old)
+        prefix=source.split("generic T, N\ninspect",1)[0]
+        self.source(prefix + 'bad(){p=Packet([1,2]);p.write("wrong")}\nbad()')
+        self.command("check","--require-algebraic-result",status=1)
+        self.source(prefix + 'bad(){let p=Packet([1,2]);p.write(3)}\nbad()')
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_goto_selectors_and_label_flow_have_algebraic_constraints(self):
         source = """
 generic T

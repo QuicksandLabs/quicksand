@@ -569,4 +569,40 @@ theorem differentWorkerArgumentsNotSameHandle {α : Type} (a b : WorkerSignature
   intro same
   exact distinct (congrArg WorkerSignature.arguments same)
 
+/-- For one text encoding family the concrete join chooses the larger
+encoding rank, preserves taint, and selects the immutable span representation
+when either alternative requires one. This describes the closed text
+representation choice, not subtyping between arbitrary nominal records. -/
+theorem textReceiverJoinLeast
+    (leftRank rightRank targetRank : Nat)
+    (leftTaint rightTaint targetTaint leftView rightView targetView : Bool) :
+    (max leftRank rightRank ≤ targetRank ∧
+     IntegritySub (leftTaint || rightTaint) targetTaint ∧
+     IntegritySub (leftView || rightView) targetView) ↔
+    (leftRank ≤ targetRank ∧ rightRank ≤ targetRank ∧
+     IntegritySub leftTaint targetTaint ∧ IntegritySub rightTaint targetTaint ∧
+     IntegritySub leftView targetView ∧ IntegritySub rightView targetView) := by
+  cases leftTaint <;> cases rightTaint <;> cases targetTaint <;>
+    cases leftView <;> cases rightView <;> cases targetView <;>
+    simp [IntegritySub, Nat.max_le]
+
+/-- The dependent method signature is instantiated only from the nominal
+receiver application's complete argument vector. A second receiver with
+different size or type arguments cannot reuse its specialization witness. -/
+structure MethodReceiver (α : Type) where
+  family : Nat
+  arguments : List α
+
+theorem differentMethodReceiversDoNotShareWitness {α : Type}
+    (a b : MethodReceiver α) (different : a.arguments ≠ b.arguments) :
+    a ≠ b := by
+  intro same
+  exact different (congrArg MethodReceiver.arguments same)
+
+theorem appliedMethodUsesExactReceiver {α β : Type}
+    (receiver : MethodReceiver α) (instantiate : List α → β)
+    (bound : List α) (same : bound = receiver.arguments) :
+    instantiate bound = instantiate receiver.arguments := by
+  rw [same]
+
 end Quicksand.PrincipalConstraints

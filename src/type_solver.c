@@ -1178,8 +1178,25 @@ static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
 
 static bool principal_record_item(Type type);
 
-static Type method_parameter(const TypeOperation *op, const Function *f, unsigned offset, unsigned arg) {
+/* A dependent method on a concrete generic record borrows exactly that
+ * record application's type/size arguments. Its own signature is
+ * instantiated with these bindings; no independent method specialization
+ * or guessed size is introduced. */
+static bool applied_method_scheme(const Function *f, Type receiver) {
+    Record *r = record(receiver);
+    return f->scheme && f->scheme->dependent && !f->scheme->dimensions &&
+           generic_record(f->receiver) && r && r->application && !r->application->open &&
+           record_model(r) == f->receiver && r->application->count == f->scheme->count;
+}
+
+static Type method_parameter(const TypeOperation *op, const Function *f, Type receiver,
+                             unsigned offset, unsigned arg) {
     Type type = f->params[offset + arg].type;
+    if (applied_method_scheme(f, receiver)) {
+        TypePattern pattern = f->scheme->parameters[offset + arg];
+        Type open = pattern.variable ? pattern.variable : pattern.application;
+        if (open) type = instantiate_type(op->site, open, (TypeBindings){f->scheme, record(receiver)->application->arguments});
+    }
     return type || !op->requirement ? type : op->requirement->params[arg].type;
 }
 
@@ -1202,7 +1219,8 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
         f = find_method(base, op->method);
         if (f && f->receiver) *offset = 1;
     }
-    if (!f || operator_function(f) || updates_receiver(f) || f->scheme || f->result_names ||
+    if (!f || operator_function(f) || (f->scheme && (!applied_method_scheme(f, receiver) || op->requirement)) ||
+        f->result_names || (updates_receiver(f) && (op->requirement || op->read_only || outer->view_of)) ||
         ((outer->view_of || f->module != op->module) && private_name(f->name)) ||
         (unsigned)f->count < *offset + op->count) return NULL;
     if (op->requirement) {
@@ -1213,10 +1231,10 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
     for (unsigned j = *offset; j < (unsigned)f->count; ++j) {
         const Param *a = &f->params[j];
         unsigned at = j - *offset;
-        Type type = method_parameter(op, f, *offset, at);
+        Type type = method_parameter(op, f, receiver, *offset, at);
         if (!type_atom_set(unqualified(type)) && !string(type) && !type_plain_list(type) &&
             !principal_record_item(unqualified(type))) return NULL;
-        if (a->rest || a->reference || a->atomic || a->shape || (j >= *offset + op->count && !a->value))
+        if ((f->scheme && f->scheme->parameters[j].rule) || a->rest || a->reference || a->atomic || a->shape || (j >= *offset + op->count && !a->value))
             return NULL;
         if (op->requirement) {
             const Param *formal = &op->requirement->params[at];
@@ -1230,10 +1248,10 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
 /* Dynamic callers use the selected contract's defaults, not those
  * declared by an override. Literal defaults have no latent evaluation
  * effects; parse them in the declared parameter representation. */
-static bool method_literal_default(const TypeOperation *op, Function *method, unsigned offset, unsigned position) {
+static bool method_literal_default(const TypeOperation *op, Function *method, Type receiver, unsigned offset, unsigned position) {
     Node *value = method->params[offset + position].value;
     if (!value || !literal(value) || is(value->token, "none")) return false;
-    Type target = method_parameter(op, method, offset, position);
+    Type target = method_parameter(op, method, receiver, offset, position);
     Literal parsed = parse_literal(value, target, UNKNOWN);
     if (!principal_subtype(parsed.type, target, value->token))
         error(value->token, "incompatible method default in principal inference");
@@ -1359,8 +1377,32 @@ static Type table_method_representation(TypeSolver *s, const TypeOperation *op, 
            method == DICT_POP_METHOD ? table_item(receiver) | table_taint(receiver) : VOID;
 }
 
+/* Text expressions can carry distinct concrete lower bounds (for example
+ * ASCII interpolation literals and an arbitrary str fragment). A method
+ * on their materialized text join is not unresolved merely because those
+ * bounds are not identical. Other representation families retain the
+ * ordinary exact receiver requirement. */
+static Type text_lower_join(const TypeSolver *s, TypeTermId id, Token *site) {
+    Type receiver = UNKNOWN;
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+        Type type = refined_value((Ref){.type = type_single_atom(s, lower)}).type;
+        if (type == NEVER) continue;
+        if (!string(type) || (receiver && wide_string(receiver) != wide_string(type))) return UNKNOWN;
+        receiver = type_concrete_join(receiver, type, site);
+    }
+    return receiver;
+}
+
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
-    Type receiver = type_single_atom(s, op->left);
+    Type receiver = refined_value((Ref){.type = type_single_atom(s, op->left)}).type;
+    if (!receiver && !op->requirement) receiver = text_lower_join(s, op->left, op->site);
+    Record *tagged = record(receiver);
+    if (!op->requirement && tagged && tagged->tag_type && !op->count && is(op->method, "tag"))
+        return tagged->tag_type | (receiver & TAINT);
     if (op->reverse_option && (!type_plain_list(receiver) || op->requirement)) return UNKNOWN;
     if (vector_type(receiver) && !op->requirement) {
         bool mask = mask_type(receiver);
@@ -1484,12 +1526,14 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
     if (!f) return UNKNOWN;
     if (constrain) {
         for (unsigned j = 0; j < op->count; ++j) {
-            TypeTermId target = type_atom(s, method_parameter(op, f, offset, j), op->site);
+            TypeTermId target = type_atom(s, method_parameter(op, f, receiver, offset, j), op->site);
             type_require_subtype(s, op->arguments[j], target, op->site);
         }
         for (unsigned j = op->count; j + offset < (unsigned)f->count; ++j)
-            (void)method_literal_default(op, f, offset, j);
+            (void)method_literal_default(op, f, receiver, offset, j);
     }
+    if (applied_method_scheme(f, receiver) && f->scheme->result)
+        return instantiate_type(op->site, f->scheme->result, (TypeBindings){f->scheme, record(receiver)->application->arguments});
     return f->result;
 }
 
@@ -1612,6 +1656,11 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     }
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
+    if ((op->binary && (op->op == ADD || (op->op >= EQ && op->op <= GE))) ||
+        op->formatting || op->text_conversion) {
+        if (!left) left = text_lower_join(s, op->left, op->site);
+        if (op->binary && !right) right = text_lower_join(s, op->right, op->site);
+    }
     if (!left || (op->binary && !right)) return UNKNOWN;
     if (op->link_presence) {
         if (left == NEVER) return NEVER;
@@ -1747,6 +1796,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         }
         if (((integer(a) || floating(a)) && (integer(b) || floating(b))) ||
             ((quantity(left) || quantity(target)) && quantity_principal_convertible(op->site, left, target, true)) ||
+            (record(target) && record(target)->refinement && principal_subtype(a, b, op->site)) ||
             principal_subtype(left, target, op->site))
             return target;
         return UNKNOWN;
@@ -1904,14 +1954,14 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
         for (unsigned j = 0; j < op->count; ++j) {
             const TypeTerm *arg = type_term(s, op->arguments[j]);
             Type actual = type_single_atom(s, op->arguments[j]);
-            Type target = method_parameter(op, method, offset, j);
+            Type target = method_parameter(op, method, receiver, offset, j);
             if (arg->kind == LITERAL_SHAPE) actual = contextual_literal(s, op->arguments[j], target, UNKNOWN).type;
             if (!actual || !principal_subtype(actual, target, op->site)) return NULL;
             args[offset + j] = target;
         }
         for (unsigned j = op->count; j + offset < (unsigned)method->count; ++j) {
-            if (!method_literal_default(op, method, offset, j)) return NULL;
-            args[offset + j] = method_parameter(op, method, offset, j);
+            if (!method_literal_default(op, method, receiver, offset, j)) return NULL;
+            args[offset + j] = method_parameter(op, method, receiver, offset, j);
         }
         *count = (unsigned)method->count;
         return method;
@@ -2084,8 +2134,13 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
             type_reason_defer(s, op->evaluation, (1u << P_INDEX) |
                               (unqualified(index) == U64 ? 1u << P_CAST : 0));
         }
+        if ((op->cast_target || op->dependent_cast) && !op->text_conversion && !op->formatting &&
+            op->has_evaluation && record(result) && record(result)->refinement)
+            type_reason_defer(s, op->evaluation, 1u << P_INVARIANT);
         if (op->text_conversion && op->has_evaluation) {
             Type source = type_single_atom(s, op->left);
+            if (!source) source = text_lower_join(s, op->left, op->site);
+            if (!string(source)) fatal("invalid solved text-conversion operand");
             if (text_width(source) != text_width(result)) {
                 unsigned reasons = 1u << E_MEMORY;
                 if (unqualified(result) == ASCII || unqualified(source) == STR) reasons |= 1u << E_ENCODING;

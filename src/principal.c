@@ -2075,13 +2075,17 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             unsigned source = expression_type(s, scope, n->a, depth + 1);
             unsigned target = generic_layout(s->solver, n->type, scope->formals, n->token);
             type_effect_add(s->solver, scope->effects, 0, true);
-            return type_dependent_cast_operation(s->solver, source, target, scope->function->module, n->token);
+            unsigned cast = type_dependent_cast_operation(s->solver, source, target, scope->function->module, n->token);
+            type_operator_effect_row(s->solver, scope->effects);
+            return cast;
         }
         if (!principal_atom(n->type) || (n->type & LIST) || (record(n->type) && !record(n->type)->refinement && !quantity(n->type)))
             unsupported(n->token, "this explicit cast in principal inference");
         unsigned source = expression_type(s, scope, n->a, depth + 1);
         type_effect_add(s->solver, scope->effects, 0, true);
-        return type_cast_operation(s->solver, source, n->type, scope->function->module, n->token);
+        unsigned cast = type_cast_operation(s->solver, source, n->type, scope->function->module, n->token);
+        type_operator_effect_row(s->solver, scope->effects);
+        return cast;
     }
     case UNARY: {
         if (n->mode == NEG && literal(n) && (!n->a->name || quantity(n->a->type))) return type_literal(s->solver, n);
