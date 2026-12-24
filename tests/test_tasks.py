@@ -331,6 +331,23 @@ apply (sched=Scheduler(threads=WORKERS)) {
         failure = self.command("run","--no-cache",status=1)
         self.assertIn(b"bad void task",failure.stderr)
 
+    def test_never_task_has_no_success_payload(self):
+        source = """
+noinline fail(int n) { panic("failure "+str(n)) }
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn fail(7)
+    match await a { panic(e)=>print(e) }
+    spawn fail(9)
+}
+"""
+        for workers in (1,3):
+            self.source(source.replace("WORKERS",str(workers)))
+            result=self.command("run","--no-cache",status=1)
+            self.assertEqual(result.stdout,b"failure 7\n")
+            self.assertIn(b"failure 9",result.stderr)
+            listing=self.command("lower","--no-cache").stdout
+            self.assertIn(b"spawn task, native word packet, no result payload",listing)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

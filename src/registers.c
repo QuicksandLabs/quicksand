@@ -2076,7 +2076,7 @@ static bool scalar_task_worker(Instance *i, bool pending_test) {
         i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
         i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
-        (i->result != VOID && !task_word_type(i->result)) ||
+        (i->result != VOID && i->result != NEVER && !task_word_type(i->result)) ||
         value_slots(i->result) != i->results || (i->results > 1 && typed_outcome_body(i)))
         return false;
     int slots = 0;
@@ -2085,10 +2085,11 @@ static bool scalar_task_worker(Instance *i, bool pending_test) {
         slots += value_slots(i->args[j]);
     }
     if (slots != i->arguments) return false;
-    bool result = false;
+    bool result = i->result == NEVER;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN || op->op == ARRAY_STORAGE ||
             (op->op == LABEL && expand_loop(op->target))) return false;
+        if (op->op == FINISH && i->result == NEVER) return false;
         if (op->op == FINISH && !op->a && i->result == VOID) result = true;
         if (op->op == FINISH && op->a) {
             if (op->split_result || value_slots(op->imm) != i->results || !task_word_type(op->imm) ||

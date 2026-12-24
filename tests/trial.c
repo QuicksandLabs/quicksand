@@ -280,7 +280,7 @@ static void sim_cases(FILE *input, FILE *output) {
     for (unsigned j = 0; j < SIM_ROUNDS; ++j) {
         assert(fread(&result, sizeof(result), 1, output) == 1);
         assert(result.message == TRIAL_RESULT && !result.status && !result.flags);
-        assert(result.tasks == 2 * SIM_WORKERS + 4 && result.draws && result.observations);
+        assert(result.tasks == 2 * SIM_WORKERS + 5 && result.draws && result.observations);
         for (unsigned i = 0; i < result.draws; ++i) {
             TrialDraw draw;
             assert(fread(&draw, sizeof(draw), 1, output) == 1);
