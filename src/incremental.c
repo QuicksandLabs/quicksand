@@ -1239,6 +1239,7 @@ static void instance_key(Program *p, Instance *i) {
         if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) hash_string(&h, "scheduler-duty-packet");
         if (op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) hash_string(&h, "native-duty-checkpoint");
         if (op->op == GROUP_ENTER || op->op == GROUP_ADD || op->op == GROUP_EXIT) hash_string(&h, "native-thread-group-handle");
+        if (empty_duty_pair(op)) hash_string(&h, "empty-duty-pair");
         if (op->op == THREAD_START || op->op == THREAD_JOIN || (op->op == ACQUIRE && op->resource->record->worker))
             hash_string(&h, "native-thread-runtime-handle");
         if (p->task_word_packets && (op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||

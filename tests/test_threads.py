@@ -52,6 +52,9 @@ print(join(b))
         report=self.command("lower").stdout
         self.assertIn(b"start OS thread, native handle",report)
         self.assertIn(b"join OS thread, native handle",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_track>",listing)
+        self.assertNotIn(b"<rt_consume>",listing)
         self.source("""
 noinline square(int x) {return x*x}
 noinline fork(int x) {return thread.start(square,x)}

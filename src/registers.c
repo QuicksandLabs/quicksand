@@ -4377,6 +4377,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             ranges[j].text_literal = true;
             text_slot_width(fn, ranges, j, (unsigned)text_width(packet_argument_type(fn, j - 1)));
         }
+    Instruction *empty_consume = NULL;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
         if (loops) {
@@ -4388,6 +4389,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (profile != op->profile || capped != capped_vector(op->encoding)) ++block;
         profile = op->profile;
         capped = capped_vector(op->encoding);
+        if (whole_text && (op == empty_consume || empty_duty_pair(op))) {
+            if (op != empty_consume) empty_consume = op->next;
+            else empty_consume = NULL;
+            continue;
+        }
         uint64_t weight = UINT64_C(1) << (level < 5 ? level * 3 : 15);
         op->native = direct(op);
         if (replace_shape(op) && fn->call_stack_bytes < typed_argument_bytes(6))

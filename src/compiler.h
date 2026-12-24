@@ -993,6 +993,14 @@ static inline bool joins_workers(Instruction *op) {
     return op && (op->op == THREAD_JOIN || op->op == GROUP_EXIT);
 }
 
+static inline bool empty_duty_pair(Instruction *op) {
+    Instruction *end = op->next;
+    return op->op == ACQUIRE && end && end->op == CONSUME && op->resource &&
+           op->resource == end->resource && op->dst == end->dst &&
+           op->profile == end->profile && op->inactive == end->inactive &&
+           !op->target && !end->target && !op->reasons && !end->reasons && !op->pins && !end->pins;
+}
+
 static inline bool worker_boundary(Instruction *op) {
     return op && (op->op == THREAD_START || op->op == PAR_FOR || joins_workers(op));
 }

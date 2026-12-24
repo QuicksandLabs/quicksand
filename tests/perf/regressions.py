@@ -2229,6 +2229,16 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-thread-local-handles": Case(f"""
+noinline worker(int x) {{return x*x}}
+int total=0
+for i in 1..{min(64,loops)} {{
+    handle=thread.start(worker,i)
+    moved=handle
+    total+=join(moved)
+}}
+print(total)
+""",f"{sum(i*i for i in range(1,min(64,loops)+1))}\n".encode()),
         "principal-thread-worker-result": Case(f"""
 worker(int x) {{return x*x}}
 fork(int x) {{return thread.start(worker,x)}}

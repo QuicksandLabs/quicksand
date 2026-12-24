@@ -4286,6 +4286,7 @@ static bool last_validation(Encoder *e, Instruction *op) {
 
 static Instruction *operation(Encoder *e, Instruction *op) {
     if (!e->coverage) {
+        if (empty_duty_pair(op)) return op->next;
         Instruction *forward = forwarded_product_finish(e, op);
         if (!forward) forward = forwarded_register_finish(e, op);
         bool transfer = last_copy(e, op) || last_slice(e, op) || last_repeat(e, op) || last_validation(e, op);
