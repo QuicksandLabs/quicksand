@@ -3073,10 +3073,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 r->text_use = r->text_literal = true;
                 text_slot_width(fn, ranges, op->dst, (unsigned)text_width(element(instruction_type(op->imm))));
                 touch(&ranges[op->b], pc, block, weight, false);
-            } else if (whole_owner && op->op == APPEND && fn->storage[op->dst].header_list_home) {
+            } else if (whole_owner && (op->op == APPEND || op->op == SET) && fn->storage[op->dst].header_list_home) {
                 ranges[op->dst].pinned = true;
                 ranges[op->a].text_use = true;
                 text_slot_width(fn, ranges, op->a, (unsigned)text_width(element(instruction_type(op->imm))));
+                if (op->b) touch(&ranges[op->b], pc, block, weight, false);
             } else if (whole_owner && op->op == STRING_OP && (op->imm & 255) == JOIN &&
                        (fn->storage[op->a].view_list_home || fn->storage[op->a].header_list_home)) {
                 Range *r = &ranges[op->dst];
@@ -5582,8 +5583,10 @@ static bool header_list_copy(Instance *fn, Instruction *op) {
 
 enum { HEADER_DYNAMIC = 1, HEADER_STATIC = 2 };
 
-static unsigned header_push_source(Instance *fn, const HeaderUse *uses, Instruction *op) {
-    if (!op->owned_text_elements || op->a <= fn->arguments || op->b || op->c ||
+static unsigned header_store_source(Instance *fn, const HeaderUse *uses, Instruction *op) {
+    bool append = op->op == APPEND && op->owned_text_elements && !op->b;
+    bool set = op->op == SET && header_list_type(instruction_type(op->imm)) && op->b;
+    if ((!append && !set) || op->a <= fn->arguments || op->c ||
         op->inactive || op->pins || path_indices(op)) return false;
     Instruction *drop = op->next;
     if (!drop || drop->op != DROP || drop->dst != op->a || drop->target || drop->pins ||
@@ -5593,8 +5596,8 @@ static unsigned header_push_source(Instance *fn, const HeaderUse *uses, Instruct
     Instruction *from = u->definition;
     if (from->inactive) return 0;
     if (from->op == TEXT || from->op == TEXT16) return HEADER_STATIC;
-    return (typed_scalar_format(from) || (from->op == INPUT && !from->a && !from->b && !from->c)) ?
-           HEADER_DYNAMIC : 0;
+    return (typed_scalar_format(from) || native_replace(fn, from) ||
+            (from->op == INPUT && !from->a && !from->b && !from->c)) ? HEADER_DYNAMIC : 0;
 }
 
 static bool header_index_shape(Instance *fn, Instruction *op) {
@@ -5762,12 +5765,14 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             groups[op->dst].defined = groups[op->dst].whole = true;
             continue;
         }
-        unsigned kind = op->op == APPEND ? header_push_source(fn, uses, op) : 0;
+        unsigned kind = header_store_source(fn, uses, op);
         if (kind) {
             kinds[text_origin_root(groups, op->dst)] |= kind;
             fixed_block_range(groups, fn->slots, op->a, 1);
             continue;
         }
+        if (op->op == REVERSE && !op->a && !op->b && !op->c && header_list_type(instruction_type(op->imm)))
+            continue;
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || header_list_join(uses, op) ||
                     header_index_read(fn, groups, texts, loans, op) ||
                     (op->op == PRINT && header_list_type(instruction_type(op->imm)) && !(op->imm & END_PRINT));
@@ -6800,7 +6805,7 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
         bool pieces = a && view_list_producer(fn, op) && fn->storage[op->dst].view_list_home &&
                       fn->storage[op->dst].view_list_borrowed_source;
         if ((read && !dst) || view || pieces ||
-            (a && op->op == APPEND && fn->storage[op->dst].header_list_home)) continue;
+            (a && (op->op == APPEND || op->op == SET) && fn->storage[op->dst].header_list_home)) continue;
         // Direct typed text arguments borrow their source. A separately
         // proven unique result is a new owner in the caller's home.
         if (op->op == INVOKE && !op->dispatch && !op->tail && op->callee->typed_arguments) {
@@ -8051,7 +8056,7 @@ void assign_storage(Instance *fn, Program *program) {
         if (op->op == GET && fn->storage[op->a].header_list_home &&
             fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
             fatal("native header list read escaped its borrowed header");
-        if (op->op == APPEND && fn->storage[op->dst].header_list_home) {
+        if ((op->op == APPEND || op->op == SET) && fn->storage[op->dst].header_list_home) {
             Storage source = fn->storage[op->a];
             if (fn->storage[op->dst].header_list_static ?
                 source.text_home != TEXT_HOME_LITERAL && source.text_home != TEXT_HOME_STATIC :

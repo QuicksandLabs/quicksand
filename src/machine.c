@@ -927,6 +927,14 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
     }
 }
 
+void machine_set_static_header(Encoder *e, Instruction *op) {
+    unsigned base = displacement(e, op->dst);
+    position(e, op, base);
+    memory(e, 0x8b, DX, base);
+    encode(e, 0x48, 0x89);
+    element_address(e, AX, DX, 3, ALLOCATION_HEADER);
+}
+
 static int indexed_address(Encoder *e, Instruction *op) {
     Type sequence = op->op == POINTER_VIEW ? (Type)(op->imm & 65535u) : instruction_type(op->imm);
     Storage source = e->function->storage[op->a];

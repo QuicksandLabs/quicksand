@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "scalar_cell.h"
 
 /* A homogeneous owning text list has one pointer to the existing text
  * header per element. The compiler transfers freshly owned elements here;
@@ -70,6 +71,17 @@ int rt_push_header_list(State *s, PackedList *dst, unsigned char **source) {
     if (reserve_unique_packed(s, dst, 1, sizeof(*source))) return ERROR;
     header_cells(*dst)[dst->length] = *source;
     ++dst->length;
+    *source = NULL;
+    return OK;
+}
+
+int rt_set_header_list(State *s, PackedList *dst, unsigned char **source, uint64_t index, unsigned flags) {
+    uint32_t position;
+    if (!scalar_mutation_index((uint32_t)dst->length, index, flags & RELATIVE, false, &position))
+        return failure(s, P_INDEX);
+    HeaderCell *cell = header_cells(*dst) + position;
+    release_unique_whole_text(*cell);
+    *cell = *source;
     *source = NULL;
     return OK;
 }

@@ -2342,6 +2342,24 @@ static void unique_header_lists(State *s) {
     rt_drop_unique_whole_text(&joined);
     rt_drop_unique_packed(&static_list);
     assert(s->heap == baseline);
+
+    PackedList updated = {0};
+    assert(!rt_new_header_list(s, &updated, 2));
+    assert(!rt_unique_clone_native_text(s, &a, (const unsigned char *)"old", 3));
+    whole_text_owner(a)->references = 37;
+    assert(!rt_push_header_list(s, &updated, &a));
+    assert(!rt_unique_clone_native_text(s, &b, (const unsigned char *)"new", 3));
+    whole_text_owner(b)->references = 41;
+    unsigned char *held = b;
+    size_t before = s->heap;
+    assert(rt_set_header_list(s, &updated, &b, 4, 0) == PANIC);
+    assert(b == held && s->heap == before && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    assert(!rt_set_header_list(s, &updated, &b, UINT64_MAX, RELATIVE) && !b);
+    memcpy(&cell, updated.allocation->data, sizeof(cell));
+    assert(cell == held && whole_text_owner(held)->references == 41);
+    rt_drop_header_list(&updated);
+    assert(s->heap == baseline);
 }
 
 static void unique_scalar_lists(State *s) {

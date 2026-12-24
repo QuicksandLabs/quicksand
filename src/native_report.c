@@ -532,6 +532,8 @@ void native_report(Program *p, Instance *i) {
         }
         if (op->op == GET && i->storage && i->storage[op->a].header_list_home)
             name = "native text header cell with compile-time read loan";
+        if (op->op == SET && i->storage && i->storage[op->dst].header_list_home)
+            name = i->storage[op->dst].header_list_static ? "native static text header cell store" : "replace native unique text cell";
         if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
             (i->storage[op->a].text_home == TEXT_HOME_STATIC || i->storage[op->a].text_home == TEXT_HOME_LITERAL))
             name = "static failure reason header";

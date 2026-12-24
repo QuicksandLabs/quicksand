@@ -780,6 +780,7 @@ int rt_new_header_list(State *s, PackedList *dst, unsigned capacity);
 int rt_push_header_list(State *s, PackedList *dst, unsigned char **source);
 int rt_new_static_header_list(State *s, PackedList *dst, unsigned capacity);
 int rt_push_static_header_list(State *s, PackedList *dst, unsigned char *source);
+int rt_set_header_list(State *, PackedList *, unsigned char **, uint64_t, unsigned);
 int rt_print_header_list(State *s, const PackedList *list);
 int rt_print_header_list16(State *s, const PackedList *list);
 void rt_drop_header_list(PackedList *list);

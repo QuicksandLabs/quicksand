@@ -1892,6 +1892,29 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             check(e, op->target);
             return;
         }
+        if (op->op == SET) {
+            if (static_cells) {
+                whole_text_pointer(e, AX, op->a);
+                machine_set_static_header(e, op);
+                return;
+            }
+            if (op->reasons) location(e, op->token);
+            runtime_scalar_context(e, op, 0, op->b);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, rt_set_header_list);
+            if (op->reasons) check(e, op->target);
+            return;
+        }
+        if (op->op == REVERSE) {
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            load_constant(e, DX, LIST | U64);
+            invoke_helper(e, op, rt_reverse_unique_packed);
+            if (op->reasons) check(e, op->target);
+            return;
+        }
         if (op->op == NEW_LIST || op->op == APPEND) {
             location(e, op->token);
             runtime_context(e, op);

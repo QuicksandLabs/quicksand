@@ -1406,6 +1406,43 @@ noinline independent(int index) {
 independent(0)
 """, "first changed\n")
 
+    def test_native_text_header_list_mutations_preserve_unique_cells(self):
+        self.source("""
+noinline static_change(int index) {
+    xs = ["first","second","last"]
+    xs[index] = "changed"
+    xs.reverse()
+    print(xs)
+}
+static_change(1)
+noinline dynamic_change(int index) {
+    xs = [read_line(stdin),read_line(stdin)]
+    xs[index] = read_line(stdin).replace("a","z")
+    xs.reverse()
+    print(xs)
+}
+dynamic_change(0)
+""")
+        for target in ("v1","v3"):
+            flags = ("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"old\nother\naaa\n").stdout,
+                             b"[last, changed, first]\n[other, zzz]\n")
+            asm = self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_set_header_list>",b"<rt_reverse_unique_packed>"):
+                self.assertIn(helper,asm)
+            self.assertIn(b"native static text header cell store",self.command("lower",*flags).stdout)
+            for helper in (b"<rt_set_static_header_list>",b"<rt_set>",b"<rt_reverse>",b"<rt_copy_whole_text>"):
+                self.assertNotIn(helper,asm)
+        self.source("""
+noinline broken(int index) {
+    xs = [read_line(stdin),read_line(stdin)]
+    xs[index] = read_line(stdin)
+    print(xs)
+}
+broken(2)
+""")
+        self.assertIn(b"OutOfBounds", self.command("run",stdin=b"a\nb\nc\n",status=1).stderr)
+
     def test_legacy_aggregate_replacement_reads_typed_spans(self):
         self.source(r"""
 struct Bytes { str text; str query; str replacement }

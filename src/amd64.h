@@ -151,6 +151,7 @@ void vector_code(Encoder *e, Instruction *op);
 void scalar_bit_count(Encoder *e, unsigned bits);
 void print_required_features(unsigned mask);
 void machine_op(Encoder *e, Instruction *op);
+void machine_set_static_header(Encoder *e, Instruction *op);
 void initialize_atomics(Encoder *e, Program *p);
 void global_reference(Encoder *e, unsigned offset);
 
