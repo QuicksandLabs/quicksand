@@ -1234,7 +1234,7 @@ static void raw_payload_to_slot(Encoder *e, Type scalar, int slot) {
 }
 
 static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode) {
-    if (byte_string(type)) {
+    if (string(type)) {
         unsigned offset = e->function->outcome_payload_offset + relative;
         if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS) {
             Storage home = e->function->storage[slot];
@@ -5460,7 +5460,7 @@ typedef struct {
 
 static void root_fields(Buffer *fields, Type type, unsigned offset, const char *name, bool hidden) {
     hidden |= (type & TAINT) != 0;
-    if (byte_string(type)) {
+    if (string(type)) {
         RootField field = {hidden ? "" : name, type, offset};
         append(fields, &field, sizeof(field));
         return;
@@ -5545,7 +5545,8 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
             size_t length = strlen(source[k].name);
             if (length > UINT16_MAX) error(i->function->name, "root diagnostic field name too long");
             wire[k] = (NativeDiagnosticField){.offset = source[k].offset, .name_offset = (uint32_t)blob.size,
-                .name_length = (uint16_t)length, .type = (uint8_t)(unqualified(source[k].type) & ~WRAP)};
+                .name_length = (uint16_t)length, .type = (uint8_t)(string(source[k].type) ?
+                unqualified(source[k].type) : unqualified(source[k].type) & ~WRAP)};
             append(&blob, source[k].name, length);
         }
         padding(&blob, _Alignof(NativeDiagnosticField));

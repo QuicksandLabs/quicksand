@@ -2,6 +2,7 @@
 #define QS_NATIVE_DIAGNOSTIC_REPORT_H
 
 #include "task_reason.h"
+#include "unicode.h"
 
 typedef struct {
     unsigned char *data;
@@ -34,10 +35,24 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         shown = true;
         native_diagnostic_piece(out, base + f.name_offset, f.name_length);
         native_diagnostic_piece(out, "=", 1);
-        if (byte_string(f.type)) {
+        if (string(f.type)) {
             const unsigned char *header;
             __builtin_memcpy(&header, payload + f.offset, sizeof(header));
-            if (header) native_diagnostic_piece(out, header + TEXT_PREFIX, whole_text_length(header));
+            if (header) {
+                size_t length = whole_text_length(header);
+                const unsigned char *chars = header + TEXT_PREFIX;
+                if (wide_string(f.type)) {
+                    for (size_t pos = 0; pos < length;) {
+                        uint32_t scalar;
+                        size_t units = decode_utf16(chars + 2 * pos, length - pos, &scalar);
+                        if (!units) __builtin_trap();
+                        unsigned char utf8[4];
+                        size_t bytes = encode_utf8(utf8, scalar);
+                        native_diagnostic_piece(out, utf8, bytes);
+                        pos += units;
+                    }
+                } else native_diagnostic_piece(out, chars, length);
+            }
             continue;
         }
         uint64_t bits = scalar_cell_bits(payload + f.offset, f.type);

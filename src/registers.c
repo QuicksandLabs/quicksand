@@ -4804,7 +4804,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     int slot = op->a + j;
                     if (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[slot]) {
                         ranges[slot].text_use = true;
-                        text_slot_width(fn, ranges, slot, 1);
+                        text_slot_width(fn, ranges, slot, (unsigned)text_width(record(typed_outcome_payload(op))->flat[j]));
                     } else touch(&ranges[slot], pc, block, weight, false);
                 }
             } else if (op->op == CATCH && typed_outcome_payload(op)) {
@@ -4812,7 +4812,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     int slot = op->dst + j;
                     if (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[slot]) {
                         Range *r = &ranges[slot];
-                        text_slot_width(fn, ranges, slot, 1);
+                        text_slot_width(fn, ranges, slot, (unsigned)text_width(record(typed_outcome_payload(op))->flat[j]));
                         r->text_use = r->text_owned = true;
                         if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
                         else fn->storage[slot].text_home = TEXT_HOME_OWNED;
@@ -5105,11 +5105,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     text_slot_width(fn, ranges, op->b, (unsigned)text_width(op->imm >> 8));
                 }
                 if (op->c) touch(&ranges[op->c], pc, block, weight, false);
-            } else if (whole_owner && text_predicate_shape(fn, op)) {
+            } else if ((whole_owner || (fn->outcome_owned_text_slots &&
+                                       (fn->outcome_owned_text_slots[op->a] || fn->outcome_owned_text_slots[op->b]))) &&
+                       text_predicate_shape(fn, op)) {
                 ranges[op->a].text_use = ranges[op->b].text_use = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
                 combined_text = true;
-            } else if (whole_owner && whole_join_parts(fn, op)) {
+            } else if ((whole_owner || (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[op->dst] &&
+                                        !(op->imm & GROW_TEXT))) && whole_join_parts(fn, op)) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = true;
@@ -5122,7 +5125,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned outgoing = whole_join_stack(fn, op);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
                 combined_text = true;
-            } else if (whole_owner && whole_text_operation(fn, op)) {
+            } else if ((whole_owner || (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[op->dst] &&
+                                        op->op == CONCAT)) && whole_text_operation(fn, op)) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = ranges[op->a].text_use = ranges[op->b].text_use = true;
@@ -5152,7 +5156,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 touch(&ranges[op->a], pc, block, weight, false);
                 touch(&ranges[op->b], pc, block, weight, false);
                 combined_text = true;
-            } else if (whole_owner && native_text_transform(fn, op)) {
+            } else if ((whole_owner || (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[op->dst])) &&
+                       native_text_transform(fn, op)) {
                 Range *r = &ranges[op->dst];
                 r->text_use = r->text_owned = ranges[op->a].text_use = true;
                 if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
@@ -5170,7 +5175,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     slot->text_home = TEXT_HOME_STATIC;
                 link_layout(ranges, op->dst, op->a);
                 copied_text = true;
-            } else if (whole_owner && op->dst > fn->arguments && native_format_words(op)) {
+            } else if ((whole_owner || (fn->outcome_owned_text_slots && fn->outcome_owned_text_slots[op->dst])) &&
+                       op->dst > fn->arguments && native_format_words(op)) {
                 Range *r = &ranges[op->dst];
                 bool fixed = op->imm >> 16;
                 r->text_use = true;
@@ -11175,8 +11181,13 @@ static void mark_product_forwarding(Instance *fn) {
     }
 }
 
-static bool outcome_text_producer(Instruction *op) {
-    return typed_scalar_format(op) || (op->op == INPUT && !op->a && !op->b && !op->c);
+static bool outcome_text_producer(Instance *i, Instruction *op) {
+    if (!op->dst || op->dst == op->a || op->dst == op->b || op->dst == op->c || op->pins || op->resource)
+        return false;
+    return typed_scalar_format(op) || (op->op == INPUT && !op->a && !op->b && !op->c) ||
+           (native_format_words(op) && !(op->imm >> 16)) || native_text_transform(i, op) ||
+           (op->op == CONCAT && whole_text_operation(i, op)) ||
+           (whole_join_parts(i, op) && !(op->imm & GROW_TEXT));
 }
 
 static bool *owned_outcome_text_homes(Instance *i) {
@@ -11188,7 +11199,7 @@ static bool *owned_outcome_text_homes(Instance *i) {
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == COPY && byte_string((Type)op->imm) && !op->b && !op->c)
+        if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c)
             text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = i->first; op; op = op->next) {
         Type type = typed_outcome_payload(op);
@@ -11197,7 +11208,7 @@ static bool *owned_outcome_text_homes(Instance *i) {
         if (!base) continue;
         Record *r = record(type);
         for (int j = 0; j < value_slots(type); ++j)
-            if (byte_string(r->flat[j])) text_origin_mark(groups, base + j);
+            if (string(r->flat[j])) text_origin_mark(groups, base + j);
     }
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
@@ -11215,21 +11226,24 @@ static bool *owned_outcome_text_homes(Instance *i) {
             Record *r = record(type);
             int base = op->op == FAIL ? op->a : op->dst;
             for (int j = 0; j < value_slots(type); ++j)
-                if (byte_string(r->flat[j])) {
+                if (string(r->flat[j])) {
                     if (op->op == CATCH) groups[base + j].defined = true;
                 } else if (text_origin_marked(groups, base + j)) groups[base + j].blocked = true;
             continue;
         }
-        if (op->op == COPY && dst && a && !b && !c && byte_string((Type)op->imm) && packed_owner_transfer(op)) {
+        if (op->op == COPY && dst && a && !b && !c && string((Type)op->imm) && packed_owner_transfer(op)) {
             groups[op->dst].defined = true;
             continue;
         }
-        if (dst && !a && !b && !c && output == 1 && outcome_text_producer(op)) {
+        if (dst && output == 1 && outcome_text_producer(i, op)) {
             groups[op->dst].defined = true;
             continue;
         }
-        if (!dst && a && !b && !c && input == 1 &&
-            (op->op == LENGTH || (op->op == PRINT && byte_string((Type)op->imm)))) continue;
+        if (!dst && !c && input == 1) {
+            if ((a || b) && text_predicate_shape(i, op)) continue;
+            if (a && !b && (op->op == LENGTH || text_read_shape(op) ||
+                            (op->op == PRINT && string((Type)op->imm)))) continue;
+        }
         fixed_block_range(groups, i->slots, op->dst, output);
         fixed_block_range(groups, i->slots, op->a, input);
         fixed_block_range(groups, i->slots, op->b, bn);

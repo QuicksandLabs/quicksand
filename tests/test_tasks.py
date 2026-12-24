@@ -831,6 +831,55 @@ apply(sched=Scheduler(threads=WORKERS)) {
         self.assertEqual(result.stdout.decode().splitlines(), expected)
         self.assertEqual(result.stderr, b"")
 
+    def test_native_owned_outcome_text_producers_and_reforwarding(self):
+        source = """struct Bad { str message; int code }
+noinline worker(int n) {
+    if n<0 { text=str(n)+"tail"; return err(Bad(copy(text[:2]),n)) }
+    if n==0 { return err(Bad(copy("hello"),42)) }
+    if n==1 { return err(Bad(f"error {n}",43)) }
+    if n==2 { return err(Bad("failure "+str(n),44)) }
+    return n
+}
+noinline forward(int n) {
+    match worker(n) {
+        ok(v)=>{return v}
+        err(Bad b)=>{return err(b)}
+    }
+}
+apply(sched=Scheduler(threads=3)) {
+    for n in [-3,0,1,2,9] {
+        a=spawn forward(n)
+        match await a {ok(v)=>print(v) err(Bad b)=>print(b.message,b.code) err(_)=>print("other")}
+    }
+}
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"-3 -3\nhello 42\nerror 1 43\nfailure 2 44\n9\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_unique_clone_native_text>", listing)
+        self.assertIn(b"<rt_native_outcome_take_text>", listing)
+        self.assertIn(b"<rt_unique_format_native_parts_plain>", listing)
+
+    def test_native_owned_utf16_outcome_fields(self):
+        source = """struct Bad { utf16 message; int code }
+noinline worker(int n) {
+    if n<0 { return err(Bad(utf16("😀 "+str(n)),n)) }
+    if n==0 {return err(Bad(copy(utf16("é𐐨")),42))}
+    return n
+}
+apply(sched=Scheduler(threads=3)) {
+    for n in [-3,0,9] {
+        a=spawn worker(n)
+        match await a {ok(v)=>print(v) err(Bad b)=>print(b.message,b.code) err(_)=>print("other")}
+    }
+}
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, "😀 -3 -3\né𐐨 42\n9\n".encode())
+        self.source(source[:source.index("apply(sched=")] + "print(worker(read_int(stdin)))\n")
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, "err at line 3: Bad {message=😀 -3, code=-3}\n".encode())
+
     def test_native_owned_outcome_secondary_and_discarded_cleanup(self):
         self.source("""struct First { str message; int code }
 struct Second { int code; str message }

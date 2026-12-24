@@ -319,8 +319,8 @@ sim "owned messages" (runs=10,sched=Sim(threads=3)) {
         a=spawn worker(n)
         match await a {
             ok(v)=>{assert v==9}
-            err(First f)=>{assert f.message.len()==2 && f.code==-3}
-            err(Second f)=>{assert f.message.len()==1 && f.code==42}
+            err(First f)=>{assert f.message=="-3" && f.message.len()==2 && f.code==-3}
+            err(Second f)=>{assert f.message=="0" && f.message.len()==1 && f.code==42}
             err(_)=>{assert false}
         }
     }

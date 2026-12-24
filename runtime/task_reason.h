@@ -72,7 +72,7 @@ static inline void drop_native_text_fields(ReasonPayload reason, void (*drop)(un
     const NativeDiagnosticField *fields = (const NativeDiagnosticField *)(const void *)(base + item->fields_offset);
     for (unsigned k = 0; k < item->fields; ++k) {
         NativeDiagnosticField f = fields[k];
-        if (!byte_string(f.type)) continue;
+        if (!string(f.type)) continue;
         unsigned char *header;
         __builtin_memcpy(&header, packet->data + f.offset, WHOLE_SLOT_SIZE);
         drop(header);

@@ -85,6 +85,8 @@ static void result_layout(Instance *i, size_t line) {
     if (typed_outcome_return(i)) {
         OutcomeRow row = i->outcome_result.count ? i->outcome_result : f->outcome_row;
         OutcomePayload success = native_outcome_payload_layout(i->result), failure = {0, 1};
+        if (record(i->result) && managed_outcome_payload(i->result))
+            success = (OutcomePayload){(uint32_t)layout_size(i->result, false), (uint32_t)layout_size(i->result, true)};
         for (size_t j = 0; j < row.count; ++j) {
             OutcomeAlternative item = row.items[j];
             OutcomePayload payload = item.payload ? native_outcome_payload_layout(item.payload) :
