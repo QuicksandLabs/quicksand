@@ -37,7 +37,8 @@ typedef int Operation(State *, Value *, Value *, Value *, unsigned);
 Operation rt_sort8, rt_sort16, rt_sort32, rt_sort64, rt_sort_text;
 Operation rt_view_list, rt_view_at;
 Operation rt_transcode, rt_set16, rt_case;
-#define SUM_PROTOTYPES(name) Operation rt_split_##name, rt_split4_##name
+typedef ScalarNumber SplitSum(State *, const unsigned char *, size_t, unsigned);
+#define SUM_PROTOTYPES(name) SplitSum rt_split_##name, rt_split4_##name
 SUM_PROTOTYPES(i8);
 SUM_PROTOTYPES(u8);
 SUM_PROTOTYPES(i16);
@@ -3591,12 +3592,12 @@ static void linked_contents(void) {
 
 static void split_sums(void) {
 #define SUM_PAIR(name) {rt_split_##name, rt_split4_##name}
-    Operation *sums[][2] = {
+    SplitSum *sums[][2] = {
         SUM_PAIR(i8), SUM_PAIR(u8), SUM_PAIR(i16), SUM_PAIR(u16),
         SUM_PAIR(i32), SUM_PAIR(u32), SUM_PAIR(i64), SUM_PAIR(u64),
         SUM_PAIR(f32), SUM_PAIR(f64)
     };
-    Operation *modular[][2] = {SUM_PAIR(wrap8), SUM_PAIR(wrap16), SUM_PAIR(wrap32), SUM_PAIR(wrap64)};
+    SplitSum *modular[][2] = {SUM_PAIR(wrap8), SUM_PAIR(wrap16), SUM_PAIR(wrap32), SUM_PAIR(wrap64)};
 #undef SUM_PAIR
     State s = {0};
     unsigned char input[8 * 64 + 1];
@@ -3606,9 +3607,7 @@ static void split_sums(void) {
             int64_t step = element_bytes(t);
             unsigned char *start = input + sizeof(input) - n * step;
             for (unsigned count = 1; count <= MAX_SPLIT; ++count) {
-                bool reverse = n && (count & 1);
-                Value v = {.bits = (uintptr_t)(reverse ? start + (n - 1) * step : start),
-                           .length = n, .stride = reverse ? -step : step};
+                Value v = {.bits = (uintptr_t)start, .length = n, .stride = step};
                 unsigned info = t | LIST | (count << 16);
                 uint64_t partial[MAX_SPLIT] = {0}, prefix = 0, expected = 0;
                 bool overflow = false;
@@ -3626,22 +3625,20 @@ static void split_sums(void) {
                     for (unsigned j = 0; j < count; ++j)
                         assert(calculate(t, ADD, expected, partial[j], &expected) == VALID);
                 } else expected = normalize(t, expected);
-                Value result = number(89);
-                int status = sums[t - I8][count == 4](&s, &result, &v, NULL, info);
-                if (overflow) assert(status == PANIC && s.problem == P_OVERFLOW && result.bits == 89);
+                ScalarNumber result = sums[t - I8][count == 4](&s, start, (size_t)n, info);
+                if (overflow) assert(result.reason == P_OVERFLOW && s.problem == P_OVERFLOW && !result.bits);
                 else if (floating(t) && isnan(real_bits(expected)))
-                    assert(!status && isnan(real_bits(result.bits)));
-                else assert(!status && result.bits == expected);
+                    assert(!result.reason && isnan(real_bits(result.bits)));
+                else assert(!result.reason && result.bits == expected);
                 if (integer(t)) {
-                    assert(!modular[(t - I8) / 2][count == 4](&s, &result, &v, NULL, info | WRAP));
-                    assert(result.bits == expected);
+                    result = modular[(t - I8) / 2][count == 4](&s, start, (size_t)n, info | WRAP);
+                    assert(!result.reason && result.bits == expected);
                 }
             }
         }
     }
-    Value dst = {0}, empty = {0};
-    assert(rt_split_i32(&s, &dst, &empty, NULL, I32 | LIST) == PANIC && s.problem == P_ASSERT);
-    assert(rt_split_i32(&s, &dst, &empty, NULL, I32 | LIST | ((MAX_SPLIT + 1) << 16)) == PANIC);
+    assert(rt_split_i32(&s, NULL, 0, I32 | LIST).reason == P_ASSERT && s.problem == P_ASSERT);
+    assert(rt_split_i32(&s, NULL, 0, I32 | LIST | ((MAX_SPLIT + 1) << 16)).reason == P_ASSERT);
 }
 
 static int order_unsigned(const void *a, const void *b) {

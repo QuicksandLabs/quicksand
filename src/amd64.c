@@ -784,25 +784,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         fatal("invalid native print type");
     case TEXT_EXTEND: return op->imm & WIDE_TEXT ? rt_extend16 : fallback;
     case REDUCE: {
-        if (op->imm >> 16) {
-#define SPLIT_ENTRY(name) {rt_split4_##name, rt_split_##name}
-            static const size_t split[][2] = {
-                [I8] = SPLIT_ENTRY(i8), [U8] = SPLIT_ENTRY(u8),
-                [I16] = SPLIT_ENTRY(i16), [U16] = SPLIT_ENTRY(u16),
-                [I32] = SPLIT_ENTRY(i32), [U32] = SPLIT_ENTRY(u32),
-                [I64] = SPLIT_ENTRY(i64), [U64] = SPLIT_ENTRY(u64),
-                [WRAP | I8] = SPLIT_ENTRY(wrap8), [WRAP | U8] = SPLIT_ENTRY(wrap8),
-                [WRAP | I16] = SPLIT_ENTRY(wrap16), [WRAP | U16] = SPLIT_ENTRY(wrap16),
-                [WRAP | I32] = SPLIT_ENTRY(wrap32), [WRAP | U32] = SPLIT_ENTRY(wrap32),
-                [WRAP | I64] = SPLIT_ENTRY(wrap64), [WRAP | U64] = SPLIT_ENTRY(wrap64),
-                [F32] = SPLIT_ENTRY(f32), [F64] = SPLIT_ENTRY(f64)
-            };
-#undef SPLIT_ENTRY
-            Type index = unqualified(item);
-            if (index >= sizeof(split) / sizeof(*split) || !split[index][0]) fatal("invalid split type");
-            return split[index][(op->imm >> 16) != 4];
-        }
-        if ((op->imm >> 8) != SUM) return numeric ? rt_extreme : rt_extreme_text;
+        if (((op->imm >> 8) & 255) != SUM) return numeric ? rt_extreme : rt_extreme_text;
         fatal("scalar sum must use a native contiguous packet");
     }
     case SORT:
@@ -2730,16 +2712,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    bool native_sum = op->op == REDUCE && op->imm >> 8 == SUM && !op->b && !op->c &&
+    bool native_sum = op->op == REDUCE && ((op->imm >> 8) & 255) == SUM && !op->b && !op->c &&
                       (instruction_type(op->imm) & LIST) &&
                       (integer(element(instruction_type(op->imm))) || floating(element(instruction_type(op->imm))));
     if (op->op == REDUCE && (native_sum || e->function->storage[op->a].list_home ||
                             e->function->storage[op->a].slice_home || e->function->storage[op->a].fixed_array)) {
-        unsigned reduction = (unsigned)(op->imm >> 8);
+        unsigned reduction = (unsigned)(op->imm >> 8) & 255;
         if ((reduction != SUM && reduction != MINIMUM && reduction != MAXIMUM) || op->b || op->c)
             fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
-        if (reduction == SUM && inline_fixed_sum(e, op, item)) return;
+        if (reduction == SUM && !(op->imm >> 16) && inline_fixed_sum(e, op, item)) return;
         runtime_context(e, op);
         Storage source = e->function->storage[op->a];
         if (source.list_home || source.slice_home || source.fixed_array) packed_span(e, op->a);
@@ -2751,7 +2733,30 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             frame_access(e, 0x8b, SI, base);
             frame_access(e, 0x8b, DX, base + 16);
         }
-        if (reduction != SUM) {
+        if (op->imm >> 16) {
+#define SPLIT_ENTRY(name) {rt_split4_##name, rt_split_##name}
+            static const size_t split[][2] = {
+                [I8] = SPLIT_ENTRY(i8), [U8] = SPLIT_ENTRY(u8),
+                [I16] = SPLIT_ENTRY(i16), [U16] = SPLIT_ENTRY(u16),
+                [I32] = SPLIT_ENTRY(i32), [U32] = SPLIT_ENTRY(u32),
+                [I64] = SPLIT_ENTRY(i64), [U64] = SPLIT_ENTRY(u64),
+                [WRAP | I8] = SPLIT_ENTRY(wrap8), [WRAP | U8] = SPLIT_ENTRY(wrap8),
+                [WRAP | I16] = SPLIT_ENTRY(wrap16), [WRAP | U16] = SPLIT_ENTRY(wrap16),
+                [WRAP | I32] = SPLIT_ENTRY(wrap32), [WRAP | U32] = SPLIT_ENTRY(wrap32),
+                [WRAP | I64] = SPLIT_ENTRY(wrap64), [WRAP | U64] = SPLIT_ENTRY(wrap64),
+                [F32] = SPLIT_ENTRY(f32), [F64] = SPLIT_ENTRY(f64)
+            };
+#undef SPLIT_ENTRY
+            Type index = unqualified(item);
+            if (index >= sizeof(split) / sizeof(*split) || !split[index][0]) fatal("invalid split type");
+            if (op->reasons) location(e, op->token);
+            load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, split[index][(op->imm >> 16) != 4]);
+            if (op->reasons) {
+                encode(e, 0x85, 0xd2);
+                branch(e, 0x85, op->target);
+            }
+        } else if (reduction != SUM) {
 #define EXTREME_ENTRIES(name) rt_extreme_packed_##name
             static const size_t extremes[] = {
                 EXTREME_ENTRIES(i8), EXTREME_ENTRIES(u8), EXTREME_ENTRIES(i16), EXTREME_ENTRIES(u16),
