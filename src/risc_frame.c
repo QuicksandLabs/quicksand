@@ -49,12 +49,12 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
 static Record *flat_record(Type type) {
     type = unit_storage(type);
     Record *r = pointer_type(type) ? NULL : record(type);
-    if (!r || r->callable || r->view_of || r->capability || r->borrows || r->links || !r->flat || vector_type(type) ||
+    if (!r || r->callable || r->view_of || r->capability || r->links || !r->flat || vector_type(type) ||
         value_slots(type) < 1)
         return NULL;
     for (int k = 0; k < r->slots; ++k) {
         Type part = unit_storage(r->flat[k]);
-        if (part == UNION_SLOT || (!scalar_word(part) && !string(part))) return NULL;
+        if (part == UNION_SLOT || (!scalar_word(part) && !string(part) && !(pointer_type(part) && basic(part)))) return NULL;
     }
     return r;
 }
