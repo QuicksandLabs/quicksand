@@ -491,6 +491,14 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-cfg-view-loop": Case(f"""
+n=read_int(stdin)
+text=read_line(stdin)
+view=text[1:-1]
+tainted int total=0
+for i in 1..n {{ total+=view.len()+view[0] }}
+print(total)
+""",f"{100*loops}\n".encode(),f"{loops}\nxabcy\n".encode()),
         "native-whole-piece-copy": Case(f"""
 text=read_line(stdin)
 parts=text.split(",")

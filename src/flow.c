@@ -1513,8 +1513,10 @@ static unsigned straight_text_loan(Instruction *op) {
     return 0;
 }
 
-static bool straight_text_step(Instruction *op) {
-    if (op->target || op->resource || op->tail || op->contract || path_indices(op)) return false;
+static bool local_text_step(Instruction *op) {
+    if (op->resource || op->tail || op->contract || path_indices(op)) return false;
+    if (op->op == LABEL || op->op == JUMP || op->op == IF_COMPARE) return op->target != NULL;
+    if (op->target) return false;
     switch (op->op) {
     case TEXT: case TEXT16: case INPUT: case INPUT_INT: case CONSTANT: case COPY:
     case VIEW: case GET: case LENGTH: case PRINT: case DISPLAY: case COUNT:
@@ -1526,7 +1528,7 @@ static bool straight_text_step(Instruction *op) {
         // A closed direct call producing a fresh whole string may anchor
         // later local subviews just like concatenation or input. Calls that
         // can return aliases, update receivers or carry pointer duties are
-        // not part of this straight-line proof.
+        // not part of this local lifetime proof.
         return op->callee && !op->dispatch && !op->writes_receiver && !inline_call(op) &&
                !op->callee->pointers && !op->callee->resources &&
                string(op->callee->result) && !text_view_type(op->callee->result) &&
@@ -1539,24 +1541,43 @@ static bool straight_text_step(Instruction *op) {
     }
 }
 
-static void straight_text_anchors(Graph *g, Instance *fn) {
-    if (fn->resources || fn->pointers || fn->tail_loop || fn->tail_slots) return;
+/* In a closed local loan, the original source is a liveness operand of
+ * every derived piece read. The existing backward CFG pass can schedule
+ * its destruction, including at loop exits. For control flow, restrict
+ * the source to a single definition in the entry block, which cannot be
+ * re-entered. Storage selection still proves actual owner intervals. */
+static void local_text_anchors(Graph *g, Instance *fn) {
+    if (fn->resources || fn->pointers || fn->tail_loop || fn->tail_slots || fn->has_handlers) return;
+    bool cfg = g->count > 1;
+    if (cfg)
+        for (int j = 0; j < g->count; ++j)
+            if (g->blocks[j].next[0] == 0 || g->blocks[j].next[1] == 0) return;
     bool views = false;
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (!straight_text_step(op)) return;
+        if (!local_text_step(op)) return;
         views |= straight_text_loan(op);
     }
     if (!views) return;
     size_t slots = (size_t)fn->slots;
-    unsigned char *defs = allocate(slots);
+    unsigned char *defs = allocate(slots), *entry = cfg ? allocate(slots) : NULL;
     int *anchors = allocate(slots * sizeof(*anchors));
     int *array_anchors = allocate(slots * sizeof(*array_anchors));
     unsigned char *kinds = allocate(slots);
-    for (int j = 1; j <= fn->arguments; ++j) defs[j] = 1;
+    for (int j = 1; j <= fn->arguments; ++j) {
+        defs[j] = 1;
+        if (entry) entry[j] = true;
+    }
+    Instruction *entry_end = cfg ? g->code[g->blocks[0].end] : NULL;
+    bool in_entry = cfg;
     for (Instruction *op = fn->first; op; op = op->next) {
+        if (op == entry_end) in_entry = false;
         if (op->op >= KEEP_ALIVE || !op->dst) continue;
         if (op->op == COPY && value_slots(op->imm) != 1) return;
-        if (defs[op->dst] < 2) ++defs[op->dst];
+        int outputs = instruction_output_slots(op);
+        for (int j = op->dst; j < op->dst + outputs; ++j) {
+            if (defs[j] < 2) ++defs[j];
+            if (in_entry) entry[j] = true;
+        }
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op >= KEEP_ALIVE) continue;
@@ -1572,7 +1593,7 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
         }
         unsigned kind = straight_text_loan(op);
         if (kind) {
-            if (defs[op->a] != 1 || !g->index[op->a]) continue;
+            if (defs[op->a] != 1 || !g->index[op->a] || (entry && !anchors[op->a] && !entry[op->a])) continue;
             anchors[op->dst] = anchors[op->a] ? anchors[op->a] : op->a;
             kinds[op->dst] = (unsigned char)kind;
         } else if (op->op == GET && kinds[op->a] == LOCAL_TEXT_VIEWS) {
@@ -1581,7 +1602,10 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
         } else if (op->op == COPY && sequence(op->imm) && op->a && anchors[op->a]) {
             anchors[op->dst] = anchors[op->a];
             kinds[op->dst] = kinds[op->a];
-            if (kinds[op->a] == LOCAL_TEXT_VIEWS)
+            // On a CFG the list's unique allocation can move to the
+            // alias. Keep only the original text alive here; retaining
+            // the list slot itself can prevent that static move in loops.
+            if (!cfg && kinds[op->a] == LOCAL_TEXT_VIEWS)
                 array_anchors[op->dst] = array_anchors[op->a] ? array_anchors[op->a] : op->a;
         }
     }
@@ -1989,7 +2013,7 @@ void check_flow(Instance *fn) {
         *fn->graph = g;
     }
     if (owners(&g, fn, false)) {
-        straight_text_anchors(&g, fn);
+        local_text_anchors(&g, fn);
         straight_scalar_anchors(&g, fn);
         lifetimes(&g, fn);
         eliminate_dead_text_copies(fn);

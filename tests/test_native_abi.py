@@ -497,6 +497,65 @@ print(owned,parts[0])
         self.assertNotIn(b"<rt_set_whole_text16>",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
 
+    def test_cfg_local_text_loan_uses_static_owner_liveness(self):
+        self.source("""
+n=read_int(stdin)
+text=read_line(stdin)
+view=text[1:-1]
+tainted int total=0
+for i in 1..n { total+=view.len()+view[0] }
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"3\nxabcy\n").stdout,b"300\n")
+        self.assertEqual(self.command("run",stdin=b"0\nxabcy\n").stdout,b"0\n")
+        self.assertIn(b"OutOfBounds",self.command("run",stdin=b"1\nxy\n",status=1).stderr)
+        asm=self.command("build","--no-cache","--asm").stdout
+        for symbol in (b"<rt_unique_input_whole>",b"<rt_view_text_span>",b"<rt_drop_unique_whole_text>"):
+            self.assertIn(symbol,asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
+        self.assertNotIn(b"<rt_move_slice>",asm)
+        self.source("""
+n=read_int(stdin)
+text=read_line(stdin)
+view=text[1:-1]
+if n>0 { print(view[0]) } else { print(view[-1]) }
+""")
+        self.assertEqual(self.command("run",stdin=b"1\nxabcy\n").stdout,b"97\n")
+        self.assertEqual(self.command("run",stdin=b"0\nxabcy\n").stdout,b"99\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_view_text_span>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
+        self.source("""
+n=read_int(stdin)
+text=read_line(stdin)
+tainted int total=0
+for i in 1..n {
+    view=text[1:-1]
+    parts=view.split(",")
+    total+=parts.len()+parts[0].len()+parts[-1].len()
+}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"3\nxa,b,cy\n").stdout,b"15\n")
+        self.assertEqual(self.command("run",stdin=b"0\nxa,b,cy\n").stdout,b"0\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertNotIn(b"<rt_copy_packed>",asm)
+        # A source redefined on each loop iteration is not a stable
+        # entry-block generation. Do not apply the entry-owner proof.
+        self.source("""
+n=read_int(stdin)
+tainted int total=0
+for i in 1..n {
+    text=read_line(stdin)
+    view=text[1:-1]
+    total+=view.len()+view[0]
+}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"2\nxabcy\nxdefy\n").stdout,b"203\n")
+        self.assertEqual(self.command("run",stdin=b"0\n").stdout,b"0\n")
+
     def test_whole_piece_sources_remain_live_without_runtime_sharing(self):
         self.source("""
 text=read_line(stdin)
