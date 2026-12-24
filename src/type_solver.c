@@ -21,6 +21,7 @@ enum { SOLVER_TYPES = 32768, SOLVER_EDGES = 131072, SOLVER_WORK = 1 << 22 };
 
 typedef struct {
     TypeTerm term;
+    const TypeOperation *producer;
     unsigned incoming, outgoing;
     uint64_t seen[TYPE_RELATION_WORDS];
 } TypeSlot;
@@ -709,6 +710,7 @@ TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId
     if (s->last_operation) s->last_operation->next = operation;
     else s->operations = operation;
     s->last_operation = operation;
+    s->nodes[operation->result].producer = operation;
     return operation->result;
 }
 
@@ -1015,9 +1017,16 @@ void type_check_operators(TypeSolver *s, bool latent, EffectRowId row) {
 }
 
 static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
-    for (const TypeOperation *producer = s->operations; producer; producer = producer->next)
-        if (!producer->solved && (producer->result == value ||
-            (s->nodes[producer->result].seen[value / 64] & (UINT64_C(1) << (value % 64))))) return true;
+    // Each operation has its own fresh result term. Saturation already
+    // records direct lower edges into value; inspect just those producers
+    // instead of scanning every operator or indexing a small bitset with
+    // an arbitrary high term ID.
+    const TypeSlot *slot = &s->nodes[value];
+    if (slot->producer && !slot->producer->solved) return true;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        const TypeOperation *producer = s->nodes[s->edges[edge].lower].producer;
+        if (producer && !producer->solved) return true;
+    }
     return false;
 }
 
@@ -3845,7 +3854,7 @@ bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId
         return slot->term.kind != ATOM_SHAPE || slot->term.atom != NEVER;
     for (unsigned j = 0; j < count; ++j) {
         if (inputs[j] == result ||
-            type_relation_seen(s->nodes[inputs[j]].seen, result)) return true;
+            solver_relation_seen(s, inputs[j], result)) return true;
     }
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in)
         if (s->nodes[s->edges[edge].lower].term.kind != VARIABLE_SHAPE &&
