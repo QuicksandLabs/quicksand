@@ -94,6 +94,45 @@ print(a.size(), a.cells, b.size(), b.cells)
             self.source(source + "bad(){"+bad+"}\nbad()")
             self.command("check","--require-algebraic-result",status=1)
 
+    def test_read_join_of_identically_laid_out_text_piece_alternatives(self):
+        self.source("""
+noinline choose(tainted str a,str b,bool left) {
+    if left {return a.split(",")}
+    return b.split(",")
+}
+noinline measure(tainted str a,str b,bool left) {
+    p=choose(a,b,left)
+    print(p[0],p.join("|"))
+    return p.len()
+}
+print(measure(read_line(stdin),"x,y",true))
+print(measure("abc,def","x,y",false))
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result",stdin=b"abc,def\n").stdout,
+                         b"abc abc|def\n2\nx x|y\n2\n")
+        report=self.command("check","--require-algebraic-result","--inference-all").stdout
+        self.assertIn(b"measure: algebraic result tainted int",report)
+        self.assertIn(b"choose: algebraic result tainted list(str_view)",report)
+        self.source(r"""
+noinline choose(tainted utf16 a,utf16 b,bool left) {
+    if left {return a[1:].lines()}
+    return b[1:].lines()
+}
+noinline relay(tainted utf16 a,utf16 b,bool left) {return choose(a,b,left)}
+run() {
+    a=utf16(read_line(stdin))+utf16("\nβ")
+    b=utf16("yq\nrs")
+    p=relay(a,b,true)
+    q=relay(a,b,false)
+    print(p[0],p[1],q[0],q[1],p.len(),q.len())
+}
+run()
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result",stdin=b"xabc\n").stdout,
+                         "abc β q rs 2 2\n".encode())
+        self.assertIn(b"run: algebraic result void",
+                      self.command("check","--require-algebraic-result","--inference-all").stdout)
+
     def test_goto_selectors_and_label_flow_have_algebraic_constraints(self):
         source = """
 generic T

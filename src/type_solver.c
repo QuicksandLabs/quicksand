@@ -1397,9 +1397,36 @@ static Type text_lower_join(const TypeSolver *s, TypeTermId id, Token *site) {
     return receiver;
 }
 
+/* A control-flow union may have one physical representation but
+ * differing taint qualifiers. Preserve every lower bound and compute
+ * the tainted join only at a read/operation boundary. Invariant mutable
+ * storage must still have an exact type. */
+static Type qualifier_lower_join(const TypeSolver *s, TypeTermId id) {
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
+    Type result = UNKNOWN;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+        Type actual = type_single_atom(s, lower);
+        if (actual == NEVER) continue;
+        if (!actual || (result && ((result ^ actual) & ~TAINT))) return UNKNOWN;
+        result |= actual;
+    }
+    return result;
+}
+
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = refined_value((Ref){.type = type_single_atom(s, op->left)}).type;
-    if (!receiver && !op->requirement) receiver = text_lower_join(s, op->left, op->site);
+    if (!receiver && !op->requirement) {
+        receiver = text_lower_join(s, op->left, op->site);
+        // len() and join() observe collection storage without modifying
+        // or selecting an element's invariant write representation.
+        if (!receiver && (is(op->method, "len") || is(op->method, "join"))) {
+            Type joined = qualifier_lower_join(s, op->left);
+            if ((joined & LIST) && text_view_type(element(joined))) receiver = joined;
+        }
+    }
     Record *tagged = record(receiver);
     if (!op->requirement && tagged && tagged->tag_type && !op->count && is(op->method, "tag"))
         return tagged->tag_type | (receiver & TAINT);
@@ -4046,7 +4073,9 @@ void type_check_indexes(TypeSolver *s, bool concrete, bool latent, EffectRowId r
             if (access->integer_index && index && (!integer(index) || (index & WRAP)))
                 error(access->field, "index must be an integer with checked arithmetic in principal inference");
         }
-        if (concrete && !deferred && !type_single_atom(s, access->result) && !resolved_callable_shape(s, access->result, 0))
+        if (concrete && !deferred && !type_single_atom(s, access->result) &&
+            !resolved_callable_shape(s, access->result, 0) &&
+            (access->writable || !qualifier_lower_join(s, access->result)))
             unsupported(access->field, "an unresolved indexed storage type in principal inference");
     }
 }
