@@ -1238,7 +1238,10 @@ static void instance_key(Program *p, Instance *i) {
         }
         if (p->task_word_packets && (op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||
                                     op->op == TASK_SPAWN || op->op == TASK_AWAIT))
-            hash_string(&h, p->task_word_packets == TASK_RUNTIME_CODES ? "code-only-task-runtime" :
+            hash_string(&h, p->task_word_packets == TASK_RUNTIME_PRODUCT_CODES ? "native-product-code-task-runtime" :
+                            p->task_word_packets == TASK_RUNTIME_PRODUCT_HEADERS ? "native-product-header-task-runtime" :
+                            p->task_word_packets == TASK_RUNTIME_PRODUCT ? "native-product-task-runtime" :
+                            p->task_word_packets == TASK_RUNTIME_CODES ? "code-only-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_HEADERS ? "header-only-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_WORDS ? "word-header-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_WORD_VALUES ? "word-values-task-runtime" :

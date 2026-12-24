@@ -499,6 +499,23 @@ int rt_scheduler_open_values_only(State *s, Value *handle, Value *count, Value *
 int rt_scheduler_close_values_only(State *s, Value *handle, Value *node);
 int rt_task_spawn_values_raw(State *s, uint64_t *handle, const uint64_t *args, WordEntry entry, unsigned layout);
 TaskWord rt_task_await_values_raw(State *s, uint64_t *handle);
+int rt_task_await_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_task_await_values_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_scheduler_open_product_words(State *, Value *, Value *, Value *, unsigned);
+int rt_scheduler_close_product_words(State *, Value *, Value *);
+int rt_task_spawn_product_words_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
+TaskWord rt_task_await_product_word_raw(State *, uint64_t *);
+int rt_task_await_product_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_scheduler_open_product_headers(State *, Value *, Value *, Value *, unsigned);
+int rt_scheduler_close_product_headers(State *, Value *, Value *);
+int rt_task_spawn_product_headers_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
+TaskWord rt_task_await_product_headers_word_raw(State *, uint64_t *);
+int rt_task_await_product_headers_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_scheduler_open_product_codes(State *, Value *, Value *, Value *, unsigned);
+int rt_scheduler_close_product_codes(State *, Value *, Value *);
+int rt_task_spawn_product_codes_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
+TaskWord rt_task_await_product_codes_word_raw(State *, uint64_t *);
+int rt_task_await_product_codes_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);
 bool publish_value(Value value);

@@ -1244,6 +1244,25 @@ apply (sched=Scheduler()) {{
 }}
 print(total)
 """, f"{7*loops}\n".encode()),
+        **{
+            ("task-product-packets" if workers == 1 else "task-product-threaded"): Case(f"""
+struct Pair {{ int a; float b }}
+noinline work(Pair p,int d) {{ return p.a+d,p.b*2.0,true,d,9 }}
+int64 total=0
+apply (sched=Scheduler(threads={workers})) {{
+    for i in 1..{loops} {{
+        a=spawn work(Pair(i,1.5),2)
+        b=spawn work(Pair(i*2,2.5),3)
+        x,xf,ok,dx,nx=await a
+        y,yf,ok2,dy,ny=await b
+        assert ok && ok2
+        total+=(int64)x+(int64)y+(int64)(xf+yf)+dx+dy+nx+ny
+    }}
+}}
+print(total)
+""", f"{3*loops*(loops+1)//2+36*loops}\n".encode())
+            for workers in (1,3)
+        },
         "quantity-scale-frames": Case(f"""
 noinline floor_it(int64(ms) t) {{ return (int64)t.to(s,floor) }}
 int64 total=0

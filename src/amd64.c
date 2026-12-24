@@ -30,25 +30,31 @@
 #include <string.h>
 
 typedef struct {
-    size_t open, close, spawn, spawn_word, await, await_word;
+    size_t open, close, spawn, spawn_word, await, await_word, await_packet;
 } TaskRuntimeHelpers;
 
 static const TaskRuntimeHelpers task_helpers[TASK_RUNTIME_COUNT] = {
     [TASK_RUNTIME_GENERIC] = {rt_scheduler_open, rt_scheduler_close,
-        rt_task_spawn_managed_raw, 0, rt_task_await_managed_raw, 0},
+        rt_task_spawn_managed_raw, 0, rt_task_await_managed_raw, 0, 0},
     [TASK_RUNTIME_MIXED_VALUES] = {rt_scheduler_open_values_mixed, rt_scheduler_close_values_mixed,
         rt_task_spawn_values_mixed_raw, rt_task_spawn_values_word_raw,
-        rt_task_await_values_mixed_raw, rt_task_await_values_word_raw},
+        rt_task_await_values_mixed_raw, rt_task_await_values_word_raw, rt_task_await_values_packet_raw},
     [TASK_RUNTIME_MIXED] = {rt_scheduler_open_words, rt_scheduler_close_words,
-        rt_task_spawn_mixed_raw, rt_task_spawn_word_raw, rt_task_await_mixed_raw, rt_task_await_word_raw},
+        rt_task_spawn_mixed_raw, rt_task_spawn_word_raw, rt_task_await_mixed_raw, rt_task_await_word_raw, rt_task_await_packet_raw},
     [TASK_RUNTIME_WORD_VALUES] = {rt_scheduler_open_values_only, rt_scheduler_close_values_only,
-        0, rt_task_spawn_values_raw, 0, rt_task_await_values_raw},
+        0, rt_task_spawn_values_raw, 0, rt_task_await_values_raw, 0},
     [TASK_RUNTIME_WORDS] = {rt_scheduler_open_words_only, rt_scheduler_close_words_only,
-        0, rt_task_spawn_words_raw, 0, rt_task_await_words_raw},
+        0, rt_task_spawn_words_raw, 0, rt_task_await_words_raw, 0},
     [TASK_RUNTIME_HEADERS] = {rt_scheduler_open_headers_only, rt_scheduler_close_headers_only,
-        0, rt_task_spawn_headers_raw, 0, rt_task_await_headers_raw},
+        0, rt_task_spawn_headers_raw, 0, rt_task_await_headers_raw, 0},
     [TASK_RUNTIME_CODES] = {rt_scheduler_open_codes_only, rt_scheduler_close_codes_only,
-        0, rt_task_spawn_codes_raw, 0, rt_task_await_codes_raw}
+        0, rt_task_spawn_codes_raw, 0, rt_task_await_codes_raw, 0},
+    [TASK_RUNTIME_PRODUCT] = {rt_scheduler_open_product_words, rt_scheduler_close_product_words,
+        0, rt_task_spawn_product_words_raw, 0, rt_task_await_product_word_raw, rt_task_await_product_packet_raw},
+    [TASK_RUNTIME_PRODUCT_CODES] = {rt_scheduler_open_product_codes, rt_scheduler_close_product_codes,
+        0, rt_task_spawn_product_codes_raw, 0, rt_task_await_product_codes_word_raw, rt_task_await_product_codes_packet_raw},
+    [TASK_RUNTIME_PRODUCT_HEADERS] = {rt_scheduler_open_product_headers, rt_scheduler_close_product_headers,
+        0, rt_task_spawn_product_headers_raw, 0, rt_task_await_product_headers_word_raw, rt_task_await_product_headers_packet_raw}
 };
 
 typedef struct Table {
@@ -3768,17 +3774,46 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     case TASK_AWAIT: {
         if (!op->callee->task_word_packet) break;
+        if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached native await");
+        const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
+        if (op->callee->results > 1) {
+            unsigned reserve = op->dst ? (unsigned)typed_argument_packet_bytes(0, (unsigned)op->callee->results) : 0;
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack || !task->await_packet)
+                fatal("invalid native task result packet");
+            adjust_frame(e, reserve, true);
+            e->temporary_stack = reserve;
+            location(e, op->token);
+            runtime_context(e, op);
+            if (op->dst) encode(e, 0x48, 0x89, 0xe6);
+            else load_constant(e, SI, 0);
+            address(e, DX, op->a);
+            load_constant(e, CX, (unsigned)op->callee->results);
+            invoke_helper(e, op, task->await_packet);
+            if (op->dst) {
+                Label *failed = allocate(sizeof(Label));
+                encode(e, 0x85, 0xc0);
+                branch(e, 0x85, failed);
+                for (int j = 0; j < op->callee->results; ++j) {
+                    encode(e, 0x48, 0x8b);
+                    address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
+                    store_scalar(e, op->dst + j, AX);
+                }
+                encode(e, 0x31, 0xc0);
+                mark(e, failed);
+            }
+            adjust_frame(e, reserve, false);
+            e->temporary_stack = 0;
+            check(e, op->target);
+            return;
+        }
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
-        if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached native await");
-        const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
-        size_t helper = task->await_word;
-        if (!helper) fatal("scalar await without native task layout");
-        invoke_helper(e, op, helper);
+        if (!task->await_word) fatal("scalar await without native task layout");
+        invoke_helper(e, op, task->await_word);
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
-        store_scalar(e, op->dst, AX);
+        if (op->dst) store_scalar(e, op->dst, AX);
         return;
     }
     case TASK_SPAWN: {

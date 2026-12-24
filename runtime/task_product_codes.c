@@ -1,0 +1,10 @@
+#define QS_TASK_WORD_PACKETS
+#define QS_TASK_WORD_ONLY
+#define QS_TASK_MULTI_WORDS
+#define QS_TASK_CODES_ONLY
+#define rt_scheduler_open rt_scheduler_open_product_codes
+#define rt_scheduler_close rt_scheduler_close_product_codes
+#define rt_task_spawn_word_raw rt_task_spawn_product_codes_raw
+#define rt_task_await_word_raw rt_task_await_product_codes_word_raw
+#define rt_task_await_packet_raw rt_task_await_product_codes_packet_raw
+#include "tasks_impl.h"

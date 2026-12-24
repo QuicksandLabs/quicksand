@@ -2062,22 +2062,35 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
     }
 }
 
+static bool task_word_leaf(Type type) {
+    return abi_scalar(unit_storage(type));
+}
+
+static bool task_word_type(Type type) {
+    return task_word_leaf(type) || product_packet_record(type, task_word_leaf) != NULL;
+}
+
 static bool scalar_task_worker(Instance *i) {
     Function *f = i->function;
     if (!i->retained || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
         i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
-        i->arguments != f->count || i->arguments > MAX_ARGS || i->results != 1 || !abi_scalar(unit_storage(i->result)))
+        i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS || !task_word_type(i->result) ||
+        value_slots(i->result) != i->results || (i->results > 1 && typed_outcome_body(i)))
         return false;
-    for (int j = 0; j < f->count; ++j)
-        if (!abi_scalar(unit_storage(i->args[j]))) return false;
+    int slots = 0;
+    for (int j = 0; j < f->count; ++j) {
+        if (f->params[j].shape || f->params[j].reference || !task_word_type(i->args[j])) return false;
+        slots += value_slots(i->args[j]);
+    }
+    if (slots != i->arguments) return false;
     bool result = false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN || op->op == ARRAY_STORAGE ||
             (op->op == LABEL && expand_loop(op->target))) return false;
         if (op->op == FINISH && op->a) {
-            if (!direct(op) || op->split_result || value_slots(op->imm) != 1 ||
-                !abi_scalar(unit_storage(op->imm))) return false;
+            if (op->split_result || value_slots(op->imm) != i->results || !task_word_type(op->imm) ||
+                (i->results == 1 && !direct(op))) return false;
             result = true;
         }
     }
@@ -2187,14 +2200,16 @@ static void select_word_task_packets(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->compact_visit == 2) {
             i->task_word_packet = i->typed_arguments = true;
+            if (i->results > 1) i->typed_plain_packet = true;
             p->task_word_packets = TASK_RUNTIME_WORDS;
             reset_argument_storage(i);
         }
         i->compact_visit = 0;
     }
-    bool custom = false, owned = false, static_reason = false;
+    bool custom = false, owned = false, static_reason = false, product = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->task_word_packet) continue;
+        product |= i->results > 1;
         TaskReasonStorage storage = task_custom_reasons(i, 0);
         i->task_reason_values = storage != TASK_REASON_NONE;
         i->task_reason_owned = storage == TASK_REASON_OWNED;
@@ -2213,7 +2228,9 @@ static void select_word_task_packets(Program *p) {
         if (typed) reset_argument_storage(i);
     }
     if (p->task_word_packets == TASK_RUNTIME_WORDS) {
-        if (!owned) p->task_word_packets = custom ? TASK_RUNTIME_HEADERS : TASK_RUNTIME_CODES;
+        if (product) p->task_word_packets = owned ? TASK_RUNTIME_PRODUCT :
+            custom ? TASK_RUNTIME_PRODUCT_HEADERS : TASK_RUNTIME_PRODUCT_CODES;
+        else if (!owned) p->task_word_packets = custom ? TASK_RUNTIME_HEADERS : TASK_RUNTIME_CODES;
         else if (!static_reason) p->task_word_packets = TASK_RUNTIME_WORD_VALUES;
     } else if (p->task_word_packets == TASK_RUNTIME_MIXED && !static_reason)
         p->task_word_packets = TASK_RUNTIME_MIXED_VALUES;
@@ -4531,7 +4548,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
             } else if (op->op == TASK_AWAIT && op->callee->task_word_packet) {
                 ranges[op->a].pinned = true;
-                touch(&ranges[op->dst], pc, block + 1, weight, true);
+                if (op->dst) {
+                    for (int j = 0; j < op->callee->results; ++j)
+                        touch(&ranges[op->dst + j], pc, block + 1, weight, true);
+                    if (op->callee->results > 1) {
+                        unsigned result_bytes = (unsigned)typed_argument_packet_bytes(0, (unsigned)op->callee->results);
+                        if (fn->call_stack_bytes < result_bytes) fn->call_stack_bytes = result_bytes;
+                    }
+                }
             } else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) {
                 for (int j = 0; j < op->callee->arguments; ++j)
                     touch(&ranges[op->a + j], pc, block, weight, false);
@@ -6140,6 +6164,8 @@ static void outgoing_frames(Instance *fn) {
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
+        else if (op->op == TASK_AWAIT && op->callee->task_word_packet && op->dst && op->callee->results > 1)
+            bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->results);
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
         else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) bytes = 0;
         else if (op->op == INVOKE && op->callee->typed_arguments && !typed_argument_direct(fn, op))

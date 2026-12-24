@@ -297,6 +297,43 @@ apply (sched=Scheduler()) {
         self.command("build")
         self.assertEqual((self.work / "main").read_bytes(),original_image)
 
+    def test_native_product_argument_and_result_task_packets(self):
+        source = """
+struct Pair { int a; float b }
+noinline work(Pair p,int d) {
+    if d<0 { panic("bad product") }
+    return p.a+d,p.b*2.0,true,d,9
+}
+noinline scalar(int x) { return x*x }
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn work(Pair(3,1.25),4)
+    b=spawn work(Pair(7,2.5),8)
+    c=spawn scalar(6)
+    bad=spawn work(Pair(1,1.0),-1)
+    print(await a,await c,await b)
+    match await bad { panic(reason)=>print(reason) }
+}
+"""
+        expected = b"(7, 2.5, true, 4, 9) 36 (15, 5.0, true, 8, 9)\nbad product\n"
+        for workers in (1,3):
+            self.source(source.replace("WORKERS",str(workers)))
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+            listing=self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_task_spawn_product_headers_raw>",listing)
+            self.assertIn(b"<rt_task_await_product_headers_packet_raw>",listing)
+            self.assertIn(b"<rt_task_await_product_headers_word_raw>",listing)
+            self.assertNotIn(b"<rt_task_spawn_managed_raw>",listing)
+            self.assertNotIn(b"<rt_task_spawn_mixed_raw>",listing)
+            self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        mixed = source.replace("WORKERS","3").replace("apply (sched", 'noinline managed(str s) { return s+"!" }\napply (sched')
+        self.source(mixed.replace("print(await a,await c,await b)", 'd=spawn managed("x"); print(await a,await c,await b,await d)'))
+        self.assertEqual(self.command("run","--no-cache").stdout,
+                         b"(7, 2.5, true, 4, 9) 36 (15, 5.0, true, 8, 9) x!\nbad product\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_task_spawn_word_raw>",listing)
+        self.assertIn(b"<rt_task_await_packet_raw>",listing)
+        self.assertIn(b"<rt_task_spawn_mixed_raw>",listing)
+
     def test_specialization_and_tuple_results(self):
         self.output("""
 identity(x) { return x }

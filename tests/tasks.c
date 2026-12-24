@@ -82,6 +82,22 @@ static int word_pair(State *s, uint64_t *out, const uint64_t *args) {
     return OK;
 }
 
+static int word_product(State *s, uint64_t *out, const uint64_t *args) {
+    assert(s->tasks && s->stack >= TASK_RESERVE);
+    out[0] = args[0] + args[1];
+    out[1] = args[0] * args[1];
+    out[2] = args[0];
+    return OK;
+}
+
+static int value_product(State *s, Value *out, Value *args) {
+    assert(s->tasks && s->stack >= TASK_RESERVE);
+    out[0] = number(args[0].bits + args[1].bits);
+    out[1] = number(args[0].bits * args[1].bits);
+    out[2] = args[0];
+    return OK;
+}
+
 static int value_pair(State *s, Value *out, Value *args) {
     assert(s->tasks && s->stack >= TASK_RESERVE);
     *out = number(args[0].bits + args[1].bits);
@@ -394,8 +410,11 @@ static void check_word_jobs(State *s) {
             assert(!result.status && result.bits == 3u*(j-1) && !handles[j-1]);
         } else {
             Value result = {0};
-            assert(!rt_task_await_mixed_raw(s, &result, &handles[j-1]));
-            assert(result.bits == 3u*(j-1) && !result.owner && !handles[j-1]);
+            assert(rt_task_await_mixed_raw(s, &result, &handles[j-1]) == ERROR && s->problem == E_DENIED);
+            assert(handles[j-1] && !result.bits && !result.owner);
+            rt_catch(s, NULL);
+            TaskWord native = rt_task_await_word_raw(s, &handles[j-1]);
+            assert(!native.status && native.bits == 3u*(j-1) && !handles[j-1]);
         }
     }
     drain_heap(s);
@@ -439,6 +458,39 @@ static void check_word_jobs(State *s) {
     output = (Value){0};
     assert(!rt_task_await_mixed_raw(s, &output, guarded + 1) && output.bits == 13 && !guarded[1] &&
            guarded[0] == UINT64_C(0x1122334455667788) && guarded[2] == UINT64_C(0xfedcba9876543210));
+}
+
+static void check_product_packet_memory(State *s) {
+    enum { COUNT = 257, PRODUCT = (3u << 16) | 2 };
+    uint64_t handles[COUNT] = {0};
+    size_t charges[2];
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        drain_heap(s);
+        size_t before = s->heap;
+        for (unsigned j = 0; j < COUNT; ++j) {
+            if (!pass) {
+                uint64_t input[] = {j, 3};
+                assert(!rt_task_spawn_word_raw(s, handles + j, input, word_product, PRODUCT));
+            } else {
+                Value input[] = {number(j), number(3)};
+                assert(!rt_task_spawn_mixed_raw(s, handles + j, input, value_product, PRODUCT));
+            }
+        }
+        charges[pass] = s->heap - before;
+        for (unsigned j = 0; j < COUNT; ++j) {
+            if (!pass) {
+                uint64_t out[3] = {0};
+                assert(!rt_task_await_packet_raw(s, out, handles + j, 3));
+                assert(out[0] == j + 3 && out[1] == j * 3 && out[2] == j);
+            } else {
+                Value out[3] = {0};
+                assert(!rt_task_await_mixed_raw(s, out, handles + j));
+                assert(out[0].bits == j + 3 && out[1].bits == j * 3 && out[2].bits == j);
+            }
+            assert(!handles[j]);
+        }
+    }
+    assert(charges[0] < charges[1]);
 }
 
 static void check_values(State *s) {
@@ -512,6 +564,7 @@ void task_tests(State *s, unsigned workers) {
     assert(!rt_scheduler_open_words(s, &handle, &count, &node, MAX_STACK));
     check_word_jobs(s);
     check_word_jobs(s);
+    check_product_packet_memory(s);
     if (workers > 1) {
         check_remote_word(s, false);
         check_shared_work_budget(s);
@@ -634,6 +687,30 @@ void task_tests(State *s, unsigned workers) {
     assert(rt_scheduler_close_words_only(s, &handle, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
+    drain_heap(s);
+    assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
+    assert(!rt_scheduler_open_product_words(s, &handle, &count, &node, MAX_STACK));
+    enum { PRODUCT = (3u << 16) | 2 };
+    uint64_t product_handle = 0, product_out[5] = {UINT64_C(0x1122334455667788), 0, 0, 0, UINT64_C(0xaabbccdd11223344)};
+    assert(!rt_task_spawn_product_words_raw(s, &product_handle, pair, word_product, PRODUCT));
+    TaskWord wrong_product = rt_task_await_product_word_raw(s, &product_handle);
+    assert(wrong_product.status == ERROR && s->problem == E_DENIED && product_handle);
+    rt_catch(s, NULL);
+    assert(rt_task_await_product_packet_raw(s, product_out + 1, &product_handle, 2) == ERROR);
+    assert(s->problem == E_DENIED && product_handle);
+    rt_catch(s, NULL);
+    assert(!rt_task_await_product_packet_raw(s, product_out + 1, &product_handle, 3));
+    assert(!product_handle && product_out[1] == 16 && product_out[2] == 63 && product_out[3] == 7 &&
+           product_out[0] == UINT64_C(0x1122334455667788) && product_out[4] == UINT64_C(0xaabbccdd11223344));
+    assert(!rt_task_spawn_product_words_raw(s, &product_handle, pair, word_pair, (1u << 16) | 2));
+    TaskWord scalar = rt_task_await_product_word_raw(s, &product_handle);
+    assert(!scalar.status && scalar.bits == 16 && !product_handle);
+    assert(!rt_task_spawn_product_words_raw(s, &product_handle, &error_line, word_broken, (3u << 16) | 1));
+    assert(rt_task_await_product_packet_raw(s, product_out + 1, &product_handle, 3) == PANIC);
+    assert(!product_handle && s->problem == P_ZERO && product_out[1] == 16 && product_out[2] == 63 && product_out[3] == 7);
+    rt_catch(s, NULL);
+    assert(!rt_task_spawn_product_words_raw(s, &product_handle, pair, word_product, PRODUCT));
+    assert(!rt_scheduler_close_product_words(s, &handle, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     s->frame = NULL;

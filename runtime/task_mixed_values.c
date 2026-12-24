@@ -6,4 +6,5 @@
 #define rt_task_await_word_raw rt_task_await_values_word_raw
 #define rt_task_spawn_managed_raw rt_task_spawn_values_mixed_raw
 #define rt_task_await_managed_raw rt_task_await_values_mixed_raw
+#define rt_task_await_packet_raw rt_task_await_values_packet_raw
 #include "tasks_impl.h"

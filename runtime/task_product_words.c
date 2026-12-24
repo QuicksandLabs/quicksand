@@ -1,0 +1,9 @@
+#define QS_TASK_WORD_PACKETS
+#define QS_TASK_WORD_ONLY
+#define QS_TASK_MULTI_WORDS
+#define rt_scheduler_open rt_scheduler_open_product_words
+#define rt_scheduler_close rt_scheduler_close_product_words
+#define rt_task_spawn_word_raw rt_task_spawn_product_words_raw
+#define rt_task_await_word_raw rt_task_await_product_word_raw
+#define rt_task_await_packet_raw rt_task_await_product_packet_raw
+#include "tasks_impl.h"
