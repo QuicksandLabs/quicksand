@@ -5411,8 +5411,28 @@ static void infer_database_operation(void *context, Type receiver, TypeTermId re
         type_require_subtype(solver, result, call->result, site);
         return;
     }
-    if (protected_source || (rights != DB_FULL && rights != DB_TX))
-        unsupported(site, "this protected or restricted database operation in principal inference");
+    if (call->kind == PRINCIPAL_DB_GET) {
+        if (rights != DB_FULL && rights != DB_TX && rights != DB_READER && rights != DB_FILTERED)
+            error(site, "get with a row type requires a database or reader capability");
+        database_principal_row(site, call->row);
+        if (schema && schema != call->row) error(site, "memory database row type mismatch");
+        type_require_subtype(solver, call->arguments[0], type_atom(solver, I32, site), site);
+        if (protected_source) {
+            // A protected get is only a capability projection, not a row
+            // read. The only permitted opening operation remains fallible.
+            Type handle = database_principal_protected_handle(receiver);
+            if (!handle) unsupported(site, "this unresolved protected database capability in principal inference");
+            type_require_subtype(solver, type_atom(solver, handle, site), call->result, site);
+            if (s->program->contexts) type_reason_defer(solver, call->effects, 1u << E_BUDGET);
+        } else {
+            type_require_subtype(solver, type_atom(solver, call->row, site), call->result, site);
+            type_effect_add(solver, call->effects, 1u << EFFECT_DB_READ, false);
+            type_reason_add(solver, call->effects, (1u << E_DENIED) | ABSENT_MASK);
+        }
+        return;
+    }
+    if (rights != DB_FULL && rights != DB_TX) error(site, "operation not permitted by this capability");
+    if (protected_source) error(site, "protected source does not permit raw writes");
     if (call->kind == PRINCIPAL_DB_TRANSACTION) {
         Type tx = database_principal_transaction(receiver);
         if (!tx) error(site, "transaction requires an unrestricted database capability");
@@ -5425,13 +5445,6 @@ static void infer_database_operation(void *context, Type receiver, TypeTermId re
         // restrictions and the lifetime of the transaction capability.
         type_effect_add(solver, call->effects, 1u << EFFECT_ALLOC, true);
         type_reason_add(solver, call->effects, (1u << E_MEMORY) | (1u << E_DENIED));
-    } else if (call->kind == PRINCIPAL_DB_GET) {
-        database_principal_row(site, call->row);
-        if (schema && schema != call->row) error(site, "memory database row type mismatch");
-        type_require_subtype(solver, call->arguments[0], type_atom(solver, I32, site), site);
-        type_require_subtype(solver, type_atom(solver, call->row, site), call->result, site);
-        type_effect_add(solver, call->effects, 1u << EFFECT_DB_READ, false);
-        type_reason_add(solver, call->effects, (1u << E_DENIED) | ABSENT_MASK);
     } else {
         type_require_subtype(solver, call->arguments[1], type_atom(solver, I32, site), site);
         type_require_database_row(solver, call->arguments[2], site);

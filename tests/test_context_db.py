@@ -179,6 +179,21 @@ print(quantity(shop, 17))
 
 
 class Delegation(CompilerCase):
+    def test_principal_preserves_restricted_reader_result_and_denial(self):
+        self.source(SCHEMA + """
+bool positive(int key) { return key > 0 }
+read(store, int id) {
+    return match quantity(store,id) { ok(n) => n err(Denied _) => -1 none => -2 }
+}
+reader = shop.only(Db.get).restrict(get=positive)
+print(read(reader,-1),read(reader,17),read(reader,19))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"-1 3 -2\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        original = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(original, (self.work / "main").read_bytes())
+
     def test_restrictions_are_immutable_intersections(self):
         self.output(SCHEMA + """
 bool positive(int key) { return key > 0 }
@@ -347,6 +362,27 @@ orders = shop.protect(Order, table = "orders",
 
 
 class ProtectedRows(CompilerCase):
+    def test_principal_keeps_protected_handles_opaque(self):
+        self.source(ORDERS + """
+lookup(store,int id) {
+    match store.get(Order,id).open() { ok(_) => print("unexpected") err(Denied _) => print("denied") }
+}
+check(order) {
+    match order.open() { ok(_) => print("unexpected") err(Denied _) => print("denied") }
+}
+check(orders.get(17))
+check(orders.get(98))
+apply(authority=orders.get(17)) { lookup(shop,17); lookup(shop,98) }
+lookup(shop,17)
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"denied\n"*5)
+        self.command("build", "--no-type-seed", "--no-cache")
+        original = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(original, (self.work / "main").read_bytes())
+        self.source(ORDERS + "read(store,int id) { return store.get(Order,id).total_cents }\nprint(read(shop,17))")
+        self.assertIn(b"opaque", self.command("check", "--require-algebraic-result", status=1).stderr)
+
     def test_no_ambient_server_account_or_existence_leak(self):
         self.output(ORDERS + """
 lookup(store, int id) {

@@ -1446,6 +1446,26 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         }
     }
     Record *tagged = record(receiver);
+    if (!op->requirement && tagged && tagged->capability) {
+        unsigned rights;
+        Type row;
+        bool protected_source;
+        if (database_principal_layout(receiver, &rights, &row, &protected_source)) {
+            if (rights == DB_HANDLE) {
+                if (!is(op->method, "open") || op->count)
+                    error(op->site, "a protected handle only accepts open() without arguments");
+                if (constrain && op->has_evaluation) {
+                    type_effect_add(s, op->evaluation, 1u << EFFECT_DB_READ, false);
+                    type_reason_add(s, op->evaluation, (1u << E_DENIED) | (1u << E_REVOKED));
+                }
+                return database_principal_open(receiver);
+            }
+            if (rights == DB_ROWS && is(op->method, "get") && op->count == 1) {
+                if (constrain) type_require_subtype(s, op->arguments[0], type_atom(s, I32, op->site), op->site);
+                return database_principal_protected_handle(receiver);
+            }
+        }
+    }
     if (!op->requirement && tagged && tagged->tag_type && !op->count && is(op->method, "tag"))
         return tagged->tag_type | (receiver & TAINT);
     if (op->reverse_option && (!type_plain_list(receiver) || op->requirement)) return UNKNOWN;
@@ -2529,6 +2549,8 @@ static bool solve_property_read(TypeSolver *s, const TypeTerm *from, const TypeT
 }
 
 static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
+    Record *opaque = (from->kind == ATOM_SHAPE || from->kind == RECORD_SHAPE) ? record(from->atom) : NULL;
+    if (opaque && opaque->capability) error(site, "opaque capability has no public fields");
     if (solve_property_read(s, from, request, site)) return true;
     if (from->kind != ATOM_SHAPE) return false;
     Record *r = record(from->atom);

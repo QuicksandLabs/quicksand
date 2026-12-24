@@ -89,6 +89,25 @@ Type database_principal_transaction(Type type) {
     return handle(r->capability->catalog, DB_TX);
 }
 
+// The principal pass names the very same opaque capability types as
+// concrete lowering. These factories do not read a row, run a policy,
+// grant permission, or otherwise change a runtime capability.
+Type database_principal_protected_handle(Type type) {
+    Record *r = record(type);
+    if (!r || r->type != type || !r->capability) return UNKNOWN;
+    Capability *cap = r->capability;
+    if (cap->rights == DB_HANDLE || cap->rights == DB_VIEW || !cap->catalog->protection || !cap->catalog->row)
+        return UNKNOWN;
+    return handle(cap->catalog, DB_HANDLE);
+}
+
+Type database_principal_open(Type type) {
+    Record *r = record(type);
+    if (!r || r->type != type || !r->capability ||
+        r->capability->rights != DB_HANDLE || !r->capability->catalog->row) return UNKNOWN;
+    return handle(r->capability->catalog, DB_VIEW);
+}
+
 static Instruction *operation(Check *s, Token *t, Opcode op, int dst, int a, int b, unsigned width) {
     if (s->context) charge_work(s, t);
     Instruction *i = emit(s, t, op, dst, a, b, width);
