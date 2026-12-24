@@ -976,6 +976,30 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_captured_callable_list_preserves_borrowed_nominal_layout(self):
+        source="""
+inc(int x) { return x+1 }
+dbl(int x) { return x*2 }
+let list(fn(int) -> int panic) stages=[inc,dbl]
+let all=(x) { mut v=x; for f in stages { v=f(v) }; return v }
+let first=(x) { return stages[0](x)+stages.len() }
+print(all(3),first(3))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertEqual(report.count(b"lambda: algebraic result int"),2)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"8 6\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        self.source("""
+inc(int x) { return x+1 }
+make() { let list(fn(int) -> int panic) fs=[inc]; return (x) { return fs[0](x) } }
+print(make()(1))
+""")
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_callable_field_assignment_preserves_declared_arrow(self):
         source="""
 dataclass Button { str label; fn(int) -> int panic action }

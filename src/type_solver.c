@@ -4352,9 +4352,16 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
     }
     if (slot->term.kind == LIST_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
+        // Declared callable-view lists have a dedicated borrowed ABI.
+        // Their nominal arrow is already checked by the shape solver.
+        // This is not the ordinary owning list_type conversion, which
+        // deliberately rejects borrowed elements and nested view lists.
+        if (callable_view_rule(list_leaf(item))) {
+            if (list_depth(item)) return UNKNOWN;
+            return LIST | item;
+        }
         return type_plain_list(item) || type_atom_set(unqualified(item)) || integer(item) || string(item) ||
-            callable_view_rule(list_leaf(item)) || principal_record_item(unqualified(list_leaf(item))) ?
-            list_type(slot->term.field, item) : UNKNOWN;
+            principal_record_item(unqualified(list_leaf(item))) ? list_type(slot->term.field, item) : UNKNOWN;
     }
     if (slot->term.kind == TABLE_SHAPE) {
         Type key = concrete_lower_bound(s, type_arguments_of(&slot->term)[0], depth + 1);
