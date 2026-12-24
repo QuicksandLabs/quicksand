@@ -1828,11 +1828,34 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return symbolic_operation(s, scope, n->mode, operand, 0, false, n->token);
     }
     case BINARY: {
-        unsigned left = expression_type(s, scope, n->a, depth + 1);
-        unsigned right = expression_type(s, scope, n->b, depth + 1);
-        if (is(n->token, "&&") || is(n->token, "||"))
-            return type_predicate_join(s->solver, left, right, scope->function->module, n->token);
-        return symbolic_operation(s, scope, n->mode, left, right, true, n->token);
+        // A syntactically flat left-associative expression can contain
+        // dozens of operands without nesting scopes. Traverse the left
+        // spine iteratively, in exactly the original operand and operator
+        // order; right-subexpression and callable nesting remain bounded.
+        // No arithmetic reassociation or failure reordering is performed.
+        Node *inline_spine[16], **spine = inline_spine;
+        size_t count = 0;
+        Node *first = n;
+        while (first->kind == BINARY) {
+            if (++count > MAX_SLOTS) error(n->token, "principal binary expression limit reached");
+            first = first->a;
+        }
+        if (count > sizeof(inline_spine) / sizeof(*inline_spine))
+            spine = allocate(count * sizeof(*spine));
+        Node *part = n;
+        for (size_t j = 0; j < count; ++j) {
+            spine[j] = part;
+            part = part->a;
+        }
+        unsigned left = expression_type(s, scope, first, depth + 1);
+        while (count) {
+            part = spine[--count];
+            unsigned right = expression_type(s, scope, part->b, depth + 1);
+            if (is(part->token, "&&") || is(part->token, "||"))
+                left = type_predicate_join(s->solver, left, right, scope->function->module, part->token);
+            else left = symbolic_operation(s, scope, part->mode, left, right, true, part->token);
+        }
+        return left;
     }
     case CHAIN: {
         Node *other = n->b->a;

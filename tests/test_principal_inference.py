@@ -66,6 +66,22 @@ print(step(Add(),5),step(Sub(),7),step(End(),99))
             with self.subTest(invalid=invalid):
                 self.assertIn(diagnostic, self.report(invalid, "bad", 1).stderr)
 
+    def test_long_binary_spine_preserves_left_to_right_constraints(self):
+        count=64
+        params=", ".join(f"int x{i}" for i in range(count))
+        args=", ".join(str(i+1) for i in range(count))
+        expr=" + ".join(f"x{i} * {i+3}" for i in range(count))
+        self.source(f"noinline add({params}) {{ return {expr} }}\nprint(add({args}))")
+        expected=f"{sum((i+1)*(i+3) for i in range(count))}\n".encode()
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,expected)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("noinline checked(int x) { return x+1-1 }\n"
+                    "match checked(2147483647) { ok(v)=>print(v) panic(e)=>print(e) }")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"IntegerOverflow\n")
+
     def test_large_label_table_uses_one_flat_return_join(self):
         labels = [f"item{j}" for j in range(367)]
         arms = "\n".join(f"{label}: return {j + 1234}" for j, label in enumerate(labels))
