@@ -2368,10 +2368,15 @@ static void select_foreign_words(Program *p) {
 /* These ordinary functions need addressable results across a full
  * frame. Leaf and compact scalar aggregates retain their existing
  * direct register/field lowering until their caller homes are native. */
+static bool thread_word_signature(Instance *i) {
+    if (thread_word_type(i->result)) return true;
+    for (int j = 0; j < i->function->count; ++j) if (thread_word_type(i->args[j])) return true;
+    return false;
+}
+
 static bool plain_word_frame(Instance *i) {
     Function *f = i->function;
-    if (thread_word_type(i->result)) return true;
-    for (int j = 0; j < f->count; ++j) if (thread_word_type(i->args[j])) return true;
+    if (thread_word_signature(i)) return true;
     return i->recursive || i->resources || i->has_handlers || f->stack ||
            f->heap || f->recursion;
 }
@@ -2380,11 +2385,11 @@ static bool plain_word_frame(Instance *i) {
  * exports. Only closed sibling graphs share an exchange: mixed
  * managed signatures and indirect entry edges remain separate. */
 static void select_plain_call_components(Program *p) {
-    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
-        p->threaded || p->contexts || p->cpu_regions || p->trials) return;
+    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
+    bool handles_only = p->coverage || p->testing || p->has_tasks || p->threaded || p->contexts || p->trials;
     bool any = false;
     for (Instance *i = p->instances; i && !any; i = i->next)
-        any = i != p->main && (i->tail_slots || plain_word_frame(i));
+        any = i != p->main && (handles_only ? thread_word_signature(i) : (i->tail_slots || plain_word_frame(i)));
     if (!any) return;
     typedef struct { unsigned ordinal; bool member, eligible, tail, register_blocked; } Choice;
     Choice *choices = allocate((size_t)p->instance_count * sizeof(*choices));
@@ -2395,7 +2400,7 @@ static void select_plain_call_components(Program *p) {
         i->ordinal = n++;
     }
     for (Instance *i = p->instances; i; i = i->next) {
-        choices[i->ordinal].member |= plain_word_frame(i);
+        choices[i->ordinal].member |= handles_only ? thread_word_signature(i) : plain_word_frame(i);
         bool pins = i->pin_slots != 0;
         for (Instruction *op = i->first; op && !pins; op = op->next)
             pins = op->op == PIN || op->op == UNPIN || op->pins;
@@ -2410,7 +2415,7 @@ static void select_plain_call_components(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next)
         choices[i->ordinal].eligible = choices[i->ordinal].member && i != p->main &&
-            !i->compact_call && word_signature(i, true);
+            (!handles_only || thread_word_signature(i)) && !i->compact_call && word_signature(i, true);
     bool changed;
     do {
         changed = false;
@@ -2448,13 +2453,14 @@ static void select_plain_call_components(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (i == p->main) continue;
         bool native = choices[i->ordinal].eligible;
-        bool inspect = native || i->typed_plain_packet;
-        if (native || i->typed_plain_packet)
-            i->typed_register_result = native && !choices[i->ordinal].tail && !choices[i->ordinal].register_blocked &&
+        bool inspect = native || (!handles_only && i->typed_plain_packet);
+        if (native || (!handles_only && i->typed_plain_packet)) {
+            i->typed_register_result = native && !p->coverage && !p->testing && !choices[i->ordinal].tail && !choices[i->ordinal].register_blocked &&
                 i->results == 1 && (abi_scalar(unit_storage(i->result)) || thread_word_type(i->result)) &&
                 !i->pin_slots && !i->directives;
-        i->typed_plain_packet = native;
-        if (native) i->typed_arguments = true;
+            i->typed_plain_packet = native;
+            if (native) i->typed_arguments = true;
+        }
         for (Instruction *op = i->first; op; op = op->next)
             if (op->callee && choices[op->callee->ordinal].eligible) inspect = true;
         if (inspect) reset_argument_storage(i);
@@ -2530,7 +2536,10 @@ void select_typed_arguments(Program *p) {
         if (!simulation_only || simulated_tasks) select_word_task_packets(p, simulation_only);
     }
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
-        p->contexts || p->cpu_regions) return;
+        p->contexts || p->cpu_regions) {
+        select_plain_call_components(p);
+        return;
+    }
     if (!mixed_argument_program(p)) {
         select_plain_call_components(p);
         return;

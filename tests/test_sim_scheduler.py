@@ -126,6 +126,27 @@ sim "scoped timers" (runs=100,sched=Sim(threads=4)) {
             self.assertEqual(detail["outcome"]["matches"], 100)
             self.assertEqual(detail["clock"]["status"], "matched")
 
+    def test_native_thread_calls_in_simulation(self):
+        self.source("""noinline square(int x) { sleep(1ms); return x*x }
+noinline fork(int x) {return thread.start(square,x)}
+noinline relay(h) {return h}
+noinline finish(h) {return join(h)}
+noinline task(int x) {return x+3}
+sim "thread call packets" (runs=25,sched=Sim(threads=4)) {
+    t=spawn task(12)
+    h=relay(fork(7))
+    assert finish(h)==49
+    assert await t==15
+    assert clock.now()==1ms
+}
+""")
+        data,_=self.report("--seed=1","--no-cache")
+        detail=data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"],25)
+        self.assertEqual(detail["clock"]["matches"],50)
+        self.assertEqual(detail["scheduling"]["status"],"matched")
+        self.assertEqual(data,self.report("--seed=1")[0])
+
     def test_native_scalar_and_product_task_packets(self):
         self.source("""struct Pair { int a; float b }
 noinline work(Pair p,int d) {

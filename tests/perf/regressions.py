@@ -2248,6 +2248,22 @@ int total=0
 for i in 1..{min(64,loops)} {{total+=finish(relay(fork(i)))}}
 print(total)
 """,f"{sum(i*i for i in range(1,min(64,loops)+1))}\n".encode()),
+        "native-thread-call-handles-mixed": Case(f"""
+noinline worker(int x) {{return x*x}}
+noinline fork(int x) {{return thread.start(worker,x)}}
+noinline relay(h) {{return h}}
+noinline finish(h) {{return join(h)}}
+noinline task(int x) {{return x+3}}
+int total=0
+apply (sched=Scheduler(threads=3)) {{
+    for i in 1..{min(64,loops)} {{
+        h=fork(i)
+        t=spawn task(i)
+        total+=finish(relay(h))+await t
+    }}
+}}
+print(total)
+""",f"{sum(i*i+i+3 for i in range(1,min(64,loops)+1))}\n".encode()),
         "principal-thread-worker-result": Case(f"""
 worker(int x) {{return x*x}}
 fork(int x) {{return thread.start(worker,x)}}

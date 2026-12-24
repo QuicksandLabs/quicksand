@@ -95,6 +95,24 @@ match combine(a,b) { err(reason)=>print(reason) }
 """)
         self.assertEqual(self.command("run","--no-cache").stdout,b"42\nPanicked\n")
 
+    def test_native_thread_calls_with_task_scheduler(self):
+        self.source("""noinline square(int x) {return x*x}
+noinline fork(int x) {return thread.start(square,x)}
+noinline relay(h) {return h}
+noinline finish(h) {return join(h)}
+noinline task(int x) {return x+3}
+apply (sched=Scheduler(threads=3)) {
+    t=spawn task(12)
+    print(finish(relay(fork(7))),await t)
+}
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"49 15\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"spawn task, scalar word packet",report)
+        self.assertIn(b"noinline fork, typed argument frame ABI, register scalar result",report)
+        self.assertIn(b"noinline relay, typed argument frame ABI, register scalar result",report)
+        self.assertIn(b"noinline finish, typed argument frame ABI, register scalar result",report)
+
     def test_principal_thread_result_keeps_actual_worker_identity(self):
         self.source("""
 square(int x) {return x*x}
