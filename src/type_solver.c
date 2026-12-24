@@ -1185,6 +1185,12 @@ void type_method_reverse_option(TypeSolver *s) {
     s->last_operation->reverse_option = true;
 }
 
+void type_method_key_option(TypeSolver *s) {
+    if (!s->last_operation || !s->last_operation->method || s->last_operation->count != 1)
+        fatal("invalid key option constraint");
+    s->last_operation->key_option = true;
+}
+
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context) {
     s->overload_inference = inference;
     s->overload_context = context;
@@ -2210,6 +2216,37 @@ static bool solve_callable_field_method(TypeSolver *s, TypeOperation *op) {
     return true;
 }
 
+/* Keyed ordering applies the callback to the established element type,
+ * including nominal row records. It returns the original collection
+ * layout (or void for in-place sort) and carries callback effects plus
+ * the order buffer allocation. The comparison is an ordinary operator
+ * obligation; unresolved key representations cannot certify the call. */
+static bool solve_keyed_list_order(TypeSolver *s, TypeOperation *op) {
+    if (!op->key_option || op->requirement) return false;
+    Type receiver = type_single_atom(s,op->left);
+    if (!receiver || !type_plain_list(receiver)) return false;
+    bool change = is(op->method,"sort");
+    if (change && op->read_only) error(op->site,"cannot change immutable list storage in principal inference");
+    if (!change && !is(op->method,"sorted")) return false;
+    TypeTermId item = projected_type(s,element(receiver),op->module,op->site);
+    TypeTermId key = type_variable(s,op->site);
+    EffectRowId effects = type_effect_row(s,op->site);
+    TypeTermId callback = type_function(s,&item,1,key,effects,op->site);
+    type_require_subtype(s,op->arguments[0],callback,op->site);
+    TypeTermId ordered = type_operator(s,LT,key,key,true,op->module,op->site);
+    type_operator_effect_row(s,effects);
+    type_require_subtype(s,ordered,type_atom(s,BOOL | TAINT,op->site),op->site);
+    if (op->has_evaluation) {
+        type_effect_include(s,effects,op->evaluation,op->site);
+        type_reason_add(s,op->evaluation,1u << E_MEMORY);
+        type_effect_add(s,op->evaluation,1u << EFFECT_ALLOC,false);
+    }
+    type_require_subtype(s,type_atom(s,change ? VOID : receiver,op->site),op->result,op->site);
+    op->representation = receiver;
+    op->structural_method = op->solved = true;
+    return true;
+}
+
 static bool solve_operations(TypeSolver *s, bool provisional) {
     for (TypeOperation *op = s->operations; op; op = op->next) {
         if (op->solved) continue;
@@ -2225,6 +2262,10 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         }
         if (op->index_read || op->index_write) {
             if (solve_operator_body(s, op)) return true;
+            continue;
+        }
+        if (op->key_option) {
+            if (solve_keyed_list_order(s,op)) return true;
             continue;
         }
         if (solve_callable_field_method(s, op) || solve_callable_list_method(s, op) || solve_structural_table_method(s, op)) return true;
@@ -3479,7 +3520,10 @@ void type_solve(TypeSolver *s) {
             continue;
         }
         if (op->structural_method) {
-            if (op->structural_layout && structural_table_layout(s, op->left) != op->structural_layout)
+            if (op->key_option) {
+                if (type_single_atom(s,op->left) != op->representation)
+                    error(op->site,"keyed list layout is not stable under recursive principal inference");
+            } else if (op->structural_layout && structural_table_layout(s, op->left) != op->structural_layout)
                 error(op->site, "table layout is not stable under recursive principal inference");
             continue;
         }

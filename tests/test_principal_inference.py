@@ -6317,6 +6317,29 @@ print(work())
         bad = self.report("dataclass R { int x }; bad() { soa R xs[2] = [R(1)]; return xs[0].x }", "bad", 1)
         self.assertIn(b"incompatible generic sizes", bad.stderr)
 
+    def test_principal_keyed_order_uses_element_callback_and_preserves_layout(self):
+        source="""
+dataclass Item { int weight; str name }
+work(list(Item) items) {
+    mut ascending=copy(items)
+    ascending.sort(key=(x) { return x.weight })
+    let descending=items.sorted(reverse=true,key=(x) { return x.weight })
+    return ascending[0].name,descending[0].name,items[0].name
+}
+print(work([Item(2,"b"),Item(1,"a"),Item(3,"c")]))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"work: algebraic result (str, str, str)",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"(a, c, b)\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        for bad in ('(int x) { return x }','(x,y) { return 0 }','(x) { return x.not_found }'):
+            self.source(source.replace('(x) { return x.weight }',bad,1))
+            self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_sort_reverse_option_preserves_layout_and_effects(self):
         source = """
 descending(list(int8) values) { return values.sorted(reverse=true) }

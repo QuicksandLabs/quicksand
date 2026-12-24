@@ -90,7 +90,7 @@ typedef struct TypeOperation {
     unsigned count, label_count;
     TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
     TypeTermId join_predicate; /* term ID plus one, zero means unconditional */
-    bool nullable_choice, link_presence, binary, formatting, dependent_cast, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, stream_store, iteration_write, disjoint, list_sum, reassociate, reverse_option;
+    bool nullable_choice, link_presence, binary, formatting, dependent_cast, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, stream_store, iteration_write, disjoint, list_sum, reassociate, reverse_option, key_option;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -285,6 +285,7 @@ TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, struct Unit *uni
 void type_operator_effect_row(TypeSolver *s, EffectRowId row);
 void type_method_read_only(TypeSolver *s, bool read_only);
 void type_method_reverse_option(TypeSolver *s);
+void type_method_key_option(TypeSolver *s);
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context);
 void type_infer_projections(TypeSolver *s, TypeProjectionInference inference, void *context);

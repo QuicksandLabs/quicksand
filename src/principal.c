@@ -2793,7 +2793,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId args[MAX_ARGS];
         TypeCallArgument metadata[MAX_ARGS];
         unsigned count = 0;
-        bool order_reverse = false;
+        bool order_reverse = false, order_key = false;
         bool deferred = named && deferred_named_spread(scope, named, n, closure);
         const PrincipalMethod *method_contract = n->kind == METHOD && !named ? principal_method(s,callee,n->name) : NULL;
         Function *interface_method = n->kind == METHOD && !named && !method_contract ?
@@ -2820,6 +2820,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     type_require_subtype(s->solver, direction, type_atom(s->solver, BOOL | TAINT, arg->token), arg->token);
                     continue;
                 }
+                if (list_order && arg->name && is(arg->name,"key") && !arg->mode && arg->a->kind != SPREAD) {
+                    if (order_key || count) error(arg->token,"sort accepts one key callback");
+                    order_key = true;
+                    args[count++] = expression_type(s,scope,arg->a,depth+1);
+                    continue;
+                }
+                if (order_key) error(arg->token,"sort takes only key and reverse");
                 if (arg->name || arg->mode || arg->a->kind == SPREAD || count == MAX_ARGS)
                     unsupported(arg->token, "these arguments in principal inference");
                 args[count++] = expression_type(s, scope, arg->a, depth + 1);
@@ -2845,6 +2852,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                                                     n->name, n->token);
             type_method_read_only(s->solver, !principal_writable_root(scope, n->a));
             if (order_reverse) type_method_reverse_option(s->solver);
+            if (order_key) type_method_key_option(s->solver);
             type_operator_effect_row(s->solver, scope->effects);
             return result;
         }
