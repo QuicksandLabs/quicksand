@@ -29,6 +29,8 @@ INVENTORY = (
      "Discharge initial stack growth and environmental assumptions, extend beyond these restricted source and control-flow fragments, and prove compiler correctness; C16 remains open"),
     ("Typed native frame storage", "Lean slot-boundary, packed-list and variable-length slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, direct fixed-array payload, scalar access bounds and bounded live-interval branch-entry checks, packed-list and contiguous slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
+    ("Owning list cell transfers and directed element loans", "Production header-pointer list append, replacement, removal, insertion, byte/wide search and small-sort insertion checks; native two-word nested scalar-list payload moves, destruction, last-use extraction model, checked indexed updates, insertion, removal and reversal; native ABI and allocation-failure tests; bounded constant-position disjointness for directed element loans across successful versus failed replacement",
+     "Prove the complete CFG lifetime and index analysis (including removal and ownership reanchoring, escaping and cross-call loans), all nested shapes and exact emitted code; allocator reserve contracts, full sort, all other Value paths and full C17/C19 remain open"),
     ("Typed text repetition", "Lean ownership-origin soundness and retain arithmetic; bounded C ownership-edge closure over all two/three-node graphs, checked multiplication and doubling-copy progress; runtime unique-owner repetition and last-use transfer tests, legacy alias, empty, unit-growth and allocation failure tests; Frama-C EVA length boundaries",
      "Prove complete pointer ownership, calling contract and exact byte copies"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C checked accumulation and span alias rebasing; native tests of growth, aliases and failure",
@@ -141,6 +143,8 @@ def commands(tool, large):
                "--quiet", "tests/verification/work_budget.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
                "--quiet", "tests/verification/header_list_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
+               "--quiet", "tests/verification/list_element_loan.c"]
         for take in (0, 1):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
                    "--quiet", "-D", f"NESTED_TAKE={take}", "tests/verification/nested_list_ownership.c"]

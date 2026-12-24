@@ -97,7 +97,10 @@ static void unpack_to(Check *s, TuplePlan *plan, Ref input, int mode, ResultUse 
             value_ref = convert(s, name, value_ref, dest.type, false);
             if (dest.shape) value_ref = fixed_copy(s, name, value_ref, dest.shape);
             if (target.root) store_field(s, name, target.root, target.base, dest, value_ref);
-            else emit(s, name, COPY, dest.slot, value_ref.slot, 0, dest.type);
+            else {
+                Instruction *stage = emit(s, name, COPY, dest.slot, value_ref.slot, 0, dest.type);
+                if (item->a->kind == INDEX && owned_type(dest.type)) stage->tuple_stage = true;
+            }
             continue;
         }
         Variable *var = lookup(s, name, false);

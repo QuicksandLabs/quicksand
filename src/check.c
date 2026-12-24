@@ -61,6 +61,10 @@ Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t
     i->a = a;
     i->b = b;
     i->imm = physical_operation_type(op, imm);
+    if (op == GET) {
+        Type collection_type = instruction_type(imm), item = element(collection_type);
+        i->owned_element_read = (collection_type & LIST) && owned_type(item) && !text_view_type(item);
+    }
     if (op == NEW_LIST || op == APPEND) {
         Type collection_type = instruction_type(imm);
         i->owned_text_elements = (collection_type & LIST) && string(element(collection_type)) && !text_view_type(element(collection_type));

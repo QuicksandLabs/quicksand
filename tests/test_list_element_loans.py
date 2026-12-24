@@ -1,0 +1,142 @@
+from support import CompilerCase
+
+
+class ListElementLoans(CompilerCase):
+    def test_replacement_or_rebinding_cannot_invalidate_live_loan(self):
+        for statement in ('xs[i]=read_line(stdin)', 'xs=[read_line(stdin)]'):
+            self.source(f"""
+noinline conflict(int i) {{
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[i]
+    {statement}
+    print(before)
+}}
+conflict(0)
+""")
+            self.assertIn(b"borrowed list element may outlive its source",
+                          self.command("check",status=1).stderr)
+        self.source("""
+noinline conflict() {
+    xs=[[1,2],[3]]
+    before=xs[0]
+    xs[0]=[4]
+    print(before.len())
+}
+conflict()
+""")
+        self.assertIn(b"borrowed list element may outlive its source",
+                      self.command("check",status=1).stderr)
+
+    def test_distinct_positions_and_explicit_copy_are_valid(self):
+        self.source("""
+noinline other() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    xs[1]=read_line(stdin)
+    print(before,xs[1])
+}
+noinline independent(int i) {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=copy(xs[i])
+    xs[i]=read_line(stdin)
+    print(before,xs[i])
+}
+other()
+independent(0)
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\nc\nd\ne\nf\n").stdout,b"a c\nd f\n")
+
+    def test_conflicting_branch_and_reordered_positions(self):
+        self.source("""
+noinline conflict(bool replace) {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    if replace { xs[0]=read_line(stdin) }
+    print(before)
+}
+conflict(true)
+""")
+        self.assertIn(b"borrowed list element may outlive its source",
+                      self.command("check",status=1).stderr)
+        self.source("""
+noinline conflict() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    xs.reverse()
+    xs[1]=read_line(stdin)
+    print(before)
+}
+conflict()
+""")
+        self.assertIn(b"borrowed list element may outlive its source",
+                      self.command("check",status=1).stderr)
+
+    def test_loan_aliases_and_disjoint_control_paths(self):
+        for source in ("""
+noinline conflict() {
+    xs=[read_line(stdin),read_line(stdin)]
+    ys=xs
+    before=xs[0]
+    ys[0]=read_line(stdin)
+    print(before)
+}
+conflict()
+""", """
+noinline conflict() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    saved=before
+    xs[0]=read_line(stdin)
+    print(saved)
+}
+conflict()
+"""):
+            self.source(source)
+            self.assertIn(b"borrowed list element may outlive its source",
+                          self.command("check",status=1).stderr)
+        self.source("""
+noinline independent(bool change) {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    if change { xs[0]=read_line(stdin) }
+    else { print(before) }
+}
+independent(false)
+independent(true)
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\nc\nd\ne\n").stdout,b"a\n")
+
+    def test_nested_read_and_string_view_inherit_the_outer_loan(self):
+        for source in ("""
+noinline conflict() {
+    xs=[[read_line(stdin)],[read_line(stdin)]]
+    before=xs[0][0]
+    xs[0]=[read_line(stdin)]
+    print(before)
+}
+conflict()
+""", """
+noinline conflict() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0][:1]
+    xs[0]=read_line(stdin)
+    print(before)
+}
+conflict()
+"""):
+            self.source(source)
+            self.assertIn(b"borrowed list element may outlive its source",
+                          self.command("check",status=1).stderr)
+
+    def test_replacement_after_last_read_is_valid(self):
+        self.source("""
+noinline independent() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    print(before)
+    xs[0]=read_line(stdin)
+    print(xs[0])
+}
+independent()
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\nc\n").stdout,b"a\nc\n")

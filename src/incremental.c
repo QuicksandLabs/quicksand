@@ -732,12 +732,14 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
     for (size_t pc = 0; pc < count; ++pc) {
         Instruction *op = ops + pc;
         _Static_assert(KEEP_ALIVE <= 256, "cached opcode width");
-        unsigned code = (unsigned)read_number(&r, 0x7fff);
+        unsigned code = (unsigned)read_number(&r, 0x1ffff);
         op->op = (Opcode)(code & 255);
         op->encoding = (uint8_t)((code >> 8) & 7);
         op->owned_text_elements = (code >> 11) & 1;
         op->slice_plan = (uint8_t)((code >> 12) & 3);
         op->cell_read_alias = (code >> 14) & 1;
+        op->owned_element_read = (code >> 15) & 1;
+        op->tuple_stage = (code >> 16) & 1;
         if (op->op == STACK_ARGS || op->op >= THREAD_START ||
             (op->encoding && !valid_encoding(op->encoding, cpu))) return false;
         op->token = read_token(&r, i->function);
@@ -758,6 +760,8 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
             (op->cell_read_alias && (op->op != COPY || !flat_scalar))) return false;
         if (op->owned_text_elements && ((op->op != NEW_LIST && op->op != APPEND) ||
             !(instruction_type(op->imm) & LIST) || !string(element(instruction_type(op->imm))))) return false;
+        if (op->owned_element_read && (op->op != GET || !(slice_type & LIST) || !owned_type(slice_item))) return false;
+        if (op->tuple_stage && (op->op != COPY || !owned_type(op->imm))) return false;
         if (op->op == IF_COMPARE && (op->imm >> 16) > 2) return false;
         if (op->op == MATH && (op->imm >> 16)) {
             if ((op->imm >> 23) || !op->dst || !op->a || !op->b) return false;
@@ -1019,7 +1023,8 @@ void save_checks(Program *p, Instance *i) {
     put_number(&b, count);
     for (Instruction *op = i->first; op; op = op->next) {
         put_number(&b, op->op | (op->encoding << 8) | (op->owned_text_elements << 11) |
-                   (op->slice_plan << 12) | (op->cell_read_alias << 14));
+                   (op->slice_plan << 12) | (op->cell_read_alias << 14) |
+                   (op->owned_element_read << 15) | (op->tuple_stage << 16));
         if (!token_ref(&b, i->function, op->token)) return;
         put_number(&b, op->dst);
         put_number(&b, op->a);
@@ -1238,7 +1243,8 @@ static void instance_key(Program *p, Instance *i) {
                 ((uint64_t)op->tail << 44) | ((uint64_t)op->split_result << 46) |
                 ((uint64_t)op->fixed_condition << 47) | ((uint64_t)op->owned_text_elements << 48) |
                 ((uint64_t)op->slice_plan << 49) | ((uint64_t)op->cell_read_alias << 51) |
-                ((uint64_t)op->native_cell << 52) | ((uint64_t)op->cell_type << 53),
+                ((uint64_t)op->native_cell << 52) | ((uint64_t)op->cell_type << 53) |
+                ((uint64_t)op->owned_element_read << 61) | ((uint64_t)op->tuple_stage << 62),
                 op->imm, op->discharged, op->target ? op->target->position : 0,
                 (uint64_t)op->dst | ((uint64_t)op->a << 16) | ((uint64_t)op->b << 32) | ((uint64_t)op->c << 48)
             };

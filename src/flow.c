@@ -5,6 +5,8 @@
 #include "proof.h"
 #include "parallel_loop.h"
 #include "rows.h"
+#include "instruction_slots.h"
+#include "list_loan.h"
 #include "table_origin_mask.h"
 #include "sample_layout.h"
 #include "trial.h"
@@ -34,14 +36,14 @@ typedef struct Incoming Incoming;
 struct Graph {
     Instruction **code;
     Block *blocks;
-    int count, words, *index, *slots, *text_anchors, *array_anchors;
+    int count, words, *index, *slots, *text_anchors, *array_anchors, *list_indices;
     Outputs *outputs;
     Incoming **table_inputs;
     bool addresses, row_addresses;
 };
 
 typedef struct Fact {
-    int pc, first, second;
+    int pc, first, second, key;
     struct Fact *chain, *next;
 } Fact;
 
@@ -428,16 +430,20 @@ static void initialized_fields(Graph *g, Instance *fn, Record *r) {
 
 enum { BUCKETS = 4096, MAX_FACTS = 500000 };
 
-static void pending_fact(Work *w, int pc, int first, int second, Token *t) {
+static void pending_key_fact(Work *w, int pc, int first, int second, int element, Token *t) {
     if (!w->buckets) w->buckets = allocate(BUCKETS * sizeof(Fact *));
-    unsigned key = ((unsigned)pc * 31 + (unsigned)first * 131 + second) % BUCKETS;
+    unsigned key = ((unsigned)pc * 31 + (unsigned)first * 131 + second + (unsigned)element * 53) % BUCKETS;
     for (Fact *f = w->buckets[key]; f; f = f->chain) {
-        if (f->pc == pc && f->first == first && f->second == second) return;
+        if (f->pc == pc && f->first == first && f->second == second && f->key == element) return;
     }
     if (++w->count > MAX_FACTS) error(t, "ownership analysis limit reached, simplify the aliases");
     Fact *f = allocate(sizeof(Fact));
-    *f = (Fact){pc, first, second, w->buckets[key], w->queue};
+    *f = (Fact){pc, first, second, element, w->buckets[key], w->queue};
     w->queue = w->buckets[key] = f;
+}
+
+static void pending_fact(Work *w, int pc, int first, int second, Token *t) {
+    pending_key_fact(w, pc, first, second, 0, t);
 }
 
 struct Incoming {
@@ -506,6 +512,44 @@ static void check_row_addresses(Graph *g) {
 
 static void enqueue(Work *w, int pc, int a, int b, Token *t) {
     pending_fact(w, pc, a < b ? a : b, a < b ? b : a, t);
+}
+
+static bool list_owned_element_read(Instruction *i) {
+    return i->op == GET && i->owned_element_read && !i->c;
+}
+
+/* Constant positions are tracked along straight-line control flow,
+ * forgetting all facts at a label or after a new definition. Relative
+ * positions are deliberately not assumed distinct without a length. */
+static void list_loan_indices(Graph *g, Instance *fn) {
+    if (g->list_indices) return;
+    int length = g->blocks[g->count - 1].end;
+    g->list_indices = allocate((size_t)length * sizeof(int));
+    int *known = allocate((size_t)fn->slots * sizeof(int));
+    unsigned *epoch = allocate((size_t)fn->slots * sizeof(unsigned));
+    unsigned generation = 1;
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *i = g->code[pc];
+        if (i->op == LABEL) ++generation;
+        g->list_indices[pc] = -1;
+        if (i->inactive) continue;
+        if ((list_owned_element_read(i) || i->op == SET) && i->b &&
+            !(i->imm & RELATIVE) && !path_indices(i) && epoch[i->b] == generation)
+            g->list_indices[pc] = known[i->b];
+        bool constant = i->op == CONSTANT && i->imm <= MAX_LENGTH;
+        bool copy = i->op == COPY && integer((Type)i->imm) && i->a && epoch[i->a] == generation;
+        int value = constant ? (int)i->imm : copy ? known[i->a] : -1;
+        if (i->dst && i->op < KEEP_ALIVE && !row_mutation(i->op) && i->op != DROP &&
+            i->op != IF_REASON && i->op != IF_TAG) {
+            int outputs = instruction_output_slots(i);
+            for (int j = 0; j < outputs && i->dst + j < fn->slots; ++j)
+                epoch[i->dst + j] = 0;
+        }
+        if (i->dst && (constant || copy)) {
+            known[i->dst] = value;
+            epoch[i->dst] = generation;
+        }
+    }
 }
 
 static bool table_key_read(Instruction *i) {
@@ -786,7 +830,7 @@ void infer_table_result_loans(Program *program) {
     } while (changed);
 }
 
-static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans) {
+static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans, Work *list_loans) {
     Work w = {0};
     int length = g->blocks[g->count - 1].end;
     for (int pc = 0; pc < length; ++pc) {
@@ -798,6 +842,10 @@ static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans
         if (!i->inactive) {
             Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
             if (loans) seed_table_origin_loan(g, fn, pc, i->a, i->dst, loans);
+            if (list_owned_element_read(i)) {
+                list_loan_indices(g, fn);
+                pending_key_fact(list_loans, pc + 1, i->a * 2, i->dst, g->list_indices[pc], i->token);
+            }
             if (i->op == INVOKE) seed_table_call_loans(g, fn, pc, key_loans, value_loans, 0, 0);
         }
     }
@@ -816,6 +864,11 @@ static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans
             if (a != b && !i->inactive && (a == i->a || b == i->a)) {
                 Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
                 if (loans) pending_fact(loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst, i->token);
+                if (list_owned_element_read(i)) {
+                    list_loan_indices(g, fn);
+                    pending_key_fact(list_loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst,
+                        g->list_indices[pc], i->token);
+                }
             }
             if (i->op == READ_BINDING && a == b && a == i->a && i->imm == RESTRICT_USE)
                 error(i->token, "another access overlaps the live restrict pointer, use distinct storage or copy");
@@ -921,6 +974,84 @@ static void table_element_loans(Graph *g, Instance *fn, Work *w, bool keys) {
                  i->op == CLONE || i->op == NEW_LIST || i->op == TABLE_NEW)) break;
             if (i->target && i->op != LABEL && i->direction != ONLY_NEXT)
                 pending_fact(w, g->blocks[i->target->block].begin, origin, loan, i->token);
+            if (!falls_through(i->op) || i->direction == ONLY_JUMP) break;
+        }
+    }
+}
+
+static bool dependent_element_projection(Instruction *i) {
+    if (i->op == GET && (instruction_type(i->imm) & LIST)) {
+        Type element_type = element(instruction_type(i->imm));
+        return owned_type(element_type);
+    }
+    if (i->op == VIEW) return string(instruction_type(i->imm));
+    if (i->op == STRING_OP && string(i->imm >> 8)) {
+        unsigned method = i->imm & 255;
+        return method == SPLIT || method == LINES || (method >= STRIP && method <= RSTRIP);
+    }
+    return false;
+}
+
+/* Non-copying reads of managed list elements are directed loans.
+ * Beginning with replacement and rebinding, track valid ownership on each
+ * CFG path. Reordering/growing a list does not destroy an allocated
+ * element, but can erase the proof of its old logical position. */
+static void list_element_loans(Graph *g, Work *w) {
+    if (!w->queue) return;
+    int length = g->blocks[g->count - 1].end;
+    const int *indices = g->list_indices;
+    size_t steps = 0;
+    while (w->queue) {
+        Fact *f = w->queue;
+        w->queue = f->next;
+        int origin = f->first, loan = f->second, index = f->key;
+        int owner = (origin < 0 ? -origin : origin) / 2;
+        bool alternate = (origin < 0 ? -origin : origin) & 1;
+        for (int pc = f->pc; pc < length; ++pc) {
+            Instruction *i = g->code[pc];
+            if (++steps > 50000000) error(i->token, "list element lifetime analysis limit reached");
+            if (i->inactive) continue;
+            int prior_origin = origin, prior_index = index;
+            bool instruction = i->op < KEEP_ALIVE && i->op != DROP && i->op != IF_TAG && i->op != IF_REASON &&
+                               i->op != LABEL && i->op != JUMP;
+            int an = instruction ? instruction_input_slots(i) : 0;
+            int bn = i->op == DB_WRITE ? (int)i->imm : i->op == VIEW ? 2 :
+                     i->op == THREAD_START ? 3 : i->b && vector_op(i) ? vector_slots(i, 2) : 1;
+            int cn = path_indices(i) ? (int)path_indices(i) : i->c && vector_op(i) ? vector_slots(i, 3) : 1;
+            bool loan_in_a = i->a && loan >= i->a && loan - i->a < an;
+            bool read = (i->op == READ_BINDING && i->a == loan) ||
+                (instruction && (loan_in_a || (i->b && loan >= i->b && loan - i->b < bn) ||
+                                  (i->c && loan >= i->c && loan - i->c < cn)));
+            if (origin < 0 && read)
+                error(i->token, "borrowed list element may outlive its source, use copy(element) before replacing the element");
+            if (i->a == loan && i->dst && i->dst != loan && dependent_element_projection(i))
+                pending_key_fact(w, pc + 1, origin, i->dst, index, i->token);
+            if (i->op == COPY && loan_in_a && !i->tuple_stage) {
+                int copy = i->dst + loan - i->a;
+                if (copy != loan) pending_key_fact(w, pc + 1, origin, copy, index, i->token);
+            }
+            if (origin > 0 && i->op == COPY && i->a && owner >= i->a && owner - i->a < an) {
+                int copy = i->dst + owner - i->a;
+                if (copy != owner) pending_key_fact(w, pc + 1, copy * 2 + 1, loan, index, i->token);
+            }
+            if (origin > 0 && i->dst == owner && i->op == SET &&
+                !list_loan_survives_store(index, indices[pc])) origin = -origin;
+            if (origin > 0 && i->dst == owner && i->op == WRITE_BINDING && i->a != owner) {
+                if (alternate) break;
+                origin = -origin;
+            }
+            if ((i->dst == owner && (i->op == REVERSE || i->op == SORT || i->op == INSERT)) ||
+                (i->a == owner && (i->op == POP || i->op == REMOVE))) index = -1;
+            bool in_place = i->op == APPEND || i->op == EXTEND || i->op == SET || i->op == INSERT ||
+                i->op == SORT || i->op == REVERSE || i->op == TEXT_EXTEND ||
+                (i->op == TEXT_REPEAT && i->a == i->dst);
+            if (i->target && i->op != LABEL && i->direction != ONLY_NEXT)
+                pending_key_fact(w, g->blocks[i->target->block].begin, prior_origin, loan, prior_index, i->token);
+            bool overwritten = instruction && !in_place && i->dst && loan >= i->dst &&
+                               loan - i->dst < instruction_output_slots(i);
+            if ((overwritten && !(i->op == COPY && loan_in_a && i->dst + loan - i->a == loan)) ||
+                (i->op == END_BINDING && i->dst == loan)) break;
+            if (alternate && i->dst == owner && i->op == END_BINDING) break;
             if (!falls_through(i->op) || i->direction == ONLY_JUMP) break;
         }
     }
@@ -1656,10 +1787,11 @@ void check_flow(Instance *fn) {
     }
     if (labels) mark_paths(&g, false);
     if (decisions) mark_paths(&g, true);
-    Work key_loans = {0}, value_loans = {0};
-    ownership(&g, fn, &key_loans, &value_loans);
+    Work key_loans = {0}, value_loans = {0}, list_loans = {0};
+    ownership(&g, fn, &key_loans, &value_loans, &list_loans);
     table_element_loans(&g, fn, &key_loans, true);
     table_element_loans(&g, fn, &value_loans, false);
+    list_element_loans(&g, &list_loans);
     if (g.addresses && fn->resources) atomic_lifetimes(&g, fn);
     if (fn->resources) {
         for (Instruction *op = fn->first; op; op = op->next)
