@@ -63,6 +63,7 @@ static inline RRegister r_destination(RFunction *f, int slot, RRegister scratch)
 
 _Noreturn void r_unsupported(Risc *e, Token *site, const char *feature);
 Label *r_failure(Risc *e, Token *site, Reason reason);
+void r_arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister b, RRegister dst, Label *fail);
 void r_prepare(Risc *e);
 void r_success(Risc *e);
 void r_prologue(Risc *e, RFunction *f);
