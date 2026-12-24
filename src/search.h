@@ -5,20 +5,27 @@
 
 typedef size_t (*FindByte)(const unsigned char *, size_t, unsigned char);
 
+/* Language text spans are contiguous. Code-unit width is selected by
+ * the typed operation, not carried in each span. */
 typedef struct {
     const unsigned char *base;
-    int64_t length, stride;
+    int64_t length;
 } TextSpan;
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(TextSpan) == 16, "native text span is pointer and count");
+#endif
 
 typedef struct {
     TextSpan needle;
     FindByte find;
-    bool wide;
     int64_t cut, period, kept;
 } Pattern;
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(Pattern) == 48, "pattern stores no encoding stride or width");
+#endif
 
 static inline unsigned span_unit(bool wide, TextSpan text, int64_t index) {
-    const unsigned char *p = text.base + text.stride * index;
+    const unsigned char *p = text.base + index * (wide ? 2 : 1);
     return wide ? read_unit16(p) : *p;
 }
 
@@ -45,7 +52,7 @@ static inline int64_t split_point(TextSpan needle, bool reverse, int64_t *period
 }
 
 static inline Pattern prepare_pattern(TextSpan needle, FindByte find, bool wide) {
-    Pattern pattern = {.needle = needle, .find = find, .wide = wide};
+    Pattern pattern = {.needle = needle, .find = find};
     if (needle.length <= 16) return pattern;
     int64_t p, q;
     int64_t a = split_point(needle, false, &p, wide), b = split_point(needle, true, &q, wide);
@@ -71,7 +78,7 @@ static inline int64_t find_span(const Pattern *pattern, TextSpan text, int64_t s
     int64_t cut = pattern->cut, end = text.length - needle.length, memory = 0;
     unsigned key = span_unit(wide, needle, cut);
     while (start <= end) {
-        if (!wide && !memory && text.stride == 1 && pattern->find) {
+        if (!wide && !memory && pattern->find) {
             start += (int64_t)pattern->find(text.base + start + cut, (size_t)(end - start + 1), key);
             if (start > end) break;
         }
@@ -98,10 +105,10 @@ static inline uint64_t count_unit16(const unsigned char *base, size_t length, ui
     return count;
 }
 
-static inline int64_t span_occurrences(TextSpan text, const Pattern *pattern) {
+static inline int64_t span_occurrences(TextSpan text, const Pattern *pattern, bool wide) {
     if (!pattern->needle.length) return text.length + 1;
     int64_t count = 0, start = 0;
-    while ((start = find_span(pattern, text, start, pattern->wide)) >= 0) {
+    while ((start = find_span(pattern, text, start, wide)) >= 0) {
         ++count;
         start += pattern->needle.length;
     }

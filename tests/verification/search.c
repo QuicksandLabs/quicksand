@@ -30,8 +30,8 @@ int main(void) {
         }
     }
     /* For these short needles prepare_pattern returns this exact shape. */
-    Pattern pattern = {.needle = {needle, m, width}, .wide = wide};
-    TextSpan span = {text, n, width};
+    Pattern pattern = {.needle = {needle, m}};
+    TextSpan span = {text, n};
     int64_t first = -1;
     unsigned count = 0;
     if (!m) {
@@ -48,7 +48,7 @@ int main(void) {
         assert(count * m <= n);
     }
     assert(find_span(&pattern, span, 0, wide) == first);
-    assert(span_occurrences(span, &pattern) == (int64_t)count);
+    assert(span_occurrences(span, &pattern, width == 2) == (int64_t)count);
     if (wide && m == 1)
         assert(count_unit16(text, n, read_unit16(needle)) == count);
     return 0;

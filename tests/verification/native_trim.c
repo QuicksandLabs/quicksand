@@ -39,13 +39,13 @@ int main(void) {
 #if TRIM_ENCODING == 8
     size_t a = encode_utf8(text, first), b = encode_utf8(text + a, second);
     size_t n = encode_utf8(set, member);
-    TextSpan subject = {text, (int64_t)(a+b), 1}, chars = {set, (int64_t)n, 1};
+    TextSpan subject = {text, (int64_t)(a+b)}, chars = {set, (int64_t)n};
     TrimWindow implicit = trim_default8(subject, mode);
     TrimWindow explicit = trim_set(subject, chars, UTF8, mode);
 #else
     size_t a = encode_utf16(text, first), b = encode_utf16(text + a * 2, second);
     size_t n = encode_utf16(set, member);
-    TextSpan subject = {text, (int64_t)(a+b), 2}, chars = {set, (int64_t)n, 2};
+    TextSpan subject = {text, (int64_t)(a+b)}, chars = {set, (int64_t)n};
     TrimWindow implicit = trim_default16(subject, mode);
     TrimWindow explicit = trim_set(subject, chars, UTF16, mode);
 #endif

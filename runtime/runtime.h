@@ -46,6 +46,13 @@ typedef struct {
     int64_t stride;
 } Value;
 
+/* The remaining generic adapters reject obsolete strided text rather
+ * than passing it to a contiguous native kernel. Empty values need no
+ * address or stride. Native spans themselves have no stride field. */
+static inline bool contiguous_text_value(Value text, unsigned width) {
+    return text.length >= 0 && (!text.length || text.stride == (int64_t)width);
+}
+
 typedef struct {
     Allocation *allocation;
     size_t length;
@@ -920,8 +927,6 @@ int unique(State *s, Value *v, size_t extra, Type type);
 typedef size_t (*CountByte)(const unsigned char *, size_t, unsigned char);
 typedef int (*CompareBytes)(const unsigned char *, const unsigned char *, size_t);
 typedef size_t (*AsciiSpan)(const unsigned char *, size_t);
-Pattern search_pattern(Value needle, FindByte find);
-int64_t find_pattern(const Pattern *pattern, Value text, int64_t start);
 FindByte select_find(State *s);
 CountByte select_count(State *s);
 size_t count_byte_baseline(const unsigned char *p, size_t n, unsigned char byte);

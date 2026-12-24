@@ -9,12 +9,12 @@ static inline TextBytes trimmed(const unsigned char *data, TrimWindow window, si
 /* Encoding and whether an explicit set is used are static call choices. */
 #define NATIVE_TRIM(suffix, width, type, trim) \
 TextBytes rt_trim_native##suffix(const unsigned char *data, size_t length, unsigned op) { \
-    return trimmed(data, trim((TextSpan){data, (int64_t)length, width}, op), width); \
+    return trimmed(data, trim((TextSpan){data, (int64_t)length}, op), width); \
 } \
 TextBytes rt_trim_set_native##suffix(const unsigned char *data, size_t length, \
                                     const unsigned char *set, size_t set_length, unsigned op) { \
-    return trimmed(data, trim_set((TextSpan){data, (int64_t)length, width}, \
-                                 (TextSpan){set, (int64_t)set_length, width}, type, op), width); \
+    return trimmed(data, trim_set((TextSpan){data, (int64_t)length}, \
+                                 (TextSpan){set, (int64_t)set_length}, type, op), width); \
 }
 
 NATIVE_TRIM(_byte, 1, STR, trim_default_byte)

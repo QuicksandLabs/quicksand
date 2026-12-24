@@ -11,7 +11,7 @@ static inline __attribute__((always_inline)) TextBytes borrowed_view_cell(const 
     return part;
 }
 
-static bool append_borrowed_part(State *s, PackedList *out, TextSpan source, int64_t start, int64_t length) {
+static bool append_borrowed_part(State *s, PackedList *out, TextSpan source, int64_t start, int64_t length, bool wide) {
     size_t needed = out->length + 1;
     if (needed > MAX_LENGTH) goto failed;
     Allocation *array = out->allocation;
@@ -34,7 +34,7 @@ static bool append_borrowed_part(State *s, PackedList *out, TextSpan source, int
         out->allocation = array = fresh;
     }
     TextBytes part = {.address = (uintptr_t)source.base, .length = (size_t)length};
-    if (length) part.address = (uintptr_t)(source.base + view_part_byte_offset((size_t)start, (size_t)source.stride));
+    if (length) part.address = (uintptr_t)(source.base + view_part_byte_offset((size_t)start, wide ? 2u : 1u));
     __builtin_memcpy(array->data + borrowed_view_list_payload(out->length), &part, sizeof(part));
     out->length = needed;
     return true;
@@ -44,37 +44,37 @@ failed:
     return false;
 }
 
-static TextSpan header_span(const unsigned char *header, bool wide) {
-    return (TextSpan){header ? header + TEXT_PREFIX : NULL, (int64_t)whole_text_length(header), wide ? 2 : 1};
+static TextSpan header_span(const unsigned char *header) {
+    return (TextSpan){header ? header + TEXT_PREFIX : NULL, (int64_t)whole_text_length(header)};
 }
 
-static int split_borrowed_views(State *s, PackedList *dst, TextSpan source, const Pattern *pattern, int64_t limit) {
+static int split_borrowed_views(State *s, PackedList *dst, TextSpan source, const Pattern *pattern, int64_t limit, bool wide) {
     int64_t start = 0;
     PackedList out = {0};
     while (limit && start < source.length) {
-        int64_t at = find_span(pattern, source, start, pattern->wide);
+        int64_t at = find_span(pattern, source, start, wide);
         if (at < 0) break;
-        if (!append_borrowed_part(s, &out, source, start, at - start)) return ERROR;
+        if (!append_borrowed_part(s, &out, source, start, at - start, wide)) return ERROR;
         if (limit > 0) --limit;
         start = at + pattern->needle.length;
     }
-    if (!append_borrowed_part(s, &out, source, start, source.length - start)) return ERROR;
+    if (!append_borrowed_part(s, &out, source, start, source.length - start, wide)) return ERROR;
     *dst = out;
     return OK;
 }
 
 /* Literal-derived spans and compiler-proven local loans both carry
  * a final pointer/count. No source allocation reference is needed. */
-static inline TextSpan borrowed_source_span(const TextBytes *span, bool wide) {
-    return (TextSpan){(const unsigned char *)span->address, (int64_t)span->length, wide ? 2 : 1};
+static inline TextSpan borrowed_source_span(const TextBytes *span) {
+    return (TextSpan){(const unsigned char *)span->address, (int64_t)span->length};
 }
 
 #define SPLIT_SOURCE(name, type, span, scan, wide, unique) \
 int name(State *s, PackedList *dst, const type *source, const unsigned char *separator, size_t length, int64_t limit) { \
     if (!length) return failure(s, E_SEPARATOR); \
-    Pattern pattern = prepare_pattern((TextSpan){separator, (int64_t)length, wide ? 2 : 1}, scan, wide); \
+    Pattern pattern = prepare_pattern((TextSpan){separator, (int64_t)length}, scan, wide); \
     PackedList out; \
-    int status = split_borrowed_views(s, &out, span, &pattern, limit); \
+    int status = split_borrowed_views(s, &out, span, &pattern, limit, wide); \
     if (status) return status; \
     if (unique) release_unique_packed(*dst); \
     else { if (out.allocation) out.allocation->references = 1; release_packed(*dst); } \
@@ -82,10 +82,10 @@ int name(State *s, PackedList *dst, const type *source, const unsigned char *sep
     return OK; \
 }
 #define BORROW_SPLIT(suffix, scan, wide) \
-    SPLIT_SOURCE(rt_split_borrowed_view_list_header##suffix, unsigned char, header_span(source, wide), scan, wide, false) \
-    SPLIT_SOURCE(rt_split_unique_view_list_header##suffix, unsigned char, header_span(source, wide), scan, wide, true) \
-    SPLIT_SOURCE(rt_split_borrowed_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), scan, wide, false) \
-    SPLIT_SOURCE(rt_split_unique_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), scan, wide, true)
+    SPLIT_SOURCE(rt_split_borrowed_view_list_header##suffix, unsigned char, header_span(source), scan, wide, false) \
+    SPLIT_SOURCE(rt_split_unique_view_list_header##suffix, unsigned char, header_span(source), scan, wide, true) \
+    SPLIT_SOURCE(rt_split_borrowed_view_list_span##suffix, TextBytes, borrowed_source_span(source), scan, wide, false) \
+    SPLIT_SOURCE(rt_split_unique_view_list_span##suffix, TextBytes, borrowed_source_span(source), scan, wide, true)
 BORROW_SPLIT(, find_byte_baseline, false)
 BORROW_SPLIT(_target, find_byte_target, false)
 BORROW_SPLIT(_auto, select_find(s), false)
@@ -98,7 +98,7 @@ static int lines_borrowed_views(State *s, PackedList *dst, TextSpan source, bool
     for (int64_t start = 0; start < source.length;) {
         int64_t at = start;
         unsigned width = find(source, &at);
-        if (!append_borrowed_part(s, &out, source, start, at - start)) return ERROR;
+        if (!append_borrowed_part(s, &out, source, start, at - start, wide)) return ERROR;
         start = at + width;
         if (start < source.length && width == 1 && span_unit(wide, source, at) == '\r' && span_unit(wide, source, start) == '\n') ++start;
     }
@@ -117,10 +117,10 @@ int name(State *s, PackedList *dst, const type *source) { \
     return OK; \
 }
 #define BORROW_LINES(suffix, wide, find) \
-    LINES_SOURCE(rt_lines_borrowed_view_list_header##suffix, unsigned char, header_span(source, wide), wide, find, false) \
-    LINES_SOURCE(rt_lines_unique_view_list_header##suffix, unsigned char, header_span(source, wide), wide, find, true) \
-    LINES_SOURCE(rt_lines_borrowed_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), wide, find, false) \
-    LINES_SOURCE(rt_lines_unique_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), wide, find, true)
+    LINES_SOURCE(rt_lines_borrowed_view_list_header##suffix, unsigned char, header_span(source), wide, find, false) \
+    LINES_SOURCE(rt_lines_unique_view_list_header##suffix, unsigned char, header_span(source), wide, find, true) \
+    LINES_SOURCE(rt_lines_borrowed_view_list_span##suffix, TextBytes, borrowed_source_span(source), wide, find, false) \
+    LINES_SOURCE(rt_lines_unique_view_list_span##suffix, TextBytes, borrowed_source_span(source), wide, find, true)
 BORROW_LINES(, false, byte_line)
 BORROW_LINES(8, false, utf8_line)
 BORROW_LINES(16, true, utf16_line)

@@ -7,20 +7,18 @@ typedef unsigned (*LineBreak)(TextSpan text, int64_t *at);
 
 static unsigned byte_line(TextSpan text, int64_t *at) {
     int64_t i = *at;
-    if (text.stride == 1) {
-        __m128i newline = _mm_set1_epi8('\n'), carriage = _mm_set1_epi8('\r');
-        for (; text.length - i >= 16; i += 16) {
-            __m128i chunk = _mm_loadu_si128((const __m128i_u *)(const void *)(text.base + i));
-            __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(chunk, newline), _mm_cmpeq_epi8(chunk, carriage));
-            unsigned mask = (unsigned)_mm_movemask_epi8(hits);
-            if (mask) {
-                *at = i + __builtin_ctz(mask);
-                return 1;
-            }
+    __m128i newline = _mm_set1_epi8('\n'), carriage = _mm_set1_epi8('\r');
+    for (; text.length - i >= 16; i += 16) {
+        __m128i chunk = _mm_loadu_si128((const __m128i_u *)(const void *)(text.base + i));
+        __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(chunk, newline), _mm_cmpeq_epi8(chunk, carriage));
+        unsigned mask = (unsigned)_mm_movemask_epi8(hits);
+        if (mask) {
+            *at = i + __builtin_ctz(mask);
+            return 1;
         }
     }
-    for (int64_t offset = i * text.stride; i < text.length; ++i, offset += text.stride) {
-        unsigned byte = text.base[offset];
+    for (; i < text.length; ++i) {
+        unsigned byte = text.base[i];
         if (byte == '\r' || byte == '\n') break;
     }
     *at = i;
@@ -34,7 +32,6 @@ static inline bool ascii_line_break(unsigned c) {
 static int64_t ordinary_ascii_prefix(TextSpan text, int64_t at, bool wide) {
     unsigned width = wide ? 2 : 1;
     int64_t lanes = 16 / width;
-    if (text.stride != width) return at;
     __m128i floor = wide ? _mm_set1_epi16(31) : _mm_set1_epi8(31);
     __m128i ceiling = _mm_set1_epi16(128);
     for (; text.length - at >= lanes; at += lanes) {
@@ -48,16 +45,16 @@ static int64_t ordinary_ascii_prefix(TextSpan text, int64_t at, bool wide) {
 }
 
 static unsigned utf8_line(TextSpan text, int64_t *at) {
-    int64_t i = ordinary_ascii_prefix(text, *at, false), offset = i * text.stride;
+    int64_t i = ordinary_ascii_prefix(text, *at, false), offset = i;
     unsigned width = 0;
-    for (; i < text.length; ++i, offset += text.stride) {
+    for (; i < text.length; ++i, ++offset) {
         unsigned byte = text.base[offset];
         if (byte < 0x20) {
             if (ascii_line_break(byte)) width = 1;
-        } else if (byte == 0xc2 && text.length - i >= 2 && text.base[offset + text.stride] == 0x85) {
+        } else if (byte == 0xc2 && text.length - i >= 2 && text.base[offset + 1] == 0x85) {
             width = 2;
-        } else if (byte == 0xe2 && text.length - i >= 3 && text.base[offset + text.stride] == 0x80 &&
-                   (unsigned)text.base[offset + 2 * text.stride] - 0xa8 <= 1) {
+        } else if (byte == 0xe2 && text.length - i >= 3 && text.base[offset + 1] == 0x80 &&
+                   (unsigned)text.base[offset + 2] - 0xa8 <= 1) {
             width = 3;
         }
         if (width) break;
@@ -67,8 +64,8 @@ static unsigned utf8_line(TextSpan text, int64_t *at) {
 }
 
 static unsigned utf16_line(TextSpan text, int64_t *at) {
-    int64_t i = ordinary_ascii_prefix(text, *at, true), offset = i * text.stride;
-    for (; i < text.length; ++i, offset += text.stride) {
+    int64_t i = ordinary_ascii_prefix(text, *at, true), offset = i * 2;
+    for (; i < text.length; ++i, offset += 2) {
         unsigned code = read_unit16(text.base + offset);
         if (code < 0x80 ? ascii_line_break(code) : code == 0x85 || code - 0x2028 <= 1) break;
     }

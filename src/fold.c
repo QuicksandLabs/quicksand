@@ -28,12 +28,12 @@ Ref constant_search(Check *s, Token *t, Ref haystack, Ref needle, Opcode op) {
     }
     int64_t width = (int64_t)text_width(haystack.type);
     constant_work(s, t, (n + m) * (size_t)width);
-    TextSpan input = {(const unsigned char *)haystack.text->text, (int64_t)n, width};
-    TextSpan query = {(const unsigned char *)needle.text->text, (int64_t)m, width};
+    TextSpan input = {(const unsigned char *)haystack.text->text, (int64_t)n};
+    TextSpan query = {(const unsigned char *)needle.text->text, (int64_t)m};
     Pattern pattern = prepare_pattern(query, scan_byte, width == 2);
     int64_t start = 0;
     size_t count = 0;
-    while ((start = find_span(&pattern, input, start, pattern.wide)) >= 0) {
+    while ((start = find_span(&pattern, input, start, width == 2)) >= 0) {
         ++count;
         if (op == FIND) return constant(s, t, type, start);
         if (op == SUBSTRING) break;

@@ -3,7 +3,7 @@
 /* Fixed two-byte code units, chosen by the compiler. The two-way search
    implementation is shared with generic text but never reads a Value. */
 static inline TextSpan whole_wide_span(unsigned char *header) {
-    return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 2};
+    return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header)};
 }
 
 uint64_t rt_compare_wide_span(State *s, const unsigned char *left, size_t first,
@@ -45,7 +45,7 @@ static inline uint64_t count_wide_span(TextSpan text, TextSpan needle) {
     if (needle.length == 1)
         return count_unit16(text.base, (size_t)text.length, read_unit16(needle.base));
     Pattern pattern = prepare_pattern(needle, NULL, true);
-    return (uint64_t)span_occurrences(text, &pattern);
+    return (uint64_t)span_occurrences(text, &pattern, true);
 }
 
 static inline uint64_t contains_wide_span(TextSpan needle, TextSpan text, unsigned invert) {
@@ -78,16 +78,16 @@ uint64_t rt_contains_whole16(State *s, unsigned char *needle, unsigned char *tex
 }
 
 ScalarNumber rt_find_wide_span(State *s, const unsigned char *text, size_t n, const unsigned char *needle, size_t m) {
-    return find_wide_span(s, (TextSpan){text, (int64_t)n, 2}, (TextSpan){needle, (int64_t)m, 2});
+    return find_wide_span(s, (TextSpan){text, (int64_t)n}, (TextSpan){needle, (int64_t)m});
 }
 
 uint64_t rt_count_wide_span(State *s, const unsigned char *text, size_t n, const unsigned char *needle, size_t m) {
     (void)s;
-    return count_wide_span((TextSpan){text, (int64_t)n, 2}, (TextSpan){needle, (int64_t)m, 2});
+    return count_wide_span((TextSpan){text, (int64_t)n}, (TextSpan){needle, (int64_t)m});
 }
 
 uint64_t rt_contains_wide_span(State *s, const unsigned char *needle, size_t m,
                               const unsigned char *text, size_t n, unsigned invert) {
     (void)s;
-    return contains_wide_span((TextSpan){needle, (int64_t)m, 2}, (TextSpan){text, (int64_t)n, 2}, invert);
+    return contains_wide_span((TextSpan){needle, (int64_t)m}, (TextSpan){text, (int64_t)n}, invert);
 }

@@ -41,7 +41,7 @@ TEXT_SPAN_PREDICATES(_target, compare_bytes_target)
 TEXT_SPAN_PREDICATES(_auto, select_compare(s))
 
 static inline TextSpan byte_span(const unsigned char *data, size_t length) {
-    return (TextSpan){data, (int64_t)length, 1};
+    return (TextSpan){data, (int64_t)length};
 }
 
 static ScalarNumber find_text_span(State *s, TextSpan text, TextSpan needle, FindByte find) {
@@ -62,7 +62,7 @@ uint64_t rt_count_text_span##suffix(State *s, const unsigned char *text, size_t 
     (void)s; \
     if (width == 1) return length ? (count)(text, length, *needle) : 0; \
     Pattern pattern = prepare_pattern(byte_span(needle, width), find, false); \
-    return (uint64_t)span_occurrences(byte_span(text, length), &pattern); \
+    return (uint64_t)span_occurrences(byte_span(text, length), &pattern, false); \
 } \
 uint64_t rt_contains_text_span##suffix(State *s, const unsigned char *needle, size_t width, const unsigned char *text, size_t length, unsigned invert) { \
     (void)s; \

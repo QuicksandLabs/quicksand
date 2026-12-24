@@ -3810,9 +3810,8 @@ static int64_t simple_find(Value text, Value needle, int64_t start) {
     return -1;
 }
 
-static Value test_string(unsigned char *base, int64_t length, int64_t stride) {
-    if (stride < 0 && length) base += (length - 1) * -stride;
-    return (Value){.bits = (uintptr_t)base, .length = length, .stride = stride};
+static Value test_string(unsigned char *base, int64_t length) {
+    return (Value){.bits = (uintptr_t)base, .length = length, .stride = 1};
 }
 
 static void whole_search(State *s) {
@@ -3837,8 +3836,8 @@ static void whole_search(State *s) {
         for (size_t i = 0; i < needle.length; ++i) needle.data[i] = random_bits() % alphabet;
         if (needle.length && text.length >= needle.length && (trial & 1))
             memcpy(needle.data, text.data + random_bits() % (text.length - needle.length + 1), needle.length);
-        Value haystack = test_string(text.data, (int64_t)text.length, 1);
-        Value query = test_string(needle.data, (int64_t)needle.length, 1);
+        Value haystack = test_string(text.data, (int64_t)text.length);
+        Value query = test_string(needle.data, (int64_t)needle.length);
         int64_t expected = simple_find(haystack, query, 0);
         uint64_t hits = 0;
         if (!needle.length) hits = text.length + 1;
@@ -3861,29 +3860,57 @@ static void whole_search(State *s) {
     s->facilities = 0;
 }
 
+static int64_t simple_span_find(TextSpan text, TextSpan needle, int64_t start, unsigned width) {
+    for (int64_t at=start;at<=text.length-needle.length;++at)
+        if (!memcmp(text.base + at*width,needle.base,(size_t)needle.length*width)) return at;
+    return -1;
+}
+
 static void search_views(State *s) {
-    unsigned facilities = cpu_facilities();
-    unsigned char data_bytes[1024], pattern_bytes[256];
-    int64_t steps[] = {1, 1, 1, 1, 2, -1, -2};
-    for (unsigned trial = 0; trial < 65536; ++trial) {
-        int64_t n = (int64_t)(random_bits() % 513), m = (int64_t)(random_bits() % 129);
-        unsigned alphabet = 1u << (random_bits() % 9);
-        int64_t step = steps[random_bits() % 7], other = steps[random_bits() % 7];
-        Value text = test_string(data_bytes, n, step), needle = test_string(pattern_bytes, m, other);
-        for (int64_t i = 0; i < n; ++i) data(text)[i * step] = (unsigned char)(random_bits() % alphabet);
-        for (int64_t j = 0; j < m; ++j) data(needle)[j * other] = (unsigned char)(random_bits() % alphabet);
-        if (m && n >= m && (trial & 1)) {
-            int64_t pos = (int64_t)(random_bits() % (uint64_t)(n - m + 1));
-            for (int64_t j = 0; j < m; ++j) data(needle)[j * other] = unit(text, pos + j);
-            if (trial & 2) data(needle)[(int64_t)(random_bits() % (uint64_t)m) * other] ^= 1;
+    unsigned facilities=cpu_facilities();
+    unsigned char data_bytes[1088], pattern_bytes[320];
+    for (unsigned trial=0;trial<65536;++trial) {
+        int64_t n=(int64_t)(random_bits()%513), m=(int64_t)(random_bits()%129);
+        bool wide=(trial&8)!=0;
+        unsigned width=wide ? 2 : 1;
+        unsigned alphabet=1u<<(random_bits()%(wide ? 16u : 9u));
+        // Every view is contiguous; vary alignment and both encodings
+        // rather than testing a removed strided language operation.
+        unsigned char *hay=data_bytes+(random_bits()&31), *query=pattern_bytes+(random_bits()&31);
+        TextSpan text={hay,n}, needle={query,m};
+        for (int64_t i=0;i<n;++i) {
+            unsigned unit=(unsigned)(random_bits()%alphabet);
+            if (wide) store_unit16(hay+2*i,(uint16_t)unit);
+            else hay[i]=(unsigned char)unit;
         }
-        s->facilities = trial & 4 ? facilities : 0;
-        Pattern pattern = search_pattern(needle, select_find(s));
-        int64_t start = (int64_t)(random_bits() % (uint64_t)(n + 1));
-        assert(find_pattern(&pattern, text, start) == simple_find(text, needle, start));
-        assert(find_pattern(&pattern, text, 0) == simple_find(text, needle, 0));
+        for (int64_t j=0;j<m;++j) {
+            unsigned unit=(unsigned)(random_bits()%alphabet);
+            if (wide) store_unit16(query+2*j,(uint16_t)unit);
+            else query[j]=(unsigned char)unit;
+        }
+        if (m && n>=m && (trial&1)) {
+            int64_t pos=(int64_t)(random_bits()%(uint64_t)(n-m+1));
+            memcpy(query,hay+pos*width,(size_t)m*width);
+            if (trial&2) query[(size_t)(random_bits()%(uint64_t)m)*width]^=1;
+        }
+        s->facilities=trial&4 ? facilities : 0;
+        Pattern pattern=prepare_pattern(needle,wide ? NULL : select_find(s),wide);
+        int64_t start=(int64_t)(random_bits()%(uint64_t)(n+1));
+        assert(find_span(&pattern,text,start,wide)==simple_span_find(text,needle,start,width));
+        assert(find_span(&pattern,text,0,wide)==simple_span_find(text,needle,0,width));
     }
-    s->facilities = 0;
+    s->facilities=0;
+    // Legacy ingress cannot smuggle a strided text into the contiguous
+    // kernels. The destination is unchanged on rejection.
+    unsigned char raw[]="abc";
+    Value invalid={.bits=(uintptr_t)(raw+2),.length=3,.stride=-1}, out=number(19);
+    assert(rt_case(s,&out,&invalid,NULL,(STR<<8)|UPPER)==ERROR && s->problem==E_DENIED && out.bits==19);
+    rt_catch_discard(s);
+    TextViewList views={0};
+    assert(rt_split_view_list(s,&views,&invalid,(const unsigned char *)"b",1,-1)==ERROR);
+    assert(s->problem==E_DENIED && !views.allocation && !views.length);
+    rt_catch_discard(s);
+    assert(!s->heap);
 }
 
 static void vector_tails(State *s) {

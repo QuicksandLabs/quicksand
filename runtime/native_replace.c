@@ -1,8 +1,8 @@
 #include "runtime.h"
 #include "text_replace_layout.h"
 
-static inline TextSpan replacement_span(TextBytes text, unsigned width) {
-    return (TextSpan){(const unsigned char *)text.address, (int64_t)text.length, width};
+static inline TextSpan replacement_span(TextBytes text) {
+    return (TextSpan){(const unsigned char *)text.address, (int64_t)text.length};
 }
 
 static inline TextBytes replacement_whole(unsigned char *header) {
@@ -16,9 +16,9 @@ static inline __attribute__((always_inline)) int replace_native(State *s, unsign
     if (!query.length) return failure(s, E_SEPARATOR);
     if (source.length > MAX_LENGTH || query.length > MAX_LENGTH || replacement.length > MAX_LENGTH)
         return failure(s, E_MEMORY);
-    TextSpan haystack = replacement_span(source, width);
-    Pattern pattern = prepare_pattern(replacement_span(query, width), search, width == 2);
-    size_t count = query.length != replacement.length ? (size_t)span_occurrences(haystack, &pattern) : 0;
+    TextSpan haystack = replacement_span(source);
+    Pattern pattern = prepare_pattern(replacement_span(query), search, width == 2);
+    size_t count = query.length != replacement.length ? (size_t)span_occurrences(haystack, &pattern, width == 2) : 0;
     size_t length;
     if (!checked_replaced_length(source.length, query.length, replacement.length, count, &length))
         return failure(s, E_MEMORY);

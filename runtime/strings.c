@@ -1,7 +1,7 @@
 #include "runtime.h"
 #include "case_tables.h"
-#include "unicode_space.h"
 #include "text_reverse.h"
+#include "text_trim.h"
 #include <emmintrin.h>
 
 static void transfer(unsigned char *out, Value text) {
@@ -182,15 +182,7 @@ int rt_concat(State *s, Value *dst, Value *a, Value *b) {
 }
 
 static TextSpan span_of(Value text) {
-    return (TextSpan){data(text), text.length, text.stride};
-}
-
-Pattern search_pattern(Value needle, FindByte find) {
-    return prepare_pattern(span_of(needle), find, false);
-}
-
-int64_t find_pattern(const Pattern *pattern, Value text, int64_t start) {
-    return find_span(pattern, span_of(text), start, pattern->wide);
+    return (TextSpan){data(text), text.length};
 }
 
 int rt_find(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
@@ -212,10 +204,6 @@ int rt_count(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
     return OK;
 }
 
-static bool whitespace(unsigned c) {
-    return c == ' ' || (c >= 9 && c <= 13);
-}
-
 static bool append_slice(State *s, Value *out, Value source, int64_t start, int64_t length, Type list) {
     Value part = substring(source, start, length);
     if (!rt_append(s, out, &part, NULL, list)) return true;
@@ -229,7 +217,7 @@ static int split(State *s, Value *dst, Value source, const Pattern *pattern, int
     Type list = LIST | (wide ? UTF16 : STR);
     if (allocate_value(s, &out, 0, list)) return ERROR;
     while (limit && start < source.length) {
-        int64_t at = find_pattern(pattern, source, start);
+        int64_t at = find_span(pattern, span_of(source), start, wide);
         if (at < 0) break;
         if (!append_slice(s, &out, source, start, at - start, list)) return ERROR;
         if (limit > 0) --limit;
@@ -243,6 +231,7 @@ static int split(State *s, Value *dst, Value source, const Pattern *pattern, int
 #include "text_lines.h"
 
 static int lines(State *s, Value *dst, Value source, bool wide, LineBreak find) {
+    if (!contiguous_text_value(source,wide ? 2 : 1)) return failure(s,E_DENIED);
     Value out = {0};
     Type list = LIST | (wide ? UTF16 : STR);
     if (allocate_value(s, &out, 0, list)) return ERROR;
@@ -305,6 +294,7 @@ int rt_lines16(State *s, Value *dst, Value *v) {
 #define SEARCH_HELPERS(suffix, scan, wide) \
 int rt_split##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info, Value *extra) { \
     (void)info; \
+    if (!contiguous_text_value(*v,wide ? 2 : 1) || !contiguous_text_value(*arg,wide ? 2 : 1)) return failure(s,E_DENIED); \
     if (!arg->length) return failure(s, E_SEPARATOR); \
     Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
     return split(s, dst, *v, &pattern, signed_bits(extra->bits), wide); \
@@ -330,7 +320,7 @@ LEGACY_REPLACE(_auto, 1)
 LEGACY_REPLACE(16, 2)
 
 static inline TextSpan whole_span(unsigned char *header) {
-    return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 1};
+    return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header)};
 }
 
 static ScalarNumber find_whole(State *s, unsigned char *text, unsigned char *needle, FindByte find) {
@@ -358,7 +348,7 @@ uint64_t rt_count_whole##suffix(State *s, unsigned char *text, unsigned char *ne
     if (query.length == 1) return haystack.length ? \
         (count)(haystack.base, (size_t)haystack.length, *query.base) : 0; \
     Pattern pattern = prepare_pattern(query, find, false); \
-    return (uint64_t)span_occurrences(haystack, &pattern); \
+    return (uint64_t)span_occurrences(haystack, &pattern, false); \
 } \
 uint64_t rt_contains_whole##suffix(State *s, unsigned char *needle, unsigned char *text, unsigned invert) { \
     (void)s; \
@@ -402,53 +392,12 @@ static const CaseMapping *case_mapping(bool upper, uint32_t scalar) {
     return NULL;
 }
 
-static size_t case_decode(Value source, int64_t at, bool wide, uint32_t *scalar) {
-    size_t left = (size_t)(source.length - at);
-    unsigned char bytes[4];
-    if (wide) {
-        const unsigned char *start = data(source) + at * source.stride;
-        if (source.stride == 2) return decode_utf16(start, left, scalar);
-        store_unit16(bytes, read_unit16(start));
-        if (left > 1) store_unit16(bytes + 2, read_unit16(start + source.stride));
-        return decode_utf16(bytes, left, scalar);
-    }
-    size_t count = left > 4 ? 4 : left;
-    for (size_t i = 0; i < count; ++i) bytes[i] = unit(source, at + (int64_t)i);
-    return decode_utf8(bytes, count, scalar);
-}
-
-
-#define CASE_SOURCE Value
-#define CASE_SIGMA sigma_final
-#define CASE_CONVERT case_convert
-#define CASE_DECODE case_decode
-#define CASE_UNIT(v, at) unit(v, at)
-#define CASE_WIDE_UNIT(v, at) read_unit16(data(v) + (at) * (v).stride)
-#include "case_convert.h"
-
-static size_t case_span_decode(TextSpan source, int64_t at, bool wide, uint32_t *scalar) {
-    size_t left = (size_t)(source.length - at);
-    unsigned char bytes[4];
-    if (wide) {
-        const unsigned char *start = source.base + at * source.stride;
-        if (source.stride == 2) return decode_utf16(start, left, scalar);
-        store_unit16(bytes, read_unit16(start));
-        if (left > 1) store_unit16(bytes + 2, read_unit16(start + source.stride));
-        return decode_utf16(bytes, left, scalar);
-    }
-    if (source.stride == 1) return decode_utf8(source.base + at, left, scalar);
-    size_t count = left > 4 ? 4 : left;
-    for (size_t i = 0; i < count; ++i) bytes[i] = source.base[(at + (int64_t)i) * source.stride];
-    return decode_utf8(bytes, count, scalar);
-}
-
-
 #define CASE_SOURCE TextSpan
 #define CASE_SIGMA sigma_final_span
 #define CASE_CONVERT case_convert_span
-#define CASE_DECODE case_span_decode
-#define CASE_UNIT(v, at) ((v).base[(at) * (v).stride])
-#define CASE_WIDE_UNIT(v, at) read_unit16((v).base + (at) * (v).stride)
+#define CASE_DECODE span_decode_scalar
+#define CASE_UNIT(v, at) ((v).base[(at)])
+#define CASE_WIDE_UNIT(v, at) read_unit16((v).base + (at) * 2)
 #include "case_convert.h"
 
 int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
@@ -456,12 +405,13 @@ int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     bool upper = (info & 255) == UPPER;
     Type type = unqualified(info >> 8);
     bool wide = wide_string(type);
+    if (!contiguous_text_value(*v,wide ? 2 : 1)) return failure(s,E_DENIED);
     if (wide || type == UTF8) {
-        size_t length = case_convert(*v, upper, wide, NULL);
+        size_t length = case_convert_span(span_of(*v), upper, wide, NULL);
         if (length > MAX_LENGTH) return failure(s, E_MEMORY);
         Value out = {0};
         if (allocate_value(s, &out, length, wide ? UTF16 : STR)) return ERROR;
-        case_convert(*v, upper, wide, data(out));
+        case_convert_span(span_of(*v), upper, wide, data(out));
         out.length = (int64_t)length;
         terminate_units(out, text_width(type));
         replace(dst, out);
@@ -482,7 +432,7 @@ static inline __attribute__((always_inline)) int native_case(State *s, unsigned 
                                                               size_t length, bool upper, unsigned encoding, bool unique) {
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     unsigned width = encoding == UTF16 ? 2 : 1;
-    TextSpan input = {data, (int64_t)length, width};
+    TextSpan input = {data, (int64_t)length};
     size_t count = encoding == STR ? length : case_convert_span(input, upper, width == 2, NULL);
     if (count > MAX_LENGTH) return failure(s, E_MEMORY);
     Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (count + 1) * width) : acquire(s, TEXT_PREFIX + (count + 1) * width);
@@ -611,146 +561,27 @@ int rt_unique_reverse_native8(State *s, unsigned char **dst, const unsigned char
 int rt_unique_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
     return native_reverse(s, dst, data, length, UTF16, true);
 }
-int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
-    (void)s;
-    (void)arg;
-    unsigned op = info & 255;
-    int64_t start = 0, end = v->length;
-    if (op != RSTRIP) while (start < end && whitespace(unit(*v, start))) ++start;
-    if (op != LSTRIP) while (start < end && whitespace(unit(*v, end - 1))) --end;
-    replace(dst, retain(substring(*v, start, end - start)));
-    return OK;
+/* Legacy storage adapts to the same contiguous trim kernel as native
+ * spans. It retains an existing allocation only at this unmigrated
+ * Value boundary, not in the typed text algorithm. */
+#define LEGACY_STRIP(name, width, trim) \
+int name(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
+    (void)arg; \
+    if (!contiguous_text_value(*v,width)) return failure(s,E_DENIED); \
+    TrimWindow window=trim(span_of(*v),info & 255); \
+    replace(dst,retain(substring(*v,window.start,window.end-window.start))); \
+    return OK; \
 }
-
-static size_t strip_scalar(Value text, int64_t at, Type type, uint32_t *scalar) {
-    if (type == UTF16 || type == UTF8) {
-        size_t width = case_decode(text, at, type == UTF16, scalar);
-        if (width) return width;
-    }
-    *scalar = span_unit(type == UTF16, span_of(text), at);
-    return 1;
-}
-
-static int64_t scalar_start(Value text, int64_t start, int64_t end, Type type) {
-    int64_t last = end - 1;
-    if (type == UTF16) {
-        if (last > start && unit_kind(span_unit(true, span_of(text), last)) == LOW_SURROGATE) --last;
-    } else if (type == UTF8) {
-        while (last > start && end - last < 4 && (unit(text, last) & 0xc0) == 0x80) --last;
-    }
-    return last;
-}
-
-static inline __attribute__((always_inline)) bool unicode_ascii_space(uint32_t scalar) {
-#define ASCII_BITS(first, last) | (((UINT64_C(1) << ((last) - (first) + 1)) - 1) << (first))
-    const uint64_t spaces = 0 QS_UNICODE_ASCII_SPACES(ASCII_BITS);
-#undef ASCII_BITS
-    return scalar <= 32 && ((spaces >> scalar) & 1u);
-}
-
-static bool unicode_nonascii_space(uint32_t scalar) {
-#define MATCH_SPACE(first, last) if (scalar - (first) <= (last) - (first)) return true;
-    QS_UNICODE_NONASCII_SPACES(MATCH_SPACE)
-#undef MATCH_SPACE
-    return false;
-}
-
-static size_t space_utf8(Value text, int64_t at) {
-    uint32_t scalar;
-    size_t width = text.stride == 1 ?
-                   decode_utf8(data(text) + at, (size_t)(text.length - at), &scalar) :
-                   case_decode(text, at, false, &scalar);
-    return width && unicode_nonascii_space(scalar) ? width : 0;
-}
-
-static inline bool space_utf16(TextSpan text, int64_t at) {
-    unsigned scalar = span_unit(true, text, at);
-    return scalar < 0x80 ? unicode_ascii_space(scalar) : unicode_nonascii_space(scalar);
-}
-
-int rt_strip16(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
-    (void)s;
-    (void)arg;
-    unsigned op = info & 255;
-    int64_t start = 0, end = v->length;
-    TextSpan text = span_of(*v);
-    if (op != RSTRIP) while (start < end && space_utf16(text, start)) ++start;
-    if (op != LSTRIP) while (start < end && space_utf16(text, end - 1)) --end;
-    replace(dst, retain(substring(*v, start, end - start)));
-    return OK;
-}
-
-int rt_strip8(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
-    (void)s;
-    (void)arg;
-    unsigned op = info & 255;
-    int64_t start = 0, end = v->length;
-    if (op != RSTRIP) while (start < end) {
-        unsigned first = unit(*v, start);
-        if (first < 0x80) {
-            if (!unicode_ascii_space(first)) break;
-            ++start;
-        } else {
-            size_t width = space_utf8(*v, start);
-            if (!width) break;
-            start += (int64_t)width;
-        }
-    }
-    if (op != LSTRIP) while (start < end) {
-        unsigned last = unit(*v, end - 1);
-        if (last < 0x80) {
-            if (!unicode_ascii_space(last)) break;
-            --end;
-        } else {
-            int64_t at = scalar_start(*v, start, end, UTF8);
-            if ((int64_t)space_utf8(*v, at) != end - at) break;
-            end = at;
-        }
-    }
-    replace(dst, retain(substring(*v, start, end - start)));
-    return OK;
-}
-
-static bool strip_member(Value set, Type type, uint32_t scalar, const uint64_t *bytes, uint64_t mask) {
-    if (scalar < 256) return (bytes[scalar / 64] >> (scalar % 64)) & 1u;
-    if (!((mask >> (scalar % 64)) & 1u)) return false;
-    for (int64_t at = 0; at < set.length;) {
-        uint32_t member;
-        size_t width = strip_scalar(set, at, type, &member);
-        if (member == scalar) return true;
-        at += (int64_t)width;
-    }
-    return false;
-}
+LEGACY_STRIP(rt_strip,1,trim_default_byte)
+LEGACY_STRIP(rt_strip8,1,trim_default8)
+LEGACY_STRIP(rt_strip16,2,trim_default16)
+#undef LEGACY_STRIP
 
 int rt_strip_set(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
-    (void)s;
-    unsigned op = info & 255;
-    Type type = unqualified(info >> 8);
-    uint64_t bytes[4] = {0}, mask = 0;
-    int64_t start = 0, end = v->length;
-    if (end && arg->length) {
-        for (int64_t at = 0; at < arg->length;) {
-            uint32_t scalar;
-            at += (int64_t)strip_scalar(*arg, at, type, &scalar);
-            uint64_t flag = UINT64_C(1) << (scalar % 64);
-            if (scalar < 256) bytes[scalar / 64] |= flag;
-            else mask |= flag;
-        }
-        if (op != RSTRIP) while (start < end) {
-            uint32_t scalar;
-            size_t width = strip_scalar(*v, start, type, &scalar);
-            if (!strip_member(*arg, type, scalar, bytes, mask)) break;
-            start += (int64_t)width;
-        }
-        if (op != LSTRIP) while (start < end) {
-            uint32_t scalar;
-            int64_t at = scalar_start(*v, start, end, type);
-            if ((int64_t)strip_scalar(*v, at, type, &scalar) != end - at ||
-                !strip_member(*arg, type, scalar, bytes, mask)) break;
-            end = at;
-        }
-    }
-    replace(dst, retain(substring(*v, start, end - start)));
+    Type type=unqualified(info >> 8);
+    unsigned width=text_width(type);
+    if (!contiguous_text_value(*v,width) || !contiguous_text_value(*arg,width)) return failure(s,E_DENIED);
+    TrimWindow window=trim_set(span_of(*v),span_of(*arg),type,info & 255);
+    replace(dst,retain(substring(*v,window.start,window.end-window.start)));
     return OK;
 }
