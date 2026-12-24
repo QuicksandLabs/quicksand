@@ -146,12 +146,12 @@ static int sim_inner(State *s, Value *result, Value *args) {
 }
 
 static int sim_outer(State *s, Value *result, Value *args) {
-    Value handle = {0};
+    uint64_t handle[3] = {UINT64_C(0xfedcba9876543210), 0, UINT64_C(0x123456789abcdef0)};
     if (args->bits % 2) {
         Value settings[] = {bytes("worker", 6), number(65536), number(args->bits % 16)};
         uint64_t layout = SIM_ARGUMENT | (UINT64_C(32768) << 32);
-        assert(!rt_sim_start(s, &handle, args, sim_inner, layout, settings));
-        assert(!rt_sim_join(s, result, &handle));
+        assert(!rt_sim_start(s, handle + 1, args, sim_inner, layout, settings));
+        assert(!rt_sim_join(s, result, handle + 1));
     } else {
         uint64_t task[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
         assert(!rt_sim_spawn_raw(s, task + 1, args, sim_inner, SIM_ARGUMENT, 65536));
@@ -161,7 +161,7 @@ static int sim_outer(State *s, Value *result, Value *args) {
         assert(task[0] == UINT64_C(0x123456789abcdef0) && !task[1] &&
                task[2] == UINT64_C(0xfedcba9876543210));
     }
-    assert(!handle.bits);
+    assert(handle[0] == UINT64_C(0xfedcba9876543210) && !handle[1] && handle[2] == UINT64_C(0x123456789abcdef0));
     return OK;
 }
 

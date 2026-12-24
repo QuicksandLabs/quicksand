@@ -306,7 +306,7 @@ struct TaskLane {
     _Alignas(LANE_ALIGNMENT) Scheduler *pool;
     Task *front, *back;
     unsigned lock, id;
-    Value worker;
+    uint64_t worker;
 };
 
 _Static_assert(sizeof(TaskLane) == LANE_ALIGNMENT, "task lane size");
@@ -464,9 +464,13 @@ static void task_stop(State *s, Scheduler *pool) {
     __atomic_store_n(&pool->closing, 1, __ATOMIC_RELEASE);
     task_signal(pool, INT32_MAX);
     for (unsigned i = 1; i <= pool->active; ++i) {
-        Value *worker = &pool->lanes[i].worker;
-        if (s->tag) cleanup_entry(s, s->join, worker);
-        else s->join(s, NULL, worker);
+        uint64_t *worker = &pool->lanes[i].worker;
+        if (s->tag) {
+            CleanupState saved;
+            begin_cleanup(s, &saved);
+            int status = s->join(s, NULL, worker);
+            end_cleanup(s, &saved, status);
+        } else s->join(s, NULL, worker);
     }
 }
 

@@ -3727,10 +3727,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, rt_unwind);
         return;
     case ACQUIRE:
+        if (op->resource->record->worker) {
+            if (!e->function->reachable || op->inactive) return;
+            if (!e->threaded) fatal("thread cleanup needs a thread-capable image");
+        }
         runtime_context(e, op);
         address(e, 6, op->dst);
         address(e, 2, op->a);
-        if (op->resource->record->worker) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+        if (op->resource->record->worker) {
+            encode(e, 0x48, 0x8d, 0x0d);
+            Patch *cleanup = patch(e);
+            cleanup->helper = true;
+            cleanup->data = rt_thread_cleanup;
+        }
         else {
             encode(e, 0x48, 0x8d, 0x0d);
             patch(e)->instance = op->resource->cleanup;
@@ -3747,12 +3756,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
-        if (op->op == GROUP_ENTER) {
-            encode(e, 0x48, 0x8d, 0x0d);
-            Patch *join = patch(e);
-            join->helper = true;
-            join->data = sim_threads(e->function) ? rt_sim_join_raw : rt_thread_join_raw;
-        }
+        if (op->op == GROUP_ENTER) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
         invoke_helper(e, op, op->op == GROUP_ENTER ? rt_group_enter :
                              op->op == GROUP_EXIT ? rt_group_exit : rt_group_add);
         if (op->op == GROUP_EXIT) check(e, op->target);

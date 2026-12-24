@@ -25,7 +25,7 @@ static void *run(void *arg) {
     return NULL;
 }
 
-static int spawn(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
     (void)options;
     assert((unsigned)layout == 1);
     if (started == limit) return failure(s, E_DENIED);
@@ -37,19 +37,19 @@ static int spawn(State *s, Value *handle, Value *args, Entry entry, uint64_t lay
     worker->child.limit = MAX_HEAP;
     worker->child.stack_limit = layout >> 32;
     assert(!pthread_create(&worker->thread, NULL, run, worker));
-    *handle = number((uintptr_t)worker);
+    *handle = (uintptr_t)worker;
     ++started;
     return OK;
 }
 
-static int join(State *s, Value *result, Value *handle) {
+static int join(State *s, Value *result, uint64_t *handle) {
     assert(!result);
-    TestThread *worker = (TestThread *)(uintptr_t)handle->bits;
+    TestThread *worker = (TestThread *)(uintptr_t)*handle;
     assert(!pthread_join(worker->thread, NULL));
     assert(!worker->child.stack && !worker->child.tag);
     assert(adopt_heap(s, &worker->child));
     free(worker);
-    *handle = (Value){0};
+    *handle = 0;
     ++joined;
     return OK;
 }

@@ -19,7 +19,7 @@ typedef struct {
     _Alignas(PAR_ALIGNMENT) unsigned command;
     unsigned core;
     size_t stack;
-    Value handle;
+    uint64_t handle;
     Job *job;
     uint64_t begin, end, failed;
     Diagnostic diagnostic;

@@ -440,7 +440,7 @@ TaskWord rt_sim_await_word_raw(State *s, uint64_t *handle) {
     return (TaskWord){bits, status};
 }
 
-int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+int rt_sim_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
     if (!s->simulation) return failure(s, E_DENIED);
     uint64_t limit = layout >> 32;
     if (options) {
@@ -453,13 +453,10 @@ int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t lay
         if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) return failure(s, E_DENIED);
     }
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
-    uint64_t raw = 0;
-    int status = rt_sim_spawn_raw(s, &raw, args, entry, (unsigned)layout, (unsigned)limit);
-    if (!status) *handle = number(raw);
-    return status;
+    return rt_sim_spawn_raw(s, handle, args, entry, (unsigned)layout, (unsigned)limit);
 }
 
-static inline __attribute__((always_inline)) int join_sim_thread(State *s, Value *out, uint64_t *handle) {
+int rt_sim_join(State *s, Value *out, uint64_t *handle) {
     unsigned line = s->line;
     int status = rt_sim_await_raw(s, out, handle);
     if (status != PANIC) return status;
@@ -467,14 +464,4 @@ static inline __attribute__((always_inline)) int join_sim_thread(State *s, Value
     release_reason_payload(&s->secondary.reason);
     s->secondary = (Diagnostic){0};
     return failure(s, E_PANICKED);
-}
-
-int rt_sim_join_raw(State *s, Value *out, uint64_t *handle) {
-    return join_sim_thread(s, out, handle);
-}
-
-int rt_sim_join(State *s, Value *out, Value *handle) {
-    int status = join_sim_thread(s, out, &handle->bits);
-    if (!handle->bits) *handle = (Value){0};
-    return status;
 }

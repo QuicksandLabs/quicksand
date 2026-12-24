@@ -158,11 +158,11 @@ typedef int (*TailEntry)(State *, Value *, Value *, Value *);
 typedef int (*WordTailEntry)(State *, uint64_t *, const uint64_t *, uint64_t *);
 
 #ifdef QS_THREADS
-typedef int (*ThreadSpawn)(State *, Value *, Value *, Entry, uint64_t, const Value *);
-int rt_thread_start(State *s, Value *handle, Value *args, Entry fn, uint64_t layout, const Value *options)
+typedef int (*ThreadSpawn)(State *, uint64_t *, Value *, Entry, uint64_t, const Value *);
+int rt_thread_start(State *s, uint64_t *handle, Value *args, Entry fn, uint64_t layout, const Value *options)
     __attribute__((visibility("hidden")));
-int rt_thread_join(State *s, Value *out, Value *handle) __attribute__((visibility("hidden")));
-int rt_thread_join_raw(State *s, Value *out, uint64_t *handle) __attribute__((visibility("hidden")));
+int rt_thread_join(State *s, Value *out, uint64_t *handle) __attribute__((visibility("hidden")));
+int rt_thread_cleanup(State *, Value *, Value *) __attribute__((visibility("hidden")));
 #endif
 
 typedef struct PageCache {
@@ -179,7 +179,7 @@ struct State {
     uintptr_t *targets;
 #ifdef QS_THREADS
     ThreadSpawn spawn;
-    Entry join;
+    RawThreadJoin join;
 #endif
     size_t stack, heap, limit, stack_limit;
     WorkBudget *budget;

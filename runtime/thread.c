@@ -112,7 +112,7 @@ static void drop_arguments(Worker *w) {
     for (unsigned i = 0; i < w->arguments; ++i) release(w->values[i]);
 }
 
-int rt_thread_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+int rt_thread_start(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
     if (s->region || s->request || s->authority) return failure(s, E_DENIED);
     unsigned count = layout & UINT16_MAX;
     unsigned results = (layout >> 16) & UINT16_MAX;
@@ -162,7 +162,7 @@ int rt_thread_start(State *s, Value *handle, Value *args, Entry entry, uint64_t 
             return failure(s, E_DENIED);
         }
     }
-    replace(handle, number((uintptr_t)w));
+    *handle = (uintptr_t)w;
     return OK;
 }
 
@@ -198,7 +198,7 @@ static int collect(State *s, Worker *w, Value *out) {
     return (int)s->tag;
 }
 
-static inline __attribute__((always_inline)) int join_thread(State *s, Value *out, uint64_t *handle) {
+int rt_thread_join(State *s, Value *out, uint64_t *handle) {
     Worker *w = (Worker *)(uintptr_t)*handle;
     wait_thread(w);
     int status;
@@ -209,14 +209,8 @@ static inline __attribute__((always_inline)) int join_thread(State *s, Value *ou
     return status;
 }
 
-int rt_thread_join_raw(State *s, Value *out, uint64_t *handle) {
-    return join_thread(s, out, handle);
-}
-
-int rt_thread_join(State *s, Value *out, Value *handle) {
-    int status = join_thread(s, out, &handle->bits);
-    *handle = (Value){0};
-    return status;
+int rt_thread_cleanup(State *s, Value *out, Value *opaque) {
+    return s->join(s, out, (uint64_t *)(void *)opaque);
 }
 
 #endif
