@@ -581,6 +581,30 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{8*loops}\n".encode(),b"xabc\n"),
+        "native-multi-caller-piece-result-split": Case(f"""
+noinline choose(tainted str a,tainted str b,bool left) {{if left {{return a[1:].split(",")}};return b[1:].split(",")}}
+noinline relay(tainted str a,tainted str b,bool left) {{return choose(a,b,left)}}
+a=read_line(stdin)
+b=read_line(stdin)
+tainted int64 total=0
+for i in 1..{loops} {{
+    p=relay(a,b,(i&1)==0)
+    total+=p.len()+p[0].len()+p[1].len()
+}}
+print(total)
+""",f"{8*(loops//2)+5*((loops+1)//2)}\n".encode(),b"xabc,def\nyq,rs\n"),
+        "native-multi-caller-piece-result-lines16": Case(f"""
+noinline choose(tainted utf16 a,tainted utf16 b,bool left) {{if left {{return a[1:].lines()}};return b[1:].lines()}}
+noinline relay(tainted utf16 a,tainted utf16 b,bool left) {{return choose(a,b,left)}}
+a=utf16(read_line(stdin))+utf16("\\ndef")
+b=utf16(read_line(stdin))+utf16("\\nrs")
+tainted int64 total=0
+for i in 1..{loops} {{
+    p=relay(a,b,(i&1)==0)
+    total+=p.len()+p[0].len()+p[1].len()
+}}
+print(total)
+""",f"{8*(loops//2)+5*((loops+1)//2)}\n".encode(),b"xabc\nyq\n"),
         "native-parameter-piece-list": Case(f"""
 noinline measure(tainted str text) {{
     p=text.split(",")

@@ -14,6 +14,20 @@ static inline int text_loan_single_slot(uint64_t mask, int first, int count) {
     return first + bit;
 }
 
+/* Choose a representative for the element-use graph. Every local origin
+ * must still be independently proved; choosing an external representative
+ * when a local origin exists could discard that local lifetime obligation. */
+static inline int text_loan_preferred_slot(uint64_t sources, uint64_t local, uint64_t external,
+                                          int first, int count) {
+    if (first <= 0 || count <= 0) return 0;
+    uint64_t valid = count >= 64 ? UINT64_MAX : (UINT64_C(1) << count) - 1;
+    if (sources & ~valid) return 0;
+    uint64_t eligible = sources & local;
+    if (!eligible) eligible = sources & external;
+    if (!eligible) return 0;
+    return text_loan_single_slot(UINT64_C(1) << __builtin_ctzll(eligible), first, count);
+}
+
 /* Definite owner liveness across a forward control-flow join.
  * 0 is unreachable, 1 may be dead, 2 is definitely live. */
 static inline void text_owner_flow_merge(unsigned char *state, unsigned char incoming) {

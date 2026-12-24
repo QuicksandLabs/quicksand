@@ -3447,6 +3447,75 @@ print(p[0])
 """)
         self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
 
+    def test_unique_multi_origin_borrowed_piece_results(self):
+        self.source("""
+noinline choose(tainted str a,tainted str b,bool left) {
+    if left {return a[1:].split(",")}
+    return b[1:].split(",")
+}
+noinline relay(tainted str a,tainted str b,bool left) {return choose(a,b,left)}
+run() {
+    a=read_line(stdin)
+    b=read_line(stdin)
+    tainted int64 total=0
+    for i in 1..10 {
+        p=relay(a,b,(i&1)==0)
+        total+=p.len()+p[0].len()+p[1].len()
+    }
+    print(total)
+    a[0]=(uint8)90
+    b[0]=(uint8)89
+    print(a,b)
+}
+run()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"xabc,def\nyq,rs\n").stdout,
+                             b"65\nZabc,def Yq,rs\n")
+            report=self.command("lower",*flags).stdout
+            for name in (b"relay",b"choose"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI, unique caller-borrowed text piece result",report)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"rt_copy_whole_text",b"rt_drop_whole_text",b"rt_move_whole_text",
+                           b"rt_result",b"rt_copy",b"rt_drop"):
+                self.assertNotIn(b"<"+helper+b">",listing)
+        self.source(r"""
+noinline choose(tainted utf16 a,utf16 b,bool left) {
+    if left {return a[1:].lines()}
+    return b[1:].lines()
+}
+noinline relay(tainted utf16 a,utf16 b,bool left) {return choose(a,b,left)}
+run() {
+    a=utf16(read_line(stdin))+utf16("\nβ")
+    b=utf16("yq\nrs")
+    p=relay(a,b,true)
+    q=relay(a,b,false)
+    print(p[0],p[1],q[0],q[1],p.len(),q.len())
+}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"xabc\n").stdout,"abc β q rs 2 2\n".encode())
+        report=self.command("lower").stdout
+        for name in (b"relay",b"choose"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, unique caller-borrowed text piece result",report)
+        for owner in ("a","b"):
+            self.source(f"""
+noinline choose(tainted str a,tainted str b,bool left) {{
+    if left {{return a.split(",")}}
+    return b.split(",")
+}}
+run(bool left) {{
+    a=read_line(stdin)
+    b=read_line(stdin)
+    p=choose(a,b,left)
+    {owner}[0]=(uint8)90
+    print(p[0])
+}}
+run(true)
+""")
+            self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
+
     def test_unique_packed_list_results_transfer_across_calls(self):
         self.source("""
 noinline make(int n) { return [n,n+1,n+2] }

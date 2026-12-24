@@ -21,6 +21,23 @@ int main(void) {
         int bit = __builtin_ctzll(mask);
         assert(base <= 0 || bit >= count || base > INT_MAX - bit);
     }
+    // With multiple possible origins, a local allocation always takes
+    // precedence over an external loan as the graph representative.
+    uint64_t local = ((uint64_t)nondet_unsigned() << 32) | nondet_unsigned();
+    uint64_t external = (((uint64_t)nondet_unsigned() << 32) | nondet_unsigned()) & ~local;
+    int preferred = text_loan_preferred_slot(mask, local, external, base, count);
+    uint64_t valid = count >= 64 ? UINT64_MAX : (UINT64_C(1) << count) - 1;
+    uint64_t eligible = mask & local;
+    if (!eligible) eligible = mask & external;
+    if (preferred) {
+        assert(base > 0 && preferred >= base && preferred - base < count && preferred - base < 64);
+        assert(!(mask & ~valid));
+        assert(eligible & (UINT64_C(1) << (preferred - base)));
+        if (mask & local) assert(local & (UINT64_C(1) << (preferred - base)));
+    } else if (base > 0 && count > 0 && !(mask & ~valid) && eligible) {
+        int bit = __builtin_ctzll(eligible);
+        assert(base > INT_MAX - bit);
+    }
     // Two alternative owners may share one borrowed pointer/length only
     // when both owners are definitely live on every reachable input edge.
     unsigned char a0 = (unsigned char)(nondet_unsigned() % 3);
