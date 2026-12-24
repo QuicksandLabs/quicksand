@@ -1865,7 +1865,8 @@ work(120)
             with self.subTest(target=target):
                 self.assertEqual(self.command("run","--target="+target).stdout,expected)
                 listing=self.command("build","--target="+target,"--asm","--no-cache").stdout
-                for helper in (b"rt_sum_packed_i8",b"rt_sum_packed_f64",b"rt_wrap_packed8"):
+                wrapping=b"rt_wrap_packed8" if target=="v3" else b"rt_narrow_packed8"
+                for helper in (b"rt_sum_packed_i8",b"rt_sum_packed_f64",wrapping):
                     self.assertIn(b"<"+helper+b">",listing)
                 for helper in (b"rt_sum_i8",b"rt_sum_f64",b"rt_wrap8",b"rt_narrow8"):
                     self.assertNotIn(b"<"+helper+b">",listing)
