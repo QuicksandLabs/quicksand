@@ -139,6 +139,19 @@ for x, y in pairs([1, 2], ["a", "b"]) { print(x, y) }
 print(sum(x for x, _ in pairs([1, 2], [3.5])))
 """, "1 a\n1 b\n2 a\n2 b\n3\n")
 
+    def test_list_and_sum_take_a_generator_call_directly(self):
+        self.output("""
+squares(int n) {
+    for i in 0..n { perform Yield(i * i) }
+}
+class Box {
+    list(str) names
+    loud() { for x in names { perform Yield(x + "!") } }
+}
+print(list(squares(3)), sum(squares(4)))
+print(list(Box(["a", "b"]).loud()))
+""", "[0, 1, 4, 9] 30\n[a!, b!]\n")
+
     def test_generator_function_errors(self):
         self.reject("gen() {\n    perform Yield(1)\n    perform Yield(\"two\")\n}\nfor x in gen() { print(x) }\n",
                     "cannot convert str to int")

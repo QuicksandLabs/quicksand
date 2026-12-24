@@ -1271,6 +1271,13 @@ Ref call(Check *s, Node *n, Type expected) {
         Node generator = {.kind = GENERATOR, .token = name, .name = item, .a = &expression, .b = n->b->a};
         return is(name, "list") ? collect_generator(s, &generator, expected) : each(s, &generator, UNKNOWN);
     }
+    if ((is(name, "list") || is(name, "sum")) && n->b && !n->b->name && !n->b->next && !n->b->mode &&
+        (n->b->a->kind == CALL || n->b->a->kind == METHOD) && yielding_function(s, n->b->a)) {
+        Token *item = hidden_token(name, "yielded item");
+        Node expression = {.kind = IDENT, .token = item};
+        Node generator = {.kind = GENERATOR, .token = name, .name = item, .a = &expression, .b = n->b->a};
+        return is(name, "list") ? collect_generator(s, &generator, expected) : each(s, &generator, UNKNOWN);
+    }
     if (is(name, "list")) {
         if (!n->b || n->b->name || n->b->next || n->b->a->kind != GENERATOR)
             error(name, "list requires one generator expression");
