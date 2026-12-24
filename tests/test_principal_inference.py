@@ -3709,6 +3709,33 @@ print(get(make()))
         bad = "struct Fixed { int values[3] }\nbad() { return Fixed([1,2]) }"
         self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
 
+    def test_principal_fixed_byte_field_initializers(self):
+        source = """
+dataclass R { char bytes[4]; str text }
+dataclass P { R value; str[5] name }
+make() {
+    soa P xs[2] = [P(R("hi", "aaa"), "a"), P(R("xx", "bbb"), "b")]
+    return xs[0].value.bytes[:]
+}
+dynamic(str input) { return R(input, "text").bytes[:] }
+print(make(), dynamic("a"))
+match dynamic("excess") { panic(_)=>print("too long") ok(_)=>assert false }
+"""
+        self.source(source)
+        result = self.command("lower", "--inference-all", "--require-algebraic-result").stdout
+        for name in (b"make", b"dynamic"):
+            self.assertIn(name + b": algebraic result list(uint8)", result)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout,
+                         b"[104, 105, 0, 0] [97, 0, 0, 0]\ntoo long\n")
+        self.command("build", "--no-type-seed")
+        binary = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(binary, (self.work / "main").read_bytes())
+        self.source(source.replace('R("hi", "aaa")', 'R("excess", "aaa")'))
+        self.command("check", "--require-algebraic-result", status=1)
+        self.source(source.replace('char bytes[4]', 'int bytes[4]'))
+        self.command("check", "--require-algebraic-result", status=1)
+
     def test_principal_fixed_generic_parameters(self):
         source = """
 generic T,N
@@ -5378,7 +5405,7 @@ answer(Item value) { return read_at(value, 2) }
 
     def test_structural_method_bound_rejects_bad_calls_without_a_receiver_instance(self):
         for call, diagnostic in (("reader.read(false)", b"incompatible types"),
-                                 ("reader.read()", b"expects 1 arguments")):
+                                 ("reader.read()", b"missing argument 'index'")):
             source = f"""
 interface Reader {{ int read(int index) }}
 generic T = Reader

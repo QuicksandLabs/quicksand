@@ -1150,6 +1150,19 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
                 type_require_subtype(s->solver, actual, expected, arg->token);
                 continue;
             }
+            // Concrete byte-array fields accept byte strings as fixed
+            // initializers, padded to the field capacity. Use the same
+            // guarded conversion as fixed local arrays, not list subtyping.
+            if (!variable && !open_type(field->type) && unqualified(element(field->type)) == U8 &&
+                arg->a->kind != ARRAY) {
+                const TypeTerm *source = type_term(s->solver, actual);
+                if (byte_string(source->atom) || byte_string(type_single_atom(s->solver, actual))) {
+                    expected = type_fixed_record_list(s->solver, expected, dimension, arg->token);
+                    TypeTermId guard = type_fixed_initializer(s->solver, expected, scope->effects, arg->token);
+                    type_require_subtype(s->solver, actual, guard, arg->token);
+                    continue;
+                }
+            }
             if (arg->a->kind == ARRAY && arg->a->a) {
                 uint32_t length = 0;
                 for (Node *item = arg->a->a; item; item = item->next) ++length;
