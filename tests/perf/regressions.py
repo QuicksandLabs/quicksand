@@ -1678,6 +1678,20 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "principal-nested-closure-capture": Case(f"""
+noinline make(int offset) {{
+    inner=(int x){{return x+offset}}
+    middle=(int x){{return inner(x)*2}}
+    return (int x){{return middle(x)+inner(x)}}
+}}
+noinline measure(int n) {{
+    f=make(2)
+    wrap int total=0
+    for i in 1..n {{total+=(wrap int)f(i & 7)}}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{sum(3*((i&7)+2) for i in range(1,loops+1))}\n".encode()),
         "principal-dynamic-property-default": Case(f"""
 dyn class Reader {{ read(int pos=1) {{return pos}} }}
 class Local extends Reader {{ read(int pos=3) {{return pos}} }}

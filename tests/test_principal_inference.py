@@ -1096,6 +1096,35 @@ print(ignore("abc"),consume([1,2,3]))
         ):
             self.assertIn(b"cannot discard a linear value",self.report(invalid,"bad",1).stderr)
 
+    def test_returned_closure_materializes_nested_callable_captures(self):
+        source="""
+make(int offset) {
+    step=(int v){return v+offset}
+    return (fn(int) -> int panic callback){return callback(step(offset))}
+}
+deep(int offset) {
+    inner=(int x){return x+offset}
+    middle=(int x){return inner(x)*2}
+    return (int x){return middle(x)+inner(x)}
+}
+first=make(7)
+second=make(8)
+triple=(v){return v*3}
+f=deep(2)
+g=deep(4)
+print(first(triple),second(triple),f(3),g(3))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"make: algebraic result lambda",report)
+        self.assertIn(b"deep: algebraic result lambda",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"42 48 15 21\n")
+        self.command("build","--no-type-seed","--no-cache")
+        baseline=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),baseline)
+
     def test_dynamic_view_upcasts_preserve_receiver_and_readonly_list_contract(self):
         source="""
 dyn class A {str name(){return "A"}}

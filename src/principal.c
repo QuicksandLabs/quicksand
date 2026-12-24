@@ -5112,21 +5112,29 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");
 }
 
-typedef struct {
+typedef struct ClosureSeed {
     Function *function;
     const Param *params;
     Type types[MAX_ARGS];
+    struct ClosureSeed *nested[MAX_ARGS], *parent;
     TypeTermId arrow;
     EffectRowId latent_row;
     int count;
     bool latent;
 } ClosureSeed;
 
-static bool principal_closure_seed(Inference *s, TypeTermId result, Context *context, ClosureSeed *seed) {
+/* The layout of a captured lexical callable depends on its captures, not
+ * the argument types at which its arrow has already been applied. Prepare
+ * the complete nested layout tree first, without creating nominal records
+ * for constraints that may still be rejected. */
+static bool principal_closure_plan(Inference *s, TypeTermId result, ClosureSeed *seed,
+                                   ClosureSeed *parent, unsigned depth) {
     TypeTermId arrow;
-    if (s->program->contexts || context || !type_unique_function_lower(s->solver, result, &arrow)) return false;
+    if (depth >= PRINCIPAL_DEPTH || !type_unique_function_lower(s->solver, result, &arrow)) return false;
+    for (ClosureSeed *at = parent; at; at = at->parent)
+        if (at->arrow == arrow) return false;
     PrincipalCallable *entry = known_callable(s, arrow);
-    if (!entry || entry->output || entry->called || !entry->function) return false;
+    if (!entry || entry->output || (!parent && entry->called) || !entry->function) return false;
     Function *f = entry->function;
     Function *original = f->owner ? lambda_function(f->module, f->start) : f;
     int count = f->captures;
@@ -5135,16 +5143,24 @@ static bool principal_closure_seed(Inference *s, TypeTermId result, Context *con
     seed->params = count ? f->params + f->count - count : NULL;
     seed->count = count;
     seed->arrow = arrow;
+    seed->parent = parent;
     seed->latent = true;
     seed->latent_row = type_term(s->solver, arrow)->effects;
     for (int j = 0; j < count; ++j) {
-        Type type = type_single_atom(s->solver, entry->captures[j]);
-        if (!type || type == VOID || type == NEVER || open_type(type)) return false;
-        // Unresolved capture declarations use value types. A mutable
-        // non-move capture requires a caller-backed pointer, not an
-        // owned record field guessed by the principal layout.
+        TypeTermId capture = entry->captures[j];
+        Type type = type_single_atom(s->solver, capture);
+        // A mutable non-move capture requires a caller-backed pointer,
+        // not an owned record field guessed by the principal layout.
         if (!original->captures_resolved && !f->moves_captures &&
             lambda_capture_written(original, seed->params[j].name, true)) return false;
+        if (!type) {
+            if (seed->params[j].reference) return false;
+            ClosureSeed *nested = allocate(sizeof(*nested));
+            if (!principal_closure_plan(s, capture, nested, seed, depth + 1)) return false;
+            seed->nested[j] = nested;
+            continue;
+        }
+        if (type == VOID || type == NEVER || open_type(type)) return false;
         if (original->captures_resolved && seed->params[j].reference) {
             if (!f->moves_captures || !pointer_type(type)) return false;
             type = pointee(type);
@@ -5152,6 +5168,19 @@ static bool principal_closure_seed(Inference *s, TypeTermId result, Context *con
         seed->types[j] = type;
     }
     return true;
+}
+
+static bool principal_closure_seed(Inference *s, TypeTermId result, Context *context, ClosureSeed *seed) {
+    if (s->program->contexts || context) return false;
+    return principal_closure_plan(s, result, seed, NULL, 0);
+}
+
+static Type materialize_closure_plan(Inference *s, ClosureSeed *seed, Context *context) {
+    for (int j = 0; j < seed->count; ++j)
+        if (seed->nested[j]) seed->types[j] = materialize_closure_plan(s, seed->nested[j], context);
+    Record *nominal = closure_record_layout(seed->function, context, seed->params, seed->types, seed->count);
+    type_function_nominal(s->solver, seed->arrow, nominal->type);
+    return nominal->type;
 }
 
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
@@ -5217,10 +5246,7 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     type_check_stores(s.solver, true, materialize_closure && closure.latent, closure.latent_row);
     type_check_same(s.solver, true);
     type_check_literals(s.solver, true);
-    if (materialize_closure) {
-        Record *nominal = closure_record_layout(closure.function, context, closure.params, closure.types, closure.count);
-        type_function_nominal(s.solver, closure.arrow, nominal->type);
-    }
+    if (materialize_closure) (void)materialize_closure_plan(&s, &closure, context);
     if (recursive) *recursive = s.cyclic;
     Type result = type_result_representation(s.solver, scheme.result, f->name);
     remember_closed_summary(&s, f, args, context, result, scheme.effects);
