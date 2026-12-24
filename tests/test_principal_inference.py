@@ -976,6 +976,34 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_nominal_union_equality_checks_payloads_and_overloads(self):
+        source="""
+union Flag { Off(); On() }
+union Payload { Words(list(str) items, str label); Number(int n); Empty() }
+class Modulo { int n; operator ==(Modulo other) { return n % 8 == other.n % 8 } }
+generic T
+count(list(T) items,T value) {
+    mut total=0
+    for x in items { if x==value { total+=1 } }
+    return total
+}
+compare(Payload a,Payload b) { return a==b,a!=b }
+custom(Modulo a,Modulo b) { return a==b }
+print(count([On(),Off(),On()],On()),compare(Words(["a"],"x"),Words(["a"],"x")),compare(Number(1),Empty()),custom(Modulo(1),Modulo(9)))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"count: algebraic result int",report)
+        self.assertIn(b"compare: algebraic result (bool, bool)",report)
+        self.assertIn(b"custom: algebraic result bool",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"2 (true, false) (false, true) true\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        self.source("dataclass Button { fn(int) -> int panic action }; bad(Button a,Button b) { return a == b }; print(bad(Button((x) { return x }),Button((x) { return x })))")
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_captured_callable_list_preserves_borrowed_nominal_layout(self):
         source="""
 inc(int x) { return x+1 }

@@ -2247,6 +2247,43 @@ static bool solve_keyed_list_order(TypeSolver *s, TypeOperation *op) {
     return true;
 }
 
+/* For an ordinary nominal product or tagged sum with no matching user
+ * equality operator, the concrete checker compares only corresponding
+ * fields (and the active variant tag). Preserve the same field-level
+ * operator constraints, including nested products and tainted fields. */
+static Type nominal_equality_type(TypeSolver *s, const TypeOperation *op) {
+    if (op->method || !op->binary || (op->op != EQ && op->op != NE)) return UNKNOWN;
+    Type left = type_single_atom(s,op->left), right = type_single_atom(s,op->right);
+    if (!left || !right || unqualified(left) != unqualified(right) || pointer_type(left) ||
+        list_depth(left) || table_type(left) || vector_type(left) || quantity(left)) return UNKNOWN;
+    Record *r = record(unqualified(left));
+    if (!r || r->type != unqualified(left) || r->view_of || r->capability || r->callable || r->refinement ||
+        r->active || r->links || r->pool || r->destroyers ||
+        (r->application && (r->application->open || record_model(r)->count != r->count))) return UNKNOWN;
+    Type args[2];
+    if (typed_operator_candidate(op->module,op->site,op->op,left,right,args)) return UNKNOWN;
+    return unqualified(left) | ((left | right) & TAINT);
+}
+
+static bool solve_nominal_equality(TypeSolver *s, TypeOperation *op) {
+    Type type = nominal_equality_type(s,op);
+    if (!type) return false;
+    Record *r = record(unqualified(type));
+    type_require_subtype(s,type_atom(s,BOOL | (type & TAINT),op->site),op->result,op->site);
+    for (int j = 0; j < r->count; ++j) {
+        Type field = r->fields[j].type | (type & TAINT);
+        if (unqualified(field) == VOID) continue;
+        TypeTermId part = projected_type(s,field,r->fields[j].scope,op->site);
+        TypeTermId equal = type_operator(s,op->op,part,part,true,op->module,op->site);
+        if (op->has_evaluation) type_operator_effect_row(s,op->evaluation);
+        type_require_subtype(s,equal,type_atom(s,BOOL | TAINT,op->site),op->site);
+        type_require_subtype(s,equal,op->result,op->site);
+    }
+    op->representation = type;
+    op->structural_method = op->solved = true;
+    return true;
+}
+
 static bool solve_operations(TypeSolver *s, bool provisional) {
     for (TypeOperation *op = s->operations; op; op = op->next) {
         if (op->solved) continue;
@@ -2268,7 +2305,7 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
             if (solve_keyed_list_order(s,op)) return true;
             continue;
         }
-        if (solve_callable_field_method(s, op) || solve_callable_list_method(s, op) || solve_structural_table_method(s, op)) return true;
+        if (solve_nominal_equality(s,op) || solve_callable_field_method(s, op) || solve_callable_list_method(s, op) || solve_structural_table_method(s, op)) return true;
         Type result = op->method ? method_representation(s, op, true) : operator_representation(s, op);
         if (!result) {
             if (solve_operator_body(s, op)) return true;
@@ -3520,7 +3557,10 @@ void type_solve(TypeSolver *s) {
             continue;
         }
         if (op->structural_method) {
-            if (op->key_option) {
+            if (!op->method) {
+                if (nominal_equality_type(s,op) != op->representation)
+                    error(op->site,"nominal equality layout is not stable under recursive principal inference");
+            } else if (op->key_option) {
                 if (type_single_atom(s,op->left) != op->representation)
                     error(op->site,"keyed list layout is not stable under recursive principal inference");
             } else if (op->structural_layout && structural_table_layout(s, op->left) != op->structural_layout)
