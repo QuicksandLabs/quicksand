@@ -679,7 +679,8 @@ static bool static_product_argument_group(Instance *i, TextOrigin *groups, int r
 }
 
 static unsigned char *product_literal_origins(Instance *i,TextOrigin **out) {
-    if (i->pointers || i->resources || i->needs_cleanup || i->external_variant || i->thread_entry) return NULL;
+    if (i->pointers || i->resources || i->needs_cleanup || i->external_variant || i->thread_entry ||
+        i->external_imports || i->directives || i->pin_slots) return NULL;
     TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
     unsigned char *kinds=allocate((size_t)i->slots);
     for (int j=0;j<i->slots;++j) groups[j].parent=j;
@@ -687,10 +688,15 @@ static unsigned char *product_literal_origins(Instance *i,TextOrigin **out) {
         if (text_alias_shape(op)) text_origin_link(groups,op->a,op->dst);
     for (int j=1;j<=i->arguments;++j) text_origin_classify(groups,kinds,j,OTHER_TEXT_ORIGIN);
     for (Instruction *op=i->first;op;op=op->next) {
+        if (op->writes_receiver && op->a > 0) {
+            int count=instruction_input_slots(op);
+            if (op->a >= i->slots || count < 0 || count > i->slots-op->a) return NULL;
+            for (int j=0;j<count;++j) text_origin_classify(groups,kinds,op->a+j,OTHER_TEXT_ORIGIN);
+        }
         if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || text_alias_shape(op)) continue;
         unsigned char kind=(op->op == TEXT || op->op == TEXT16) ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN;
         int count=instruction_output_slots(op);
-        if (op->dst <= 0 || op->dst >= i->slots || count > i->slots-op->dst) return NULL;
+        if (op->dst <= 0 || op->dst >= i->slots || count < 0 || count > i->slots-op->dst) return NULL;
         for (int j=0;j<count;++j) text_origin_classify(groups,kinds,op->dst+j,kind);
     }
     *out=groups;

@@ -3659,6 +3659,25 @@ print(dynamic.text,dynamic.query,dynamic.replacement)
             self.source(source)
             self.command("build",*flags)
             self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+struct Bag {
+    str text
+    str query
+    str replacement
+    set_query(int n) { query=str(n) }
+}
+noinline change(Bag b) {return Bag(b.text.replace(b.query,b.replacement),b.query,b.replacement)}
+let a=Bag("ababab","ab","x")
+let u=change(a)
+print(u.text,u.query,u.replacement)
+mut b=Bag("12 12","12","y")
+let n=read_int(stdin)
+b.set_query(n)
+let v=change(b)
+print(v.text,v.query,v.replacement)
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"xxx ab x\ny2 y2 1 y\n")
+        self.assertNotIn(b"flat native scalar/unique-text product result",self.command("lower").stdout)
 
     def test_flat_native_packed_list_product_results(self):
         self.source("""
