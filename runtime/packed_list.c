@@ -370,14 +370,6 @@ ScalarNumber rt_remove_##name(State *s, Home *home, uint64_t index, unsigned fla
     __builtin_memmove(start, start + width, ((size_t)home->length - (size_t)pos) * width); \
     return (ScalarNumber){.bits = bits}; \
 } \
-ScalarNumber rt_pop_##name(State *s, Home *home, Type type) { \
-    if (!home->length) return scalar_mutation_failure(s, P_INDEX); \
-    Type item = element(type); \
-    size_t width = element_bytes(item); \
-    if (room(s, home, 0, width)) return (ScalarNumber){.reason = E_MEMORY}; \
-    --home->length; \
-    return (ScalarNumber){.bits = scalar_cell_bits(home->allocation->data + (size_t)home->length * width, item)}; \
-} \
 int rt_reverse_##name(State *s, Home *home, Type type) { \
     if (home->length < 2) return OK; \
     size_t width = element_bytes(element(type)); \
@@ -385,6 +377,21 @@ int rt_reverse_##name(State *s, Home *home, Type type) { \
     reverse_scalar_cells(home->allocation->data, home->length, width); \
     return OK; \
 }
+
+/* Removing the last scalar changes only this length word. No bytes
+ * are overwritten and the allocation cannot relocate; a snapshot of
+ * the old length can still read the removed cell until the next write. */
+#define PACKED_POP(name, Home, offset) \
+ScalarNumber rt_pop_##name(State *s, Home *home, Type type) { \
+    size_t index; \
+    if (!scalar_pop_index(home->length, &index)) return scalar_mutation_failure(s, P_INDEX); \
+    Type item = element(type); \
+    home->length = index; \
+    return (ScalarNumber){.bits = scalar_cell_bits(home->allocation->data + (offset) + index * element_bytes(item), item)}; \
+}
+PACKED_POP(packed, PackedList, 0)
+PACKED_POP(slice, PackedSlice, home->offset)
+#undef PACKED_POP
 
 PACKED_MUTATIONS(packed, PackedList, packed_mutation_room)
 PACKED_MUTATIONS(slice, PackedSlice, slice_mutation_room)

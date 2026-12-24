@@ -742,7 +742,8 @@ static bool transfer(Proof *p, Instruction *op) {
     case EXTEND:
         return a->extent && resize_list(p, dst, type, a->extent - 1);
     case POP: case REMOVE:
-        if (!resize_list(p, a, type, 0)) return false;
+        if (!(op->op == POP && !op->c && !op->contract && !(op->reasons & (1u << E_MEMORY))) &&
+            !resize_list(p, a, type, 0)) return false;
         if (a->extent > 1) --a->extent;
         break;
     case SET:

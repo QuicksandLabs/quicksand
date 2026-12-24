@@ -3046,8 +3046,19 @@ run(int n) {
 run(4)
 """)
         self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
-        self.assertIn(b"<rt_copy_packed>", self.command("build", "--asm", "--no-cache").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"<rt_copy_packed>",b"<rt_drop_packed>",b"<rt_clone_packed>"):
+            self.assertNotIn(helper,listing)
+        self.assertIn(b"<rt_pop_packed>",listing)
         self.assertEqual(self.command("run").stdout, b"[4, 5, 6] 6\n[4, 5]\n")
+        self.source("""
+noinline consume(list(int) values) heap(0,static) { return values.pop() }
+print(consume([4,5,6]))
+match consume([]) { panic(OutOfBounds e)=>print(e) ok(_)=>assert false }
+""")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"consume: algebraic result int",report)
+        self.assertEqual(self.command("run").stdout,b"6\nOutOfBounds\n")
 
     def test_borrowed_span_runtime_stride(self):
         self.source("""

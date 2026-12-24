@@ -124,6 +124,18 @@ int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type) {
 int rt_pop(State *s, Value *dst, Value *v, Value *unused, unsigned type) {
     (void)unused;
     if (v->length == 0) return failure(s, P_INDEX);
+    Type item_type = element(type);
+    // Scalar pop changes only the logical length, not any element
+    // bytes or managed-child accounting. Preserve the allocation for
+    // earlier read snapshots. Managed elements still need their old
+    // ownership transfer and destruction path.
+    if (list_depth(type) == 1 && (integer(item_type) || floating(item_type) || unqualified(item_type) == BOOL)) {
+        size_t index;
+        if (!scalar_pop_index((size_t)v->length, &index)) return failure(s, P_INDEX);
+        v->length = (int64_t)index;
+        replace(dst, list_value(*v, v->length, item_type));
+        return OK;
+    }
     if (unique(s, v, 0, type)) return ERROR;
     resized(v, v->length - 1);
     replace(dst, list_value(*v, v->length, element(type)));

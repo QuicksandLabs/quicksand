@@ -1169,7 +1169,7 @@ print(values.pop(),values)
         self.assertIn(b"OutOfBounds", self.command("run", stdin=b"0\n",status=1).stderr)
         listing = self.command("build", "--no-cache", "--asm").stdout
         for helper in (b"rt_new_unique_packed", b"rt_push_unique_packed", b"rt_reverse_unique_packed",
-                       b"rt_insert_unique_packed", b"rt_pop_unique_packed", b"rt_drop_unique_packed",
+                       b"rt_insert_unique_packed", b"rt_pop_packed", b"rt_drop_unique_packed",
                        b"rt_release_unique_packed_frame"):
             self.assertIn(b"<" + helper + b">", listing)
         self.assertNotIn(b"<rt_set_packed>", listing)

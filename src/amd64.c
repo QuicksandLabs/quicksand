@@ -2776,7 +2776,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (home.slice_home && !home.packed) fatal("invalid static slice mutation");
         static const size_t inserts[] = {rt_insert_packed, rt_insert_slice, rt_insert_unique_packed};
         static const size_t removes[] = {rt_remove_packed, rt_remove_slice, rt_remove_unique_packed};
-        static const size_t pops[] = {rt_pop_packed, rt_pop_slice, rt_pop_unique_packed};
         static const size_t reverses[] = {rt_reverse_packed, rt_reverse_slice, rt_reverse_unique_packed};
         static const size_t sorts[][3] = {
             {rt_sort_packed8, rt_sort_slice8, rt_sort_unique_packed8},
@@ -2804,7 +2803,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 invoke_helper(e, op, removes[layout]);
             } else {
                 load_constant(e, DX, (unsigned)op->imm);
-                invoke_helper(e, op, pops[layout]);
+                invoke_helper(e, op, home.slice_home ? rt_pop_slice : rt_pop_packed);
             }
             encode(e, 0x85, 0xd2);
             branch(e, 0x85, op->target);

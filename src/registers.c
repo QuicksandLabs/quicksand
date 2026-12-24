@@ -3073,12 +3073,18 @@ static bool packet_copy(Instance *fn, PacketUse *uses, int slot, Instruction *re
            !op->target && !op->reasons && !op->pins && !op->inactive;
 }
 
-static bool packet_owner_live(Instruction **chain, int count, Instruction *call, int owner) {
+static bool packet_owner_live(Instruction **chain, int count, Instruction *call, int owner, bool text) {
     unsigned remaining = 64;
     int next = count - 1;
     for (Instruction *op = chain[next]; op && remaining--; op = op->next) {
         if (op == call) return next < 0 && !packet_writes_slot(op->dst, instruction_output_slots(op), owner);
         if (next >= 0 && op == chain[next]) --next;
+        // A scalar pop changes only the source
+        // length, not its bytes or address. The already formed packet
+        // has its own pointer/count and observes the original sequence.
+        if (!text && op->op == POP && op->a == owner && scalar_list_type(instruction_type(op->imm)) &&
+            !op->c && !op->contract && !op->target && !op->resource && !op->pins &&
+            !packet_writes_slot(op->dst,instruction_output_slots(op),owner)) continue;
         if (op->target || op->reasons || op->resource || op->pins ||
             (op->op != COPY && op->op != DROP && op->op != CONSTANT &&
              op->op != MATH && op->op != CONVERT && op->op != COMPARE)) return false;
@@ -3119,7 +3125,7 @@ static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bo
                 chain[count++] = reader = copy;
                 slot = copy->a;
             }
-            while (count && !packet_owner_live(chain, count, call, chain[count - 1]->a)) --count;
+            while (count && !packet_owner_live(chain, count, call, chain[count - 1]->a, span)) --count;
             if (!count) continue;
             for (int k = 0; k < count; ++k) {
                 Range *r = &ranges[chain[k]->dst];

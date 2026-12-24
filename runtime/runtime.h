@@ -630,12 +630,13 @@ DECLARE_PACKED_EXTREME(f64)
 #define DECLARE_PACKED_MUTATIONS(name, Home) \
 int rt_insert_##name(State *, Home *, uint64_t, uint64_t, unsigned); \
 ScalarNumber rt_remove_##name(State *, Home *, uint64_t, unsigned); \
-ScalarNumber rt_pop_##name(State *, Home *, Type); \
 int rt_reverse_##name(State *, Home *, Type);
 DECLARE_PACKED_MUTATIONS(packed, PackedList)
 DECLARE_PACKED_MUTATIONS(slice, PackedSlice)
 DECLARE_PACKED_MUTATIONS(unique_packed, PackedList)
 #undef DECLARE_PACKED_MUTATIONS
+ScalarNumber rt_pop_packed(State *, PackedList *, Type);
+ScalarNumber rt_pop_slice(State *, PackedSlice *, Type);
 #define DECLARE_PACKED_EXTRA(name, Home) \
 int rt_extend_##name##_list(State *, Home *, const PackedList *, Type); \
 int rt_extend_##name##_view(State *, Home *, const void *, Type);

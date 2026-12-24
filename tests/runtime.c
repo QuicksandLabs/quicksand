@@ -2770,7 +2770,7 @@ static void unique_scalar_lists(State *s) {
     assert(!rt_reverse_unique_packed(s, &list, type));
     assert(list.allocation->references == 41);
     assert(!rt_insert_unique_packed(s, &list, 0, 7, type));
-    assert(rt_pop_unique_packed(s, &list, type).bits == 1);
+    assert(rt_pop_packed(s, &list, type).bits == 1);
     assert(rt_remove_unique_packed(s, &list, 1, type).bits == 4);
     assert(!rt_sort_unique_packed32(s, &list, type));
     assert(list.length == 3 && scalar_cell_bits(list.allocation->data, I32) == 2 &&
@@ -2814,7 +2814,7 @@ static void unique_scalar_lists(State *s) {
     assert(list.allocation == owner && list.length == length && s->heap == used);
     rt_catch(s, NULL);
     assert(!rt_reverse_unique_packed(s, &list, type));
-    assert(rt_pop_unique_packed(s, &list, type).reason == R_OK);
+    assert(rt_pop_packed(s, &list, type).reason == R_OK);
     assert(rt_remove_unique_packed(s, &list, list.length, type).reason == P_INDEX);
     rt_catch(s, NULL);
     *heap_limit(s) = prior;
@@ -3404,6 +3404,21 @@ static void scalar_list_mutations(void) {
             assert(!rt_push_packed(&s, &root, bits, type));
             assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
         }
+        // A scalar pop does not overwrite or relocate any backing bytes.
+        PackedList argument = {0};
+        rt_copy_packed(&argument,&root);
+        size_t live=s.heap;
+        s.limit=live;
+        ScalarNumber tail=rt_pop_packed(&s,&argument,type);
+        assert(tail.reason==R_OK && tail.bits==list_value(generic,12,item).bits);
+        assert(root.allocation==argument.allocation && root.length==13 && argument.length==12 && s.heap==live);
+        assert(reference_count(root.allocation)==2);
+        assert(rt_set_packed(&s,&argument,0,0,type)==ERROR && s.problem==E_MEMORY);
+        rt_catch(&s,NULL);
+        assert(argument.length==12 && root.length==13 && s.heap==live);
+        rt_drop_packed(&argument);
+        assert(reference_count(root.allocation)==1);
+        s.limit=MAX_HEAP;
         PackedSlice view = {0};
         const int64_t bounds[] = {2, 0, 1};
         assert(!rt_view_packed(&s, &view, &root, bounds, type | OMIT_END));
@@ -3421,10 +3436,16 @@ static void scalar_list_mutations(void) {
         assert(rt_remove(&ref, &result, &old, &zero, type) == ERROR);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        assert(rt_pop_slice(&s, &view, type).reason == E_MEMORY);
-        assert(rt_pop(&ref, &result, &old, NULL, type) == ERROR);
-        rt_catch(&s, NULL);
-        rt_catch(&ref, NULL);
+        PackedSlice shortened={0};
+        rt_copy_slice(&shortened,&view);
+        Value reference_short=retain(old);
+        ScalarNumber tail_view=rt_pop_slice(&s,&shortened,type);
+        assert(rt_pop(&ref,&result,&reference_short,NULL,type)==OK);
+        assert(tail_view.reason==R_OK && tail_view.bits==result.bits);
+        assert(shortened.allocation==owner && shortened.offset==offset && shortened.length==length-1);
+        assert(reference_short.length==old.length-1 && reference_short.owner==old.owner);
+        rt_drop_slice(&shortened);
+        release(reference_short);
         assert(rt_reverse_slice(&s, &view, type) == ERROR && s.problem == E_MEMORY);
         assert(rt_reverse(&ref, &old, NULL, NULL, type) == ERROR);
         rt_catch(&s, NULL);

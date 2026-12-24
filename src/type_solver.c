@@ -1340,8 +1340,15 @@ static Type list_mutation_representation(TypeSolver *s, const TypeOperation *op,
             type_require_store(s, op->arguments[0], target, op->site);
         }
         if (op->has_evaluation && !clear) {
-            type_reason_add(s, op->evaluation, (1u << E_MEMORY) | (indexed || pop ? 1u << P_INDEX : 0));
-            type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+            bool length_only = pop && !indexed && list_depth(receiver) == 1 &&
+                               (integer(item) || floating(item) || unqualified(item) == BOOL);
+            type_reason_add(s, op->evaluation, (length_only ? 0 : 1u << E_MEMORY) |
+                                             (indexed || pop ? 1u << P_INDEX : 0));
+            // A path through a containing collection can still need
+            // independent parent storage. The concrete place checker
+            // supplies that effect; a direct scalar pop has none.
+            if (length_only) type_reason_defer(s, op->evaluation, 1u << E_MEMORY);
+            else type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
         }
     }
     return remove || pop ? item : VOID;

@@ -82,6 +82,14 @@ static inline __attribute__((always_inline)) uint64_t scalar_extreme(const unsig
     return result;
 }
 
+/* Scalar pop selects the final existing index without changing any
+ * element bytes. The caller stores this index as the new logical length. */
+static inline bool scalar_pop_index(size_t length, size_t *out) {
+    if (!length) return false;
+    *out = length - 1;
+    return true;
+}
+
 static inline bool scalar_mutation_index(uint32_t length, uint64_t bits, bool relative,
                                          bool insertion, uint32_t *out) {
     int64_t position = signed_bits(bits);

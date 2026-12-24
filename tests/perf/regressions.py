@@ -1787,6 +1787,18 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff}\n".encode(), "hé𐐨é\n".encode()),
+        "native-length-only-pop-argument-snapshot": Case(f"""
+noinline observe(list(int) values,int last) heap(0,static) {{
+    return values.len()+values[-1]+last
+}}
+values=[10,20]
+int64 total=0
+for i in 1..{loops} {{
+    values.append(i&3)
+    total+=observe(values,values.pop())
+}}
+print(total,values)
+""",f"{3*loops+2*((loops//4)*6+sum(i&3 for i in range(1,loops%4+1)))} [10, 20]\n".encode()),
         "native-resource-borrowed-register-result": Case(f"""
 noinline score(list(int) values,str label,int index) heap(0,static) {{
     return values[index]+label.len()

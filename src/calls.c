@@ -1483,8 +1483,11 @@ static Ref change_list(Check *s, Node *n) {
         }
     } else {
         int dst = slots(s, t, value_slots(element(v.type)));
-        mutate_list(s, t, &place, POP, dst, 0, 0, ERROR | PANIC);
-        Ref result = reference(dst, element(v.type));
+        Type item = element(v.type);
+        bool length_only = !place.count && !place.entry && !place.row && !row_record(v.type) &&
+                           list_depth(v.type) == 1 && (integer(item) || floating(item) || unqualified(item) == BOOL);
+        mutate_list(s, t, &place, POP, dst, 0, 0, length_only ? PANIC : ERROR | PANIC);
+        Ref result = reference(dst, item);
         if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
         remember_list_temporary(s, result);
         return result;

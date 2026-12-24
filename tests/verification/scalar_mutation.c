@@ -35,5 +35,14 @@ int main(void) {
             assert(first + tail == (uint64_t)(length - 1) * width);
         }
     } else assert(at == initial);
+    size_t pop = initial;
+    bool popped = scalar_pop_index(length, &pop);
+    assert(popped == (length != 0));
+    if (popped) {
+        size_t width = (size_t)1 << (nondet_uint32_t() % 4);
+        assert(pop == (size_t)length - 1 && pop < length);
+        assert(pop * width + width == (size_t)length * width);
+        assert(pop * width < (size_t)length * width);
+    } else assert(pop == initial);
     return 0;
 }
