@@ -196,10 +196,6 @@ int64_t find_pattern(const Pattern *pattern, Value text, int64_t start) {
     return find_span(pattern, span_of(text), start, pattern->wide);
 }
 
-static int64_t occurrences(Value text, const Pattern *pattern) {
-    return span_occurrences(span_of(text), pattern);
-}
-
 int rt_find(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
     for (int64_t i = 0; i < v->length; ++i) {
         if (!compare_value(element(type), list_value(*v, i, element(type)), *pattern)) {
@@ -274,27 +270,6 @@ int rt_lines8(State *s, Value *dst, Value *v) {
     return lines(s, dst, *v, false, utf8_line);
 }
 
-static int substitute(State *s, Value *dst, Value text, const Pattern *pattern, Value replacement) {
-    int64_t change = replacement.length - pattern->needle.length;
-    int64_t length = text.length;
-    if (change) length += change * occurrences(text, pattern);
-    Value out = {0};
-    size_t width = pattern->wide ? 2 : 1;
-    if (allocate_value(s, &out, (size_t)length, pattern->wide ? UTF16 : STR)) return ERROR;
-    int64_t start = 0, at;
-    while ((at = find_pattern(pattern, text, start)) >= 0) {
-        copy_elements(data(out) + out.length * width, substring(text, start, at - start), width);
-        out.length += at - start;
-        copy_elements(data(out) + out.length * width, replacement, width);
-        out.length += replacement.length;
-        start = at + pattern->needle.length;
-    }
-    copy_elements(data(out) + out.length * width, substring(text, start, text.length - start), width);
-    out.length = length;
-    replace(dst, out);
-    return OK;
-}
-
 static int join(State *s, Value *dst, Value parts, Value sep, Type type) {
     size_t length = 0;
     for (int64_t i = 0; i < parts.length; ++i) {
@@ -336,18 +311,26 @@ int rt_split##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info, 
     if (!arg->length) return failure(s, E_SEPARATOR); \
     Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
     return split(s, dst, *v, &pattern, signed_bits(extra->bits), wide); \
-} \
-int rt_replace##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info, Value *extra) { \
-    (void)info; \
-    if (!arg->length) return failure(s, E_SEPARATOR); \
-    Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
-    return substitute(s, dst, *v, &pattern, *extra); \
 }
 
 SEARCH_HELPERS(16, NULL, true)
 SEARCH_HELPERS(, find_byte_baseline, false)
 SEARCH_HELPERS(_target, find_byte_target, false)
 SEARCH_HELPERS(_auto, select_find(s), false)
+
+#define LEGACY_REPLACE(suffix, width) \
+int rt_store_replaced_spans##suffix(State *s, Value *dst, const TextBytes *parts) { \
+    unsigned char *header = NULL; \
+    if (rt_replace_spans##suffix(s, &header, parts)) return ERROR; \
+    replace(dst, (Value){.bits = (uintptr_t)whole_text_chars(header), .owner = whole_text_owner(header), \
+                         .length = (int64_t)whole_text_length(header), .stride = width}); \
+    return OK; \
+}
+
+LEGACY_REPLACE(, 1)
+LEGACY_REPLACE(_target, 1)
+LEGACY_REPLACE(_auto, 1)
+LEGACY_REPLACE(16, 2)
 
 static inline TextSpan whole_span(unsigned char *header) {
     return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 1};

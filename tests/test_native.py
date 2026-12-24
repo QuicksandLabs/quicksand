@@ -1321,6 +1321,30 @@ consume()
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
 
+    def test_legacy_aggregate_replacement_reads_typed_spans(self):
+        self.source(r"""
+struct Bytes { str text; str query; str replacement }
+struct Wide { utf16 text; utf16 query; utf16 replacement }
+noinline change(Bytes b) {
+    return Bytes(b.text.replace(b.query,b.replacement),b.query,b.replacement)
+}
+noinline change_wide(Wide b) {
+    return Wide(b.text.replace(b.query,b.replacement),b.query,b.replacement)
+}
+print(change(Bytes("ababa","ab","x")).text)
+print(change(Bytes("a\0b\0","\0","!")).text)
+print(change_wide(Wide("a𐐨b𐐨","𐐨","é")).text)
+match change(Bytes("old","","x")) { err(e) => print(e) ok(v) => print(v.text) }
+""")
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,
+                             "xxa\na!b!\naébé\nEmptySeparator\n".encode())
+            listing = self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertIn(b"<rt_store_replaced_spans",listing)
+            self.assertIn(b"<rt_store_replaced_spans16>",listing)
+            for legacy in (b"<rt_replace>",b"<rt_replace16>",b"<rt_replace_auto>",b"<rt_replace_target>"):
+                self.assertNotIn(legacy,listing)
+
     def test_native_replacement_whole_results_and_failure(self):
         self.source("""
 noinline replace3(tainted str text, str query, str replacement) {

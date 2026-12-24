@@ -726,13 +726,12 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
     if (kernel) {
 #define SEARCH_ENTRY(name) {name, name##_target, name##_auto}
         static const size_t routines[][3] = {
-            [TEXT_SPLIT] = SEARCH_ENTRY(rt_split),
-            [TEXT_REPLACE] = SEARCH_ENTRY(rt_replace)
+            [TEXT_SPLIT] = SEARCH_ENTRY(rt_split)
         };
 #undef SEARCH_ENTRY
         unsigned variant = text_variant(e, narrow);
-        if (kernel != TEXT_SPLIT && kernel != TEXT_REPLACE)
-            fatal("text predicate must use native spans or whole headers");
+        if (kernel != TEXT_SPLIT)
+            fatal("text operation must use native spans or whole headers");
         return routines[kernel][variant];
     }
     Type type = instruction_type(op->imm);
@@ -797,7 +796,6 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         if (wide_string((op->imm >> 8) & ~LIST)) {
             switch (type) {
             case SPLIT: return rt_split16;
-            case REPLACE: return rt_replace16;
             case JOIN: return rt_join16;
             case LINES: return rt_lines16;
             case UPPER: case LOWER: return rt_case;
@@ -2127,8 +2125,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
-    if (op->op == STRING_OP && (op->imm & 255) == REPLACE &&
-        e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+    if (op->op == STRING_OP && (op->imm & 255) == REPLACE) {
         static const size_t whole[2][4] = {
             {rt_replace_whole, rt_replace_whole_target, rt_replace_whole_auto, rt_replace_whole16},
             {rt_unique_replace_whole, rt_unique_replace_whole_target, rt_unique_replace_whole_auto, rt_unique_replace_whole16}
@@ -2137,17 +2134,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             {rt_replace_spans, rt_replace_spans_target, rt_replace_spans_auto, rt_replace_spans16},
             {rt_unique_replace_spans, rt_unique_replace_spans_target, rt_unique_replace_spans_auto, rt_unique_replace_spans16}
         };
+        static const size_t legacy[] = {rt_store_replaced_spans, rt_store_replaced_spans_target,
+                                        rt_store_replaced_spans_auto, rt_store_replaced_spans16};
         int sources[] = {op->a, op->b, op->c};
-        bool span = false;
+        bool native = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED;
+        bool span = !native;
         for (unsigned j = 0; j < 3; ++j) {
             Storage source = e->function->storage[sources[j]];
-            if (!source.text_home) fatal("invalid native replacement source");
-            span |= text_range_home(source);
+            span |= !source.text_home || text_range_home(source);
         }
         bool wide = wide_string((Type)(op->imm >> 8));
         unsigned variant = text_variant(e, narrow_helper(e, op));
         location(e, op->token);
         if (span) {
+            if (op->pins) preserve_pins(e, op->pins, false);
             unsigned reserve = (unsigned)typed_argument_bytes(6);
             if (reserve > e->function->call_stack_bytes || e->temporary_stack)
                 fatal("invalid native replacement span packet");
@@ -2160,10 +2160,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, DX, j * 16 + 8);
             }
-            runtime_context(e, op);
+            context(e);
             address(e, SI, op->dst);
             encode(e, 0x48, 0x89, 0xe2);
-            invoke_helper(e, op, spans[unique_text][wide ? 3 : variant]);
+            invoke_helper(e, op, native ? spans[unique_text][wide ? 3 : variant] : legacy[wide ? 3 : variant]);
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         } else {

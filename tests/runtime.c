@@ -13,6 +13,7 @@
 #include <unistd.h>
 #undef R_OK
 
+int rt_store_replaced_spans(State *, Value *, const TextBytes *);
 int rt_get(State *, Value *, Value *, Value *, unsigned);
 Value *rt_list_path(State *, Value *, Value *, unsigned, Type);
 int rt_set(State *, Value *, Value *, Value *, unsigned);
@@ -31,7 +32,6 @@ void rt_move(State *, Value *, Value *);
 int rt_reserve_default(State *, size_t, Frame *);
 int rt_reserve(State *, size_t, Frame *, const Limits *);
 int rt_leave(State *, Value *, size_t);
-int rt_replace(State *, Value *, Value *, Value *, unsigned, Value *);
 void foreign_tests(void);
 typedef int Operation(State *, Value *, Value *, Value *, unsigned);
 Operation rt_sort8, rt_sort16, rt_sort32, rt_sort64, rt_sort_text;
@@ -1179,15 +1179,26 @@ static void native_replacements(State *s) {
             memcpy(find, hay, m);
             if (n >= 2*m) memcpy(hay + m, find, m);
         }
-        Value hay_value = bytes(hay, (int64_t)n), find_value = bytes(find, (int64_t)m),
-              put_value = bytes(put, (int64_t)k), generic = {0};
-        assert(rt_replace(s, &generic, &hay_value, &find_value, 0, &put_value) == OK);
+        unsigned char expected[80 * 12 + 1];
+        size_t produced = 0;
+        for (size_t j = 0; j < n;) {
+            if (m <= n - j && !memcmp(hay + j, find, m)) {
+                memcpy(expected + produced, put, k);
+                produced += k;
+                j += m;
+            } else expected[produced++] = hay[j++];
+        }
+        expected[produced] = 0;
         TextBytes packet[] = {{(uintptr_t)hay,n}, {(uintptr_t)find,m}, {(uintptr_t)put,k}};
+        Value legacy = {0};
+        assert(rt_store_replaced_spans(s, &legacy, packet) == OK);
         assert(rt_replace_spans_auto(s, &out, packet) == OK);
-        assert(whole_text_length(out) == (size_t)generic.length);
-        assert(!memcmp(whole_text_chars(out), data(generic), (size_t)generic.length + 1));
-        assert(allocated_bytes(whole_text_owner(out)) == allocated_bytes(generic.owner));
-        release(generic);
+        assert(whole_text_length(out) == produced && legacy.length == (int64_t)produced);
+        assert(legacy.stride == 1);
+        assert(!memcmp(whole_text_chars(out), expected, produced + 1));
+        assert(!memcmp(data(legacy), expected, produced + 1));
+        assert(allocated_bytes(whole_text_owner(out)) == allocated_bytes(legacy.owner));
+        release(legacy);
     }
     rt_drop_whole_text(&out);
     assert(!s->heap);

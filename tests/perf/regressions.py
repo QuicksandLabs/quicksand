@@ -1620,6 +1620,32 @@ int64 result=0
 for i in 1..{loops} {{ result+=measure(xs,i & 63) }}
 print(result)
 """, f"{56*loops+2*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "legacy-aggregate-text-replacement": Case(f"""
+struct Bag {{ str text; str query; str replacement }}
+noinline change(Bag b) {{
+    return Bag(b.text.replace(b.query,b.replacement),b.query,b.replacement)
+}}
+b=Bag("ababab","ab","x")
+int64 total=0
+for i in 1..{loops} {{
+    result=change(b)
+    total+=result.text.len()
+}}
+print(total)
+""",f"{3*loops}\n".encode()),
+        "legacy-aggregate-wide-replacement": Case(f"""
+struct Bag {{ utf16 text; utf16 query; utf16 replacement }}
+noinline change(Bag b) {{
+    return Bag(b.text.replace(b.query,b.replacement),b.query,b.replacement)
+}}
+b=Bag("a𐐨b𐐨","𐐨","é")
+int64 total=0
+for i in 1..{loops} {{
+    result=change(b)
+    total+=result.text.len()
+}}
+print(total)
+""",f"{4*loops}\n".encode()),
         "legacy-aggregate-text-predicates": Case(f"""
 struct Bag {{ str text; str query }}
 noinline measure(Bag b) {{

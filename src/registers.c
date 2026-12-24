@@ -2456,9 +2456,13 @@ static bool text_range_home(Storage slot) {
 }
 
 unsigned text_span_parts(Instance *fn, Instruction *op) {
-    if (native_replace(fn, op) && fn->storage[op->dst].text_home == TEXT_HOME_OWNED &&
-        (text_range_home(fn->storage[op->a]) || text_range_home(fn->storage[op->b]) ||
-         text_range_home(fn->storage[op->c]))) return 3;
+    if (replace_shape(op)) {
+        if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return 3;
+        int sources[] = {op->a, op->b, op->c};
+        for (unsigned j = 0; j < 3; ++j)
+            if (!fn->storage[sources[j]].text_home || text_range_home(fn->storage[sources[j]])) return 3;
+        return 0;
+    }
     if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         unsigned count = whole_join_parts(fn, op);
         for (unsigned j = 0; j < count; ++j)
@@ -2809,6 +2813,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         capped = capped_vector(op->encoding);
         uint64_t weight = UINT64_C(1) << (level < 5 ? level * 3 : 15);
         op->native = direct(op);
+        if (replace_shape(op) && fn->call_stack_bytes < typed_argument_bytes(6))
+            fn->call_stack_bytes = (unsigned)typed_argument_bytes(6);
         if (whole_text) {
             if (op->op == TEXT || op->op == TEXT16)
                 text_slot_width(fn, ranges, op->dst, op->op == TEXT16 ? 2 : 1);
