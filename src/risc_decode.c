@@ -113,6 +113,12 @@ static bool arm(Decoder *d) {
     if (ins == 0xd65f03c0) return show(d, "ret");
     if (ins == 0xd503201f) return show(d, "nop");
     if ((ins & 0x1e000000) == 0x1e000000) return real_operation(d, true);
+    if ((ins & 0x3ffffc00) == 0x08dffc00 || (ins & 0x3ffffc00) == 0x089ffc00) {
+        static const char *const suffix[] = {"b", "h", "", ""};
+        unsigned scale = ins >> 30;
+        return show(d, "%s%s %s, [%s]", ins & 0x400000 ? "ldar" : "stlr", suffix[scale],
+                    scale == 3 ? a64(dst) : a64w(dst), a64sp(x));
+    }
     if ((ins & 0xffffffe0) == 0x4f000400) return show(d, "movi v%u.4s, #0", dst);
     if ((ins & 0xffe0fc00) == 0x6e208c00) return show(d, "cmeq v%u.16b, v%u.16b, v%u.16b", dst, x, y);
     if ((ins & 0xffe08000) == 0x9b008000)
@@ -207,6 +213,9 @@ static bool riscv(Decoder *d) {
     if (ins == 0x73) return show(d, "ecall");
     if (ins == 0x8067) return show(d, "ret");
     if (ins == 0x13) return show(d, "nop");
+    if (ins == 0x0330000f) return show(d, "fence rw, rw");
+    if (ins == 0x0230000f) return show(d, "fence r, rw");
+    if (ins == 0x0310000f) return show(d, "fence rw, w");
     if (op == 0x53 || op == 0x43) return real_operation(d, false);
     if (op == 0x63) {
         static const char *const names[] = {"beq", "bne", NULL, NULL, "blt", "bge", "bltu", "bgeu"};

@@ -106,12 +106,14 @@ static size_t resolve_code(Risc *e, Patches patches) {
     for (size_t j = 0; j < patches.count; ++j) {
         RPatch *p = patches.entries + j;
         if (p->kind == RP_ADDRESS) {
-            if (p->data >= e->data.size) fatal("invalid constant reference");
+            if (p->data >= (p->b ? e->program->global_bytes : e->data.size)) fatal("invalid constant reference");
         } else if (!p->target || !p->target->bound || p->target->position >= e->code.size ||
                    p->target->position % 4) fatal("unbound native branch");
     }
     size_t size = arrange(e, patches);
     size_t data = (size + 7) & ~(size_t)7;
+    size_t page = e->arm ? 65536 : 4096;
+    e->globals_at = e->program->global_bytes ? (data + e->data.size + page - 1) & ~(page - 1) : 0;
     size_t src = 0, dst = 0;
     unsigned char *raw = e->code.data;
     for (size_t j = 0; j < patches.count; ++j) {
@@ -122,7 +124,8 @@ static size_t resolve_code(Risc *e, Patches patches) {
         if (src != dst) memmove(raw + dst, raw + src, bytes);
         dst += bytes;
         src = p->at + 4u * p->original;
-        size_t target = p->kind == RP_ADDRESS ? data + p->data : mapped(patches, p->target->position);
+        size_t target = p->kind != RP_ADDRESS ? mapped(patches, p->target->position) :
+                        p->b ? e->globals_at + p->data : data + p->data;
         uint32_t words[3] = {0};
         if (e->arm) arm_reference(p, words, dst, target);
         else rv_reference(p, words, dst, target);
@@ -162,18 +165,25 @@ Buffer r_image(Risc *e, size_t entry) {
         .e_type = ET_DYN, .e_machine = e->arm ? EM_AARCH64 : EM_RISCV, .e_version = EV_CURRENT,
         .e_flags = e->arm ? 0 : EF_RISCV_FLOAT_ABI_DOUBLE, .e_entry = entry,
         .e_phoff = sizeof(Elf64_Ehdr), .e_ehsize = sizeof(Elf64_Ehdr),
-        .e_phentsize = sizeof(Elf64_Phdr), .e_phnum = 2
+        .e_phentsize = sizeof(Elf64_Phdr), .e_phnum = e->globals_at ? 3 : 2
     };
-    Elf64_Phdr segments[] = {
+    size_t page = e->arm ? 65536 : 4096;
+    Elf64_Phdr segments[3] = {
         {.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_filesz = e->code.size,
-         .p_memsz = e->code.size, .p_align = e->arm ? 65536 : 4096},
-        {.p_type = PT_GNU_STACK, .p_flags = PF_R | PF_W, .p_align = 16}
+         .p_memsz = e->code.size, .p_align = page}
     };
-    size_t headers = sizeof(header) + sizeof(segments);
+    unsigned count = 1;
+    if (e->globals_at)
+        segments[count++] = (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = PF_R | PF_W, .p_offset = e->globals_at,
+                                         .p_vaddr = e->globals_at, .p_paddr = e->globals_at,
+                                         .p_memsz = p->global_bytes, .p_align = page};
+    segments[count++] = (Elf64_Phdr){.p_type = PT_GNU_STACK, .p_flags = PF_R | PF_W, .p_align = 16};
+    size_t headers = sizeof(header) + count * sizeof(Elf64_Phdr);
     if (entry < headers || entry >= data) fatal("invalid native entry point");
     memcpy(e->code.data, &header, sizeof(header));
-    memcpy(e->code.data + sizeof(header), segments, sizeof(segments));
-    p->artifact = (Artifact){.kind = EXECUTABLE, .arch = p->arch, .entry = entry, .data = data};
+    memcpy(e->code.data + sizeof(header), segments, headers - sizeof(header));
+    p->artifact = (Artifact){.kind = EXECUTABLE, .arch = p->arch, .entry = entry, .data = data,
+                             .bss = p->global_bytes};
     p->footprint.headers = headers;
     p->footprint.startup = e->startup_end ? mapped(patches, e->startup_end) - headers : 0;
     p->footprint.instructions = data - headers - p->footprint.startup;

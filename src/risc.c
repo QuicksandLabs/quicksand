@@ -146,6 +146,14 @@ void r_startup(Risc *e) {
     size_t start = e->code.size;
     if (e->writes) handle_output(e);
     if (e->guard) map_stack(e);
+    for (Module *m = e->program->modules; m; m = m->next) {
+        for (AtomicCell *cell = m->atomics; cell; cell = cell->next) {
+            if (!cell->retained || !cell->initial) continue;
+            r_load(e, RR_T1, cell->initial);
+            r_global(e, RR_T0, cell->offset);
+            r_memory(e, false, cell->type == BOOL ? 1 : width(cell->type) / 8, RR_T1, RR_T0, 0);
+        }
+    }
     Instance *main = e->program->main;
     r_call(e, &r_callee(e, main)->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, &e->failed);
@@ -235,12 +243,11 @@ void r_runtime(Risc *e) {
 
 Buffer risc_executable(Program *p) {
     if (!p->main && !p->testing) fatal("no main function or executable top-level statements");
-    if (p->global_bytes) fatal("global atomic storage is unavailable on %s", arch_name(p->arch));
     if (p->coverage || p->testing || p->sections)
         fatal("instrumentation, test execution and custom sections are unavailable on %s", arch_name(p->arch));
     Risc e = {.program = p, .arm = p->arch == ARCH_AARCH64};
-    unsigned char elf[sizeof(Elf64_Ehdr) + 2 * sizeof(Elf64_Phdr)] = {0};
-    append(&e.code, elf, sizeof(elf));
+    unsigned char elf[sizeof(Elf64_Ehdr) + 3 * sizeof(Elf64_Phdr)] = {0};
+    append(&e.code, elf, sizeof(elf) - (p->global_bytes ? 0 : sizeof(Elf64_Phdr)));
     char *mark = format("qs unverified %s", arch_name(p->arch));
     append(&e.data, mark, strlen(mark) + 1);
     list_data(p, 0, e.data.size, "profile", NULL);

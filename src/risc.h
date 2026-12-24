@@ -43,7 +43,7 @@ typedef struct Risc {
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
-    size_t startup_end, helper_start;
+    size_t startup_end, helper_start, globals_at;
     bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
     bool searches[2], prints_wide;
 } Risc;
@@ -76,6 +76,7 @@ void r_branch(Risc *e, RCondition condition, RRegister lhs, RRegister rhs, Label
 void r_jump(Risc *e, Label *target);
 void r_call(Risc *e, Label *target);
 void r_address(Risc *e, RRegister dst, size_t data);
+void r_global(Risc *e, RRegister dst, size_t offset);
 void r_load(Risc *e, RRegister dst, uint64_t value);
 void r_move(Risc *e, RRegister dst, RRegister src);
 void r_binary(Risc *e, unsigned op, RRegister dst, RRegister a, RRegister b);

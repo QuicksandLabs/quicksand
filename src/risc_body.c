@@ -380,6 +380,35 @@ static void pointer(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 0, dst);
 }
 
+static void global_atomic(Risc *e, RFunction *f, Instruction *op) {
+    Type type = op->imm & 255;
+    AtomicAction action = (op->imm >> 8) & 255;
+    AtomicOrder order = (op->imm >> 16) & 255;
+    unsigned bytes = type == BOOL ? 1 : width(type) / 8, scale = (unsigned)__builtin_ctz(bytes);
+    r_global(e, RR_T0, op->cell->offset);
+    unsigned base = r_physical(e, RR_T0);
+    if (action == ATOM_STORE) {
+        RRegister value = r_read(e, f, op->a, 0, RR_T1);
+        if (order == RELAXED || order == ACQUIRE_ORDER) r_memory(e, false, bytes, value, RR_T0, 0);
+        else if (e->arm) r_word(e, 0x089ffc00 | (scale << 30) | (base << 5) | r_physical(e, value));
+        else {
+            r_word(e, 0x0310000f);
+            r_memory(e, false, bytes, value, RR_T0, 0);
+        }
+        return;
+    }
+    RRegister dst = r_destination(f, op->dst, RR_T2);
+    if (order == RELAXED || order == RELEASE_ORDER) r_memory(e, true, bytes, dst, RR_T0, 0);
+    else if (e->arm) r_word(e, 0x08dffc00 | (scale << 30) | (base << 5) | r_physical(e, dst));
+    else {
+        if (order == SEQUENTIAL) r_word(e, 0x0330000f);
+        r_memory(e, true, bytes, dst, RR_T0, 0);
+        r_word(e, 0x0230000f);
+    }
+    if (integer(type) && !unsigned_type(type) && bytes < 8) r_extend(e, dst, dst, bytes * 8, false);
+    r_write(e, f, op->dst, 0, dst);
+}
+
 static bool next_label(Instruction *op) {
     for (Instruction *next = op->next; next && next->op == LABEL; next = next->next)
         if (op->target == next->target) return true;
@@ -475,6 +504,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case PROPAGATE: r_jump(e, e->landing); break;
     case DROP: break;
+    case ATOMIC_OP: global_atomic(e, f, op); break;
     default: fatal("invalid native instruction");
     }
 }

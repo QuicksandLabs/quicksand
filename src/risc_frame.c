@@ -394,6 +394,14 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         pair = string(op->callee->result);
         break;
     }
+    case ATOMIC_OP: {
+        AtomicAction action = (op->imm >> 8) & 255;
+        Type type = op->imm & 255;
+        if (!op->cell || (op->imm & ATOMIC_INDIRECT) || (action != ATOM_LOAD && action != ATOM_STORE) ||
+            (type != BOOL && !integer(type)))
+            r_unsupported(e, op->token, "this atomic operation");
+        break;
+    }
     default: r_unsupported(e, op->token, "this operation");
     }
     if (op->target) e->recover = f->calls = f->handlers = true;
