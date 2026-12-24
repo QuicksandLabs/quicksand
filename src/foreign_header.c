@@ -213,6 +213,7 @@ static void declare(Header *h, Instance *i, ForeignExport *code) {
     bool split = code->plan && code->plan->split;
     const char *result = split && record(i->result)->tuple ? NULL : c_value(h, i->result, format("%s_value", name));
     const char *type = outcome_type(h, f, result, split);
+    if (!type) fatal("C export result has no declared type");
     write_text(b, format("%s %s(", type, name));
     if (split) split_parameters(h, i, result, code->inplace);
     if (!split && !f->count) write_text(b, "void");

@@ -66,7 +66,7 @@ static void signature(Risc *e, Instance *i) {
     for (int j = 0; j < fn->count; ++j) {
         Type type = unit_storage(i->args[j]);
         uint32_t count = parameter_shape(i, j);
-        size_t payload_words;
+        size_t payload_words = 0;
         bool array = count && r_fixed_array_type(type) && !fn->params[j].copy &&
                      direct_array_words(count, element_bytes(element(type)), &payload_words);
         if (!basic(type) && !array) r_unsupported(e, fn->params[j].name, "this argument type");
