@@ -681,6 +681,63 @@ match walk(2) { ok(_) => print("done") err(Broken b) => print("broken", b.at) er
         self.reject(source + "match sum(counting(2)) { ok(v) => print(v) err(_) => print(\"caught\") }\n",
                     "linear value 'tx' is not ended on this normal path")
 
+    def test_handler_arms_stop_the_apply_around_a_stored_generator(self):
+        self.output("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 2) {
+                print("stop", v)
+                return
+            }
+            k(v * 10)
+        }
+    }
+}
+walk(int n) {
+    for i in 1..n { perform Yield(perform Check(i)) }
+}
+apply (s = Stop()) {
+    let g = walk(5)
+    for x in g { print(x) }
+    print("not reached")
+}
+print("after one")
+apply (s = Stop()) {
+    mut h = walk(9)
+    print(h.next() ?? -1)
+    print(h.next() ?? -1)
+    print(h.next() ?? -1)
+    print("not reached")
+}
+print("after two")
+apply (s = Stop()) {
+    let g = walk(2)
+    for x in g { print("ok", x) }
+    print("reached")
+}
+""", "10\n20\nstop 3\nafter one\n10\n20\nstop 3\nafter two\nok 10\nok 20\nreached\n")
+        self.reject("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 2) { return }
+            k(v * 10)
+        }
+    }
+}
+walk(int n) {
+    for i in 1..n { perform Yield(perform Check(i)) }
+}
+drain(g) {
+    for x in g { print(x) }
+}
+apply (s = Stop()) {
+    drain(walk(5))
+    print("after")
+}
+""", "pulling a stored generator whose handler arm may not resume, outside that arm's apply block")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
