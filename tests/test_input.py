@@ -453,16 +453,20 @@ match fail() { panic(e) => print(e) }
 """)
         self.assertEqual(self.command("run").stdout, b"handled\ncustom\n")
         listing = self.command("build", "--asm").stdout
-        for helper in (b"rt_catch_discard", b"rt_catch", b"rt_fail_static_header"):
+        for helper in (b"rt_catch_discard", b"rt_catch_static_header_span", b"rt_fail_static_header"):
             self.assertTextHelper(b"<" + helper + b">", listing)
+        self.assertNotIn(b"<rt_catch>",listing)
         self.assertNotIn(b"<rt_fail>", listing)
         self.source("""
 noinline fail(int n) { panic("dynamic " + str(n)) }
 match fail(read_int(stdin)) { panic(e) => print(e) }
 """)
         self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"dynamic 42\n")
-        self.assertIn(b"<rt_fail_move_header>", self.command("build","--asm").stdout)
-        self.assertNotIn(b"<rt_fail>", self.command("build","--asm").stdout)
+        listing=self.command("build","--asm").stdout
+        self.assertIn(b"<rt_fail_move_header>",listing)
+        self.assertIn(b"<rt_catch>",listing)
+        self.assertNotIn(b"<rt_catch_static_header_span>",listing)
+        self.assertNotIn(b"<rt_fail>",listing)
 
     def test_descriptor_free_scalar_limit_and_failure(self):
         self.source("""
