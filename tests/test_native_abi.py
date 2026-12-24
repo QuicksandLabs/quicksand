@@ -1343,7 +1343,8 @@ match divide(read_int(stdin)) { ok(v)=>print(v) panic(e)=>print(e) }
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertIn(b"<rt_fail_code_only>",asm)
         self.assertIn(b"<rt_report_code>",asm)
-        self.assertIn(b"<rt_reason_view_code>",asm)
+        self.assertIn(b"<rt_catch_code_span>",asm)
+        self.assertNotIn(b"<rt_reason_view_code>",asm)
         self.assertNotIn(b"<rt_report_reason>",asm)
         image=(self.work/"main").read_bytes()
         self.command("build")
@@ -1375,6 +1376,58 @@ match divide(read_int(stdin)) {
         self.assertIn(b"<rt_catch_discard>",asm)
         self.assertNotIn(b"<rt_catch>",asm)
         self.assertNotIn(b"<rt_reason_view_code>",asm)
+
+    def test_builtin_family_catches_use_immutable_native_spans(self):
+        source="""
+noinline divide(int n) {return 10%n}
+noinline parse(str text) {return int.parse(text)}
+noinline show() {
+    match divide(0) {ok(v)=>print(v) panic(e)=>print(e,e.len())}
+    match parse("bad") {ok(v)=>print(v) err(e)=>print(e,e.len())}
+}
+show()
+"""
+        expected=b"DivisionByZero 14\nInvalidInteger 14\n"
+        for target in ("v1","v2","v3","v4"):
+            flags=("--target="+target,)
+            self.source(source)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            report=self.command("lower",*flags).stdout
+            self.assertEqual(report.count(b"caught built-in reason as native immutable span"),2)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_catch_code_span>",asm)
+            for legacy in (b"rt_catch",b"rt_reason_view",b"rt_reason_view_code",b"rt_copy",b"rt_drop"):
+                self.assertNotIn(b"<"+legacy+b">",asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+            # The show function is unchanged, but the program now admits
+            # custom text reasons. A warm build must invalidate its span ABI.
+            self.source(source+"""
+noinline custom(str msg) {panic(msg)}
+match custom("separate") {panic(e)=>print(e)}
+""")
+            self.assertEqual(self.command("run",*flags).stdout,expected+b"separate\n")
+            asm=self.command("build","--asm",*flags).stdout
+            self.assertIn(b"<rt_catch>",asm)
+            self.assertNotIn(b"<rt_catch_code_span>",asm)
+            warm=(self.work/"main").read_bytes()
+            self.command("build","--no-cache",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),warm)
+            self.source(source)
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+noinline divide(int n) {return 10%n}
+noinline recover(int n) {return match divide(n) {ok(v)=>str(v) panic(e)=>e}}
+print(recover(0),recover(3))
+""")
+        self.assertEqual(self.command("run").stdout,b"DivisionByZero 1\n")
+        self.assertNotIn(b"caught built-in reason as native immutable span",self.command("lower").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_catch>",asm)
+        self.assertIn(b"<rt_reason_view_code>",asm)
+        self.assertNotIn(b"<rt_catch_code_span>",asm)
 
     def test_static_failure_reasons_pass_existing_text_headers(self):
         source = """

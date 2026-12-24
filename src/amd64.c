@@ -193,8 +193,10 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
         outside |= i->retained && (i->external_imports || i->external_variant || i->exported);
     bool generic = live[image->helpers[rt_fail]], static_header = live[image->helpers[rt_fail_static_header]],
          owned_header = live[image->helpers[rt_fail_owned_header]] || live[image->helpers[rt_fail_move_header]];
-    if (!runtime_reason_headers_only(outside, generic)) return NULL;
     bool codes = runtime_reason_codes_only(outside, generic, static_header, owned_header);
+    if (live[image->helpers[rt_catch_code_span]] && !codes)
+        fatal("native code reason span escaped code-only image proof");
+    if (!runtime_reason_headers_only(outside, generic)) return NULL;
     const unsigned pairs[][2] = {
         {rt_fail_code, codes ? rt_fail_code_only : rt_fail_code},
         {rt_release_reason_payload, owned_header ? rt_release_reason_header : rt_release_reason_code},
@@ -3542,6 +3544,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (!op->dst) {
             runtime_context(e, op);
             invoke_helper(e, op, rt_catch_discard);
+            return;
+        }
+        if (e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
+            runtime_context(e,op);
+            address(e,SI,op->dst);
+            invoke_helper(e,op,rt_catch_code_span);
             return;
         }
         status = false;

@@ -721,6 +721,14 @@ static void diagnostic_payload(State *s) {
         rt_release_reason_code(&s->reason);
         rt_catch_discard(s);
         assert(!s->tag && !s->heap && !s->reason.address);
+        assert(rt_fail_code_only(s,code)==status);
+        s->secondary.tag=(unsigned)status;
+        s->secondary.problem=(unsigned)code;
+        BorrowedSpan caught={0};
+        rt_catch_code_span(s,&caught);
+        assert(caught.length==(size_t)original.length);
+        assert(caught.data == data(original) || !memcmp(caught.data,data(original),caught.length));
+        assert(!s->tag && !s->problem && !s->heap && !s->reason.address && !s->secondary.tag && !s->secondary.reason.address);
     }
 }
 

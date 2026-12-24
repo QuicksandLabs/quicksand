@@ -1018,6 +1018,14 @@ text=utf16("a\\nb\\n"*n)
 parts=text.lines()
 print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """, f"{2*text_chunks} a b\n".encode(), f"{text_chunks}\n".encode()),
+        "builtin-failure-code-spans": Case(f"""
+noinline divide(int n) {{ return 10%n }}
+int64 total=0
+for i in 1..{loops} {{
+    match divide(0) {{ok(v)=>total+=v panic(e)=>total+=e.len()}}
+}}
+print(total)
+""",f"{14*loops}\n".encode()),
         "owned-failure-headers": Case(f"""
 noinline failure(int n) {{ if n>0 {{err("value="+str(n))}}; return n }}
 int64 total=0

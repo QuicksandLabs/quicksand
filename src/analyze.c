@@ -678,6 +678,7 @@ void analyze(Program *program) {
     if (program->has_tasks) resolve_tasks(program);
     resolve_stack_arguments(program);
     infer_table_result_loans(program);
+    prepare_code_reason_spans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     bool piece_results = native_piece_result_candidates(program);
     bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program);

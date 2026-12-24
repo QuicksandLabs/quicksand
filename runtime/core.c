@@ -451,6 +451,17 @@ void rt_catch_discard(State *s) {
     clear_caught(s);
 }
 
+/* The closed code-only image has no custom or secondary text
+ * owner. Publish a two-word immutable view without a Value adapter. */
+void rt_catch_code_span(State *s, BorrowedSpan *dst) {
+    ReasonText text=reason_text(s->problem);
+    *dst=(BorrowedSpan){(const unsigned char *)text.bytes,text.length};
+    s->reason=(ReasonPayload){0};
+    s->secondary=(Diagnostic){0};
+    s->tag=OK;
+    s->problem=R_OK;
+}
+
 void rt_catch(State *s, Value *dst) {
     if (!dst) {
         rt_catch_discard(s);

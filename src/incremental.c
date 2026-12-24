@@ -1112,6 +1112,12 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->static_stack) hash_string(&h, "closed-static-stack-unaccounted-native");
     if (i->typed_register_result) hash_string(&h, "typed-register-result-forward");
     if (i->native_frame_register_result) hash_string(&h, "native-frame-register-result");
+    Instance *reason_body=native_body(i);
+    for (Instruction *op=reason_body->first;op;op=op->next)
+        if (op->op == CATCH && op->dst && reason_body->storage[op->dst].text_home == TEXT_HOME_SPAN) {
+            hash_string(&h,"native-code-reason-span");
+            hash_bytes(&h,&op->dst,sizeof(op->dst));
+        }
     if (i->task_word_packet) hash_string(&h, "scalar-task-word-packet");
     if (i->typed_register_arguments) hash_string(&h, "typed-register-arguments");
     if (i->typed_register_arguments) hash_bytes(&h, &i->typed_register_arguments, sizeof(i->typed_register_arguments));

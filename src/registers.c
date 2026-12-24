@@ -5526,6 +5526,88 @@ static void fixed_block_range(TextOrigin *groups, int slots, int first, int coun
         groups[text_origin_root(groups, j)].blocked = true;
 }
 
+/* Built-in reason names live in executable data. Admit a native
+ * caught span only in a closed program that cannot create custom text
+ * diagnostic state. Inspect producers rather than trusting reason masks
+ * that may not yet include transitive calls. */
+void prepare_code_reason_spans(Program *p) {
+    p->code_reason_spans=false;
+    if (p->arch != ARCH_AMD64 || p->library || p->coverage || p->testing || p->trials ||
+        p->contexts || p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return;
+    const unsigned custom=(1u << E_CUSTOM) | (1u << P_CUSTOM);
+    bool caught=false;
+    for (Instance *i=p->instances;i;i=i->next) {
+        if (i->external_imports || i->external_variant || i->exported || i->resources ||
+            i->needs_cleanup || ((i->reason_mask | i->function->reason_mask) & custom)) return;
+        for (Instruction *op=i->first;op;op=op->next) {
+            if ((op->op == FAIL && ((uint32_t)op->imm == E_CUSTOM || (uint32_t)op->imm == P_CUSTOM)) ||
+                (op->reasons & custom) || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
+                op->op == EXIT_SCOPE || op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES)
+                return;
+            caught |= op->op == CATCH && op->dst && !typed_outcome_payload(op);
+        }
+    }
+    p->code_reason_spans=caught;
+}
+
+static bool code_reason_copy(Instruction *op) {
+    return op->op == COPY && op->dst > 0 && byte_string((Type)op->imm) && text_alias_shape(op) &&
+           !op->resource && !op->pins && !op->contract;
+}
+
+/* A caught reason component is an ordinary pointer/count view of static
+ * text. Every definition must be a catch or transparent copy, every
+ * use a local read or drop. Unsupported escapes keep their old layout. */
+static void select_code_reason_spans(Instance *fn, Range *ranges, Program *p) {
+    if (!p->code_reason_spans || fn->pointers || fn->resources || fn->needs_cleanup ||
+        fn->receiver_result || fn->directives || fn->pin_slots || fn->tail_slots || fn->tail_loop) return;
+    bool any=false;
+    for (Instruction *op=fn->first;op;op=op->next)
+        any |= op->op == CATCH && op->dst && !typed_outcome_payload(op);
+    if (!any) return;
+    TextOrigin *groups=allocate((size_t)fn->slots*sizeof(*groups));
+    for (int j=0;j<fn->slots;++j) groups[j].parent=j;
+    for (Instruction *op=fn->first;op;op=op->next)
+        if (code_reason_copy(op)) text_origin_link(groups,op->a,op->dst);
+    for (int j=1;j<=fn->arguments;++j) groups[j].blocked=true;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        if (op->op == DROP || op->op == IF_REASON || op->op == IF_TAG || op->op >= KEEP_ALIVE) continue;
+        if (code_reason_copy(op)) { groups[op->dst].defined=true; continue; }
+        if (op->op == CATCH && op->dst && !typed_outcome_payload(op) && !op->resource && !op->pins) {
+            groups[op->dst].defined=true;
+            text_origin_mark(groups,op->dst);
+            continue;
+        }
+        if (op->dst) fixed_block_range(groups,fn->slots,op->dst,instruction_output_slots(op));
+        bool read=op->a && !op->b && !op->c &&
+            ((op->op == PRINT && byte_string((Type)op->imm)) ||
+             op->op == LENGTH ||
+             (op->op == COUNT && byte_string(instruction_type(op->imm))));
+        if (!read) fixed_block_range(groups,fn->slots,op->a,instruction_input_slots(op));
+        int other=op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                  op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op,2) : 1;
+        int third=path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op,3) : 1;
+        fixed_block_range(groups,fn->slots,op->b,other);
+        fixed_block_range(groups,fn->slots,op->c,third);
+    }
+    for (int j=fn->arguments+1;j<fn->slots;++j) {
+        Range *r=&ranges[j];
+        Storage *slot=&fn->storage[j];
+        if (r->scalar || r->compact_word || r->group || r->packet_home || r->text_owned ||
+            (r->text_width && r->text_width != 1) || slot->text_home || slot->reg ||
+            slot->fixed_array || compact_list_storage(slot) || slot->header_list_home || slot->view_list_home)
+            groups[j].blocked=true;
+    }
+    text_origin_finish(groups,fn->slots);
+    for (int j=fn->arguments+1;j<fn->slots;++j)
+        if (text_origin_whole(groups,j)) {
+            Range *r=&ranges[j];
+            fn->storage[j].text_home=TEXT_HOME_SPAN;
+            r->pinned=r->text_use=r->text_literal=r->literal_span=true;
+            r->text_width=1;
+        }
+}
+
 static void fixed_use_range(FixedLifetime *lives, int slots, int first, int count, int pc) {
     if (!lives || first <= 0 || first >= slots || count <= 0 || count > slots - first) return;
     for (int j = first; j < first + count; ++j) fixed_lifetime_use(lives + j, pc);
@@ -5716,7 +5798,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             break;
         case CATCH:
             if (typed_outcome_payload(op)) break;
-            if (op->dst) return false;
+            if (op->dst && fn->storage[op->dst].text_home != TEXT_HOME_SPAN) return false;
             break;
         case TEXT: case TEXT16: case DROP:
             if (!whole_storage(fn, op->dst) && !(op->op == DROP && (compact_list_storage(&fn->storage[op->dst]) || fn->storage[op->dst].header_list_home || fn->storage[op->dst].fixed_array))) return false;
@@ -10409,6 +10491,7 @@ void assign_storage(Instance *fn, Program *program) {
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
+    select_code_reason_spans(fn,ranges,program);
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_scalar_list_homes(fn, ranges, false);
