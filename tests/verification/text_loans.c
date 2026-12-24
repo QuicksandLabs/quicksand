@@ -156,7 +156,21 @@ int main(void) {
     if (packed_loan_interval(first, last, write, drop, mutation) && use >= first && use <= last) {
         assert(write < use);
         assert(!drop || use < drop);
-        assert(mutation < use);
+        assert(mutation < first || mutation > last);
+        assert(mutation != use);
+    }
+    // The compiler checks all writes against the completed read interval.
+    // A final write after the last read cannot hide an earlier conflict.
+    bool conflict = false;
+    unsigned mutations = nondet_unsigned() & ((1u << LOAN_OPS) - 1u);
+    for (int k = 1; k <= LOAN_OPS; ++k)
+        if ((mutations >> (k - 1)) & 1u)
+            conflict |= packed_loan_mutation_conflicts(first, last, k);
+    if (!conflict && packed_loan_interval(first, last, write, drop, 0)) {
+        for (int k = first; k <= last; ++k) {
+            assert(k > 0 && k <= LOAN_OPS);
+            assert(!(mutations & (1u << (k - 1))));
+        }
     }
     int born = 1 + (int)(nondet_unsigned() % LOAN_OPS);
     int parent = 1 + (int)(nondet_unsigned() % LOAN_OPS);

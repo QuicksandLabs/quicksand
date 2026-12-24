@@ -289,6 +289,46 @@ xs.append(4)
 print(ys,xs)
 """, "[1, 2, 3] [1, 2, 3, 4]\n")
 
+    def test_scalar_list_aliases_end_before_later_mutations(self):
+        self.source("""
+let n=read_int(stdin)
+mut xs=[n,2,3]
+let alias=xs
+let other=alias
+print(alias[0],other.len(),other.sum())
+xs.append(4)
+xs[1]=9
+xs.append(5)
+print(xs)
+""")
+        for target in ("v1", "v2", "v3", "v4"):
+            self.assertEqual(self.command("run","--target="+target,stdin=b"5\n").stdout,
+                             b"5 3 10\n[5, 9, 3, 4, 5]\n")
+            asm=self.command("build","--no-cache","--asm","--target="+target).stdout
+            self.assertIn(b"<rt_new_unique_packed>",asm)
+            self.assertIn(b"<rt_drop_unique_packed>",asm)
+            for symbol in (b"<rt_copy_packed>",b"<rt_drop_packed>",b"<rt_move_packed>"):
+                self.assertNotIn(symbol,asm)
+            binary=(self.work/"main").read_bytes()
+            self.command("build","--target="+target)
+            self.assertEqual(binary,(self.work/"main").read_bytes())
+        (self.work / "main").unlink()
+        self.reject("""
+mut xs=[1,2,3]
+let alias=xs
+xs.append(4)
+print(alias[1])
+xs.append(5)
+""", "use of moved value")
+        self.output("""
+mut xs=[1,2,3]
+let snapshot=copy(xs)
+xs[1]=9
+print(snapshot[1])
+xs.append(5)
+print(xs)
+""", "2\n[1, 9, 3, 5]\n")
+
     def test_compact_split_view_lists(self):
         self.source("""
 text=read_line(stdin)

@@ -1398,6 +1398,20 @@ consume() {{
 }}
 consume()
 """, f"{43 * loops}\n".encode(), b"42\ninvalid\n" * loops),
+        "scalar-list-loan-then-mutate": Case(f"""
+noinline work(int n) {{
+    mut xs=[n,2,3]
+    let loan=xs
+    let old=loan.sum()
+    xs.append(4)
+    xs[1]=9
+    xs.append(5)
+    return (int64)old+(int64)xs.sum()
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=work(i) }}
+print(total)
+""", f"{loops*(loops+1)+26*loops}\n".encode()),
         "owned-scalar-list": Case(f"""
 scan(int n) {{
     xs = [i for i in 1..n]

@@ -6621,9 +6621,9 @@ void select_native_cells(Program *p) {
  * after that the original owner's storage must survive every alias read.
  * All decisions are compiler metadata, never a runtime mode. */
 typedef struct {
-    int owner, born, end, first_loan, last_loan, mutation;
+    int owner, born, end, first_loan, last_loan;
     unsigned width;
-    bool alias, blocked;
+    bool alias, blocked, mutation_conflict;
 } PackedLoan;
 
 static void packed_loan_use(PackedLoan *loans, int slot, int pc) {
@@ -6694,7 +6694,6 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         if (mutated && local_packed_owner(fn->storage[mutated])) {
             PackedLoan *loan = &loans[mutated];
             if (loan->alias || !loan->born || loan->end) loans[mutated].blocked = true;
-            else loan->mutation = pc;
         }
         if (packed_extension(op) && a && loans[op->a].alias) loans[op->a].blocked = true;
         if ((op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT) &&
@@ -6705,12 +6704,25 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         packed_loan_use(loans, op->b, pc);
         packed_loan_use(loans, op->c, pc);
     }
+    // Check every mutation against the completed interval. A mutation
+    // after the last alias read cannot invalidate an earlier loan; using
+    // only the final mutation would miss an intervening conflicting write.
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        int mutated = packed_mutation_list(op);
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND) mutated = op->dst;
+        if (!mutated || !local_packed_owner(fn->storage[mutated])) continue;
+        PackedLoan *owner = &loans[mutated];
+        if (packed_loan_mutation_conflicts(owner->first_loan, owner->last_loan, pc))
+            owner->mutation_conflict = true;
+    }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         PackedLoan *loan = &loans[j];
         if (!loan->alias) continue;
         PackedLoan *owner = &loans[loan->owner];
-        if (!loan->width ||
-            !packed_loan_interval(owner->first_loan, owner->last_loan, owner->born, owner->end, owner->mutation))
+        if (!loan->width || owner->mutation_conflict ||
+            !packed_loan_interval(owner->first_loan, owner->last_loan, owner->born, owner->end, 0))
             loan->blocked = true;
     }
     for (int j = 1; j < fn->slots; ++j)

@@ -93,10 +93,16 @@ static inline bool header_read_alias_order(int origin, int definition, int paren
            (!first || (definition < first && first <= last));
 }
 
-/* A packed scalar alias also rules out backing-store mutation, including
- * operations that may reallocate the cells, while its address is live. */
+/* A packed scalar alias rules out backing-store mutation, including
+ * operations that may reallocate the cells, only while its address is live.
+ * Callers must examine every mutation, not just the final write. */
+static inline bool packed_loan_mutation_conflicts(int first, int last, int mutation) {
+    return first > 0 && mutation >= first && mutation <= last;
+}
+
 static inline bool packed_loan_interval(int first, int last, int write, int drop, int mutation) {
-    return text_loan_interval(first, last, write, drop, 0, 0) && mutation < first;
+    return text_loan_interval(first, last, write, drop, 0, 0) &&
+           !packed_loan_mutation_conflicts(first, last, mutation);
 }
 
 #endif
