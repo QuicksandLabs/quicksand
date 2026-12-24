@@ -1113,8 +1113,8 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->typed_register_result) hash_string(&h, "typed-register-result-forward");
     if (i->native_frame_register_result) hash_string(&h, "native-frame-register-result");
     Instance *reason_body=native_body(i);
-    for (int j = 1; j < reason_body->slots; ++j) if (reason_body->storage[j].raw_task) {
-        hash_string(&h, "native-task-handle");
+    for (int j = 1; j < reason_body->slots; ++j) if (reason_body->storage[j].raw_handle) {
+        hash_string(&h, "native-linear-handle");
         hash_bytes(&h, &j, sizeof(j));
     }
     for (Instruction *op=reason_body->first;op;op=op->next)

@@ -41,6 +41,25 @@ moved = handle
 print(join(moved), join(fork(-5)))
 """, "484 25\n")
 
+    def test_closed_thread_handles_use_native_words(self):
+        self.source("""
+noinline square(int x) {return x*x}
+a=thread.start(square,7)
+b=a
+print(join(b))
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"49\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"start OS thread, native handle",report)
+        self.assertIn(b"join OS thread, native handle",report)
+        self.source("""
+noinline square(int x) {return x*x}
+noinline fork(int x) {return thread.start(square,x)}
+h=fork(8)
+print(join(h))
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"64\n")
+
     def test_principal_thread_result_keeps_actual_worker_identity(self):
         self.source("""
 square(int x) {return x*x}

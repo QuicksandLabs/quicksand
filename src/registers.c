@@ -6156,7 +6156,70 @@ static void select_raw_task_handles(Instance *fn, Range *ranges, Program *p) {
     for (int j = 1; j < fn->slots; ++j) {
         if (!raw[j]) continue;
         ranges[j].pinned = ranges[j].compact_word = true;
-        fn->storage[j].raw_task = true;
+        fn->storage[j].raw_handle = true;
+    }
+}
+
+static int thread_handle_slot(Instruction *op) {
+    if (op->op == THREAD_START) return op->dst;
+    if (op->op == THREAD_JOIN || op->op == GROUP_ADD ||
+        (op->op == ACQUIRE && op->resource->record->worker)) return op->a;
+    return 0;
+}
+
+static void block_thread_handles(TextOrigin *aliases, int slots, int first, int count, int allowed) {
+    if (first <= 0 || first >= slots) return;
+    for (int j = 0; j < count && j < slots - first; ++j)
+        if (first + j != allowed) {
+            TextOrigin *root = aliases + text_origin_root(aliases, first + j);
+            if (root->whole) root->blocked = true;
+        }
+}
+
+static void select_raw_thread_handles(Instance *fn, Range *ranges) {
+    TextOrigin *aliases = NULL;
+    for (Instruction *op = fn->first; op && !aliases; op = op->next)
+        if (thread_handle_slot(op)) aliases = allocate((size_t)fn->slots * sizeof(*aliases));
+    if (!aliases) return;
+    for (int j = 0; j < fn->slots; ++j) aliases[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == COPY && op->a && op->dst && !op->b && !op->c && value_slots(op->imm) == 1)
+            text_origin_link(aliases, op->a, op->dst);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        int slot = thread_handle_slot(op);
+        if (slot) text_origin_mark(aliases, slot);
+    }
+    for (int j = 1; j < fn->slots; ++j) {
+        TextOrigin *root = aliases + text_origin_root(aliases, j);
+        if (!root->whole) continue;
+        Storage slot = fn->storage[j];
+        if (j <= fn->arguments || ranges[j].group || ranges[j].compact_word ||
+            slot.reg || slot.text_home || compact_list_storage(&slot) || slot.fixed_array || slot.memory_operand)
+            root->blocked = true;
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == IF_TAG || op->op == IF_REASON) continue;
+        int output = 0, input = 0;
+        int outputs = op->op == DROP ? value_slots(op->imm) : instruction_output_slots(op);
+        if (outputs < 1) outputs = 1;
+        if (op->op == THREAD_START || (op->op == DROP && outputs == 1)) output = op->dst;
+        else input = thread_handle_slot(op);
+        if (op->op == COPY && op->a && op->dst && !op->b && !op->c && value_slots(op->imm) == 1) {
+            output = op->dst;
+            input = op->a;
+        }
+        int other = op->op == DB_WRITE ? (int)op->imm :
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        block_thread_handles(aliases, fn->slots, op->dst, outputs, output);
+        block_thread_handles(aliases, fn->slots, op->a, instruction_input_slots(op), input);
+        block_thread_handles(aliases, fn->slots, op->b, other, 0);
+        block_thread_handles(aliases, fn->slots, op->c, third, 0);
+    }
+    for (int j = 1; j < fn->slots; ++j) {
+        if (!text_origin_whole(aliases, j)) continue;
+        ranges[j].pinned = ranges[j].compact_word = true;
+        fn->storage[j].raw_handle = true;
     }
 }
 
@@ -10604,6 +10667,7 @@ void assign_storage(Instance *fn, Program *program) {
     select_static_reason_spans(fn,ranges,program);
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
+    if (program->arch == ARCH_AMD64) select_raw_thread_handles(fn, ranges);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_scalar_list_homes(fn, ranges, false);
     if (view_lists) {
         for (int j = fn->arguments + 1; j < fn->slots; ++j)

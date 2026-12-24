@@ -590,7 +590,7 @@ enum { REASON_SPANS_NONE, REASON_SPANS_CODES, REASON_SPANS_HEADERS };
 typedef struct {
     unsigned offset : 27, unique_owner : 1, header_list_home : 1, header_list_static : 1, header_list_alias : 1, nested_list_home : 1;
     uint8_t reg;
-    uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, view_list_home : 1;
+    uint8_t length_reg : 4, raw_handle : 1, list_home : 1, slice_home : 1, view_list_home : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
     union {

@@ -1690,8 +1690,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
         op->op == ENTER_SCOPE || op->op == OPEN_NODES) e->cleanup = true;
-    if (op->op == COPY && e->function->storage[op->dst].raw_task) {
-        if (!e->function->storage[op->a].raw_task) fatal("mixed task handle copy");
+    if (op->op == COPY && e->function->storage[op->dst].raw_handle) {
+        if (!e->function->storage[op->a].raw_handle) fatal("mixed task handle copy");
         load_scalar(e, AX, op->a);
         store_scalar(e, op->dst, AX);
         if (transfer && op->a != op->dst) {
@@ -1700,7 +1700,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     }
-    if (op->op == DROP && e->function->storage[op->dst].raw_task) {
+    if (op->op == DROP && e->function->storage[op->dst].raw_handle) {
         encode(e, 0x31, 0xc0);
         store_scalar(e, op->dst, AX);
         return;
@@ -3804,7 +3804,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     case TASK_AWAIT: {
         if (!op->callee->task_word_packet) break;
-        if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached native await");
+        if (!e->function->storage[op->a].raw_handle) fatal("boxed task handle reached native await");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         bool simulated = sim_threads(e->function) != 0;
         size_t packet = simulated ? rt_sim_await_packet_raw : task->await_packet;
@@ -3886,7 +3886,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, 9, stack);
         }
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
-        if (!e->function->storage[op->dst].raw_task) fatal("boxed task handle reached native spawn");
+        if (!e->function->storage[op->dst].raw_handle) fatal("boxed task handle reached native spawn");
         size_t helper = simulated ? (worker->task_word_packet ? rt_sim_spawn_words_raw : rt_sim_spawn_raw) :
             worker->task_word_packet ? task->spawn_word : task->spawn;
         if (!helper) fatal("task arguments do not match scheduler layout");
@@ -4141,7 +4141,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->op == TASK_AWAIT) selected = task->await;
     }
     if (op->op == TASK_AWAIT) {
-        if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached managed await");
+        if (!e->function->storage[op->a].raw_handle) fatal("boxed task handle reached managed await");
         selected = task_helpers[e->word_tasks].await;
     }
     if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await_raw;
