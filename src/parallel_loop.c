@@ -283,6 +283,7 @@ void check_parallel(Check *s, Node *n) {
     if (s->contract || s->unevaluated || s->comptime_budget)
         error(site, "parallel loop requires a runtime context");
     if (restricted_thread(s)) error(site, "a parallel loop cannot cross a scoped allocator, authority or work budget");
+    if (stateful_handler(s)) unsupported(site, "a parallel loop under a stateful handler");
     if (s->program->library) unsupported(site, "parallel loops in C exports");
     Captures c = {.check = s, .loop = loop};
     Ref args[2];

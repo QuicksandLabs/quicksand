@@ -180,7 +180,6 @@ static void validate_provider(Scope *scope, Binding *b) {
             if (source) r = find_record(source, value->name);
         }
         if (!r || !r->arms) slot_index(b->slot);
-        if (r->count || value->b) unsupported(value->token, "handler state");
         if (scope == scope->module->defaults) unsupported(b->slot, "a module-level handler");
         b->handler = r;
         break;
@@ -305,7 +304,8 @@ void prepare_contexts(Program *p) {
             if (b->scope && !is(b->scope, "*")) b->target = qualified_scope(all, scope, b);
             if (b->target == scope) error(b->slot, "scope cannot override itself");
             for (Binding *other = scope->bindings; other != b; other = other->next) {
-                if (other->kind == b->kind && other->target == b->target && !!other->scope == !!b->scope)
+                if (other->kind == b->kind && other->target == b->target && !!other->scope == !!b->scope &&
+                    (b->kind != HANDLER_SLOT || is(other->slot, b->slot->text)))
                     error(b->slot, "duplicate override for '%s'", b->slot->text);
             }
             validate_provider(scope, b);
@@ -976,10 +976,35 @@ Scope *context_scope(Program *p, Node *n) {
     return p->contexts->scopes[n->mode];
 }
 
+bool stateful_handler(Check *s) {
+    for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
+        if (r->binding->handler->handler_state) return true;
+    return false;
+}
+
+static void install_handler_state(Check *s, Scope *scope) {
+    for (Binding *b = scope->bindings; b; b = b->next) {
+        if (b->kind != HANDLER_SLOT) continue;
+        Record *r = b->handler;
+        if (!r->handler_state) {
+            if (b->expression->b) error(b->expression->token, "a handler without fields takes no arguments");
+            continue;
+        }
+        for (Rule *active = s->context ? s->context->handlers : NULL; active; active = active->next)
+            if (active->binding->handler == r)
+                unsupported(b->slot, "a stateful handler installed inside another instance of itself");
+        Ref object = value(s, b->expression, r->type);
+        if (object.type != r->type) error(b->expression->token, "expected a %s handler", r->name->text);
+        for (int j = 0; j < r->count; ++j)
+            store_handler_state(s, b->slot, r->handler_state[j], field_ref(object, r->fields[j]));
+    }
+}
+
 bool apply_context(Check *s, Node *n) {
     Scope *scope = context_scope(s->program, n);
     Context *saved = s->context;
     Guard *outer = s->guards;
+    install_handler_state(s, scope);
     Ref count = scheduler_count(s, scope);
     enter_restrictions(s, scope);
     ContextPath *path = allocate(sizeof(ContextPath));

@@ -411,6 +411,7 @@ Type atomic_result(AtomicAction action, Type type);
 bool atomic_can_overflow(AtomicAction action, Type type);
 AtomicOrder atomic_order(Node *arg, AtomicAction action);
 Ref atomic_method(Check *s, Node *n, Variable *v, AtomicCell *cell);
+void store_handler_state(Check *s, Token *site, AtomicCell *cell, Ref value);
 Ref task_expression(Check *s, Node *n);
 Ref begin_task(Check *s, Token *site, Instance *worker, int args, Ref *values);
 void defer_task(Check *s, Token *site, Ref handle);

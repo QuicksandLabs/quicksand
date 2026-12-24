@@ -168,6 +168,7 @@ struct Record {
     Token *name;
     Module *module;
     HandlerArm *arms;
+    struct AtomicCell **handler_state;
     struct Quantity *quantity;
     struct RecordApplication *application;
     Type type, *flat, tag_type;

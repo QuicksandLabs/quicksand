@@ -152,6 +152,7 @@ Ref thread_call(Check *s, Node *n, Token *site) {
         return reference(dst, I32);
     }
     if (restricted_thread(s)) error(site, "a thread cannot cross a scoped allocator, authority or work budget");
+    if (stateful_handler(s)) unsupported(site, "a thread under a stateful handler");
     if (is(site, "join")) return join_thread(s, n, site);
     if (!is(site, "start")) unsupported(site, "thread member");
     Node *first = n->b;
@@ -186,6 +187,7 @@ Ref thread_call(Check *s, Node *n, Token *site) {
 }
 
 static Binding *task_region(Check *s, Token *site) {
+    if (stateful_handler(s)) unsupported(site, "a task under a stateful handler");
     Binding *alloc = context_binding(s, ALLOC_SLOT);
     bool scoped = alloc && alloc->region && !placed_scope(alloc->region);
     if ((!scoped && restricted_task(s)) || context_binding(s, AUTHORITY_SLOT) ||

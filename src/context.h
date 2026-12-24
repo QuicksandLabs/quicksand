@@ -57,6 +57,7 @@ typedef struct {
 
 Function *perform_arm(Check *s, Node *n, HandlerExit *saved);
 void leave_handler_arm(Check *s, HandlerExit saved);
+bool stateful_handler(Check *s);
 void prepare_contexts(Program *p);
 void check_mocks(Program *p, Instance *test);
 Instance *mock_contract(Program *p, Function *f, Type *args, int depth, Context *context, unsigned profile);
