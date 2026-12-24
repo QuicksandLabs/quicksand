@@ -77,7 +77,7 @@ typedef struct TypeOperation {
     unsigned count, label_count;
     TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
     TypeTermId join_predicate; /* term ID plus one, zero means unconditional */
-    bool nullable_choice, link_presence, binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, stream_store, list_sum, reassociate;
+    bool nullable_choice, link_presence, binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, stream_store, disjoint, list_sum, reassociate;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -182,6 +182,7 @@ TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effect
 TypeTermId type_list_sum_operation(TypeSolver *s, TypeTermId list, TypeTermId split, bool has_split, bool reassociate, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_prefetch_operation(TypeSolver *s, TypeTermId base, TypeTermId index, bool indexed, TypeTermId locality, bool has_locality, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_stream_operation(TypeSolver *s, TypeTermId base, Module *module, Token *site);
+TypeTermId type_disjoint_operation(TypeSolver *s, TypeTermId first, TypeTermId second, Module *module, Token *site);
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 bool type_tuple_lower(TypeSolver *s, TypeTermId id, TypeTermId *tuple);
 TypeTermId type_rest_tuple(TypeSolver *s, bool keywords, Token *site);

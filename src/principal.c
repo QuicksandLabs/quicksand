@@ -424,14 +424,24 @@ static Token *principal_math_member(const PrincipalScope *scope, Node *n) {
     return NULL;
 }
 
-static Token *principal_random_call(const PrincipalScope *scope, Node *n) {
-    if (builtin_named(scope->function, scope->locals, n, "rand")) return n->a->token;
-    if (n->kind != METHOD || n->a->kind != IDENT || n->a->type || !is(n->name, "rand") ||
-        scope_parameter(scope->function, n->a->token) >= 0 || local_binding(scope->locals, n->a->token))
-        return NULL;
-    for (Import *import = scope->function->module->imports; import; import = import->next)
-        if (import->qualified && import->standard && is(import->standard, "stdlib") &&
-            is(import->alias, n->a->token->text)) return n->name;
+/* Standard-library imports use the same declared builtin signatures as
+ * their implicit names. Resolve an ordinary lexical binding, record or
+ * source function first, and never interpret a source-module import as a
+ * standard-library member. */
+static Token *principal_standard_call(const PrincipalScope *scope, Node *n,
+                                      const char *standard, const char *member) {
+    if (builtin_named(scope->function, scope->locals, n, member)) return n->a->token;
+    if ((n->kind != CALL && n->kind != METHOD) || n->a->kind != IDENT || n->a->type) return NULL;
+    Token *receiver = n->a->token, *name = n->kind == METHOD ? n->name : receiver;
+    if (!is(name, member) || scope_parameter(scope->function, receiver) >= 0 ||
+        local_binding(scope->locals, receiver)) return NULL;
+    Module *module = scope->function->module;
+    int variant;
+    if (n->kind == CALL && (resolve(module, receiver) || type_call_name(scope->function, receiver) ||
+        find_record(module, receiver) || find_variant(module, receiver, &variant))) return NULL;
+    for (Import *import = module->imports; import; import = import->next)
+        if (import->qualified == (n->kind == METHOD) && is(import->alias, receiver->text))
+            return import->standard && is(import->standard, standard) ? name : NULL;
     return NULL;
 }
 
@@ -2094,7 +2104,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 }
             }
         }
-        Token *random = principal_random_call(scope, n);
+        Token *random = principal_standard_call(scope, n, "stdlib", "rand");
         if (random) {
             if (n->b) error(random, "rand takes no arguments");
             // The provider slot has a declared int result contract. Its
@@ -2144,9 +2154,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_reason_defer(s->solver, scope->effects, 1u << E_INTEGER);
             return type_atom(s->solver, primitive, n->name);
         }
-        bool read_number = builtin_named(scope->function, scope->locals, n, "read_int") ||
-            (n->kind == METHOD && integer(primitive) && !local_binding_present && is(n->name, "read_int"));
-        bool read_text = builtin_named(scope->function, scope->locals, n, "read_line");
+        bool typed_read = n->kind == METHOD && integer(primitive) && !local_binding_present && is(n->name, "read_int");
+        bool read_number = typed_read || principal_standard_call(scope, n, "stdio", "read_int");
+        bool read_text = principal_standard_call(scope, n, "stdio", "read_line") != NULL;
         if (read_number || read_text) {
             Token *site = n->kind == METHOD ? n->name : n->a->token;
             Node *stream = n->b;
@@ -2166,7 +2176,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             else reasons |= 1u << E_MEMORY;
             type_reason_add(s->solver, scope->effects, reasons);
             type_effect_add(s->solver, scope->effects, (1u << EFFECT_READ) | (read_text ? 1u << EFFECT_ALLOC : 0), false);
-            return type_atom(s->solver, read_text ? STR | TAINT : n->kind == METHOD ? primitive : I32, site);
+            return type_atom(s->solver, read_text ? STR | TAINT : typed_read ? primitive : I32, site);
         }
         if (n->kind == CALL && !local_binding_present && string(primitive) && unqualified(primitive) != STR) {
             Node *arg = n->b;
@@ -2221,8 +2231,17 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_effect_add(s->solver, scope->effects, 0, true);
             return type_format_operation(s->solver, value, STR, scope->function->module, n->a->token);
         }
-        if (builtin_named(scope->function, scope->locals, n, "print"))
+        if (principal_standard_call(scope, n, "stdio", "print"))
             return principal_output_call(s, scope, n, depth);
+        if (builtin_named(scope->function, scope->locals, n, "disjoint")) {
+            Node *arg = n->b;
+            if (!arg || !arg->next || arg->next->next || arg->name || arg->next->name ||
+                arg->mode || arg->next->mode)
+                error(n->token, "disjoint expects two pointers");
+            TypeTermId first = expression_type(s, scope, arg->a, depth + 1);
+            TypeTermId second = expression_type(s, scope, arg->next->a, depth + 1);
+            return type_disjoint_operation(s->solver, first, second, scope->function->module, n->token);
+        }
         if (builtin_named(scope->function, scope->locals, n, "stream"))
             return principal_stream_store(s, scope, n, depth);
         if (builtin_named(scope->function, scope->locals, n, "prefetch")) {
@@ -5076,7 +5095,7 @@ void principal_type(Program *p, const char *name) {
         const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
                            op->join_predicate ? "conditional join" : op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
-                           op->prefetch ? "prefetch constraint" : op->stream_store ? "stream storage constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
+                           op->prefetch ? "prefetch constraint" : op->stream_store ? "stream storage constraint" : op->disjoint ? "disjoint pointer constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

@@ -110,6 +110,46 @@ main() { print(tile(), dynamic()) }
         self.source("bad(int n) { return comptime n+1 }\nprint(bad(1))")
         self.assertIn(b"deterministic constant", self.command("check", status=1).stderr)
 
+    def test_imported_builtin_signatures_respect_lexical_resolution(self):
+        direct="""
+#from <stdio> import print,read_int,stdin
+#from <stdlib> import rand
+run() { print(read_int(stdin),rand()) }
+apply (rand=(){return 41}) { run() }
+"""
+        qualified="""
+#import <stdio> as io
+#import <stdlib> as std
+run() { io.print(io.read_int(stdin),std.rand()) }
+apply (rand=(){return 41}) { run() }
+"""
+        for source in (direct,qualified):
+            self.source(source)
+            self.assertEqual(self.command("run","--require-algebraic-result",stdin=b"7\n").stdout,b"7 41\n")
+            self.assertIn(b"run: algebraic result void",self.command("lower","--inference").stdout)
+            self.command("build","--no-type-seed","--no-cache")
+            reference=(self.work/"main").read_bytes()
+            self.command("build","--require-algebraic-result","--no-cache")
+            self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("rand() { return false }\nrun() { return rand() }\nprint(run())")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"false\n")
+
+    def test_disjoint_predicate_constrains_pointer_arguments(self):
+        source="""
+noinline swap(restrict int *a,restrict int *b) { x=*a; *a=*b; *b=x }
+noinline relay(int *a,int *b) { assert disjoint(a,b); swap(a,b) }
+x=1
+y=2
+relay(&x,&y)
+print(x,y)
+match relay(&x,&x) { panic(e)=>print(e) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"2 1\nAssertionFailed\n")
+        self.assertIn(b"relay: algebraic result void",self.command("lower","--inference").stdout)
+        self.assertIn(b"disjoint pointer constraint",self.report("test_ptr(a,b) { return disjoint(a,b) }","test_ptr").stdout)
+        self.assertIn(b"disjoint expects two pointers",self.report("bad(int a,int b) {return disjoint(a,b)}","bad",1).stderr)
+
     def test_stream_store_constrains_writable_native_cell_types(self):
         source="""
 noinline write(xs,n,value) { stream(xs[n],value); return xs }

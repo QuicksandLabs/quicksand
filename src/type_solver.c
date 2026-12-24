@@ -841,6 +841,13 @@ TypeTermId type_list_sum_operation(TypeSolver *s, TypeTermId list, TypeTermId sp
     return result;
 }
 
+TypeTermId type_disjoint_operation(TypeSolver *s, TypeTermId first, TypeTermId second, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, first, second, true, module, site);
+    s->last_operation->disjoint = true;
+    type_require_subtype(s, result, type_boolean(), site);
+    return result;
+}
+
 TypeTermId type_stream_operation(TypeSolver *s, TypeTermId base, Module *module, Token *site) {
     TypeTermId result = type_operator(s, POS, base, 0, false, module, site);
     s->last_operation->stream_store = true;
@@ -1394,6 +1401,11 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             error(op->site, "a composed predicate requires boolean operands");
         return BOOL | ((left | right) & TAINT);
     }
+    if (op->disjoint) {
+        if (!pointer_type(left) || !pointer_type(right)) error(op->site, "disjoint expects two pointers");
+        if (linked_pointer(left) || linked_pointer(right)) unsupported(op->site, "disjoint on linked graphs");
+        return BOOL;
+    }
     if (op->stream_store) {
         if (!stream_type(left))
             error(op->site, "stream requires a list of 32-bit or 64-bit integers or floats");
@@ -1590,7 +1602,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->stream_store || op->label_count || op->nullable_choice || op->link_presence || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->stream_store || op->disjoint || op->label_count || op->nullable_choice || op->link_presence || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
