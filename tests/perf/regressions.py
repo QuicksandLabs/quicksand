@@ -1787,6 +1787,25 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff}\n".encode(), "hé𐐨é\n".encode()),
+        "native-resource-borrowed-register-result": Case(f"""
+noinline score(list(int) values,str label,int index) heap(0,static) {{
+    return values[index]+label.len()
+}}
+xs=[11,13,17,19]
+int64 total=0
+for i in 1..{loops} {{ total += score(xs,"abc",i&3) }}
+print(total)
+""",f"{(loops//4)*72+sum((11,13,17,19)[i&3]+3 for i in range(1,loops%4+1))}\n".encode()),
+        "native-legacy-argument-register-result": Case(f"""
+struct Bag {{ list(str) values; int n }}
+noinline score(Bag item,int index) heap(0,static) {{
+    return item.values.len()+item.n*(index&3)
+}}
+bag=Bag(["one","two"],7)
+int64 total=0
+for i in 1..{loops} {{ total += score(bag,i) }}
+print(total)
+""",f"{2*loops+7*((loops//4)*6+sum(i&3 for i in range(1,loops%4+1)))}\n".encode()),
         "reverse-iterator": Case(f"""
 noinline scan(list(int) xs, int repeats) heap(0) {{
     int64 total = 0
