@@ -46,10 +46,16 @@ int main(void) {
     check_unique(slots);
     unsigned source = nondet_unsigned() % 3, destination = nondet_unsigned() % 3;
     if (nondet_unsigned() % 2) {
-        unsigned char *old = slots[source];
-        rt_move_unique_whole_text(&slots[destination], &slots[source]);
-        assert(slots[destination] == old);
-        if (source != destination) assert(!slots[source]);
+        unsigned char *old = slots[source], *prior_destination = slots[destination];
+        bool validated = nondet_unsigned() % 2 != 0;
+        if (validated) {
+            rt_move_unique_whole_text(&slots[destination], &slots[source]);
+            assert(slots[destination] == old);
+            if (source != destination) assert(!slots[source]);
+        } else {
+            // A validation failure branches before the ownership move.
+            assert(slots[source] == old && slots[destination] == prior_destination);
+        }
     } else {
         rt_drop_unique_whole_text(&slots[source]);
         assert(!slots[source]);

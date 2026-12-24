@@ -55,6 +55,15 @@ int main(void) {
         if (drop)
             for (int k = 0; k <= last; ++k) assert(edge[k] < drop);
     }
+    int closing = text_loan_closing_position(last, closed[last]);
+    assert(closing >= last && closing >= closed[last] && closing <= LOAN_OPS);
+    if (write > 0 && write < first && first <= last && closed[write] < first &&
+        drop >= first && drop <= last && closed[drop] < drop) {
+        // A closed-region plan places the new destruction after the
+        // last borrowed use and every loop backedge reaching that use.
+        int deferred_drop = closing + 1;
+        assert(text_loan_interval(first, last, write, deferred_drop, closed[write], closed[last]));
+    }
     // Check the owner-generation selection against an independent
     // bounded scan of the complete event sequence.
     unsigned events[LOAN_OPS + 1] = {0};

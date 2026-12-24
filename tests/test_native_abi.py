@@ -411,14 +411,16 @@ print(last,parts.join({delimiter}))
                                  f"2 😀 {width} {total}\nMa 😀abMa\n".encode())
                 # The final "b" completing the trailing delimiter lies
                 # just outside the selected span in the same allocation.
-                # UTF-8 validation still uses a retained-result lane.
                 asm=self.command("build","--no-cache","--asm").stdout
-                if encoding != "utf8":
-                    self.assertIn(b"<rt_split_unique_view_list_span",asm)
-                    self.assertIn(b"<rt_unique_input_whole>",asm)
-                    self.assertNotIn(b"<rt_get_view_list>",asm)
-                    self.assertNotIn(b"<rt_drop>",asm)
-                    self.assertNotIn(b"<rt_drop_slice>",asm)
+                self.assertIn(b"<rt_split_unique_view_list_span",asm)
+                self.assertIn(b"<rt_unique_input_whole>",asm)
+                self.assertNotIn(b"<rt_get_view_list>",asm)
+                self.assertNotIn(b"<rt_drop>",asm)
+                self.assertNotIn(b"<rt_drop_slice>",asm)
+                if encoding == "utf8":
+                    self.assertIn(b"<rt_move_unique_whole_text>",asm)
+                    self.assertNotIn(b"<rt_copy_whole_text>",asm)
+                    self.assertNotIn(b"<rt_drop_whole_text>",asm)
         for encoding, total in (("str",9),("utf16",7)):
             with self.subTest(lines=encoding):
                 self.source(f"""
@@ -443,6 +445,42 @@ text=read_line(stdin)
 print(last)
 """)
         self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
+
+    def test_piece_source_owner_extends_through_closed_loop(self):
+        self.source("""
+n=read_int(stdin)
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+tainted int total=0
+for i in 1..n {
+    joined=parts.join("/")
+    total+=joined.len()
+}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"3\nxa,b,cy\n").stdout,b"15\n")
+        self.assertEqual(self.command("run",stdin=b"0\nxa,b,cy\n").stdout,b"0\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header>",asm)
+        self.assertIn(b"<rt_unique_input_whole>",asm)
+        self.assertNotIn(b"<rt_drop>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
+        self.assertNotIn(b"<rt_drop_whole_text>",asm)
+
+    def test_validation_moves_only_after_successful_check(self):
+        self.source("""
+noinline read_valid() {return utf8(read_line(stdin))}
+match read_valid() {ok(v)=>print(v) err(e)=>print(e) none=>print("none")}
+match read_valid() {ok(v)=>print(v) err(e)=>print(e) none=>print("none")}
+""")
+        self.assertEqual(self.command("run",stdin=b"\xff\nhello\n").stdout,b"InvalidEncoding\nhello\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_input_whole>",asm)
+        self.assertIn(b"<rt_validate_span",asm)
+        self.assertIn(b"<rt_move_unique_whole_text>",asm)
+        self.assertNotIn(b"<rt_copy_whole_text>",asm)
 
     def test_native_split_separator_and_limit_packets(self):
         self.source("""

@@ -1,4 +1,5 @@
 #include "header_list_api.h"
+#include "text_join_copy.h"
 #include "scalar_cell.h"
 
 /* A homogeneous owning text list has one pointer to the existing text
@@ -89,12 +90,12 @@ static inline __attribute__((always_inline)) int join_headers(State *s, unsigned
     unsigned char *out = fresh->data, *p = whole_text_chars(out);
     for (size_t j = 0; j < list->length; ++j) {
         if (j && separator_length) {
-            move_bytes(p, separator, separator_length * width);
+            copy_join_piece(p, separator, separator_length * width);
             p += separator_length * width;
         }
         unsigned char *header = header_cell(*list, j);
         size_t n = whole_text_length(header) * width;
-        if (n) move_bytes(p, whole_text_chars(header), n);
+        if (n) copy_join_piece(p, whole_text_chars(header), n);
         p += n;
     }
     __builtin_memcpy(out, &length, TEXT_PREFIX);

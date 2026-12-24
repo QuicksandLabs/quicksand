@@ -1,12 +1,13 @@
 #include "runtime.h"
+#include "text_join_copy.h"
 #include "text_lines.h"
 #include "text_view_list_layout.h"
 
 _Static_assert(sizeof(TextBytes) == VIEW_LIST_CELL, "borrowed view cells");
 
-static TextBytes borrowed_view_cell(const PackedList *list, size_t index) {
+static inline __attribute__((always_inline)) TextBytes borrowed_view_cell(const Allocation *array, size_t index) {
     TextBytes part;
-    __builtin_memcpy(&part, list->allocation->data + borrowed_view_list_payload(index), sizeof(part));
+    __builtin_memcpy(&part, array->data + borrowed_view_list_payload(index), sizeof(part));
     return part;
 }
 
@@ -129,17 +130,18 @@ BORROW_LINES(16, true, utf16_line)
 int rt_get_borrowed_view_span(State *s, TextBytes *dst, const PackedList *list, uint64_t index, unsigned flags) {
     int64_t pos = signed_bits(index + (flags & RELATIVE ? list->length : 0));
     if (pos < 0 || (size_t)pos >= list->length) return failure(s, P_INDEX);
-    *dst = borrowed_view_cell(list, (size_t)pos);
+    *dst = borrowed_view_cell(list->allocation, (size_t)pos);
     return OK;
 }
 
 static inline __attribute__((always_inline)) int join_borrowed_views(State *s, unsigned char **dst, const PackedList *list,
                                const unsigned char *separator, size_t separator_length, bool wide, bool unique) {
     size_t length = 0, count = list->length;
+    const Allocation *array = list->allocation;
     if (count > 1 && separator_length > MAX_LENGTH) return failure(s, E_MEMORY);
-    if (count) length = borrowed_view_cell(list, 0).length;
+    if (count) length = borrowed_view_cell(array, 0).length;
     for (size_t j = 1; j < count; ++j) {
-        length = view_join_length(length, borrowed_view_cell(list, j).length, separator_length);
+        length = view_join_length(length, borrowed_view_cell(array, j).length, separator_length);
         if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     }
     size_t width = wide ? 2 : 1, bytes;
@@ -149,11 +151,11 @@ static inline __attribute__((always_inline)) int join_borrowed_views(State *s, u
     unsigned char *out = owner->data, *p = whole_text_chars(out);
     for (size_t j = 0; j < count; ++j) {
         if (j) {
-            move_bytes(p, separator, separator_length * width);
+            copy_join_piece(p, separator, separator_length * width);
             p += separator_length * width;
         }
-        TextBytes part = borrowed_view_cell(list, j);
-        move_bytes(p, (const void *)part.address, part.length * width);
+        TextBytes part = borrowed_view_cell(array, j);
+        copy_join_piece(p, (const unsigned char *)part.address, part.length * width);
         p += part.length * width;
     }
     __builtin_memcpy(out, &length, TEXT_PREFIX);

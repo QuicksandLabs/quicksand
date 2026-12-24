@@ -86,6 +86,8 @@ def commands(tool, large):
                str(7 if large else 6), "--quiet", "-D", f"ARGUMENT_NODES={4 if large else 3}", "tests/verification/argument_layout.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
                "--quiet", "--multi-property", "-D", f"JOIN_PARTS={4 if large else 3}", "tests/verification/text_join.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "20",
+               "--quiet", "tests/verification/text_short_copy.c"]
         yield [*checked, "tests/verification/text_result.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
                str(18 if large else 10), "--quiet", "--multi-property", "-D",

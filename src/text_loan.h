@@ -24,6 +24,12 @@ static inline void text_loan_note_use(int position, int *first, int *last) {
     *last = position;
 }
 
+/* Last textual use and the end of a loop reaching that use must
+ * both precede a deferred owner destruction. */
+static inline int text_loan_closing_position(int last, int rewind_use) {
+    return rewind_use > last ? rewind_use : last;
+}
+
 static inline bool text_loan_interval(int first, int last, int write, int drop,
                                       int rewind_write, int rewind_use) {
     return write > 0 && write < first && first <= last &&

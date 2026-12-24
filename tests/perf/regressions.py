@@ -473,6 +473,36 @@ for i in 1..{loops} {{ xs.append("abc") }}
 print(xs.len())
 print(xs.join(","))
 """, (f"{loops}\n" + ",".join(["abc"]*loops) + "\n").encode()),
+        "native-borrowed-long-view-join": Case(f"""
+text="abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh,abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh"
+parts=text.split(",")
+int total=0
+for i in 1..{loops} {{
+    joined=parts.join("/")
+    total+=joined.len()
+}}
+print(total)
+""",f"{129*loops}\n".encode()),
+        "native-utf8-span-join-repeated": Case(f"""
+text=utf8(read_line(stdin))
+first=text[1:-1]
+view=first[:-1]
+parts=view.split("ab")
+tainted int total=0
+for i in 1..{loops} {{
+    joined=parts.join("ab")
+    total+=joined.len()
+}}
+print(total)
+""",f"{8*loops}\n".encode(),"x😀abMabz\n".encode()),
+        "native-utf8-validation-repeat": Case(f"""
+tainted int total=0
+for i in 1..{loops} {{
+    text=utf8(read_line(stdin))
+    total+=text.len()
+}}
+print(total)
+""",f"{4*loops}\n".encode(),"abé\n".encode()*loops),
         "native-local-span-split": Case(f"""
 text=read_line(stdin)
 tainted int total=0

@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "text_join_copy.h"
 #include "text_lines.h"
 #include "text_view_list_layout.h"
 
@@ -240,11 +241,11 @@ static inline __attribute__((always_inline)) int join_view_list_header(State *s,
     unsigned char *out = owner->data, *p = whole_text_chars(out);
     for (size_t j = 0; j < count; ++j) {
         if (j) {
-            move_bytes(p, separator, separator_length * width);
+            copy_join_piece(p, separator, separator_length * width);
             p += separator_length * width;
         }
         TextBytes part = view_list_cell(array, j);
-        move_bytes(p, (const void *)part.address, part.length * width);
+        copy_join_piece(p, (const unsigned char *)part.address, part.length * width);
         p += part.length * width;
     }
     __builtin_memcpy(out, &length, TEXT_PREFIX);

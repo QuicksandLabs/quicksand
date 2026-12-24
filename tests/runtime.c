@@ -1278,6 +1278,24 @@ static void native_validation(State *s) {
     ascii[sizeof(ascii)-1] = 0xff;
     assert(rt_validate_span_auto(s, ascii, sizeof(ascii), UTF8) == ERROR && s->problem == E_ENCODING);
     rt_catch(s, NULL);
+    unsigned char *source = NULL, *destination = NULL;
+    assert(!rt_unique_clone_native_text(s, &source, invalid[0], lengths[0]));
+    assert(!rt_unique_clone_native_text(s, &destination, valid, sizeof(valid)));
+    unsigned char *held_source = source, *held_destination = destination;
+    whole_text_owner(source)->references = 29;
+    whole_text_owner(destination)->references = 31;
+    size_t used = s->heap;
+    assert(rt_validate_span(s, whole_text_chars(source), whole_text_length(source), UTF8) == ERROR);
+    assert(source == held_source && destination == held_destination && s->heap == used);
+    assert(whole_text_owner(source)->references == 29 && whole_text_owner(destination)->references == 31);
+    rt_catch(s, NULL);
+    assert(!rt_unique_clone_native_text(s, &source, valid, sizeof(valid)));
+    held_source = source;
+    whole_text_owner(source)->references = 37;
+    assert(!rt_validate_span(s, whole_text_chars(source), whole_text_length(source), UTF8));
+    rt_move_unique_whole_text(&destination, &source);
+    assert(!source && destination == held_source && whole_text_owner(destination)->references == 37);
+    rt_drop_unique_whole_text(&destination);
     assert(!s->heap);
 }
 

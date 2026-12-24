@@ -1,7 +1,7 @@
 #include "task_layout.h"
 #include "unit.h"
 #include "text_repeat_layout.h"
-#include "repeat_owner.h"
+#include "text_owner_transfer.h"
 #include "argument_layout.h"
 #include "amd64.h"
 #include "runtime_specialization.h"
@@ -2378,7 +2378,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         copy.target = NULL;
         copy.reasons = 0;
         copy.native = false;
-        emit_operation(e, &copy, false);
+        emit_operation(e, &copy, transfer);
         return;
     }
     if (op->op == STRING_OP && (op->imm & 255) == TEXT_REVERSED && !op->b && !op->c &&
@@ -4059,10 +4059,17 @@ static bool last_repeat(Encoder *e, Instruction *op) {
            dst.text_home == TEXT_HOME_OWNED && dst.unique_owner;
 }
 
+static bool last_validation(Encoder *e, Instruction *op) {
+    if (e->frame_mode != FULL_FRAME || e->reporting || !validation_last_use_shape(op)) return false;
+    Storage src = e->function->storage[op->a], dst = e->function->storage[op->dst];
+    return src.text_home == TEXT_HOME_OWNED && src.unique_owner &&
+           dst.text_home == TEXT_HOME_OWNED && dst.unique_owner;
+}
+
 static Instruction *operation(Encoder *e, Instruction *op) {
     if (!e->coverage) {
         Instruction *forward = forwarded_register_finish(e, op);
-        bool transfer = last_copy(e, op) || last_slice(e, op) || last_repeat(e, op);
+        bool transfer = last_copy(e, op) || last_slice(e, op) || last_repeat(e, op) || last_validation(e, op);
         emit_operation(e, op, transfer);
         return forward ? forward : transfer ? op->next : op;
     }
