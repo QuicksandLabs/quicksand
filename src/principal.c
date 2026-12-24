@@ -3261,6 +3261,8 @@ static unsigned symbolic_expression(void *state, const FlowBinding *locals, Node
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
+    if (binding && n->kind == GENERATOR)
+        return principal_generator(s->inference, &scope, n, depth + 1, true);
     if (binding && n->kind == CALL && n->a->kind == IDENT) {
         Token *name = n->a->token;
         Module *module = scope.function->module;

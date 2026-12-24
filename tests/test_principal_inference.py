@@ -5384,6 +5384,23 @@ print(total([0, 3, -2, 2]), attempts.load())
         self.assertIn(b"thread.atomic", self.report(source, "total").stdout)
         self.assertEqual(self.command("run", "--check-principal", "total").stdout, b"7 2\n")
 
+    def test_stored_multiple_iteration_clauses_preserve_dependent_bounds_and_outcomes(self):
+        source = """
+pairs(int sides, int target) heap(0, static) {
+    let rolls = ((a,b) for a in 1..sides for b in a..sides if a+b == target)
+    print(rolls.next() ?? (0,0))
+    for roll in rolls { print(roll) }
+}
+pairs(6,7)
+pairs(0,7)
+"""
+        report = self.report(source, "pairs").stdout
+        self.assertNotIn(b"effects alloc", report)
+        self.assertEqual(self.command("run", "--check-principal", "pairs").stdout,
+                         b"(1, 6)\n(2, 5)\n(3, 4)\n(0, 0)\n")
+        bad = self.report("bad() { let rolls = (y for x in 1..3 if y > 0 for y in 1..x); return rolls.next() }", "bad", 1)
+        self.assertIn(b"unknown parameter", bad.stderr)
+
     def test_multiple_iteration_clauses_require_valid_scope_and_consumers(self):
         for source, diagnostic in (
             ("bad() { return [y for x in [1] if x for y in [x]] }", b"incompatible types"),
