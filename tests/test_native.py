@@ -3605,6 +3605,75 @@ print(p.a,p.b)
         self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"abc abc\n")
         self.assertNotIn(b"flat native scalar/unique-text product result",self.command("lower").stdout)
 
+    def test_flat_native_packed_list_product_results(self):
+        self.source("""
+dataclass Inner { list(int) values; str name }
+dataclass Outer { int n; Inner item; list(uint8) small; tainted str text }
+noinline make(int n,tainted str text) {return Outer(n,Inner([n,n+1],"ok"),[(uint8)n,(uint8)9],copy(text))}
+noinline relay(int n,tainted str text) {return make(n,text)}
+run(){text=read_line(stdin);p=relay(7,text);print(p.n,p.item.values,p.item.name,p.small,p.text,text)}
+run()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"abc\n").stdout,b"7 [7, 8] ok [7, 9] abc abc\n")
+            report=self.command("lower",*flags).stdout
+            for name in (b"make",b"relay"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI, flat native unique packed-list product result",report)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"rt_move_unique_packed",b"rt_move_unique_whole_text",b"rt_release_unique_packed_frame"):
+                self.assertIn(b"<"+helper+b">",asm)
+            for helper in (b"rt_result",b"rt_copy",b"rt_drop",b"rt_move",b"rt_copy_packed",b"rt_drop_packed",
+                           b"rt_move_packed",b"rt_copy_whole_text",b"rt_drop_whole_text"):
+                self.assertNotIn(b"<"+helper+b">",asm)
+        self.source("""
+class Pair { int n; list(int) values }
+noinline make(int n){return Pair(n,[n,n+1,n+2])}
+p=make(7)
+p.values.append(10)
+p.values[0]=6
+print(p.n,p.values)
+""")
+        self.assertEqual(self.command("run").stdout,b"7 [6, 8, 9, 10]\n")
+        self.assertIn(b"native indexed store, statically unique owner",self.command("lower").stdout)
+        self.assertIn(b"flat native unique packed-list product result",self.command("lower").stdout)
+        self.source("""
+dataclass Pair { int n; list(int) values }
+noinline make(int n){return Pair(n,[n,n+1,n+2])}
+noinline measure(Pair p){return p.n+p.values.sum()}
+print(measure(make(7)))
+""")
+        self.assertEqual(self.command("run").stdout,b"31\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline make, typed argument frame ABI, flat native unique packed-list product result",report)
+        self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments",report)
+        self.source("""
+dataclass Pair { int n; list(int) values; list(int) others }
+noinline make(int n){a=[n,n+1];k=10%n;b=[k,k+1];return Pair(k,a,b)}
+noinline run(int n){p=make(n);print(p.values,p.others);return p.n}
+match run(3) {ok(v)=>print(v) panic(e)=>print(e)}
+match run(0) {ok(v)=>print(v) panic(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run").stdout,b"[3, 4] [1, 2]\n1\nDivisionByZero\n")
+        self.assertIn(b"flat native unique packed-list product result",self.command("lower").stdout)
+        self.source("""
+dataclass Pair { int n; list(int) values }
+noinline make(int n){print(n);return Pair(n,[n,n+1,n+2])}
+make(4)
+p=make(7)
+print(p.n,p.values)
+""")
+        self.assertEqual(self.command("run").stdout,b"4\n7\n7 [7, 8, 9]\n")
+        self.assertEqual(self.command("lower").stdout.count(b"flat native unique packed-list product result"),2)
+        self.source("""
+dataclass Pair { list(int) a; list(int) b }
+noinline make(int n){xs=[n,n+1];return Pair(xs,xs)}
+p=make(7)
+print(p.a,p.b)
+""")
+        self.assertEqual(self.command("run").stdout,b"[7, 8] [7, 8]\n")
+        self.assertNotIn(b"flat native unique packed-list product result",self.command("lower").stdout)
+
     def test_unique_multi_origin_borrowed_piece_results(self):
         self.source("""
 noinline choose(tainted str a,tainted str b,bool left) {

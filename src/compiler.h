@@ -747,7 +747,7 @@ struct Instance {
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
-    uint64_t typed_product_text, typed_product_owned; /* native header leaves; owned is a compile-time subset */
+    uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage, *row_plan;
@@ -795,6 +795,10 @@ static inline bool typed_text_argument(Instance *i, int index) {
 
 static inline bool typed_text_span_argument(Instance *i, int index) {
     return typed_text_argument(i, index) && (i->typed_text_spans & (UINT64_C(1) << index));
+}
+
+static inline uint64_t typed_product_result_mask(const Instance *i) {
+    return i->typed_product_text | i->typed_product_lists;
 }
 
 static inline uint64_t typed_pair_arguments(Instance *i) {

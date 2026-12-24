@@ -543,6 +543,28 @@ run() {{
 }}
 run()
 """,f"{110*loops} xabc yabc\n".encode(),b"xabc\nyabc\n"),
+        "native-flat-packed-list-product-result": Case(f"""
+dataclass Pair {{ int n; list(int) values }}
+noinline make(int n) {{return Pair(n,[n,n+1,n+2])}}
+noinline relay(int n) {{return make(n)}}
+tainted int64 total=0
+for i in 1..{loops} {{p=relay(i&1);total+=p.n+p.values.sum()}}
+print(total)
+""",f"{3*loops+4*((loops+1)//2)}\n".encode()),
+        "native-flat-mixed-list-product-result": Case(f"""
+dataclass Inner {{ list(int) values; str name }}
+dataclass Outer {{ int n; Inner item; list(uint8) small; tainted str text }}
+noinline make(int n,tainted str text) {{return Outer(n,Inner([n,n+1],"ok"),[(uint8)n,(uint8)9],copy(text))}}
+noinline relay(int n,tainted str text) {{return make(n,text)}}
+noinline measure(Outer p) {{return p.n+p.item.values.sum()+p.item.name.len()+p.small.len()+p.text.len()}}
+run() {{
+    text=read_line(stdin)
+    tainted int64 total=0
+    for i in 1..{loops} {{p=relay(i&1,text);total+=measure(p)}}
+    print(total,text)
+}}
+run()
+""",f"{8*loops+3*((loops+1)//2)} abc\n".encode(),b"abc\n"),
         "native-flat-owned-product-result": Case(f"""
 dataclass Pair {{ int n; tainted str text }}
 noinline make(int n,tainted str text) {{return Pair(n,copy(text))}}

@@ -877,7 +877,7 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
 static bool typed_register_packet(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
     unsigned words = callee->typed_register_arguments;
-    if (!words || callee->typed_product_text) return false;
+    if (!words || typed_product_result_mask(callee)) return false;
     if (op->pins || op->dispatch || op->tail) fatal("invalid typed register packet");
     int slot = op->a;
     if (callee->arguments == 1) {
@@ -3520,7 +3520,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     case FINISH:
-        if (op->a && e->function->typed_product_text) {
+        if (op->a && typed_product_result_mask(e->function)) {
             // The caller owns a flat payload of native words. An ignored
             // result has no storage and needs no destruction for static text.
             result_address(e);
@@ -3529,12 +3529,27 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             branch(e, 0x84, discard);
             for (int j = 0; j < e->function->results; ++j) {
                 int slot = op->a + j;
-                if (e->function->typed_product_text & (UINT64_C(1) << j))
-                    whole_text_pointer(e, AX, slot);
+                uint64_t bit = UINT64_C(1) << j;
+                unsigned offset = (unsigned)typed_argument_packet_offset(e->function->typed_product_lists, (size_t)j);
+                if (e->function->typed_product_lists & bit) {
+                    unsigned source = displacement(e, slot);
+                    frame_access(e, 0x8b, AX, source);
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SI, AX, offset);
+                    frame_access(e, 0x8b, AX, source + sizeof(uint64_t));
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SI, AX, offset + sizeof(uint64_t));
+                    // Transfer both packed words, leaving the callee empty.
+                    encode(e, 0x31, 0xc0);
+                    frame_access(e, 0x89, AX, source);
+                    frame_access(e, 0x89, AX, source + sizeof(uint64_t));
+                    continue;
+                }
+                if (e->function->typed_product_text & bit) whole_text_pointer(e, AX, slot);
                 else load_scalar(e, AX, slot);
                 encode(e, 0x48, 0x89);
-                address_bytes(e, SI, AX, (unsigned)j * sizeof(uint64_t));
-                if (e->function->typed_product_owned & (UINT64_C(1) << j)) {
+                address_bytes(e, SI, AX, offset);
+                if (e->function->typed_product_owned & bit) {
                     // Ownership crosses the ABI exactly once. The frame's
                     // ordinary unique cleanup must not free that word.
                     encode(e, 0x31, 0xc0);
@@ -3802,8 +3817,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             bool direct = typed_argument_direct(e->function, op);
             unsigned argument_bytes = direct ? 0 : (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
                                                                                          (size_t)op->callee->arguments);
-            bool product = op->callee->typed_product_text && op->dst;
-            unsigned reserve = argument_bytes + (product ? (unsigned)typed_argument_bytes((unsigned)op->callee->results) : 0);
+            bool product = typed_product_result_mask(op->callee) && op->dst;
+            unsigned reserve = argument_bytes + (product ? (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results) : 0);
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
                 fatal("invalid typed argument frame");
             adjust_frame(e, reserve, true);
@@ -3843,7 +3858,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     encode(e, 0x48, 0x8d);
                     address_bytes(e, SP, SI, argument_bytes);
                 } else if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result ||
-                            op->callee->typed_piece_result || op->callee->typed_product_text) && !op->dst)
+                            op->callee->typed_piece_result || typed_product_result_mask(op->callee)) && !op->dst)
                     load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
@@ -3862,18 +3877,22 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 branch(e, 0x85, failed);
                 // Move any owned leaves first, so helper clobbers cannot
                 // destroy scalar register homes published by this result.
-                for (uint64_t bits = op->callee->typed_product_owned; bits; bits &= bits - 1) {
+                uint64_t managed = op->callee->typed_product_owned | op->callee->typed_product_lists;
+                for (uint64_t bits = managed; bits; bits &= bits - 1) {
                     unsigned index = (unsigned)__builtin_ctzll(bits);
+                    unsigned offset = (unsigned)typed_argument_packet_offset(op->callee->typed_product_lists, index);
                     address(e, DI, op->dst + (int)index);
                     encode(e, 0x48, 0x8d);
-                    address_bytes(e, SP, SI, argument_bytes + index * sizeof(uint64_t));
-                    helper(e, rt_move_unique_whole_text);
+                    address_bytes(e, SP, SI, argument_bytes + offset);
+                    helper(e, op->callee->typed_product_lists & (UINT64_C(1) << index) ?
+                              rt_move_unique_packed : rt_move_unique_whole_text);
                 }
                 for (int j = 0; j < op->callee->results; ++j) {
-                    if (op->callee->typed_product_owned & (UINT64_C(1) << j)) continue;
+                    if (managed & (UINT64_C(1) << j)) continue;
                     int slot = op->dst + j;
+                    unsigned offset = (unsigned)typed_argument_packet_offset(op->callee->typed_product_lists, (size_t)j);
                     encode(e, 0x48, 0x8b);
-                    address_bytes(e, SP, AX, argument_bytes + (unsigned)j * sizeof(uint64_t));
+                    address_bytes(e, SP, AX, argument_bytes + offset);
                     store_scalar(e, slot, AX);
                 }
                 encode(e, 0x31, 0xc0);

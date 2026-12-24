@@ -70,14 +70,18 @@ int main(void) {
     // when the arguments can be addressed directly (no argument copy).
     size_t argument_bytes = (nondet_uint64_t() & 1) ? bytes : 0;
     size_t result_slots = (size_t)(nondet_uint64_t() % 65);
-    size_t reserved = argument_bytes + typed_argument_bytes(result_slots);
+    uint64_t result_pairs = nondet_uint64_t();
+    if (result_slots < 64) result_pairs &= (UINT64_C(1) << result_slots) - 1;
+    size_t reserved = argument_bytes + typed_argument_packet_bytes(result_pairs, result_slots);
     assert(reserved >= argument_bytes && reserved % 16 == 0);
-    assert(reserved <= typed_argument_bytes(128 + 64));
+    assert(reserved <= typed_argument_bytes(128 + 128));
     size_t result_slot = (size_t)(nondet_uint64_t() % 64);
     if (result_slot < result_slots) {
-        size_t offset = argument_bytes + typed_argument_offset(result_slot);
-        assert(offset >= argument_bytes && offset + sizeof(uint64_t) <= reserved);
+        size_t offset = argument_bytes + typed_argument_packet_offset(result_pairs, result_slot);
+        size_t width = sizeof(uint64_t) * (1 + ((result_pairs >> result_slot) & 1));
+        assert(offset >= argument_bytes && offset + width <= reserved);
         assert(offset % sizeof(uint64_t) == 0);
+        assert(offset + width == argument_bytes + typed_argument_packet_offset(result_pairs, result_slot + 1));
     }
     uint64_t high = UINT64_C(1) << 63;
     assert(typed_argument_packet_word(high, 63) == 63);

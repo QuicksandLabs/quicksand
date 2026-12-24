@@ -56,6 +56,42 @@ static void static_piece_result_transfer(void) {
     assert(previous.references == 7 && temporary.references == 19 && result.references == 42);
 }
 
+/* Two owned packed fields use disjoint pointer/count pairs. A failed or
+ * discarded product never publishes a field into the caller's frame. */
+static void packed_product_result_transfer(void) {
+    Allocation previous = {.references = 7}, left = {.references = 19}, right = {.references = 42};
+    objects[0] = &previous;
+    objects[1] = &left;
+    objects[2] = &right;
+    for (unsigned j = 0; j < 3; ++j) reclaimed[j] = 0;
+    PackedList caller[3] = {{&previous,2},{0},{0}};
+    PackedList callee[2] = {{&left,4},{&right,6}}, packet[2] = {{0}};
+    bool success = (nondet_unsigned() & 1) != 0;
+    bool wanted = (nondet_unsigned() & 1) != 0;
+    if (success && wanted)
+        for (unsigned j = 0; j < 2; ++j) {
+            packet[j] = callee[j];
+            callee[j] = (PackedList){0};
+        }
+    rt_release_unique_packed_frame(callee, 2);
+    if (success && wanted)
+        for (unsigned j = 0; j < 2; ++j)
+            rt_move_unique_packed(&caller[j], &packet[j]);
+    assert(!packet[0].allocation && !packet[0].length && !packet[1].allocation && !packet[1].length);
+    if (success && wanted) {
+        assert(caller[0].allocation == &left && caller[0].length == 4);
+        assert(caller[1].allocation == &right && caller[1].length == 6);
+        assert(reclaimed[0] == 1 && reclaimed[1] == 0 && reclaimed[2] == 0);
+    } else {
+        assert(caller[0].allocation == &previous && caller[0].length == 2 && !caller[1].allocation);
+        assert(reclaimed[0] == 0 && reclaimed[1] == 1 && reclaimed[2] == 1);
+    }
+    check_unique(caller);
+    rt_release_unique_packed_frame(caller, 3);
+    for (unsigned j = 0; j < 3; ++j) assert(reclaimed[j] == 1);
+    assert(previous.references == 7 && left.references == 19 && right.references == 42);
+}
+
 int main(void) {
     Allocation a = {.references = 7}, b = {.references = 19}, c = {.references = 42};
     objects[0] = &a;
@@ -90,5 +126,6 @@ int main(void) {
     rt_release_unique_packed_frame(slots, 3);
     for (unsigned j = 0; j < 3; ++j) assert(reclaimed[j] == 1);
     static_piece_result_transfer();
+    packed_product_result_transfer();
     return 0;
 }
