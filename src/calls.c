@@ -562,12 +562,17 @@ Ref perform_call(Check *s, Node *n) {
         return result;
     }
     Binding *b = saved.binding;
-    if (!b->abort || b->abort_instance != s->instance)
+    bool paused = s->resumable && b->abort && b->abort_instance != s->instance;
+    if (!paused && (!b->abort || b->abort_instance != s->instance))
         unsupported(n->name, "an operation whose handler arm may not resume, performed outside the apply block's own body");
     Token *t = n->name;
     if (arm->drops) {
         invoke_values(s, n, arm, (Ref){0}, args);
         leave_handler_arm(s, saved);
+        if (paused) {
+            resumable_abort(s, t, b, n->name);
+            return reference(0, NEVER);
+        }
         for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
             if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
         leave_guards(s, t, b->abort_guards);
@@ -592,10 +597,13 @@ Ref perform_call(Check *s, Node *n) {
     jump(s, t, PROPAGATE, 0, handler);
     bind_label(s, absent);
     emit(s, t, CATCH, 0, 0, 0, 0);
-    for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
-        if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
-    leave_guards(s, t, b->abort_guards);
-    jump(s, t, JUMP, 0, b->abort);
+    if (paused) resumable_abort(s, t, b, n->name);
+    else {
+        for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
+            if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
+        leave_guards(s, t, b->abort_guards);
+        jump(s, t, JUMP, 0, b->abort);
+    }
     bind_label(s, resumed);
     return kept;
 }

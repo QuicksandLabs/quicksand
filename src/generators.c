@@ -1258,6 +1258,23 @@ void resumable_start(Check *s, Function *step) {
     }
 }
 
+static const uint64_t FRAME_ABORTED = UINT64_MAX - 1;
+
+bool resumable_abort(Check *s, Token *site, Binding *b, Token *operation) {
+    Function *f = s->instance->function->resumable;
+    unsigned j = 0;
+    while (j < 8 && f->abort_bindings[j] && f->abort_bindings[j] != b) ++j;
+    if (j == 8) unsupported(site, "a stored generator stopped by this many handler arms that may not resume");
+    f->abort_bindings[j] = b;
+    f->abort_operations[j] = operation;
+    for (Check *c = s; c; c = c->paused_caller)
+        for (Variable *v = c->vars; v; v = v->next)
+            if (linear(v->ref.type)) emit(s, site, END_BINDING, v->ref.slot, 0, 0, 0);
+    frame_store(s, site, FRAME_STATE, constant(s, site, I64, FRAME_ABORTED - j));
+    emit(s, site, FINISH, 0, 0, 0, VOID);
+    return true;
+}
+
 static void finish_frame(Check *s, Token *site) {
     frame_store(s, site, FRAME_STATE, constant(s, site, I64, UINT64_MAX));
     emit(s, site, FINISH, 0, 0, 0, VOID);
@@ -1463,7 +1480,20 @@ static Ref pull_paused(Check *s, Token *site, Variable *variable) {
     Node callee = {.kind = IDENT, .token = step->name};
     Node call = {.kind = CALL, .token = site, .a = &callee};
     invoke_values(s, &call, step, (Ref){0}, args);
-    return field_ref(variable->ref, frame_record(f)->fields[FRAME_STATE]);
+    Ref state = field_ref(variable->ref, frame_record(f)->fields[FRAME_STATE]);
+    for (unsigned j = 0; j < 8 && f->abort_bindings[j]; ++j) {
+        Binding *b = active_abort(s, f->abort_operations[j]);
+        if (!b) continue;
+        Label *running = label();
+        Ref aborted = constant(s, site, I64, FRAME_ABORTED - j);
+        emit(s, site, IF_COMPARE, 0, state.slot, aborted.slot, I64 | (NE << 8))->target = running;
+        for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
+            if (linear(v->ref.type)) emit(s, site, END_BINDING, v->ref.slot, 0, 0, 0);
+        leave_guards(s, site, b->abort_guards);
+        jump(s, site, JUMP, 0, b->abort);
+        bind_label(s, running);
+    }
+    return state;
 }
 
 Variable *paused_variable(Check *s, Node *n) {

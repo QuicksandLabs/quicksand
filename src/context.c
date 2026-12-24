@@ -490,6 +490,15 @@ static bool handled_outside(Check *s, Token *operation) {
     return here && here == entry;
 }
 
+Binding *active_abort(Check *s, Token *operation) {
+    Binding *b = NULL;
+    HandlerArm *arm = s->program->contexts ? handler_arm(s->context, operation, &b) : NULL;
+    if (!arm || !arm->function->abortive) return NULL;
+    if (!b->abort || b->abort_instance != s->instance)
+        unsupported(operation, "pulling a stored generator whose handler arm may not resume, outside that arm's apply block");
+    return b;
+}
+
 bool aborts_here(Check *s) {
     for (Rule *r = s->program->contexts && s->context ? s->context->handlers : NULL; r; r = r->next)
         if (r->binding->abort && r->binding->abort_instance == s->instance) return true;
