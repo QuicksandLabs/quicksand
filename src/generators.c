@@ -1,4 +1,5 @@
 #include "check.h"
+#include "pointers.h"
 #include "context.h"
 #include "usage.h"
 
@@ -1079,22 +1080,54 @@ static bool only_yields(Function *f, Node *n, unsigned depth) {
     return true;
 }
 
+static bool held_param(Function *f, int i) {
+    Type type = f->params[i].type;
+    return (i || !f->receiver || !instance_method(f)) && type && !pointer_type(type) && !f->params[i].reference &&
+           (string(type) || (type & LIST));
+}
+
 void prepare_generator(Program *program, Function *f, int depth) {
     if (f->yield_typed || program->contexts || f->scheme || f->contracts || f->rest || f->keywords || f->heap ||
         f->stack || f->recursion)
         return;
     for (int i = 0; i < f->count; ++i)
-        if (!f->params[i].type || !frame_param(f, i)) return;
+        if (!f->params[i].type || (!frame_param(f, i) && !held_param(f, i))) return;
     if (!only_yields(f, f->body, 0)) return;
     paused_body(f->body, 0);
     f->driven = true;
     Function *step = generator_step(f);
-    Type types[1] = {step->params[0].type};
+    Type types[MAX_ARGS];
+    for (int j = 0; j < step->count && j < MAX_ARGS; ++j) types[j] = step->params[j].type;
     specialize(program, step, types, depth);
 }
 
+static Record *value_record(Function *f) {
+    Record *frame = frame_record(f);
+    if (f->frame_value) return f->frame_value;
+    int held = 0;
+    for (int i = 0; i < f->count; ++i) held += held_param(f, i);
+    if (!held) return f->frame_value = frame;
+    Record *r = f->frame_value = new_record(NULL, named_token(f->name, format("%s generator value", f->name->text)));
+    r->generator = f;
+    r->fields = allocate((size_t)(frame->count + held) * sizeof(Field));
+    memcpy(r->fields, frame->fields, (size_t)frame->count * sizeof(Field));
+    r->count = frame->count;
+    for (int i = 0; i < f->count; ++i)
+        if (held_param(f, i)) r->fields[r->count++] = (Field){.name = f->params[i].name, .type = f->params[i].type};
+    r->defined = true;
+    value_slots(r->type);
+    return r;
+}
+
+static Field *held_field(Function *f, int i) {
+    Record *r = value_record(f);
+    for (int j = frame_record(f)->count; j < r->count; ++j)
+        if (r->fields[j].name == f->params[i].name) return &r->fields[j];
+    return NULL;
+}
+
 Type generator_type(Function *f) {
-    return frame_record(f)->type;
+    return value_record(f)->type;
 }
 
 Function *generator_of(Type type) {
@@ -1324,7 +1357,7 @@ static void store_cells(Check *s, Token *site, Ref frame, Record *record_of, int
     }
 }
 
-static Ref fill_frame(Check *s, Node *call, Function *f, Token *name, Token ***held_out, int *passed) {
+static Ref fill_frame(Check *s, Node *call, Function *f) {
     Token *site = call->kind == METHOD ? call->name : call->a->token;
     if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion)
         unsupported(f->name, "a generic, constrained or limited stored generator");
@@ -1332,14 +1365,13 @@ static Ref fill_frame(Check *s, Node *call, Function *f, Token *name, Token ***h
     paused_body(f->body, 0);
     f->driven = true;
     generator_step(f);
-    Record *frame = frame_record(f);
-    Ref result = reference(slots(s, site, value_slots(frame->type)), frame->type);
+    Record *frame = frame_record(f), *whole = value_record(f);
+    Ref result = reference(slots(s, site, value_slots(whole->type)), whole->type);
     for (int j = 0; j < frame->count; ++j) {
         Ref field = field_ref(result, frame->fields[j]);
         emit(s, site, CONSTANT, field.slot, 0, 0, 0);
     }
     int count = 0;
-    Token **held = allocate((size_t)(f->count + 1) * sizeof(Token *));
     if (call->kind == METHOD) {
         Ref self = value(s, call->a, UNKNOWN);
         Record *r = record(self.type);
@@ -1354,23 +1386,18 @@ static Ref fill_frame(Check *s, Node *call, Function *f, Token *name, Token ***h
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to a generator function");
         if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
         Param *param = &f->params[count];
-        bool held_kind = name && param->type && !pointer_type(param->type) && (string(param->type) || (param->type & LIST));
-        if (!param->type || param->reference || param->value || param->shape || (!frame_param(f, count) && !held_kind))
-            unsupported(param->name, name ? "a stored generator parameter other than a declared number, bool, record, string or list"
-                                          : "a generator value whose function takes something other than a number, bool or record of them");
+        if (!param->type || param->reference || param->value || param->shape || (!frame_param(f, count) && !held_param(f, count)))
+            unsupported(param->name, "a stored generator parameter other than a declared number, bool, record, string or list");
         Ref v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
         if (frame_param(f, count)) store_cells(s, arg->token, result, frame, param_cell(f, count), v, param->type);
         else {
-            Token *hidden = named_token(arg->token, format("%s argument %d", name->text, count));
-            Ref copy = snapshot(s, hidden, v, true);
-            Ref kept = local_slot(s, hidden, copy);
-            declare(s, hidden, kept, true)->parameter = true;
-            held[(*passed)++] = hidden;
+            Ref copy = snapshot(s, arg->token, v, true), field = field_ref(result, *held_field(f, count));
+            for (int k = 0; k < value_slots(param->type); ++k)
+                emit(s, arg->token, COPY, field.slot + k, copy.slot + k, 0, k ? I64 : param->type);
         }
         ++count;
     }
     if (count != f->count) error(call->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
-    if (held_out) *held_out = held;
     return result;
 }
 
@@ -1380,13 +1407,10 @@ bool bind_paused_generator(Check *s, Node *assignment, Token *name) {
     Function *f = yielding_function(s, call);
     if (!f) return false;
     if (assignment->type) unsupported(name, "a declared type on a stored generator");
-    Token **held = NULL;
-    int passed = 0;
-    Ref binding = fill_frame(s, call, f, name, &held, &passed);
+    Ref binding = fill_frame(s, call, f);
     binding.known = false;
     Variable *var = declare(s, name, binding, false);
     var->stepper = generator_step(f);
-    var->stepper_args = passed ? held : NULL;
     return true;
 }
 
@@ -1395,14 +1419,21 @@ static Ref pull_paused(Check *s, Token *site, Variable *variable) {
     Node target = {.kind = IDENT, .token = variable->name};
     Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = variable->name};
     Ref args[MAX_ARGS];
-    bool fixed = variable->immutable;
-    variable->immutable = false;
-    args[0] = value(s, &address, UNKNOWN);
-    variable->immutable = fixed;
-    for (int j = 1; j < step->count; ++j) {
-        if (!variable->stepper_args) error(site, "this generator keeps a list or string argument outside its value");
-        Node held = {.kind = IDENT, .token = variable->stepper_args[j - 1]};
-        args[j] = value(s, &held, UNKNOWN);
+    Record *frame = frame_record(f);
+    if (value_record(f) == frame) {
+        bool fixed = variable->immutable;
+        variable->immutable = false;
+        args[0] = value(s, &address, UNKNOWN);
+        variable->immutable = fixed;
+    } else {
+        args[0] = reference(slots(s, site, 1), borrow_pointer_type(frame->type, 0, false, false));
+        include_pointer(&args[0].pointer, (Pointer){.root = variable});
+        emit(s, site, POINTER_ADDRESS, args[0].slot, variable->ref.slot, 0, frame->type);
+        remember_pointer(s, site, args[0].slot, args[0].pointer);
+        variable->used = variable->changed = true;
+        int at = 1;
+        for (int i = 0; i < f->count; ++i)
+            if (held_param(f, i)) args[at++] = field_ref(variable->ref, *held_field(f, i));
     }
     Node callee = {.kind = IDENT, .token = step->name};
     Node call = {.kind = CALL, .token = site, .a = &callee};
@@ -1445,8 +1476,7 @@ Ref next_paused_generator(Check *s, Node *n, Variable *variable) {
 }
 
 Ref generator_value(Check *s, Node *call, Function *f) {
-    int passed = 0;
-    return fill_frame(s, call, f, NULL, NULL, &passed);
+    return fill_frame(s, call, f);
 }
 
 static void paused_loop(Check *s, Node *n, Variable *variable);

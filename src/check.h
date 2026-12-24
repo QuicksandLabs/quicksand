@@ -62,7 +62,6 @@ typedef struct Variable {
     Function *bound;
     struct StoredGenerator *generator;
     Function *stepper;
-    Token **stepper_args;
 } Variable;
 
 typedef enum { LIST_ITERATE, LIST_ASSIGN, LIST_RESIZE } ListUse;

@@ -403,12 +403,31 @@ for v in w { print(v) }
 print(sum(grid.all()))
 """, "0\n1\n2\n10\n11\n12\n203\n305\n408\n36\n")
 
+    def test_generator_values_keep_list_and_string_arguments(self):
+        self.output("""
+evens(list(int) xs, str tag) {
+    for x in xs { if (x % 2 == 0) { perform Yield(x + tag.len()) } }
+}
+pick(list(int) xs) { return evens(xs, "") }
+show(g) { for x in g { print(x) } }
+make() {
+    mut d = [1, 2, 3]
+    let g = pick(d)
+    d.append(8)
+    return g
+}
+let g = evens([1, 2, 4], "ab")
+let h = g
+show(h)
+show(evens([6, 7, 8], ""))
+for x in g { print("again", x) }
+mut m = make()
+print(m.next() ?? -1)
+print(m.next() ?? -1)
+""", "4\n6\n6\n8\nagain 4\nagain 6\n2\n-1\n")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
-        self.reject("evens(list(int) xs) {\n    for x in xs { perform Yield(x) }\n}\nlet g = evens([1])\nlet h = g\n",
-                    "a stored generator that keeps a list or string argument is only consumed by a for loop or next()")
-        self.reject("evens(list(int) xs) {\n    for x in xs { perform Yield(x) }\n}\nshow(g) { for x in g { print(x) } }\n"
-                    "show(evens([1]))\n", "a generator value whose function takes something other than a number, bool or record of them")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
                     "for x in g { print(x) }\n", "a loop other than a counted range or a named list")
         self.reject("gen(int n) {\n    let xs = [n, 2]\n    for x in xs { perform Yield(x) }\n}\nlet g = gen(1)\n"

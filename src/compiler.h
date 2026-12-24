@@ -245,7 +245,7 @@ struct Function {
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined;
     Function *resumable, *step;
-    struct Record *frame;
+    struct Record *frame, *frame_value;
     Type yield_type;
     bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;
