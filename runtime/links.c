@@ -1,9 +1,5 @@
-#include "runtime.h"
-
-typedef struct NodeBlock {
-    uintptr_t *previous;
-    uintptr_t next;
-} NodeBlock;
+#include "pages.h"
+#include "node_chain.h"
 
 typedef struct StoredNode {
     NodeBlock block;
@@ -11,28 +7,20 @@ typedef struct StoredNode {
     void (*dispose)(struct StoredNode *);
 } StoredNode;
 
-_Static_assert(sizeof(NodeBlock) == 16 && sizeof(StoredNode) == 32, "node payload alignment");
-
-static void prepend(uintptr_t *head, NodeBlock *block) {
-    block->next = *head;
-    block->previous = head;
-    if (block->next) ((NodeBlock *)block->next)->previous = &block->next;
-    *head = (uintptr_t)block;
-}
+_Static_assert(sizeof(StoredNode) == 32, "node payload alignment");
 
 static void unlink_block(NodeBlock *block) {
-    if (block->next) ((NodeBlock *)block->next)->previous = block->previous;
-    *block->previous = block->next;
-    reclaim((Allocation *)(void *)((unsigned char *)(void *)block - sizeof(Allocation)));
+    node_chain_remove(block);
+    reclaim_unique(allocation_of_payload(block));
 }
 
 static int close_nodes(State *s, void *out, void *payload) {
     NodeAnchor *head = payload;
     (void)s;
     (void)out;
-    while (head->plain) unlink_block((NodeBlock *)(uintptr_t)head->plain);
+    while (head->plain) unlink_block(head->plain);
     while (head->owned) {
-        StoredNode *node = (StoredNode *)(uintptr_t)head->owned;
+        StoredNode *node = (StoredNode *)head->owned;
         node->dispose(node);
     }
     return OK;
@@ -49,13 +37,13 @@ void rt_nodes_close(State *s, NodeAnchor *anchor) {
 }
 
 ScalarNumber rt_node_new(State *s, NodeAnchor *anchor, unsigned bytes) {
-    Allocation *allocation = acquire(s, sizeof(NodeBlock) + bytes);
+    Allocation *allocation = acquire_unique(s, sizeof(NodeBlock) + bytes);
     if (!allocation) {
         failure(s, E_MEMORY);
         return (ScalarNumber){.reason = E_MEMORY};
     }
     NodeBlock *block = (NodeBlock *)(void *)allocation->data;
-    prepend(&anchor->plain, block);
+    node_chain_prepend(&anchor->plain, block);
     __builtin_memset(block + 1, 0, bytes);
     return (ScalarNumber){.bits = (uintptr_t)(block + 1)};
 }
@@ -84,13 +72,13 @@ static void dispose_node(StoredNode *node) {
 }
 
 ScalarNumber rt_node_new_owned(State *s, NodeAnchor *anchor, const NodeLayout *layout, unsigned bytes) {
-    Allocation *allocation = acquire(s, sizeof(StoredNode) + bytes);
+    Allocation *allocation = acquire_unique(s, sizeof(StoredNode) + bytes);
     if (!allocation) {
         failure(s, E_MEMORY);
         return (ScalarNumber){.reason = E_MEMORY};
     }
     StoredNode *node = (StoredNode *)(void *)allocation->data;
-    prepend(&anchor->owned, &node->block);
+    node_chain_prepend(&anchor->owned, &node->block);
     node->layout = layout;
     node->dispose = dispose_node;
     __builtin_memset(node + 1, 0, bytes);

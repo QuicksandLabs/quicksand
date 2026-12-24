@@ -2,10 +2,7 @@
 
 void release_unique_packed(PackedList list) {
     Allocation *owner = list.allocation;
-    if (!owner || (owner->extent & STACK_ALLOCATION)) return;
-    Region *region = allocation_region(owner);
-    if (region) region->drop(region, owner);
-    else reclaim_local(owner);
+    if (owner) reclaim_unique(owner);
 }
 
 void rt_drop_unique_packed(PackedList *list) {

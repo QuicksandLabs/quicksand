@@ -1,4 +1,5 @@
-#include "runtime.h"
+#include "pages.h"
+#include "node_chain.h"
 #include "group.h"
 #include "text_edit_api.h"
 #include "header_list_api.h"
@@ -418,11 +419,43 @@ static void arena_lifetime(State *s) {
     assert(!s->heap);
 }
 
+static void unique_region_storage(State *s) {
+    Duty outer = {0}, inner = {0};
+    assert(!rt_enter_region(s, &outer, 65536, SCOPE_POOL));
+    allocation_of_payload(s->region)->references = UINT32_C(0x8000002a);
+    for (unsigned j = 0; j < 1024; ++j) {
+        Allocation *a = acquire_unique(s, 27), *b = acquire_unique(s, 27);
+        assert(a && b);
+        a->references = UINT32_C(0x8000002a);
+        b->references = 0;
+        memset(b->data, 0x5a, 27);
+        reclaim_unique(a);
+        Allocation *c = acquire_unique(s, 27);
+        assert(c && c != b);
+        c->references = UINT32_C(0x8000002a);
+        for (unsigned k = 0; k < 27; ++k) assert(b->data[k] == 0x5a);
+        reclaim_unique(c);
+        reclaim_unique(b);
+        assert(!s->region->used);
+    }
+    assert(!rt_enter_region(s, &inner, 0, SCOPE_ARENA));
+    allocation_of_payload(s->region)->references = UINT32_C(0x8000002a);
+    Allocation *a = acquire_unique(s, 6000);
+    assert(a);
+    a->references = UINT32_C(0x8000002a);
+    reclaim_unique(a);
+    rt_exit_scope(s, &inner);
+    assert(!s->region->used);
+    rt_exit_scope(s, &outer);
+    assert(!s->region && !s->heap && !s->frame->duties);
+}
+
 static void regions(State *s) {
     Frame frame = {0};
     s->frame = &frame;
     pool_churn(s);
     arena_lifetime(s);
+    unique_region_storage(s);
     Duty node = {0};
     uint64_t cap = SIZE_MAX;
     assert(rt_enter_region(s, &node, cap, SCOPE_POOL) == ERROR);
@@ -4110,6 +4143,7 @@ static void linked_nodes(void) {
                 ScalarNumber created = rt_node_new(&s, &anchor, 24);
                 assert(!created.reason && created.bits);
                 nodes[j] = created.bits;
+                allocation_of_payload((unsigned char *)(uintptr_t)nodes[j] - sizeof(NodeBlock))->references = UINT32_C(0x8000002a);
                 assert(!(nodes[j] & 7));
                 uint64_t *payload = (uint64_t *)nodes[j];
                 assert(!payload[0] && !payload[1] && !payload[2]);

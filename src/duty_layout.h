@@ -7,6 +7,7 @@
 enum { DUTY_WORDS = 3, NODE_ANCHOR_WORDS = 5, WORK_SCOPE_WORDS = 4 };
 
 struct State;
+struct NodeBlock;
 typedef int (*CleanupEntry)(struct State *, void *, void *);
 
 typedef struct Duty {
@@ -17,7 +18,7 @@ typedef struct Duty {
 
 typedef struct {
     Duty duty;
-    uintptr_t plain, owned;
+    struct NodeBlock *plain, *owned;
 } NodeAnchor;
 
 _Static_assert(sizeof(Duty) == DUTY_WORDS * sizeof(uint64_t) && offsetof(Duty, next) == 0 &&

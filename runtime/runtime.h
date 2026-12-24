@@ -254,7 +254,6 @@ _Static_assert(offsetof(Value, length) == 16, "dynamic table offset");
 _Static_assert(sizeof(Allocation) == ALLOCATION_HEADER, "allocation metadata size");
 
 #define MANAGED_LIST UINT32_C(0x80000000)
-#define SCOPED_ALLOCATION UINT32_C(0x40000000)
 
 _Static_assert(MAX_HEAP <= ALLOCATION_PAYLOAD && MAX_STACK <= ALLOCATION_PAYLOAD, "allocation flags");
 

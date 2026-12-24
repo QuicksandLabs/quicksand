@@ -82,6 +82,13 @@ Page *pop_page(State *root, PageCache *cache);
 void link_page(PageCache *cache, Page *page);
 void reclaim_local(Allocation *p);
 
+static inline void reclaim_unique(Allocation *p) {
+    if (p->extent & STACK_ALLOCATION) return;
+    Region *region = allocation_region(p);
+    if (region) region->drop(region, p);
+    else reclaim_local(p);
+}
+
 static inline Allocation *allocation_of_payload(void *payload) {
     return (Allocation *)((unsigned char *)payload - offsetof(Allocation, data));
 }

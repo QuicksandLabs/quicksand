@@ -41,5 +41,14 @@ int main(void) {
     assert(((size_t)1 << order) >= pooled);
     assert(order == POOL_MIN_ORDER || ((size_t)1 << (order - 1)) < pooled);
     assert((order > POOL_MAX_ORDER) == (pooled > MAX_HEAP));
+    if (pooled <= MAX_HEAP) {
+        size_t block = (size_t)1 << order;
+        uint32_t live = scoped_extent(block);
+        assert((live & SCOPED_ALLOCATION) != 0);
+        assert((live & ALLOCATION_PAYLOAD) == block - ALLOCATION_ALIGNMENT);
+        size_t neighbor = nondet_size_t();
+        if (neighbor <= MAX_HEAP) assert(!pool_buddy_free(live, neighbor));
+        assert(pool_buddy_free((uint32_t)block, block));
+    }
     return 0;
 }

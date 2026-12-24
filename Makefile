@@ -315,7 +315,7 @@ RUNTIME_TEST = tests/runtime.c tests/tables.c tests/samples.c tests/trial.c test
 
 RUNTIME_HEADERS = $(wildcard runtime/*.h) src/parallel.h src/table_layout.h src/row_layout.h src/number_text.h src/unicode.h src/text_edit.h src/search.h src/text_view_list_layout.h src/heap_layout.h \
 	src/types.h src/numeric.h src/native_fma.h src/native_integer.h src/native_machine.h src/cpu.h src/sample_layout.h \
-	src/trial_layout.h src/foreign.h src/task_layout.h src/duty_layout.h
+	src/trial_layout.h src/foreign.h src/task_layout.h src/duty_layout.h src/node_chain.h
 
 build/placement-test: tests/numa.c $(NUMA) $(RUNTIME_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -DQS_NUMA -Iruntime $(filter %.c %.o,$^) -Wl,--wrap=linux_call -o $@

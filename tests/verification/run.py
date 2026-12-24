@@ -19,8 +19,10 @@ FRAMAC = ["frama-c", "-machdep", "x86_64", "-cpp-extra-args=-Isrc"]
 RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
-    ("Adjacent cleanup-duty cancellation", "Lean abstract head/other-cell/state preservation for an uninterrupted fresh-node track/consume pair; bounded C checks of native duty push, arbitrary removal, reinsert and ordered pop with adjacent canaries",
+    ("Adjacent cleanup-duty cancellation", "Lean abstract head/other-cell/state preservation for an uninterrupted fresh-node track/consume pair; bounded C checks of native duty push, arbitrary removal, reinsert and ordered pop with adjacent canaries; native linked-node backpointer maintenance and independent chains",
      "Prove the compiler adjacency, liveness and arbitrary-length chain invariants"),
+    ("Unique region and node allocation backing", "Bounded C block geometry and disjoint live scoped extent/free buddy marker checks; native pointer chain invariants at each removal position; direct C pool, nested arena and node lifetime tests with poisoned unused reference words",
+     "Refine allocator fragmentation, regional lifetime and every managed field ownership transition against the source checker"),
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
     ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, outcome forwarding/replacement bits and quantity point-operation rules, Lean ordered tuple-label compatibility, continuing-branch definite assignment, latent task outcomes, and contravariant callable-field application within homogeneous records; Lean borrow qualifier preservation and bounded C shared pointer-type projection; copy snapshot frontier arithmetic; bounded header-cell index and relative bounds with no ownership mutation and unique cell replacement with failure preservation", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
@@ -85,6 +87,8 @@ def commands(tool, large):
         yield [*checked, "tests/verification/frames.c"]
         for remove in range(4):
             yield [*checked, "-D", f"DUTY_REMOVE={remove}", "tests/verification/duty_chain.c"]
+        for remove in range(3):
+            yield [*checked, "-D", f"NODE_REMOVE={remove}", "tests/verification/node_chain.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", str(14 if large else 12), "--quiet", "--multi-property",
                "-D", f"ALIAS_PCS={6 if large else 5}", "tests/verification/risc_copy_alias.c"]

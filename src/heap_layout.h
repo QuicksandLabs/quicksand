@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define STACK_ALLOCATION UINT32_C(0x20000000)
+#define SCOPED_ALLOCATION UINT32_C(0x40000000)
 #define ALLOCATION_PAYLOAD (STACK_ALLOCATION - 1)
 
 enum {
@@ -18,7 +19,7 @@ enum {
 #else
     DIRECT_PREFIX = LOCAL_DIRECT_PREFIX,
 #endif
-    POOL_MIN_ORDER = 5, POOL_MAX_ORDER = 28, REGION_HEADER = 88, RADIX_LIMIT = 1024
+    POOL_MIN_ORDER = 5, POOL_MAX_ORDER = 28, REGION_HEADER = 80, RADIX_LIMIT = 1024
 };
 
 /*@ requires \valid(length);
@@ -116,6 +117,14 @@ static inline size_t heap_block_bytes(size_t payload) {
 
 static inline unsigned pool_order(size_t bytes) {
     return bytes <= (1u << POOL_MIN_ORDER) ? POOL_MIN_ORDER : 64u - (unsigned)__builtin_clzll(bytes - 1);
+}
+
+static inline uint32_t scoped_extent(size_t bytes) {
+    return (uint32_t)(bytes - ALLOCATION_ALIGNMENT) | SCOPED_ALLOCATION;
+}
+
+static inline bool pool_buddy_free(uint32_t extent, size_t bytes) {
+    return extent == bytes;
 }
 
 static inline size_t pool_prefix(void) {

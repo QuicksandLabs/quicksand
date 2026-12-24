@@ -1,4 +1,4 @@
-#include "runtime.h"
+#include "pages.h"
 #ifdef QS_ASAN
 #include <sanitizer/asan_interface.h>
 #endif
@@ -10,14 +10,14 @@ enum {
 
 typedef struct Hole {
     struct Hole *next;
-    uint32_t references, bytes;
+    uint32_t reserved, bytes;
     struct Hole *prev;
 } Hole;
 
 typedef struct {
     Region allocator;
     Region *parent;
-    Allocation *storage, *chunks;
+    Allocation *chunks;
     unsigned char *area;
     size_t available, count;
     unsigned depth;
@@ -27,7 +27,7 @@ typedef struct {
 
 _Static_assert(sizeof(Storage) == REGION_HEADER, "region header size");
 _Static_assert(sizeof(Hole) <= MIN_BLOCK, "free block linkage");
-_Static_assert(offsetof(Hole, references) == sizeof(Region *), "free block tag");
+_Static_assert(offsetof(Hole, bytes) == sizeof(Region *) + offsetof(Allocation, extent), "free block size");
 _Static_assert(sizeof(Region *) + sizeof(Allocation) == ALLOCATION_ALIGNMENT, "allocation prefix");
 _Static_assert((1u << MAX_ORDER) == MAX_HEAP, "pool ceiling");
 
@@ -88,9 +88,9 @@ static void give_pool(Storage *r, Allocation *p) {
         size_t sibling = offset ^ bytes;
         if (sibling + bytes > r->available) break;
         unsigned char *base = r->area + sibling;
-        uint32_t marker[2];
-        move_bytes(marker, base + sizeof(Region *), sizeof(marker));
-        if (marker[0] || marker[1] != bytes) break;
+        uint32_t extent;
+        move_bytes(&extent, base + offsetof(Hole, bytes), sizeof(extent));
+        if (!pool_buddy_free(extent, bytes)) break;
         unlink_hole(r, i, (Hole *)(void *)base);
         if (sibling < offset) offset = sibling;
         bytes *= 2;
@@ -115,7 +115,7 @@ static bool extend_arena(State *s, Storage *r, size_t needed) {
     Allocation *block = NULL;
     s->region = r->parent;
     while (!block) {
-        if (reservation(r->parent, wanted) <= room) block = acquire(s, wanted);
+        if (reservation(r->parent, wanted) <= room) block = acquire_unique(s, wanted);
         if (wanted == minimum) break;
         wanted = minimum;
     }
@@ -155,7 +155,7 @@ static Allocation *take_region(State *s, size_t payload) {
     r->allocator.used += bytes;
     ++r->count;
     Allocation *p = (Allocation *)(void *)(base + sizeof(Region *));
-    p->extent = (uint32_t)(bytes - ALLOCATION_ALIGNMENT) | SCOPED_ALLOCATION;
+    p->extent = scoped_extent(bytes);
     return p;
 }
 
@@ -163,9 +163,9 @@ static void free_region(Storage *r) {
     while (r->chunks) {
         Allocation *block = r->chunks;
         move_bytes(&r->chunks, block->data, sizeof(r->chunks));
-        reclaim(block);
+        reclaim_unique(block);
     }
-    reclaim(r->storage);
+    reclaim_unique(allocation_of_payload(r));
 }
 
 static void drop_region(Region *region, Allocation *p) {
@@ -192,11 +192,11 @@ int rt_enter_region(State *s, Duty *node, uint64_t capacity, unsigned kind) {
     if (depth > REGION_DEPTH || capacity > MAX_HEAP) return failure(s, E_MEMORY);
     bool pool = kind == SCOPE_POOL;
     size_t prefix = pool ? pool_prefix() : rounded(sizeof(Storage));
-    Allocation *storage = acquire(s, prefix + (pool ? (size_t)capacity : 0));
+    Allocation *storage = acquire_unique(s, prefix + (pool ? (size_t)capacity : 0));
     if (!storage) return failure(s, E_MEMORY);
     Storage *r = (Storage *)(void *)storage->data;
     *r = (Storage){.allocator = {0, pool ? capacity : MAX_HEAP, take_region, drop_region},
-                   .parent = s->region, .depth = depth, .pool = pool, .storage = storage};
+                   .parent = s->region, .depth = depth, .pool = pool};
     if (pool) {
         r->area = storage->data + prefix;
         r->available = (size_t)capacity & ~(size_t)(MIN_BLOCK - 1);
