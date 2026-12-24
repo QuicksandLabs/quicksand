@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: next_count: no alloc
 
 int? lookup(bool present, int value) {

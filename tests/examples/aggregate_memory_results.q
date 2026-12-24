@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // CHECK: <sample>
 struct Point { int64 x; int64 y }
 struct Sample { Point p; double weight; int label }

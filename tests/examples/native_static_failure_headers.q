@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: literal: no alloc
 // EXPECT: choose: frame <= 224
 noinline literal(int n) { if n < 0 { panic("static") }; return n }

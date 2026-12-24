@@ -25,7 +25,8 @@ typedef struct RFunction {
     Label entry, success, leave;
     RSlot *slots;
     RArgument *args;
-    unsigned incoming, outgoing, saved, frame;
+    Type *arg_types;
+    unsigned incoming, outgoing, saved, frame, result_words;
     bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
 } RFunction;
 
