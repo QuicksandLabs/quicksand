@@ -2532,3 +2532,41 @@ for p in all { print(p.0, p.1(1)) }
 class TupleFunctions(CompilerCase):
     def test_tuples_hold_function_values(self):
         self.output(TUPLE_FUNCTIONS, "5\ndown 9\nup 11\nup 1 6\ndown -1 4\nsame 0 5\nup 2\ndown 0\nsame 1\n")
+
+
+GENERIC_FUNCTION_FIELDS = """
+generic T
+dataclass Rule { str name; T limit; fn(T, T) -> bool panic check }
+
+generic T
+failures(list(Rule(T)) rules, T v) {
+    mut list(str) out = []
+    for r in rules {
+        if !r.check(v, r.limit) { out.append(r.name) }
+    }
+    return out
+}
+
+below(int v, int limit) { return v < limit }
+
+mut list(Rule(int)) rules = [Rule("max", 10, below)]
+rules.append(Rule("min", 3, (v, limit) { return v >= limit }))
+print(failures(rules, 2), failures(rules, 12), failures(rules, 5))
+let ratio = Rule("ratio", 0.5, (v, limit) { return v <= limit })
+print(ratio.check(0.25, ratio.limit), ratio.check(0.75, ratio.limit))
+"""
+
+
+class GenericFunctionFields(CompilerCase):
+    def test_generic_records_hold_function_values(self):
+        self.output(GENERIC_FUNCTION_FIELDS, "[min] [max] []\ntrue false\n")
+
+    def test_rejections(self):
+        for source, message in [
+            ("generic T\ndataclass Only { fn(T) -> bool panic f }\nsmall(int v) { return v < 3 }\no = Only(small)\nprint(o.f(1))",
+             "cannot infer type argument 'T' for Only"),
+            ("generic T\ndataclass R { T v; fn(T) -> bool panic f }\nr = R(1, (str x) { return x == \"a\" })\nprint(r.f(1))",
+             "takes str, but fn(int) -> bool panic passes int"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)

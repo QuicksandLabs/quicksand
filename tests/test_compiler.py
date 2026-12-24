@@ -995,8 +995,20 @@ scan(int n) {
 scan(4)
 match scan(3) { panic(e) => print(e) }
 """, "11\n12\n21\n22\n11\n12\n21\nLoopBoundExceeded\n")
-        self.reject("mut n = 0\nfor v in (x for x in 1..2 for y in 1..2) invariant n >= 0 { n += v }",
-                    "an invariant on a loop over more than one for clause")
+        self.output("""
+count_pairs(int n) {
+    mut seen = 0
+    for p in ((a, b) for a in 1..n for b in a..n) invariant seen >= 0 { seen += 1 }
+    return seen
+}
+limited(int n) {
+    mut seen = 0
+    for p in ((a, b) for a in 1..n for b in 1..n) invariant seen < 3 { seen += 1 }
+    return seen
+}
+print(count_pairs(3), count_pairs(0), limited(1))
+match limited(2) { panic(e) => print(e) ok(v) => print(v) }
+""", "6 0 1\nInvariantFailed\n")
 
     def test_eager_comprehensions_consume_generators_in_order(self):
         source = """

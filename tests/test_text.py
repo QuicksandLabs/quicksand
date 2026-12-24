@@ -682,10 +682,22 @@ print(str(a).len(), str(t) == "(1, a)")
              "Box(s=Empty(), xs=[3], ok=true, w=0.25)|(1, a)|(2,)\n"
              "Box(s=Circle(r=3), xs=[1, 2], ok=true, w=1.5)\n45 true\n")
 
+    def test_lists_of_records_convert_like_print(self):
+        self.output("""
+dataclass P { str name; int age }
+let ps = [P("a", 1), P("b", 2)]
+print(str(ps))
+print(f"people: {ps}!")
+let grid = [[P("x", 0)], [], [P("y", 1), P("z", 2)]]
+print(str(grid), f"{[(1, "q")]}")
+let empty = ps[0:0]
+print(str(empty), str(ps) == f"{ps}")
+""", "[P(name=a, age=1), P(name=b, age=2)]\npeople: [P(name=a, age=1), P(name=b, age=2)]!\n"
+     "[[P(name=x, age=0)], [], [P(name=y, age=1), P(name=z, age=2)]] [(1, q)]\n[] true\n")
+
     def test_aggregate_conversion_errors(self):
         for source, message in [
-            ('dataclass P { int x }\nps = [P(1)]\nprint(str(ps))', "converting a list of records to a string"),
-            ('dataclass P { int x }\nps = [P(1)]\nprint(f"{ps}")', "interpolating a list of records"),
+            ('k = 2\nf = (int x) { return x + k }\nfs = [(1, f)]\nprint(str(fs))', "cannot format a function value"),
             ('k = 2\nf = (int x) { return x + k }\nprint(str(f))', "cannot format a function value"),
             ('k = 2\nf = (int x) { return x + k }\nt = (1, f)\nprint(f"{t}")', "cannot format a function value"),
         ]:

@@ -194,12 +194,51 @@ static Ref aggregate_text(Check *s, Token *t, Ref v) {
     return concatenate(s, t, parts, at, STR | taint, false);
 }
 
+static Token *text_token(Token *site, TokenKind kind, const char *text) {
+    Token *token = allocate(sizeof(Token));
+    *token = *site;
+    token->kind = kind;
+    token->text = (char *)text;
+    token->length = (uint32_t)strlen(text);
+    return token;
+}
+
+static Ref record_list_text(Check *s, Token *t, Ref v) {
+    Variable *scope = s->vars;
+    unsigned depth = 0;
+    for (Variable *at = s->vars; at; at = at->next)
+        if (at->name->text[0] == 't' && !strncmp(at->name->text, "text source", 11)) ++depth;
+    Token *source = text_token(t, NAME, format("text source %u", depth));
+    Token *item = text_token(t, NAME, format("text item %u", depth));
+    declare(s, source, v, true);
+    Node *nodes = allocate(9 * sizeof(Node));
+    Node *callee = nodes, *read = nodes + 1, *argument = nodes + 2, *call = nodes + 3, *list = nodes + 4;
+    Node *comprehension = nodes + 5, *separator = nodes + 6, *joiner = nodes + 7, *join = nodes + 8;
+    *callee = (Node){.kind = IDENT, .token = text_token(t, NAME, "str")};
+    *read = (Node){.kind = IDENT, .token = item};
+    *argument = (Node){.kind = ARGUMENT, .token = item, .a = read};
+    *call = (Node){.kind = CALL, .token = t, .a = callee, .b = argument};
+    *list = (Node){.kind = IDENT, .token = source};
+    *comprehension = (Node){.kind = COMPREHENSION, .token = t, .mode = BUILD_LIST, .a = call, .b = list, .name = item};
+    *separator = (Node){.kind = LITERAL, .token = text_token(t, STRING, ", ")};
+    *joiner = (Node){.kind = ARGUMENT, .token = t, .a = separator};
+    *join = (Node){.kind = METHOD, .token = t, .a = comprehension, .name = text_token(t, NAME, "join"), .b = joiner};
+    Ref joined = value(s, join, UNKNOWN);
+    leave(s, scope);
+    Ref parts[3] = {literal_part(s, t, "["), joined, literal_part(s, t, "]")};
+    return concatenate(s, t, parts, 3, STR | (v.type & TAINT), false);
+}
+
+static bool record_leaf_list(Type type) {
+    return (type & LIST) && (record(list_leaf(type)) != NULL) && !callable_view_rule(list_leaf(type));
+}
+
 Ref format_value(Check *s, Token *t, Ref v) {
     v = refined_value(v);
     if (quantity(v.type)) return quantity_format(s, t, v);
     if (pointer_type(v.type)) error(t, "cannot format a safe pointer, dereference it first");
     Type type = unqualified(v.type), taint = v.type & TAINT;
-    if (row_record(type)) unsupported(t, "converting a list of records to a string");
+    if (record_leaf_list(type)) return record_list_text(s, t, v);
     if (record(type) || vector_type(type)) return aggregate_text(s, t, v);
     if (v.known) {
         if (type == BOOL) return text_value(s, t, ASCII | taint, v.bits ? "true" : "false", v.bits ? 4 : 5);
@@ -229,7 +268,7 @@ Ref interpolate(Check *s, Node *n) {
         v = refined_value(v);
         Quantity *q = quantity(v.type);
         if (q) v = quantity_scalar(v);
-        if (row_record(v.type)) unsupported(part->token, "interpolating a list of records");
+        if (record_leaf_list(unqualified(v.type))) v = format_value(s, part->token, v);
         if (record(v.type) || vector_type(v.type)) v = format_value(s, part->token, v);
         if ((v.known && !string(v.type)) || unqualified(v.type) == (LIST | UTF16) || list_depth(v.type) > 1 || table_type(v.type))
             v = format_value(s, part->token, v);

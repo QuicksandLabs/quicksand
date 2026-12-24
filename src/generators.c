@@ -7,13 +7,26 @@ typedef struct GeneratorCapture {
     struct GeneratorCapture *next;
 } GeneratorCapture;
 
+enum { MAX_CLAUSES = 8 };
+
+typedef struct {
+    Node *clause;
+    Type item, counter;
+    Ref index, end, active, current, source;
+} ClauseState;
+
 typedef struct StoredGenerator {
     Type item, result;
     Node *expression;
     Ref index, end, active, source;
     Token *source_name;
     GeneratorCapture *captures, *last_capture;
+    Variable *upstream;
+    uint8_t table;
     unsigned count;
+    ClauseState *clauses;
+    unsigned clause_count;
+    Ref alive, started;
 } StoredGenerator;
 
 static Ref local_slot(Check *s, Token *site, Ref value) {
@@ -27,8 +40,9 @@ static void capture(Check *s, StoredGenerator *state, Token *name) {
         if (is(name, at->name->text)) return;
     Variable *v = lookup(s, name, false);
     if (!v || v->generator || v->owner || v->collection || v->payload ||
-        (!integer(v->ref.type) && !floating(v->ref.type) && unqualified(v->ref.type) != BOOL))
-        unsupported(name, "capturing a name other than a number or bool variable in a stored generator");
+        (!integer(v->ref.type) && !floating(v->ref.type) && unqualified(v->ref.type) != BOOL &&
+         !byte_string(v->ref.type)))
+        unsupported(name, "capturing a name other than a number, bool or string variable in a stored generator");
     v->generator_capture = true;
     if (state->count == MAX_ARGS) error(name, "too many captures in a stored generator");
     GeneratorCapture *entry = allocate(sizeof(*entry));
@@ -39,12 +53,25 @@ static void capture(Check *s, StoredGenerator *state, Token *name) {
     ++state->count;
 }
 
+static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index, unsigned depth);
+
+static bool closed_arguments(Check *s, StoredGenerator *state, Node *arguments, Token *index, unsigned depth) {
+    for (Node *part = arguments; part; part = part->next)
+        if (part->name || part->mode) return false;
+    for (Node *part = arguments; part; part = part->next) check_closed(s, state, part->a, index, depth + 1);
+    return true;
+}
+
 static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index, unsigned depth) {
     if (!n) return;
     if (depth >= MAX_DEPTH) error(n->token, "stored generator expression too deep");
     switch (n->kind) {
     case IDENT:
         if (is(n->token, index->text)) return;
+        for (unsigned j = 0; j < state->clause_count; ++j)
+            if (is(n->token, state->clauses[j].clause->name->text)) return;
+        for (Node *extra = state->expression ? state->expression->d : NULL; extra; extra = extra->next)
+            if (is(n->token, extra->token->text)) return;
         capture(s, state, n->token);
         return;
     case LITERAL:
@@ -61,19 +88,24 @@ static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index
         check_closed(s, state, n->a, index, depth + 1);
         for (Node *part = n->b; part; part = part->next) check_closed(s, state, part->a, index, depth + 1);
         return;
+    case INTERPOLATE:
+        for (Node *part = n->a; part; part = part->next)
+            if (part->kind != LITERAL || (part->token->kind != PART && part->token->kind != TAIL))
+                check_closed(s, state, part, index, depth + 1);
+        return;
     case TUPLE:
-        for (Node *part = n->a; part; part = part->next) {
-            if (part->name) break;
-            check_closed(s, state, part->a, index, depth + 1);
-        }
-        if (n->a && n->a->name) break;
+        if (!closed_arguments(s, state, n->a, index, depth)) break;
+        return;
+    case FIELD:
+        check_closed(s, state, n->a, index, depth + 1);
+        return;
+    case METHOD:
+        check_closed(s, state, n->a, index, depth + 1);
+        if (!closed_arguments(s, state, n->b, index, depth)) break;
         return;
     case CALL:
         if (n->a->kind != IDENT || lookup(s, n->a->token, false)) break;
-        for (Node *part = n->b; part; part = part->next) {
-            if (part->name || part->mode) break;
-            check_closed(s, state, part->a, index, depth + 1);
-        }
+        if (!closed_arguments(s, state, n->b, index, depth)) break;
         return;
     default:
         break;
@@ -88,7 +120,21 @@ static Check generator_scope(Check *s, StoredGenerator *state, Token *index, Ref
     scope.receivers = (ReceiverRange){0};
     for (GeneratorCapture *at = state->captures; at; at = at->next)
         declare(&scope, at->name, at->value, true)->parameter = true;
-    declare(&scope, index, value, true)->parameter = true;
+    Node *extra = state->expression ? state->expression->d : NULL;
+    if (!extra) {
+        declare(&scope, index, value, true)->parameter = true;
+        return scope;
+    }
+    Record *r = record(value.type);
+    int count = 1;
+    for (Node *name = extra; name; name = name->next) ++count;
+    if (!r || !r->tuple) error(extra->token, "multiple generator variables require a source of tuples");
+    if (r->count != count) error(extra->token, "expected %d generator variables for this tuple", r->count);
+    for (int j = 0; j < count; ++j) {
+        Token *name = j ? extra->token : index;
+        if (j) extra = extra->next;
+        if (!is(name, "_")) declare(&scope, name, field_ref(value, r->fields[j]), true)->parameter = true;
+    }
     return scope;
 }
 
@@ -110,12 +156,187 @@ static Type result_type(Check *s, StoredGenerator *state, Node *generator, Type 
     check.unevaluated = true;
     check.handler = NULL;
     check.handled = 0;
-    Ref probe = reference(slots(&check, generator->name, 1), item);
+    Ref probe = reference(slots(&check, generator->name, value_slots(item)), item);
     Check scope = generator_scope(&check, state, generator->name, probe);
     if (generator->c) predicate(&scope, generator->c);
     Type result = value(&scope, generator->a, UNKNOWN).type;
     if (!plain_yield(result))
         unsupported(generator->a->token, "a stored generator yield other than numbers, bools, strings and plain records or tuples of them");
+    return result;
+}
+
+static Check clause_scope(Check *s, StoredGenerator *state, unsigned upto, const Ref *currents) {
+    Check scope = *s;
+    scope.vars = NULL;
+    scope.loans = NULL;
+    scope.receivers = (ReceiverRange){0};
+    for (GeneratorCapture *at = state->captures; at; at = at->next)
+        declare(&scope, at->name, at->value, true)->parameter = true;
+    for (unsigned j = 0; j < upto; ++j)
+        if (!is(state->clauses[j].clause->name, "_"))
+            declare(&scope, state->clauses[j].clause->name, currents[j], true)->parameter = true;
+    return scope;
+}
+
+static Variable *clause_list(Check *s, Node *range) {
+    Variable *list = range->kind == IDENT ? lookup(s, range->token, false) : NULL;
+    Type type = list ? list->ref.type & ~(Type)TAINT : 0;
+    if (!list || list->generator || list->owner || list->collection || list_depth(type) != 1 || view_list(type) ||
+        !plain_yield(element(type)))
+        return NULL;
+    return list;
+}
+
+static void start_clause(Check *s, Check *scope, ClauseState *c, Token *site) {
+    Node *range = c->clause->b;
+    if (c->source.type) {
+        int length = slots(s, site, 1);
+        emit(s, site, READ_BINDING, 0, c->source.slot, 0, 0);
+        emit(s, site, LENGTH, length, c->source.slot, 0, 0);
+        Ref count = convert(s, site, reference(length, I32), I64, false);
+        Ref zero = constant(s, site, I64, 0), one = constant(s, site, I64, 1);
+        emit(s, site, COPY, c->index.slot, zero.slot, 0, I64);
+        emit(s, site, COPY, c->end.slot, math_op(s, site, SUB, count, one).slot, 0, I64);
+        emit(s, site, COPY, c->active.slot, compare(s, site, LT, zero, count).slot, 0, BOOL);
+        return;
+    }
+    Ref lo = value(scope, range->a, UNKNOWN), hi = value(scope, range->b, UNKNOWN);
+    Type item = type_concrete_join(lo.type, hi.type, range->token);
+    if (item != c->item) error(range->token, "stored generator clause type changed");
+    lo = convert(s, range->token, lo, c->counter, false);
+    hi = convert(s, range->token, hi, c->counter, false);
+    emit(s, site, COPY, c->index.slot, lo.slot, 0, c->counter);
+    emit(s, site, COPY, c->end.slot, hi.slot, 0, c->counter);
+    emit(s, site, COPY, c->active.slot, compare(s, site, LE, lo, hi).slot, 0, BOOL);
+}
+
+static void bind_clause_generator(Check *s, Node *assignment, unsigned count) {
+    Node *generator = assignment->b;
+    Token *name = assignment->a->token;
+    if (count > MAX_CLAUSES) unsupported(generator->token, "more than 8 for clauses in a stored generator");
+    StoredGenerator *state = allocate(sizeof(*state));
+    state->expression = generator;
+    state->clauses = allocate(count * sizeof(ClauseState));
+    Node *clause = generator;
+    for (unsigned j = 0; j < count; ++j, clause = clause->a) {
+        if (clause->d || is(clause->name, "_"))
+            unsupported(clause->token, "destructuring in a stored generator with several for clauses");
+        if (lookup(s, clause->name, false)) error(clause->name, "cannot shadow '%s'", clause->name->text);
+        for (unsigned k = 0; k < j; ++k)
+            if (is(clause->name, state->clauses[k].clause->name->text))
+                error(clause->name, "duplicate generator variable '%s'", clause->name->text);
+        state->clauses[j].clause = clause;
+        state->clause_count = j + 1;
+        Variable *list = clause_list(s, clause->b);
+        if (clause->b->kind != RANGE && !list)
+            unsupported(clause->token, "a for clause in a stored generator other than one over an integer range or a named list");
+        if (list) {
+            list->generator_capture = true;
+            list->used = true;
+            state->clauses[j].source = list->ref;
+            state->clauses[j].item = element(list->ref.type);
+            state->clauses[j].counter = I64;
+        } else {
+            check_closed(s, state, clause->b->a, clause->name, 0);
+            check_closed(s, state, clause->b->b, clause->name, 0);
+        }
+        check_closed(s, state, clause->c, clause->name, 0);
+    }
+    Node *value_node = clause;
+    check_closed(s, state, value_node, generator->name, 0);
+    Instance scratch = {.function = s->instance->function, .slots = s->instance->slots};
+    Check check = *s;
+    check.instance = &scratch;
+    check.unevaluated = true;
+    check.handler = NULL;
+    check.handled = 0;
+    Ref probes[MAX_CLAUSES];
+    for (unsigned j = 0; j < count; ++j) {
+        ClauseState *c = &state->clauses[j];
+        if (!c->source.type) {
+            Check scope = clause_scope(&check, state, j, probes);
+            Ref lo = value(&scope, c->clause->b->a, UNKNOWN), hi = value(&scope, c->clause->b->b, UNKNOWN);
+            c->item = type_concrete_join(lo.type, hi.type, c->clause->b->token);
+            if (!integer(c->item) || (c->item & TAINT))
+                error(c->clause->b->token, "expected untainted integer range endpoints");
+            c->counter = width(c->item) < 64 ? I64 : c->item;
+        }
+        probes[j] = reference(slots(&check, c->clause->name, value_slots(c->item)), c->item);
+        if (c->clause->c) {
+            Check filter = clause_scope(&check, state, j + 1, probes);
+            predicate(&filter, c->clause->c);
+        }
+    }
+    Check scope = clause_scope(&check, state, count, probes);
+    state->result = value(&scope, value_node, UNKNOWN).type;
+    if (!plain_yield(state->result))
+        unsupported(value_node->token, "a stored generator yield other than numbers, bools, strings and plain records or tuples of them");
+    for (unsigned j = 0; j < count; ++j) {
+        ClauseState *c = &state->clauses[j];
+        c->index = reference(slots(s, name, 1), c->counter);
+        c->end = reference(slots(s, name, 1), c->counter);
+        c->active = local_slot(s, name, constant(s, name, BOOL, 0));
+        c->current = reference(slots(s, name, value_slots(c->item)), c->item);
+    }
+    Ref none[1] = {{0}};
+    Check outer = clause_scope(s, state, 0, none);
+    start_clause(s, &outer, &state->clauses[0], name);
+    state->alive = local_slot(s, name, constant(s, name, BOOL, 1));
+    state->started = local_slot(s, name, constant(s, name, BOOL, 0));
+    Variable *variable = declare(s, name, reference(state->alive.slot, UNKNOWN), true);
+    variable->generator = state;
+    emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
+}
+
+static Ref pull_clauses(Check *s, Token *site, StoredGenerator *state, Label *empty) {
+    unsigned count = state->clause_count;
+    Label *next[MAX_CLAUSES] = {0}, *done = label();
+    for (unsigned j = 0; j < count; ++j) next[j] = label();
+    Ref currents[MAX_CLAUSES];
+    for (unsigned j = 0; j < count; ++j) currents[j] = state->clauses[j].current;
+    jump(s, site, IF_FALSE, state->alive.slot, empty);
+    emit(s, site, CONSTANT, state->alive.slot, 0, 0, 0);
+    jump(s, site, IF_FALSE, state->started.slot, next[0]);
+    jump(s, site, JUMP, 0, next[count - 1]);
+    Ref result = {0};
+    for (unsigned j = 0; j < count; ++j) {
+        ClauseState *c = &state->clauses[j];
+        bind_label(s, next[j]);
+        charge_work(s, site);
+        Label *more_label = label(), *have = label();
+        jump(s, site, IF_TRUE, c->active.slot, have);
+        jump(s, site, JUMP, 0, j ? next[j - 1] : empty);
+        bind_label(s, have);
+        if (c->source.type) {
+            emit(s, site, READ_BINDING, 0, c->source.slot, 0, 0);
+            if (row_record(c->source.type)) {
+                Ref row = row_get(s, site, c->source, c->index.slot, 0, false);
+                emit(s, site, COPY, c->current.slot, row.slot, 0, c->item);
+            } else emit(s, site, GET, c->current.slot, c->source.slot, c->index.slot, list_info(c->source.type));
+        } else emit(s, site, COPY, c->current.slot, c->index.slot, 0, c->item);
+        Ref more = compare(s, site, NE, c->index, c->end);
+        emit(s, site, COPY, c->active.slot, more.slot, 0, BOOL);
+        jump(s, site, IF_FALSE, more.slot, more_label);
+        Ref one = constant(s, site, c->counter, 1);
+        emit(s, site, MATH, c->index.slot, c->index.slot, one.slot, c->counter | (ADD << 8));
+        bind_label(s, more_label);
+        Check scope = clause_scope(s, state, j + 1, currents);
+        if (c->clause->c) branch_condition(&scope, c->clause->token, IF_FALSE, c->clause->c, next[j], 0);
+        if (j + 1 < count) {
+            start_clause(s, &scope, &state->clauses[j + 1], site);
+            jump(s, site, JUMP, 0, next[j + 1]);
+        } else {
+            Node *value_node = c->clause->a;
+            Ref yielded = value(&scope, value_node, UNKNOWN);
+            if (yielded.type != state->result) error(site, "stored generator result type changed");
+            result = local_slot(s, site, yielded);
+            Ref yes = constant(s, site, BOOL, 1);
+            emit(s, site, COPY, state->alive.slot, yes.slot, 0, BOOL);
+            emit(s, site, COPY, state->started.slot, yes.slot, 0, BOOL);
+            jump(s, site, JUMP, 0, done);
+        }
+    }
+    bind_label(s, done);
     return result;
 }
 
@@ -127,18 +348,81 @@ void bind_range_generator(Check *s, Node *assignment) {
     if (assignment->type || assignment->bound || assignment->name || assignment->row_layout ||
         (assignment->mode && assignment->mode != 1))
         unsupported(name, "an annotated or reassignable stored generator binding");
+    unsigned clauses = 1;
+    for (Node *clause = generator->a; clause && clause->kind == FOR_CLAUSE; clause = clause->a) ++clauses;
+    if (clauses > 1) {
+        bind_clause_generator(s, assignment, clauses);
+        return;
+    }
     Node *range = generator->b;
+    Node *keyed = range->kind == METHOD && !range->b && range->a->kind == IDENT &&
+                  (is(range->name, "items") || is(range->name, "values") || is(range->name, "keys")) ? range->a : range;
+    Variable *dictionary = keyed->kind == IDENT ? lookup(s, keyed->token, false) : NULL;
+    if (dictionary && (!table_type(dictionary->ref.type) || dictionary->generator || dictionary->owner ||
+                       dictionary->collection || (keyed != range && !table_item(dictionary->ref.type) &&
+                                                  !is(range->name, "keys"))))
+        dictionary = NULL;
+    if (dictionary) {
+        bool pairs = keyed != range && is(range->name, "items");
+        bool values = keyed != range && is(range->name, "values");
+        Type key = table_key(dictionary->ref.type) | table_taint(dictionary->ref.type);
+        Type item = table_item(dictionary->ref.type) | table_taint(dictionary->ref.type);
+        if (!plain_yield(key) || ((pairs || values) && !plain_yield(item)))
+            unsupported(generator->token, "a stored generator over a dictionary whose keys or values are not numbers, bools or strings");
+        if (pairs != (generator->d != NULL) || (generator->d && generator->d->next))
+            error(generator->token, "dictionary items() requires a key and a value binding");
+        if (lookup(s, generator->name, false)) error(generator->name, "cannot shadow '%s'", generator->name->text);
+        StoredGenerator *state = allocate(sizeof(*state));
+        state->expression = generator;
+        state->table = pairs ? 3 : values ? 2 : 1;
+        if (pairs) {
+            if (lookup(s, generator->d->token, false))
+                error(generator->d->token, "cannot shadow '%s'", generator->d->token->text);
+            Field fields[2] = {{.type = key}, {.type = item}};
+            state->item = tuple_type(generator->token, fields, 2);
+        } else state->item = values ? item : key;
+        check_closed(s, state, generator->a, generator->name, 0);
+        check_closed(s, state, generator->c, generator->name, 0);
+        dictionary->generator_capture = true;
+        dictionary->used = true;
+        state->source = dictionary->ref;
+        state->source_name = keyed->token;
+        state->result = result_type(s, state, generator, state->item);
+        state->index = local_slot(s, name, constant(s, name, I64, 0));
+        state->active = local_slot(s, name, constant(s, name, BOOL, 1));
+        Variable *variable = declare(s, name, reference(state->index.slot, UNKNOWN), true);
+        variable->generator = state;
+        emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
+        return;
+    }
     Variable *list = range->kind == IDENT ? lookup(s, range->token, false) : NULL;
+    Variable *upstream = list && list->generator ? list : NULL;
     Type element_type = list ? list->ref.type & ~(Type)TAINT : 0;
     bool scalars = list && !list->generator && !list->owner && !list->collection && list_depth(element_type) == 1 &&
-                   (integer(element(element_type)) || floating(element(element_type)) ||
-                    element(element_type) == BOOL);
-    if (generator->d || is(generator->name, "_") || (range->kind != RANGE && !scalars))
-        unsupported(generator->token, "storing a generator other than a scalar over an integer range or a named list");
+                   !view_list(element_type) && plain_yield(element(element_type));
+    if ((generator->d && range->kind == RANGE) || (is(generator->name, "_") && !generator->d) ||
+        (range->kind != RANGE && !scalars && !upstream))
+        unsupported(generator->token,
+                    "storing a generator other than one over an integer range, a named list or another stored generator");
     if (lookup(s, generator->name, false)) error(generator->name, "cannot shadow '%s'", generator->name->text);
     StoredGenerator *state = allocate(sizeof(*state));
+    for (Node *extra = generator->d; extra; extra = extra->next)
+        if (lookup(s, extra->token, false)) error(extra->token, "cannot shadow '%s'", extra->token->text);
+    state->expression = generator;
     check_closed(s, state, generator->a, generator->name, 0);
     check_closed(s, state, generator->c, generator->name, 0);
+    if (upstream) {
+        upstream->used = true;
+        state->upstream = upstream;
+        state->item = upstream->generator->result;
+        state->result = result_type(s, state, generator, state->item);
+        state->expression = generator;
+        state->active = local_slot(s, name, constant(s, name, BOOL, 1));
+        Variable *variable = declare(s, name, reference(state->active.slot, UNKNOWN), true);
+        variable->generator = state;
+        emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
+        return;
+    }
     if (scalars) {
         Ref source = lookup(s, range->token, true)->ref;
         list->generator_capture = true;
@@ -225,22 +509,55 @@ static Ref pull_generator(Check *s, Token *site, Variable *variable, Label *empt
     observe_text_view(s, variable, site);
     emit(s, site, READ_BINDING, 0, variable->ref.slot, 0, 0);
     if (!state->expression) return pull_reverse(s, site, state, empty);
+    if (state->clauses) return pull_clauses(s, site, state, empty);
     Node *generator = state->expression;
     Label *pull = label(), *evaluate = label(), *done = label();
     Label *filtered = generator->c ? label() : NULL;
     bind_label(s, pull);
     jump(s, site, IF_FALSE, state->active.slot, empty);
     charge_work(s, site);
-    Ref item;
-    if (state->source.type) {
-        item = reference(slots(s, site, 1), state->item);
+    Ref item, more;
+    if (state->table) {
+        Ref found = reference(slots(s, site, 1), BOOL);
         emit(s, state->source_name, READ_BINDING, 0, state->source.slot, 0, 0);
-        emit(s, site, GET, item.slot, state->source.slot, state->index.slot, list_info(state->source.type));
-    } else item = local_slot(s, site, reference(state->index.slot, state->item));
-    Ref more = compare(s, site, NE, state->index, state->end);
-    jump(s, site, IF_FALSE, more.slot, evaluate);
-    Ref one = constant(s, site, state->index.type, 1);
-    emit(s, site, MATH, state->index.slot, state->index.slot, one.slot, state->index.type | (ADD << 8));
+        emit(s, site, TABLE_STEP, found.slot, state->source.slot, state->index.slot, 0);
+        Label *present = label();
+        jump(s, site, IF_TRUE, found.slot, present);
+        emit(s, site, CONSTANT, state->active.slot, 0, 0, 0);
+        jump(s, site, JUMP, 0, empty);
+        bind_label(s, present);
+        if (state->table == 3) {
+            Ref key = table_projection(s, site, state->source, state->index.slot, false);
+            Ref value = table_projection(s, site, state->source, state->index.slot, true);
+            Record *pair = record(state->item);
+            item = reference(slots(s, site, pair->slots), state->item);
+            emit(s, site, COPY, item.slot + pair->fields[0].offset, key.slot, 0, key.type);
+            emit(s, site, COPY, item.slot + pair->fields[1].offset, value.slot, 0, value.type);
+        } else item = table_projection(s, site, state->source, state->index.slot, state->table == 2);
+        more = constant(s, site, BOOL, 1);
+    } else if (state->upstream) {
+        if (state->upstream->borrowed) error(site, "a stored generator is already borrowed for iteration");
+        Label *drained = label();
+        item = local_slot(s, site, pull_generator(s, site, state->upstream, drained));
+        more = constant(s, site, BOOL, 1);
+        jump(s, site, JUMP, 0, evaluate);
+        bind_label(s, drained);
+        emit(s, site, CONSTANT, state->active.slot, 0, 0, 0);
+        jump(s, site, JUMP, 0, empty);
+    } else {
+        if (row_record(state->source.type)) {
+            emit(s, state->source_name, READ_BINDING, 0, state->source.slot, 0, 0);
+            item = row_get(s, site, state->source, state->index.slot, 0, false);
+        } else if (state->source.type) {
+            item = reference(slots(s, site, 1), state->item);
+            emit(s, state->source_name, READ_BINDING, 0, state->source.slot, 0, 0);
+            emit(s, site, GET, item.slot, state->source.slot, state->index.slot, list_info(state->source.type));
+        } else item = local_slot(s, site, reference(state->index.slot, state->item));
+        more = compare(s, site, NE, state->index, state->end);
+        jump(s, site, IF_FALSE, more.slot, evaluate);
+        Ref one = constant(s, site, state->index.type, 1);
+        emit(s, site, MATH, state->index.slot, state->index.slot, one.slot, state->index.type | (ADD << 8));
+    }
     bind_label(s, evaluate);
     emit(s, site, CONSTANT, state->active.slot, 0, 0, 0);
     Check scope = generator_scope(s, state, generator->name, item);

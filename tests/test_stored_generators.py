@@ -45,8 +45,8 @@ print(max.next() ?? 0)
         ]:
             with self.subTest(extra=extra):
                 self.reject(prefix + extra, message)
-        self.reject("xs = [[1], [2]]\n" "g = (x for x in xs)", "integer range or a named list")
-        self.reject("g = (x for x in [1, 2])", "integer range or a named list")
+        self.reject("xs = [[1], [2]]\n" "g = (x for x in xs)", "an integer range, a named list or another stored generator")
+        self.reject("g = (x for x in [1, 2])", "an integer range, a named list or another stored generator")
 
 
     def test_stored_range_computation_and_filter_are_lazy(self):
@@ -79,8 +79,8 @@ h = (10 / (n - 2) for n in 1..3 if n != 2)
 print(h.next(), h.next())
 """, "created\n-10.0\nDivisionByZero\ndone\n-10.0 10.0\n")
         self.reject("factor = 2\ng = (n * factor for n in 1..3)\nfactor = 3", "cannot change 'factor' after a stored generator captured it")
-        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "a value other than numbers, bools, strings and plain records or tuples of them")
-        self.reject("t = \"a\"\ng = (t == \"a\" for n in 1..3)", "capturing a name other than a number or bool variable")
+        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "capturing a name other than a number, bool or string variable")
+        self.reject("xs = [1]\ng = (n + xs[0] for n in 1..3)", "a value other than numbers, bools, strings")
         self.reject("g = (n for n in 1..3 if n)", "condition requires bool")
 
 
@@ -163,6 +163,116 @@ labels(int n) {
 
 labels(3)
 """, "item 1\nITEM 2\nITEM 3\nt1 1\nt2 2\n1=1\n2=4\n")
+
+    def test_string_captures_and_interpolation(self):
+        self.output("""
+label(str prefix, int n) {
+    let names = (f"{prefix}-{i}" for i in 1..n if prefix != "")
+    for name in names { print(name) }
+    let unit = " kg"
+    let weights = (str(i * 5) + unit for i in 1..2)
+    print(weights.next() ?? "", weights.next() ?? "", weights.next() ?? "end")
+}
+
+label("box", 3)
+label("", 3)
+""", "box-1\nbox-2\nbox-3\n5 kg 10 kg end\n5 kg 10 kg end\n")
+        self.reject("f() {\n    mut s = \"a\"\n    let g = (s + str(i) for i in 1..2)\n    s = \"b\"\n    print(g.next() ?? \"\")\n}\nf()",
+                    "cannot change 's' after a stored generator captured it")
+
+    def test_generators_chain(self):
+        self.output("""
+pipeline(int n) {
+    let squares = (x * x for x in 1..n)
+    let odd = (q for q in squares if q % 2 == 1)
+    let labels = ("sq " + str(v) for v in odd)
+    print(labels.next() ?? "none")
+    for l in labels { print(l) }
+    print(squares.next() ?? -1, odd.next() ?? -1)
+    let a = (i for i in 1..4)
+    let b = (j * 10 for j in a)
+    print(a.next() ?? 0, b.next() ?? 0, a.next() ?? 0, b.next() ?? 0)
+}
+
+pipeline(5)
+let src = (10 / (n - 2) for n in 1..3)
+let doubled = (v * 2 for v in src)
+print(doubled.next())
+match doubled.next() { panic(e) => print(e) }
+match doubled.next() { none => print("done") }
+""", "sq 1\nsq 9\nsq 25\n-1 -1\n1 20 3 40\n-20.0\nDivisionByZero\ndone\n")
+        self.reject("let a = (i for i in 1..3)\nlet b = (j for j in a)\nfor x in a { print(b.next() ?? 0) }",
+                    "a stored generator is already borrowed for iteration")
+
+    def test_lists_of_strings_records_and_tuples(self):
+        self.output("""
+dataclass Item { str name; int qty }
+
+report(list(str) names, list(Item) items, list((str, int)) pairs) {
+    let shout = (n.upper() + "!" for n in names if n != "")
+    for s in shout { print(s) }
+    let low = (it.name for it in items if it.qty < 5)
+    print(low.next() ?? "none", low.next() ?? "none", low.next() ?? "none")
+    let totals = (name + "=" + str(n * 2) for name, n in pairs)
+    for t in totals { print(t) }
+}
+
+report(["a", "", "bc"], [Item("x", 3), Item("y", 9), Item("z", 1)], [("p", 1), ("q", 2)])
+""", "A!\nBC!\nx z none\np=2\nq=4\n")
+        self.reject("xs = [1, 2]\ng = (a for a, b in xs)", "multiple generator variables require a source of tuples")
+        self.reject("xs = [(1, 2)]\ng = (a for a, b, c in xs)", "expected 2 generator variables for this tuple")
+        self.reject("xs = [\"a\"]\ng = (x for x in xs)\nxs.append(\"b\")", "cannot change 'xs' after a stored generator captured it")
+
+    def test_dictionaries_and_sets(self):
+        self.output("""
+stock(dict(str, int) d, set(str) tags) {
+    let low = (name for name, n in d.items() if n < 3)
+    for x in low { print("low", x) }
+    let names = (k.upper() for k in d)
+    print(names.next() ?? "", names.next() ?? "", names.next() ?? "", names.next() ?? "end")
+    let doubled = (v * 2 for v in d.values())
+    for v in doubled { print(v) }
+    let shown = ("#" + t for t in tags)
+    for t in shown { print(t) }
+    let pairs = ((k, v) for k, v in d.items())
+    print(pairs.next() ?? ("", 0))
+}
+
+stock({"tea": 1, "rice": 5, "salt": 0}, {"a", "b"})
+""", "low tea\nlow salt\nTEA RICE SALT end\n2\n10\n0\n#a\n#b\n(tea, 1)\n")
+        self.reject("mut d = {\"a\": 1}\nlet g = (k for k in d)\nd[\"b\"] = 2", "cannot change 'd' after a stored generator captured it")
+        self.reject("mut d = {\"a\": [1]}\nlet g = (v for v in d.values())", "keys or values are not numbers, bools or strings")
+        self.reject("let d = {\"a\": 1}\nlet g = (k for k in d.items())", "dictionary items() requires a key and a value binding")
+
+    def test_several_for_clauses(self):
+        self.output("""
+dataclass P { str name; int age }
+
+pairs(int n, list(str) names) heap(0, static) {
+    let g = ((x, y) for x in 1..n for y in x..n if x + y != 4)
+    print(g.next() ?? (0, 0))
+    for p in g { print(p) }
+    let trip = (a * 100 + b * 10 + c for a in 1..2 if a != 3 for b in 0..a for c in b..1)
+    for t in trip { print(t) }
+    let e = (a * b for a in 1..0 for b in 1..3)
+    print(e.next() ?? -1)
+}
+
+labels(list(P) people, int k) {
+    let g = (p.name + ":" + str(i) for p in people if p.age > 18 for i in 1..k)
+    for x in g { print(x) }
+    let d = (10 / (i - j) for i in 2..3 for j in 1..2)
+    print(d.next() ?? 0)
+    match d.next() { panic(e) => print(e) ok(v) => print("ok", v) none => print("none") }
+    match d.next() { panic(e) => print(e) ok(v) => print("ok", v) none => print("none") }
+}
+
+pairs(3, ["a", "b"])
+labels([P("ann", 30), P("bo", 9), P("cy", 40)], 2)
+""", "(1, 1)\n(1, 2)\n(2, 3)\n(3, 3)\n100\n101\n111\n200\n201\n211\n-1\n"
+     "ann:1\nann:2\ncy:1\ncy:2\n10.0\nDivisionByZero\nnone\n")
+        self.reject("let g = (x for x in 1..2 for x in 1..2)", "duplicate generator variable 'x'")
+        self.reject("let xs = [(1, 2)]\nlet g = (a for a, b in xs for c in 1..2)", "destructuring in a stored generator with several for clauses")
 
     def test_for_continues_from_the_stored_cursor(self):
         source = """
