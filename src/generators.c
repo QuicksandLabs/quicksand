@@ -1033,6 +1033,11 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
         if (n->kind == LAMBDA) continue;
         if (n->kind == ASSIGN) need += 2;
         if (n->kind == EACH) need += 3;
+        if (n->kind == PERFORM && n->b && n->b->a && n->b->a->kind == CALL) {
+            unsigned args = 0;
+            for (Node *arg = n->b->a->b; arg; arg = arg->next) ++args;
+            need += args;
+        }
         if (n->kind == EVAL && n->a && (n->a->kind == CALL || n->a->kind == METHOD)) {
             Function *helper = called_generator(f->module, f, n->a);
             if (helper && helper->yields && helper != f && depth < 16)
@@ -1228,6 +1233,8 @@ void resumable_start(Check *s, Function *step) {
     r->dispatch = label();
     r->start = label();
     r->used = (unsigned)param_cell(f, f->count);
+    if (f->item_cells && r->used < (unsigned)(f->item_at + f->item_cells)) r->used = (unsigned)(f->item_at + f->item_cells);
+    for (unsigned j = 0; j < r->used; ++j) r->fields[j] = -1;
     s->resumable = r;
     jump(s, f->name, JUMP, 0, r->dispatch);
     bind_label(s, r->start);
@@ -1303,13 +1310,25 @@ Ref resumable_yield(Check *s, Node *n) {
     if (n->b->name || n->b->a->kind == SPREAD) unsupported(n->b->token, "a named or spread yield");
     if (r->count == MAX_RESUMES) unsupported(site, "more yields in a stored generator than its frame holds");
     Ref item = value(s, n->b->a, f->yield_typed ? f->yield_type : UNKNOWN);
-    if (!saved_type(item.type)) unsupported(site, "a stored generator yielding something other than a number or bool");
     if (f->yield_typed) item = convert(s, site, item, f->yield_type, false);
     else {
         f->yield_type = item.type;
         f->yield_typed = true;
     }
-    frame_store(s, site, FRAME_ITEM, item);
+    int width = saved_cells(item.type);
+    if (!width) unsupported(site, "a stored generator yielding something other than a number, bool or record of them");
+    if (saved_type(item.type)) frame_store(s, site, FRAME_ITEM, item);
+    else {
+        if (!f->item_cells) {
+            if (r->used + (unsigned)width > (unsigned)frame_record(f)->count)
+                unsupported(site, "more live locals in a stored generator than its frame holds");
+            f->item_at = (short)r->used;
+            f->item_cells = (short)width;
+            for (int k = 0; k < width; ++k) r->fields[r->used++] = -1;
+        }
+        for (int k = 0; k < width; ++k)
+            emit(s, site, POINTER_STORE, 0, r->frame->ref.slot, item.slot + k, (uint64_t)(f->item_at + k));
+    }
     int saved[FRAME_FIELDS], fields[FRAME_FIELDS];
     unsigned count = 0;
     for (Check *c = s; c; c = c->paused_caller) {
@@ -1450,7 +1469,7 @@ Variable *paused_variable(Check *s, Node *n) {
 static Ref paused_item(Token *site, Variable *variable) {
     Function *f = generator_of(variable->ref.type);
     if (!f->yield_typed) error(site, "a stored generator that never yields has no element type");
-    Ref cell = field_ref(variable->ref, frame_record(f)->fields[FRAME_ITEM]);
+    Ref cell = field_ref(variable->ref, frame_record(f)->fields[f->item_cells ? f->item_at : FRAME_ITEM]);
     cell.type = f->yield_type;
     return cell;
 }
@@ -1466,8 +1485,10 @@ Ref next_paused_generator(Check *s, Node *n, Variable *variable) {
     Ref zero = constant(s, site, I64, 0);
     emit(s, site, IF_COMPARE, 0, state.slot, zero.slot, I64 | (LT << 8))->target = empty;
     Ref item = paused_item(site, variable);
-    Ref result = reference(slots(s, site, 1), item.type);
-    emit(s, site, COPY, result.slot, item.slot, 0, item.type);
+    int width = value_slots(item.type);
+    Ref result = reference(slots(s, site, width), item.type);
+    Record *r = width > 1 ? record(item.type) : NULL;
+    for (int k = 0; k < width; ++k) emit(s, site, COPY, result.slot + k, item.slot + k, 0, r ? r->flat[k] : item.type);
     jump(s, site, JUMP, 0, done);
     bind_label(s, empty);
     fallible(s, emit(s, site, FAIL, 0, 0, 0, NONE), NONE);

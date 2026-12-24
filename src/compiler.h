@@ -251,6 +251,7 @@ struct Function {
     Function *resumable, *step;
     struct Record *frame, *frame_value;
     Type yield_type;
+    short item_at, item_cells;
     bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;
     Token *example;
