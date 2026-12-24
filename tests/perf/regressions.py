@@ -1678,6 +1678,15 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "principal-positional-builtin-spread": Case(f"""
+noinline quotient(...args) {{return floordiv(...args)}}
+noinline measure(int n) {{
+    wrap int total=0
+    for i in 1..n {{total+=(wrap int)quotient(i & 7,3)}}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{sum((i&7)//3 for i in range(1,loops+1))}\n".encode()),
         "principal-default-context-closure": Case(f"""
 fixed() {{return 7}}
 noinline make(int base) {{

@@ -1517,6 +1517,51 @@ static unsigned application_arguments(Inference *s, const PrincipalScope *scope,
     return count;
 }
 
+// Fixed-arity positional builtins accept the same tuple spreads as
+// ordinary calls, but no list spread or labels. If one tuple has not
+// been solved yet, the remaining arity determines its structural bound.
+static void builtin_positional_terms(Inference *s, const PrincipalScope *scope, Node *call,
+                                     TypeTermId *terms, unsigned arity, unsigned depth, const char *diagnostic) {
+    unsigned direct = 0;
+    bool spread = false;
+    for (Node *arg = call->b; arg; arg = arg->next) {
+        if (arg->name || arg->mode) error(call->token, "%s", diagnostic);
+        spread |= arg->a->kind == SPREAD;
+        ++direct;
+    }
+    if (!spread) {
+        if (direct != arity) error(call->token, "%s", diagnostic);
+        unsigned j = 0;
+        for (Node *arg = call->b; arg; arg = arg->next)
+            terms[j++] = expression_type(s, scope, arg->a, depth + 1);
+        return;
+    }
+    TypeTermId args[MAX_ARGS];
+    TypeCallArgument metadata[MAX_ARGS];
+    unsigned count = application_arguments(s, scope, call, args, metadata, depth);
+    unsigned unresolved = 0, known = 0;
+    for (unsigned j = 0; j < count; ++j) {
+        if (metadata[j].name) error(call->token, "%s", diagnostic);
+        if (metadata[j].spread) ++unresolved;
+        else ++known;
+    }
+    if (known > arity || (!unresolved && known != arity)) error(call->token, "%s", diagnostic);
+    if (unresolved > 1) unsupported(call->token, "several unresolved tuple spreads in a positional builtin");
+    unsigned out = 0;
+    for (unsigned j = 0; j < count; ++j) {
+        if (!metadata[j].spread) {
+            terms[out++] = args[j];
+            continue;
+        }
+        unsigned remaining = arity - known;
+        Token *site = metadata[j].site;
+        for (unsigned k = 0; k < remaining; ++k) terms[out + k] = type_variable(s->solver, site);
+        TypeTermId tuple = type_positional_spread_shape(s->solver, terms + out, remaining, site);
+        type_require_subtype(s->solver, args[j], tuple, site);
+        out += remaining;
+    }
+}
+
 static bool deferred_named_spread(const PrincipalScope *scope, const Function *f, Node *call,
                                   const PrincipalCallable *closure) {
     if (f->captures && !closure) return false;
@@ -2336,10 +2381,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return type_atom(s->solver, read_text ? STR | TAINT : typed_read ? primitive : I32, site);
         }
         if (n->kind == CALL && !local_binding_present && string(primitive) && unqualified(primitive) != STR) {
-            Node *arg = n->b;
-            if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
-                error(n->token, "text conversion expects one argument");
-            TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
+            TypeTermId value;
+            builtin_positional_terms(s, scope, n, &value, 1, depth, "text conversion expects one positional argument");
             TypeTermId result = type_text_conversion(s->solver, value, primitive, scope->function->module, n->a->token);
             type_operator_effect_row(s->solver, scope->effects);
             return result;
@@ -2372,19 +2415,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return scope->parameters[index];
         }
         if (builtin_named(scope->function, scope->locals, n, "floordiv")) {
-            Node *left = n->b, *right = left ? left->next : NULL;
-            if (!left || !right || right->next || left->name || right->name || left->mode || right->mode)
-                error(n->token, "floordiv expects two positional values");
-            TypeTermId a = expression_type(s, scope, left->a, depth + 1);
-            TypeTermId b = expression_type(s, scope, right->a, depth + 1);
-            return symbolic_operation(s, scope, FLOOR_DIV, a, b, true, n->token);
+            TypeTermId values[2];
+            builtin_positional_terms(s, scope, n, values, 2, depth, "floordiv expects two positional values");
+            return symbolic_operation(s, scope, FLOOR_DIV, values[0], values[1], true, n->token);
         }
         if (builtin_named(scope->function, scope->locals, n, "str") ||
             (n->kind == CALL && n->a->kind == IDENT && n->a->type == STR)) {
-            Node *arg = n->b;
-            if (!arg || arg->next || arg->name || arg->mode)
-                error(n->token, "str expects one positional argument");
-            TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
+            TypeTermId value;
+            builtin_positional_terms(s, scope, n, &value, 1, depth, "str expects one positional argument");
             type_effect_add(s->solver, scope->effects, 0, true);
             return type_format_operation(s->solver, value, STR, scope->function->module, n->a->token);
         }
@@ -2425,10 +2463,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return type_atom(s->solver, VOID, n->token);
         }
         if (builtin_named(scope->function, scope->locals, n, "copy")) {
-            Node *arg = n->b;
-            if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
-                unsupported(n->token, "these copy arguments in principal inference");
-            TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
+            TypeTermId value;
+            builtin_positional_terms(s, scope, n, &value, 1, depth, "copy expects one positional argument");
             return type_copy_result(s->solver, value, scope->effects, n->token);
         }
         bool panic = builtin_named(scope->function, scope->locals, n, "panic");
@@ -2452,6 +2488,11 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             builtin_named(scope->function, scope->locals, n, "sum")) {
             Node *arg = n->b;
             bool sum = is(n->a->token, "sum");
+            if (sum && arg && arg->a->kind == SPREAD) {
+                TypeTermId list;
+                builtin_positional_terms(s, scope, n, &list, 1, depth, "sum expects one positional list argument");
+                return principal_split_sum(s, scope, list, NULL, n->a->token, depth);
+            }
             if (sum && arg && !arg->name && !arg->mode && arg->a->kind != GENERATOR &&
                 arg->a->kind != SPREAD && !reverse_iterator_expression(arg->a)) {
                 TypeTermId list = expression_type(s, scope, arg->a, depth + 1);

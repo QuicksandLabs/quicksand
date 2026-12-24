@@ -3774,6 +3774,36 @@ print(relay(false), fallback(true))
         bad = self.report("id(x) { return x }\nrelay() { return id(unknown = false) }", "relay", 1)
         self.assertIn(b"unknown argument 'unknown'", bad.stderr)
 
+    def test_positional_builtin_spreads_share_structural_arity_constraints(self):
+        source = """
+quotient(...args) { return floordiv(...args) }
+numerator(args, int divisor) { return floordiv(...args, divisor) }
+denominator(int value, args) { return floordiv(value, ...args) }
+format(args) { return str(...args) }
+wide(args) { return utf16(...args) }
+total(args) { return sum(...args) }
+clone(args) { return copy(...args) }
+print(quotient(-7,3), numerator((29,),4), denominator(29,(4,)))
+print(format((5,)), wide(("xy",)), total(([1,2,3],)), clone(([7],)))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout,
+                         b"-3 7 7\n5 xy 6 [7]\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for bad in (
+            "bad() { return floordiv(...(1,2,3)) }",
+            "bad() { return floordiv(...(x=1,y=2)) }",
+            "bad() { return copy(...([1],[2])) }",
+            "bad() { return str(...(x=1,)) }",
+            "bad() { return sum(...([1],[2])) }",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIn(b"positional", self.report(bad, "bad", 1).stderr)
+        self.assertIn(b"incompatible types", self.report("bad() { return floordiv(...[1,2]) }", "bad", 1).stderr)
+
     def test_literal_tuple_spreads_keep_argument_order(self):
         self.source("""
 choose(flag, a, b) { return a if flag else b }
