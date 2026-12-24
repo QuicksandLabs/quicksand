@@ -61,6 +61,27 @@ print(read(echo(f.packet)), f.size(), sizeof(Frame(int,3)))
 print(make([4,5]).packet.xs)
 """, "(3, 3) 3 12\n[4, 5]\n")
 
+    def test_explicit_nested_application_preserves_principal_arguments(self):
+        self.source("""
+generic T,N
+struct Packet { T xs[N] }
+generic T,N
+struct Frame { Packet(T,N) packet }
+generic T,N
+make(T xs[N]) { return Frame(T,N)(Packet(T,N)(xs)) }
+generic N
+fixed(uint8 xs[N]) { return Frame(uint8,N)(Packet(uint8,N)(xs)) }
+generic T
+fixed_two(T xs[2]) { return Frame(T,2)(Packet(T,2)(xs)) }
+print(make([4,5]).packet.xs, fixed([(uint8)1,(uint8)2,(uint8)3]).packet.xs, fixed_two([6,7]).packet.xs)
+""")
+        self.assertEqual(self.command("run").stdout,b"[4, 5] [1, 2, 3] [6, 7]\n")
+        report=self.command("check","--inference-all").stdout
+        self.assertIn(b"make: algebraic result Frame(int, 2)",report)
+        self.assertIn(b"fixed: algebraic result Frame(uint8, 3)",report)
+        self.assertIn(b"fixed_two: algebraic result Frame(int, 2)",report)
+        self.assertNotIn(b"inference gap:",report)
+
     def test_implicit_dimensions_are_not_types(self):
         for body in ("N x = 1; return x", "return sizeof(N)"):
             with self.subTest(body=body):

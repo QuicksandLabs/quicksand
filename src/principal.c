@@ -1016,6 +1016,25 @@ static TypeTermId generic_component(Inference *s, Type type, Module *scope, Toke
 
 static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, Node *call,
                                     Record *result, int variant, unsigned depth) {
+    const RecordApplication *bound = !generic_record(result) && result->application && result->application->open ?
+        result->application : NULL;
+    if (bound) {
+        // The explicit application carries the enclosing function's own
+        // symbolic type and dimension arguments. Resolve the model's field
+        // constraints against those arguments, rather than infer a second
+        // unrelated application from the initializer values.
+        bool typed[MAX_ARGS] = {0}, sized[MAX_ARGS] = {0};
+        unsigned budget = PRINCIPAL_DEPTH * 2;
+        if (variant >= 0 || !scope->formals || !scope->function->scheme ||
+            !principal_application(result->type, scope->function->scheme->count, typed, sized, &budget))
+            unsupported(call->token, "this explicit aggregate application in principal inference");
+        for (unsigned j = 0; j < scope->function->scheme->count; ++j) {
+            bool dimension = (scope->dimensions & (UINT64_C(1) << j)) != 0;
+            if ((typed[j] && dimension) || (sized[j] && !dimension))
+                unsupported(call->token, "this explicit aggregate argument kind in principal inference");
+        }
+        result = bound->model;
+    }
     Record *shape = variant < 0 ? result : record(result->fields[variant].type);
     bool generic = generic_record(result);
     if (!shape || (!generic && result->application && result->application->open) ||
@@ -1035,6 +1054,14 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             unsupported(call->token, "this generic aggregate constructor in principal inference");
         formal_count = scheme->count;
         pattern = receiver_pattern(result);
+        if (bound) {
+            if (bound->count != formal_count) fatal("invalid explicit aggregate application");
+            for (unsigned j = 0; j < formal_count; ++j) {
+                Type arg = bound->arguments[j];
+                formals[j] = arg & SIZE_ARGUMENT ? type_size(s->solver, arg & ~SIZE_ARGUMENT, call->token) :
+                    generic_component(s, arg, scope->function->module, call->token, depth + 1, scope->formals);
+            }
+        }
         bool typed[MAX_ARGS] = {0}, sized[MAX_ARGS] = {0};
         unsigned budget = PRINCIPAL_DEPTH * 2;
         if (!principal_application(pattern, formal_count, typed, sized, &budget))
@@ -1106,6 +1133,10 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             Type type = field->type;
             if (generic_variable(type, formal_count) && !list_depth(type)) {
                 unsigned index = variable_index(type);
+                if (bound) {
+                    type_require_store(s->solver, actual, formals[index], arg->token);
+                    continue;
+                }
                 const TypeTerm *term = type_term(s->solver, actual);
                 if (term->kind == LITERAL_SHAPE) {
                     // A contextual literal must not choose the representation
