@@ -410,6 +410,26 @@ print(m.next() ?? -1)
 print(m.next() ?? -1)
 """, "4\n6\n6\n8\nagain 4\nagain 6\n2\n-1\n")
 
+    def test_stored_generators_yield_records(self):
+        self.output("""
+dataclass Point { int x; int y }
+walk(int n) {
+    mut total = 0
+    for i in 0..n {
+        total += i
+        perform Yield(Point(i, total))
+    }
+}
+let g = walk(3)
+for p in g { print(p.x, p.y) }
+mut h = walk(2)
+let first = h.next() ?? Point(-1, -1)
+print(first.x, first.y)
+for p in h { print("rest", p.x, p.y) }
+make(int n) { return walk(n) }
+for p in make(1) { print("m", p.x + p.y) }
+""", "0 0\n1 1\n2 3\n3 6\n0 0\nrest 1 1\nrest 2 3\nm 0\nm 2\n")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
@@ -419,7 +439,7 @@ print(m.next() ?? -1)
         self.reject("gen(int n) {\n    let s = str(n)\n    perform Yield(n)\n    print(s)\n}\nlet g = gen(1)\n"
                     "for x in g { print(x) }\n", "keeping a value other than a number, bool or record of them across a yield")
         self.reject("gen(int n) { perform Yield(str(n)) }\nlet g = gen(1)\nfor x in g { print(x) }\n",
-                    "a stored generator yielding something other than a number or bool")
+                    "a stored generator yielding something other than a number, bool or record of them")
 
     def test_generator_function_errors(self):
         self.reject("gen() {\n    perform Yield(1)\n    perform Yield(\"two\")\n}\nfor x in gen() { print(x) }\n",
