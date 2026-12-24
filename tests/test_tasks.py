@@ -1764,6 +1764,38 @@ apply (sched = Scheduler()) {
 
 
 class LambdaTasks(CompilerCase):
+    def test_an_inline_function_closes_its_scheduler_when_it_fails(self):
+        for inlining in ("inline", "noinline"):
+            for threads in (1, 2):
+                with self.subTest(inlining=inlining, threads=threads):
+                    self.output("""
+atomic int n = 0
+worker(int d) {
+    for i in 1..100000 { _ = n.add(d) }
+    return d
+}
+INLINING int err panic step(int i) {
+    apply (sched = Scheduler(threads = THREADS)) {
+        let a = spawn worker(1)
+        let b = spawn worker(1)
+        if i == 2 { return err("two") }
+        _ = await a
+        _ = await b
+    }
+    return i
+}
+noinline run(int i) {
+    match step(i) {
+        ok(v) => print("ok", v, n.load())
+        err(e) => print("err", e, n.load())
+        panic(p) => print("panic", p)
+    }
+    n.store(0)
+}
+for i in [1, 2, 2, 1] { run(i) }
+""".replace("INLINING", inlining).replace("THREADS", str(threads)),
+                                "ok 1 200000\nerr two 200000\nerr two 200000\nok 1 200000\n")
+
     def test_spawn_runs_a_lambda_binding_with_its_captures(self):
         self.output("""
 #from <sched> import Scheduler

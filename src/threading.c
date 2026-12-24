@@ -370,7 +370,9 @@ void resolve_tasks(Program *program) {
         i->last = NULL;
         while (*link) {
             Instruction *op = *link;
-            if ((op->op == SCHED_OPEN || op->op == SCHED_CLOSE) && !*op->group->needed) {
+            bool scheduler = op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||
+                             (duty_checkpoint(op) && op->group && op->group->needed);
+            if (scheduler && !*op->group->needed) {
                 *link = op->next;
                 continue;
             }

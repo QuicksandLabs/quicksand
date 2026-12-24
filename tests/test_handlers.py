@@ -445,6 +445,190 @@ apply (clock = FakeClock(0), count = Counter(0, false)) {
 }
 """, "112 112\nfalse 12 1 2 true\n")
 
+    def test_a_caught_failure_leaves_the_scopes_it_crosses(self):
+        scopes = (
+            ("apply (budget = Fuel(9))", "let kept = 0"),
+            ("apply (alloc = arena)", "list(int) xs = []\n        for j in 1..99 { xs.append(j) }\n        let kept = xs.len() - 99"),
+            ("apply (alloc = pool(4096))", "list(int) xs = [i]\n        let kept = xs[0] - i"),
+            ("apply (alloc = pool(512))", "let a = new Node{i}\n        let b = new Node{i}\n        a->next = b\n        b->next = a\n"
+                                          "        let kept = a->val - i"),
+            ("apply (sched = Scheduler(threads = 2))", "let kept = await spawn nothing(i)"),
+            ("apply (sched = Scheduler())", "let kept = nothing(i)"),
+            ("thread.scope", "for j in 0..1 { thread.start(bump) }\n        let kept = 0"),
+        )
+        for scope, body in scopes:
+            for failure, arm in (("Broken(i, \"at \" + str(i))", "err(Broken b) => print(b.why)"),
+                                 ('"at " + str(i)', "err(e) => print(e)")):
+                kind = "err(Broken | OutOfMemory | OverBudget)" if "Broken" in failure else "err"
+                rest = "\n                err(e) => print(\"other\", e)" if "Broken" in failure else ""
+                with self.subTest(scope=scope, kind=kind):
+                    self.output(f"""
+struct Broken {{ int at; str why }}
+struct Node {{
+    int val
+    Node *? next
+    Node *? prev
+    links next <-> prev
+}}
+atomic int32 used = 0
+bump() {{ used.fetch_add(1, relaxed) }}
+noinline nothing(int n) {{ return n - n }}
+noinline int {kind} check(int i) {{
+    if i == 2 {{ return err({failure}) }}
+    return i
+}}
+class Stop {{
+    handle {{
+        Check(v), k => {{
+            if (v > 7) {{ return }}
+            k(v * 2)
+        }}
+    }}
+}}
+step(int i) {{
+    {scope} {{
+        {body}
+        let d = perform Check(i)
+        print("step", i, d + kept, check(i))
+    }}
+}}
+noinline run(int first, int last) {{
+    apply (budget = Fuel(400)) {{ print("spent", check(1)) }}
+    apply (stop = Stop()) {{
+        for i in first..last {{
+            match step(i) {{
+                ok(_) => print("fine", i)
+                {arm}{rest}
+            }}
+        }}
+        print("finished")
+    }}
+    print("left")
+}}
+run(1, 3)
+run(2, 2)
+run(6, 9)
+print(used.load() % 2)
+""", "spent 1\nstep 1 2 1\nfine 1\nat 2\nstep 3 6 3\nfine 3\nfinished\nleft\n"
+     "spent 1\nat 2\nfinished\nleft\nspent 1\nstep 6 12 6\nfine 6\nstep 7 14 7\nfine 7\nleft\n0\n")
+
+    def test_a_scope_that_fails_to_close_reports_outside_itself(self):
+        self.output("""class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+bad() { panic("worker") }
+step(int i) {
+    thread.scope {
+        thread.start(bad)
+        apply (budget = Fuel(50)) {
+            let d = perform Check(i)
+            print("step", i, d)
+        }
+    }
+}
+noinline run(int first, int last) {
+    apply (stop = Stop()) {
+        for i in first..last {
+            match step(i) {
+                ok(_) => print("fine", i)
+                err(e) => print("failed", i, e)
+                panic(p) => print("panic", i, p)
+            }
+        }
+        print("finished")
+    }
+    print("left")
+}
+run(3, 3)
+run(4, 5)
+run(3, 5)
+print("end")
+""", "step 3 6\nfailed 3 Panicked\nfinished\nleft\nfailed 4 Panicked\nfailed 5 Panicked\nfinished\nleft\n"
+     "step 3 6\nfailed 3 Panicked\nfailed 4 Panicked\nfailed 5 Panicked\nfinished\nleft\nend\n")
+        self.output("""class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+bad() { panic("worker") }
+int step(int i) {
+    let d = perform Check(i)
+    print("step", i, d)
+    return d
+}
+noinline run(int first, int last) {
+    apply (stop = Stop()) {
+        for i in first..last {
+            thread.scope {
+                thread.start(bad)
+                match step(i) {
+                    ok(_) => print("fine", i)
+                    err(e) => print("inner", i, e)
+                    panic(p) => print("inner panic", i, p)
+                }
+            }
+        }
+        print("finished")
+    }
+    print("left")
+}
+match run(4, 5) { ok(_) => print("ok") err(e) => print("outer", e) panic(p) => print("outer panic", p) }
+print("end")
+""", "outer Panicked\nend\n")
+
+    def test_a_caught_failure_leaves_nested_budgets(self):
+        self.output("""
+noinline int err check(int i) {
+    if i == 2 { return err("two") }
+    return i
+}
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 7) { return }
+            k(v * 2)
+        }
+    }
+}
+noinline spend(int n) {
+    int total = 0
+    for j in 1..n { total += check(3) }
+    return total
+}
+step(int i) {
+    apply (budget = Fuel(50)) {
+        apply (alloc = arena) {
+            apply (budget = Fuel(20)) {
+                let d = perform Check(i)
+                print("step", i, d, check(i))
+            }
+        }
+        print("spent", spend(5))
+    }
+}
+noinline run(int first, int last, int more) {
+    apply (budget = Fuel(1000)) {
+        apply (stop = Stop()) {
+            for i in first..last { match step(i) { ok(_) => print("fine", i) err(e) => print(e) } }
+        }
+        print("after", spend(100))
+        print("more", spend(more))
+    }
+}
+run(1, 3, 30)
+match run(2, 2, 600) { ok(_) => print("unlimited") err(e) => print(e) }
+match run(7, 9, 600) { ok(_) => print("unlimited") err(e) => print(e) }
+""", "step 1 2 1\nspent 15\nfine 1\ntwo\nstep 3 6 3\nspent 15\nfine 3\nafter 300\nmore 90\n"
+     "two\nafter 300\nOverBudget\nstep 7 14 7\nspent 15\nfine 7\nafter 300\nOverBudget\n")
+
     def test_stateful_handler_limits(self):
         clock = "class Clock {\n    int now\n    handle {\n        Now(), k => k(now)\n    }\n}\n"
         self.reject(clock + "apply (a = Clock(1)) {\n    apply (b = Clock(2)) { print(perform Now()) }\n}",

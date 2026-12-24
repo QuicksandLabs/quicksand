@@ -1325,14 +1325,16 @@ static void atomic_lifetimes(Graph *g, Instance *fn) {
             int handle = paths.identities[pc];
             if (op->op == WRITE_BINDING && borrowed[op->dst] == i + 1)
                 error(start->token, "a worker may still borrow atomic '%s' when it is reinitialized", op->token->text);
-            if (op->op == SCHED_CLOSE && scheduler && op->group == scheduler) continue;
+            bool unwinds = op->op == UNWIND_DUTIES;
+            if ((op->op == SCHED_CLOSE || unwinds) && scheduler && op->group == scheduler) continue;
             if (handle > 0) {
                 if ((op->op == TASK_AWAIT || op->op == THREAD_JOIN) && op->a == handle) continue;
                 if (op->op == GROUP_ADD && op->a == handle) handle = -op->dst;
                 else if (op->op == COPY && op->a == handle) handle = op->dst;
                 else if ((op->op == COPY || op->op == THREAD_START || op->op == TASK_SPAWN) && op->dst == handle)
                     handle = 0;
-            } else if (handle < 0 && op->op == GROUP_EXIT && op->dst == -handle) continue;
+            } else if (handle < 0 && ((op->op == GROUP_EXIT && op->dst == -handle) ||
+                                      (unwinds && op->a == -handle))) continue;
             paths.identity = handle;
             advance(g, &paths, pc, state, true);
         }
@@ -2152,9 +2154,10 @@ void check_flow(Instance *fn) {
     while (*tail) {
         Instruction *op = *tail;
         if (op->op == PROOF_SITE) op->obligation->pc = pc;
-        bool empty = op->op >= GROUP_ENTER && op->op <= GROUP_EXIT && !op->group->active;
+        bool empty = ((op->op >= GROUP_ENTER && op->op <= GROUP_EXIT) ||
+                      (duty_checkpoint(op) && op->group && !op->group->needed)) && !op->group->active;
         bool untracked = op->resource && !op->resource->cleanup && !op->resource->record->worker;
-        if (op->op >= KEEP_ALIVE || empty || untracked) *tail = op->next;
+        if ((op->op >= KEEP_ALIVE && !duty_checkpoint(op)) || empty || untracked) *tail = op->next;
         else {
             ++pc;
             fn->last = op;

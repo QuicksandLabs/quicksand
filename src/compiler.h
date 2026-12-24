@@ -483,6 +483,10 @@ static inline unsigned path_indices(const Instruction *op) {
     return op->c && list_update(op->op) ? (unsigned)(op->imm >> 32) & 255 : 0;
 }
 
+static inline bool duty_checkpoint(const Instruction *op) {
+    return op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES;
+}
+
 static inline Type typed_outcome_payload(const Instruction *op) {
     return (op->op == FAIL || op->op == CATCH || op->op == IF_REASON) ? (Type)(op->imm >> 32) : UNKNOWN;
 }
