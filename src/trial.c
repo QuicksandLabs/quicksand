@@ -32,7 +32,7 @@ bool trial_selected(Program *p, Instance *i) {
 
 static void map_sites(TrialTest *map, Instance *instance, unsigned slot) {
     for (Instruction *op = instance->first; op; op = op->next) {
-        if (op->op != TRIAL && !(op->op == SCHED_OPEN && sim_threads(instance))) continue;
+        if (op->op != TRIAL && !(op->op == SCHED_OPEN && op->trial)) continue;
         TrialSite *site = op->trial;
         if (map->count == TRIAL_DRAWS) error(op->token, "too many test operations");
         site->slot = slot;

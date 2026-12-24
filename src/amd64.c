@@ -4038,7 +4038,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else if (op->op == SCHED_CLOSE) selected = task->close;
         else if (op->op == TASK_AWAIT) selected = task->await;
     }
-    if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
+    if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = op->trial ? rt_sim_open : rt_sim_enter;
     if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;
     if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await;
     if (op->op == STACK_ARGS && op->contract) selected = rt_stack_rows;

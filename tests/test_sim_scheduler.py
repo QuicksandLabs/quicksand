@@ -184,6 +184,101 @@ sim "test" (sched=Sim(threads=4)) {
 """)
         self.report()
 
+    def test_a_nested_scheduler_block_waits_for_its_tasks(self):
+        self.source("""add(atomic long *total, int n) {
+    sleep(1ms)
+    for i in 1..n { total->add(1) }
+}
+sum(int workers) {
+    atomic long total
+    apply (sched=Scheduler(threads=workers)) {
+        for i in 1..4 { spawn add(&total, 10) }
+    }
+    return total.load()
+}
+within(int workers) {
+    apply (sched=Scheduler()) {
+        t = spawn sum(workers)
+        inner = sum(1)
+        return inner + await t
+    }
+}
+test "tasks" (sched=Sim(threads=4)) {
+    assert sum(1) == 40
+    outer = spawn within(3)
+    assert sum(2) == 40
+    assert await outer == 80
+    match sum(0) {
+        ok(v) => assert false
+        err(e) => assert e == "Denied"
+    }
+}
+print(sum(2), within(1))
+""")
+        self.assertEqual(self.command("run").stdout, b"40 80\n")
+        self.assertIn(b"PASS tasks", self.command("test").stdout)
+
+    def test_a_nested_scheduler_block_reports_what_its_tasks_leave(self):
+        source = """struct Bad { int code; str why }
+struct Halt { int at }
+noinline work(int n) {
+    sleep(1ms)
+    if n == 3 { return err(Bad(n, f"three {n}")) }
+    if n == 5 { panic(Halt(n)) }
+    if n == 6 { return err("six") }
+    return n
+}
+noinline block(int n) {
+    apply (sched=Scheduler(threads=2)) {
+        spawn work(n)
+        t = spawn work(n + 1)
+        x = await t
+        apply (sched=Scheduler()) { spawn work(n + 2) }
+        return x
+    }
+}
+noinline show(int n) {
+    match block(n) {
+        ok(v) => return f"ok {v}"
+        err(Bad b) => return f"bad {b.code} {b.why}"
+        panic(Halt h) => return f"halt {h.at}"
+        err(e) => return f"err {e}"
+        panic(p) => return f"panic {p}"
+    }
+}
+test "blocks" (sched=Sim(threads=3)) {
+CHECKS}
+for n in 0..7 { print(show(n)) }
+"""
+        expected = ["ok 1", "bad 3 three 3", "bad 3 three 3", "halt 5", "halt 5", "halt 5", "err six", "ok 8"]
+        self.source(source.replace("CHECKS", "".join(f'    assert show({n}) == "{x}"\n' for n, x in enumerate(expected))))
+        self.assertEqual(self.command("run").stdout.decode().splitlines(), expected)
+        self.assertIn(b"PASS blocks", self.command("test").stdout)
+
+    def test_a_nested_scheduler_block_is_explored_to_its_end(self):
+        source = """atomic int x
+worker() { n=x.load(); x.store(n+1) }
+both() {
+    apply (sched=Scheduler(threads=2)) {
+        spawn worker()
+        spawn worker()
+    }
+    return x.load()
+}
+sim "nested" (runs=40,sched=Sim(threads=3,interleave=atomics)) {
+    n = both()
+    assert n >= 1 && n <= 2
+}
+"""
+        self.source(source)
+        checked = self.command("check", "--interleave", "1000")
+        self.assertIn(b"nested: 6 schedules explored", checked.stdout)
+        self.assertIn(b"search exhausted", checked.stdout)
+        self.report()
+        self.source(source.replace("n >= 1", "n == 2"))
+        self.assertIn(b"AssertionFailed", self.command("check", "--interleave", "1000", status=1).stderr)
+        self.report("--seed=1", status=1)
+
     def test_parallel_host_worker_pool_is_rejected_inside_helpers(self):
         self.source("""helper(int n) { par for i in 0..n { assert i>=0 } }
 sim "test" { helper(20) }

@@ -780,11 +780,14 @@ static unsigned guard_reasons(unsigned kind) {
     return placed_scope(kind) ? reasons | (1u << E_DENIED) : reasons;
 }
 
-/* The scheduler that scope itself installs, given the context of its body. */
+/* The binding that makes scope a scheduler's block, given the context of its
+ * body. A simulation stays in place, but such a block still ends only when
+ * the tasks it started have. */
 Binding *scope_scheduler(Context *inside, Scope *scope) {
     Binding *b = selected(inside, SCHED_SLOT);
     Binding *local = b && scope ? scope->bindings : NULL;
-    while (local && local != b) local = local->next;
+    while (local && local != b && !(b->simulated_threads && local->kind == SCHED_SLOT && !local->target))
+        local = local->next;
     return local;
 }
 
@@ -963,13 +966,14 @@ static SchedulerTasks *scheduler_tasks(Instance *i, Token *site) {
 }
 
 static void install_scheduler(Check *s, Scope *scope, Ref count) {
-    Binding *b = scope_scheduler(s->context, scope);
-    if (!b) return;
-    Token *site = b->slot;
+    Binding *local = scope_scheduler(s->context, scope);
+    if (!local) return;
+    Binding *b = selected(s->context, SCHED_SLOT);
+    Token *site = local->slot;
     if (s->program->library) unsupported(site, "scheduler in a C library");
     if (restricted_task(s))
         error(site, "a scheduler cannot cross a scoped allocator, authority or work budget");
-    if (!count.type) count = constant(s, site, I32, b->simulated_threads ? b->simulated_threads : 1);
+    if (!count.type) count = constant(s, site, I32, local->simulated_threads ? local->simulated_threads : 1);
     if (count.known && (!count.bits || count.bits > THREAD_CORES))
         error(site, "scheduler threads must be between 1 and %u", THREAD_CORES);
     int slot = slots(s, site, 2);
@@ -986,7 +990,7 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     b->runtime |= stack != 0;
     Instruction *op = emit(s, site, SCHED_OPEN, slot, count.slot, slot + 1, stack);
     op->group = group;
-    if (b->simulated_threads) {
+    if (local->simulated_threads) {
         op->trial = allocate(sizeof(TrialSite));
         *op->trial = (TrialSite){.name = s->instance->function->name, .owner = s->instance, .type = U64,
                                  .action = DRAW_SCHEDULE, .dynamic = true};

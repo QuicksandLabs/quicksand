@@ -4197,15 +4197,12 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
     type_reason_defer(s->solver, outer.effects, scope_reasons(driver->scope.context, settings));
     type_effect_open(s->solver, outer.effects, 0);
     bool scheduler = scope_scheduler(driver->scope.context, settings) != NULL;
-    // A simulated test keeps its own scheduler in place of any other.
-    bool installed = outer.in_context || !simulated_program(s->program);
     if (scheduler) {
         driver->scope.effects = type_effect_row(s->solver, n->token);
-        driver->scope.in_scheduler = installed;
+        driver->scope.in_scheduler = true;
     }
     ResultFlow flow = collect_flow(&symbolic_driver, driver, outer.function, bindings, n->a->a, depth + 1, loops);
-    if (scheduler) type_route_reasons(s->solver, driver->scope.effects, outer.effects, 0,
-                                      installed ? scope_end(flow) : ROUTE_MAY_REPORT, n->token);
+    if (scheduler) type_route_reasons(s->solver, driver->scope.effects, outer.effects, 0, scope_end(flow), n->token);
     driver->scope.effects = outer.effects;
     driver->scope.context = outer.context;
     driver->scope.in_scheduler = outer.in_scheduler;

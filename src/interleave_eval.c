@@ -1,4 +1,5 @@
 #include "interleave.h"
+#include "context.h"
 #include "native_ops.h"
 #include "numeric.h"
 #include "trial.h"
@@ -274,7 +275,7 @@ static void evaluate(Model *m, ModelActor *a, ModelFrame *f, Instruction *op) {
         uint64_t lanes = op->a ? v[op->a].bits : 0;
         if (!lanes || lanes > THREAD_CORES) model_error(m, op->token, "an explicit scheduler size is required");
         v[op->b] = (ModelValue){.bits = (uint64_t)a->lanes << 32 | a->scheduler};
-        a->lanes = (unsigned)lanes;
+        if (op->trial || !sim_threads(f->body)) a->lanes = (unsigned)lanes;
         a->scheduler = ++m->groups;
         value = a->scheduler;
         break;

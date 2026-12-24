@@ -22,6 +22,14 @@ typedef struct {
     Diagnostic error, secondary;
 } Activation;
 
+/* The tasks that a scheduler's block or a worker's body waits for at its end. */
+typedef struct SimScope SimScope;
+struct SimScope {
+    SimTask *first, *last;
+    SimScope *outer;
+    Allocation *storage;
+};
+
 struct SimTask {
     uint64_t link; // Next worker of a thread.scope, written by rt_group_add.
     uint64_t wake;
@@ -30,7 +38,8 @@ struct SimTask {
     void *mapping, *sp;
     Entry entry;
     SimTask *parent, *waiting;
-    SimTask *first, *last, *before, *after;
+    SimTask *before, *after;
+    SimScope *owner, *scope, body; // Listed in owner. Its own tasks go to scope, the innermost open block.
     WorkBudget *lent;
     WorkerOutcome *outcome;
     Activation context;
@@ -84,8 +93,8 @@ static void sim_load(State *s, Activation *context) {
 
 static int take_task(State *s, Value *out, Value *handle);
 
-static void sim_drain(State *s, SimTask *task, Delivery *to) {
-    while (task->first) settle(s, (uintptr_t)task->first, take_task, to);
+static void sim_drain(State *s, SimScope *scope, Delivery *to) {
+    while (scope->first) settle(s, (uintptr_t)scope->first, take_task, to);
 }
 
 static bool sim_reserve(Simulation *pool) {
@@ -213,7 +222,7 @@ static _Noreturn void sim_run(Simulation *pool) {
     Value *arguments = sim_values(task);
     Value *results = arguments + task->arguments;
     Delivery to = run_task(s, task->entry, results, arguments, task->outcome);
-    sim_drain(s, task, &to);
+    sim_drain(s, &task->body, &to);
     if (task->outcome) task->outcome->status = to.status;
     sim_pause(pool, task, SIM_DONE);
     if (task->parent->waiting == task) sim_ready(pool, task->parent);
@@ -253,22 +262,30 @@ static void sim_finish_budget(State *s, WorkBudget *budget) {
     Simulation *pool = s->simulation;
     if (!pool) return;
     SimTask *parent = pool->current;
-    for (SimTask *task = parent->first; task; task = task->after) {
-        if (task->lent != budget) continue;
-        if (task->phase != SIM_DONE) {
-            sim_pause(pool, parent, SIM_WAITING);
-            parent->waiting = task;
-            sim_point(s, UINT32_MAX - 2);
-            parent->waiting = NULL;
+    for (SimScope *scope = parent->scope; scope; scope = scope->outer) {
+        for (SimTask *task = scope->first; task; task = task->after) {
+            if (task->lent != budget) continue;
+            if (task->phase != SIM_DONE) {
+                sim_pause(pool, parent, SIM_WAITING);
+                parent->waiting = task;
+                sim_point(s, UINT32_MAX - 2);
+                parent->waiting = NULL;
+            }
+            task->lent = NULL;
         }
-        task->lent = NULL;
     }
 }
 
 static int sim_close(State *s, uint64_t *handle, Delivery *to) {
     Simulation *pool = s->simulation;
+    SimScope *scope = (SimScope *)(uintptr_t)*handle;
     *handle = 0;
-    sim_drain(s, &pool->root, to);
+    sim_drain(s, scope, to);
+    if (scope->outer) {
+        pool->current->scope = scope->outer;
+        reclaim(scope->storage);
+        return (int)s->tag;
+    }
     s->finish_budget_tasks = pool->outer_budget_tasks;
     s->simulation = NULL;
     release((Value){.owner = pool->queues});
@@ -292,10 +309,27 @@ int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t sch
                          .lanes = (unsigned)count->bits, .storage = storage, .current = &pool->root, .active = 1,
                          .ready = pool->local, .timers = pool->local + SIM_LOCAL, .capacity = SIM_LOCAL,
                          .outer_budget_tasks = s->finish_budget_tasks};
+    pool->root.scope = &pool->root.body;
     sim_ready(pool, &pool->root);
     s->simulation = pool;
     s->finish_budget_tasks = sim_finish_budget;
-    *handle = number((uintptr_t)pool);
+    *handle = number((uintptr_t)pool->root.scope);
+    rt_track(s, node, handle, sim_finish);
+    return OK;
+}
+
+/* A block that would install another scheduler keeps this one, and still
+ * ends only when its own tasks have. */
+int rt_sim_enter(State *s, Value *handle, Value *count, Value *node) {
+    Simulation *pool = s->simulation;
+    if (!pool || !count->bits || count->bits > THREAD_CORES || s->region || s->authority || s->request)
+        return failure(s, E_DENIED);
+    Allocation *storage = acquire(s, sizeof(SimScope));
+    if (!storage) return failure(s, E_MEMORY);
+    SimScope *scope = (SimScope *)(void *)storage->data;
+    *scope = (SimScope){.outer = pool->current->scope, .storage = storage};
+    pool->current->scope = scope;
+    *handle = number((uintptr_t)scope);
     rt_track(s, node, handle, sim_finish);
     return OK;
 }
@@ -313,7 +347,7 @@ uint64_t rt_sim_close_outcome(State *s, uint64_t *handle, Value *node, unsigned 
 }
 
 static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout, unsigned stack,
-                 const WorkerPlan *plan) {
+                 const WorkerPlan *plan, bool thread) {
     Simulation *pool = s->simulation;
     unsigned count = layout & UINT16_MAX, results = (layout & ~TASK_STATE) >> 16;
     if (!pool || s->region || s->authority || s->request || !entry || pool->created == UINT32_MAX ||
@@ -325,8 +359,10 @@ static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, unsigned 
     if (!storage) return failure(s, E_MEMORY);
     SimTask *task = (SimTask *)(void *)storage->data;
     SimTask *parent = pool->current;
+    SimScope *owner = thread ? &parent->body : parent->scope; // A scheduler's block does not join threads.
     *task = (SimTask){.parent = parent, .entry = entry, .arguments = count, .results = results,
-                      .storage = storage, .before = parent->last, .lent = s->budget};
+                      .storage = storage, .before = owner->last, .owner = owner, .scope = &task->body,
+                      .lent = s->budget};
     task->context = (Activation){.limit = s->limit, .budget = s->budget, .placement = s->placement,
                                  .error.line = s->line};
     if (!sim_stack(s, task, stack)) {
@@ -344,9 +380,9 @@ static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, unsigned 
         task->outcome->storage = storage;
         task->outcome->status = OUTCOME_OK_TAG;
     }
-    if (parent->last) parent->last->after = task;
-    else parent->first = task;
-    parent->last = task;
+    if (owner->last) owner->last->after = task;
+    else owner->first = task;
+    owner->last = task;
     ++pool->active;
     sim_ready(pool, task);
     *handle = (uintptr_t)task;
@@ -355,11 +391,11 @@ static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, unsigned 
 }
 
 int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
-    return spawn(s, &handle->bits, args, entry, layout, stack, NULL);
+    return spawn(s, &handle->bits, args, entry, layout, stack, NULL, false);
 }
 
 int rt_sim_spawn_outcome(State *s, uint64_t *handle, Value *args, Entry entry, const WorkerPlan *plan) {
-    return spawn(s, handle, args, entry, (unsigned)plan->layout, (unsigned)(plan->layout >> 32), plan);
+    return spawn(s, handle, args, entry, (unsigned)plan->layout, (unsigned)(plan->layout >> 32), plan, false);
 }
 
 static SimTask *finish_task(State *s, Value *out, uint64_t *handle) {
@@ -378,9 +414,9 @@ static SimTask *finish_task(State *s, Value *out, uint64_t *handle) {
         parent->waiting = NULL;
     }
     if (task->before) task->before->after = task->after;
-    else parent->first = task->after;
+    else task->owner->first = task->after;
     if (task->after) task->after->before = task->before;
-    else parent->last = task->before;
+    else task->owner->last = task->before;
     Value *values = sim_values(task);
     Diagnostic error = task->context.error;
     for (unsigned j = 0; j < task->arguments; ++j) release(values[j]);
@@ -444,7 +480,7 @@ static int start(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t 
         if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) return failure(s, E_DENIED);
     }
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
-    return spawn(s, handle, args, entry, (unsigned)layout, (unsigned)limit, plan);
+    return spawn(s, handle, args, entry, (unsigned)layout, (unsigned)limit, plan, true);
 }
 
 int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {

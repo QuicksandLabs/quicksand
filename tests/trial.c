@@ -124,7 +124,7 @@ static unsigned read_result(FILE *output, TrialDraw *draws, unsigned flags) {
     return result.draws;
 }
 
-enum { SIM_WORKERS = 48, SIM_ROUNDS = 16, SIM_ARGUMENT = 1 | (1 << 16) };
+enum { SIM_WORKERS = 48, SIM_ROUNDS = 16, SIM_BLOCK_TASKS = 9, SIM_ARGUMENT = 1 | (1 << 16) };
 
 static int sim_inner(State *s, Value *result, Value *args) {
     assert(!s->frame && !s->stack);
@@ -159,6 +159,55 @@ static int sim_outer(State *s, Value *result, Value *args) {
     return OK;
 }
 
+/* Counts the workers that slept for delay, which then end, or fail. */
+typedef struct { unsigned count; bool fails; uint64_t delay; } Late;
+
+static int sim_late(State *s, Value *result, Value *args) {
+    assert(result);
+    Late *late = (Late *)(uintptr_t)args->bits;
+    sim_sleep(s, 2, *trial_clock((Trial *)s->targets[SLOT]) + late->delay);
+    ++late->count;
+    return late->fails ? failure(s, E_ENCODING) : OK;
+}
+
+static int sim_block(State *s, Value *result, Value *args) {
+    assert(result);
+    Frame frame = {.stack_limit = s->stack_limit}, *outer = s->frame;
+    s->frame = &frame;
+    Late soon = {.delay = 3}, *slow = (Late *)(uintptr_t)args->bits;
+    Value block = {0}, node = {0}, count = number(2), short_task = number((uintptr_t)&soon), handle = {0}, thread = {0};
+    unsigned before = slow->count;
+    assert(!rt_sim_enter(s, &block, &count, &node));
+    for (unsigned j = 0; j < 5; ++j) assert(!rt_sim_spawn(s, &handle, &short_task, sim_late, SIM_ARGUMENT, 65536));
+    assert(!rt_sim_start(s, &thread, args, sim_late, SIM_ARGUMENT | (UINT64_C(32768) << 32), NULL));
+    // The block waits for its tasks, not for the thread.
+    assert(!rt_sim_close(s, &block, &node));
+    assert(!block.bits && !frame.duties && soon.count == 5 && slow->count == before);
+    assert(!rt_sim_join(s, NULL, &thread) && slow->count > before);
+    // A block that another failure ends waits as well.
+    Value start = number(frame.duties);
+    assert(!rt_sim_enter(s, &block, &count, &node));
+    assert(!rt_sim_spawn(s, &handle, &short_task, sim_late, SIM_ARGUMENT, 65536));
+    assert(failure(s, E_DENIED) == ERROR);
+    rt_unwind(s, &start);
+    assert(s->tag == ERROR && s->problem == E_DENIED && soon.count == 6 && !frame.duties);
+    s->tag = s->problem = 0;
+    // The first task that failed, in the order of their start, is the one reported.
+    Late broken = {.delay = 1, .fails = true};
+    Value failing = number((uintptr_t)&broken);
+    assert(!rt_sim_enter(s, &block, &count, &node));
+    assert(!rt_sim_spawn(s, &handle, &short_task, sim_late, SIM_ARGUMENT, 65536));
+    assert(!rt_sim_spawn(s, &handle, &failing, sim_late, SIM_ARGUMENT, 65536));
+    assert(rt_sim_close(s, &block, &node) == ERROR && s->problem == E_ENCODING);
+    assert(soon.count == 7 && broken.count == 1 && !frame.duties);
+    s->tag = s->problem = 0;
+    count.bits = 0;
+    assert(rt_sim_enter(s, &block, &count, &node) == ERROR && s->problem == E_DENIED && !frame.duties);
+    s->tag = s->problem = 0;
+    s->frame = outer;
+    return OK;
+}
+
 static int sim_case(State *s, Value *out, Value *args) {
     assert(!out && !args);
     Frame frame = {.stack_limit = MAX_STACK};
@@ -181,6 +230,14 @@ static int sim_case(State *s, Value *out, Value *args) {
         release(result);
     }
     assert(*trial_clock((Trial *)s->targets[SLOT]) == 7);
+    Late slow = {.delay = 1000};
+    Value waiting = {0}, result = {0}, input = number((uintptr_t)&slow);
+    assert(!rt_sim_spawn(s, &waiting, &input, sim_late, SIM_ARGUMENT, 65536));
+    assert(!sim_block(s, &result, &input));
+    Value nested = {0};
+    assert(!rt_sim_spawn(s, &nested, &input, sim_block, SIM_ARGUMENT, 65536));
+    assert(!rt_sim_await(s, &result, &nested));
+    assert(!rt_sim_await(s, &result, &waiting) && slow.count == 3);
     assert(!rt_sim_close(s, &scheduler, &node));
     assert(!s->simulation && !frame.duties && !s->heap);
     s->frame = NULL;
@@ -210,7 +267,7 @@ static void sim_cases(FILE *input, FILE *output) {
     for (unsigned j = 0; j < SIM_ROUNDS; ++j) {
         assert(fread(&result, sizeof(result), 1, output) == 1);
         assert(result.message == TRIAL_RESULT && !result.status && !result.flags);
-        assert(result.tasks == 2 * SIM_WORKERS && result.draws && result.observations);
+        assert(result.tasks == 2 * SIM_WORKERS + 2 * SIM_BLOCK_TASKS + 2 && result.draws && result.observations);
         for (unsigned i = 0; i < result.draws; ++i) {
             TrialDraw draw;
             assert(fread(&draw, sizeof(draw), 1, output) == 1);

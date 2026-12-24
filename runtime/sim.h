@@ -15,6 +15,7 @@ uint64_t *trial_clock(Trial *trial);
 void sim_point(State *s, unsigned site);
 void sim_sleep(State *s, unsigned site, uint64_t until);
 int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t schema, unsigned slot);
+int rt_sim_enter(State *s, Value *handle, Value *count, Value *node);
 int rt_sim_close(State *s, Value *handle, Value *node);
 uint64_t rt_sim_close_outcome(State *s, uint64_t *handle, Value *node, unsigned bytes, unsigned char *payload);
 int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout, unsigned stack);
