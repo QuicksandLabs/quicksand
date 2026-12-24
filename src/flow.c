@@ -1526,6 +1526,11 @@ static bool local_text_step(Instruction *op) {
     case CONCAT: case CLONE: case FORMAT: case TEXT_FORMAT: case TEXT_JOIN: case TRANSCODE:
     case MATH: case CHECK_INDEX: case CHECK_SCOPE: case FINISH:
         return true;
+    case SET:
+        // A fixed-length edit of an independently owned string does not
+        // consume a source view. The definition scan still disqualifies
+        // any mutated slot as the stable origin of a local loan.
+        return string(instruction_type(op->imm)) && !op->c;
     case INVOKE:
         // A closed direct call producing a fresh whole string may anchor
         // later local subviews just like concatenation or input. Calls that
@@ -1544,9 +1549,12 @@ static bool local_text_step(Instruction *op) {
         Type result = op->callee->result;
         return (string(result) && !text_view_type(result)) || result == VOID || result == NEVER ||
             integer(result) || floating(result) || unqualified(result) == BOOL;
-    case STRING_OP:
-        return straight_text_loan(op) || ((op->imm & 255) == JOIN) ||
-               (string(op->imm >> 8) && ((op->imm & 255) == STARTS || (op->imm & 255) == ENDS));
+    case STRING_OP: {
+        unsigned method = op->imm & 255;
+        return straight_text_loan(op) || method == JOIN ||
+               (string(op->imm >> 8) && (method == STARTS || method == ENDS ||
+                method == UPPER || method == LOWER || method == REPLACE || method == TEXT_REVERSED));
+    }
     default:
         return op->op >= KEEP_ALIVE;
     }

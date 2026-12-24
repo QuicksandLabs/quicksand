@@ -628,6 +628,61 @@ print(total)
         self.assertNotIn(b"<rt_result>",asm)
         self.assertNotIn(b"<rt_drop_whole_text>",asm)
 
+    def test_borrowed_result_spans_feed_piece_lists_and_explicit_copies(self):
+        self.source("""
+noinline suffix(tainted str text,int n) {return text[n:]}
+text=read_line(stdin)
+parts=suffix(text,1).split(",")
+owned=copy(parts[0])
+owned[0]=90
+print(owned,parts[0],text)
+""")
+        self.assertEqual(self.command("run",stdin=b"xabc,def\n").stdout,b"Zbc abc xabc,def\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        for symbol in (b"<rt_unique_input_whole>",b"<rt_split_unique_view_list_span",b"<rt_view_text_span>",
+                       b"<rt_unique_clone_native_text>",b"<rt_set_unique_whole_text>"):
+            self.assertIn(symbol,asm)
+        for symbol in (b"<rt_get_view_list>",b"<rt_result>",b"<rt_drop_whole_text>",b"<rt_copy_whole_text>",b"<rt_drop>"):
+            self.assertNotIn(symbol,asm)
+        self.source("""
+noinline suffix(tainted str text,int n) {return text[n:]}
+text=read_line(stdin)
+parts=suffix(text,1).split(",")
+print(parts.join("/"),text)
+""")
+        self.assertEqual(self.command("run",stdin=b"xabc,def\n").stdout,b"abc/def xabc,def\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_drop_whole_text>",asm)
+        self.source("""
+noinline suffix(tainted utf16 text,int n) {return text[n:]}
+text=utf16(read_line(stdin))
+parts=suffix(text,1).lines()
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin="xA\u0085B\u2028C\n".encode()).stdout,b"3 A C\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_lines_unique_view_list_span16>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.source("""
+noinline suffix(tainted str text,int n) {return text[n:]}
+n=read_int(stdin)
+text=read_line(stdin)
+tainted int total=0
+for i in 1..n {parts=suffix(text,1).split(",");total+=parts.len()+parts[0].len()+parts[-1].len()}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"3\nxabc,def\n").stdout,b"24\n")
+        self.assertEqual(self.command("run",stdin=b"0\nxabc,def\n").stdout,b"0\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertIn(b"<rt_unique_input_whole>",asm)
+        self.assertNotIn(b"<rt_copy_whole_text>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+
     def test_static_return_spans_feed_compact_piece_lists(self):
         self.source("""
 noinline body(int n) { return "xa,b,cy"[n:-1] }

@@ -3,6 +3,8 @@
 
 #include "compiler.h"
 
+bool borrowed_text_result_candidates(Program *program);
+
 /* A direct borrowed text result can be tied to a single read-only text
  * parameter. The bitmask is the frontend's actual returned-view origin,
  * not a guess based on the function's parameter and result types. This

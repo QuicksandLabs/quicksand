@@ -491,6 +491,26 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-borrowed-result-split": Case(f"""
+noinline suffix(tainted str text,int n) {{return text[n:]}}
+text=read_line(stdin)
+tainted int total=0
+for i in 1..{loops} {{
+    parts=suffix(text,1).split(",")
+    total+=parts.len()+parts[0].len()+parts[-1].len()
+}}
+print(total)
+""",f"{8*loops}\n".encode(),b"xabc,def\n"),
+        "native-borrowed-result-lines16": Case(f"""
+noinline suffix(tainted utf16 text,int n) {{return text[n:]}}
+text=utf16(read_line(stdin))
+tainted int total=0
+for i in 1..{loops} {{
+    parts=suffix(text,1).lines()
+    total+=parts.len()+parts[0].len()+parts[-1].len()
+}}
+print(total)
+""",f"{5*loops}\n".encode(),"xA\u0085B\u2028C\n".encode()),
         "native-borrowed-view-result": Case(f"""
 noinline suffix(tainted str text,int n) {{ return text[n:] }}
 text=read_line(stdin)

@@ -679,6 +679,7 @@ static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool
 typedef struct PieceDropPlan PieceDropPlan;
 static bool *prove_local_text_views(Instance *fn, int operations, const unsigned char *kinds,
                                     const int *pieces, PieceDropPlan *drops);
+static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const Storage *layout, int **result);
 
 static int returned_span_source(Instruction *op) {
     return text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SPAN ? text_result_loan_source(op) : 0;
@@ -763,6 +764,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     }
     unsigned char *literal_origins = piece_layout ?
         literal_text_origins(i, groups, text_views, piece_layout) : NULL;
+    bool graph_piece_loans = false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
         if (text_argument_range(groups, i->slots, op->dst, instruction_output_slots(op))) {
@@ -808,12 +810,14 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (replace_shape(op)) continue;
         if (c) return false;
         if (!a && !b) continue;
-        if (whole_owner && literal_origins && view_list_producer(i, op) &&
-            piece_layout[op->dst].view_list_home &&
-            (!a || text_origin_literal(groups, literal_origins, op->a) ||
-             (dynamic_pieces && (kinds[text_origin_root(aliases, op->a)] == 2 ||
-                                 kinds[text_origin_root(aliases, op->a)] == 3))))
-            continue;
+        if (whole_owner && literal_origins && view_list_producer(i, op) && piece_layout[op->dst].view_list_home) {
+            if (!a || text_origin_literal(groups, literal_origins, op->a)) continue;
+            unsigned char source_kind = kinds[text_origin_root(aliases, op->a)];
+            if ((dynamic_pieces || graph) && (source_kind == 2 || source_kind == 3)) {
+                graph_piece_loans |= graph != NULL;
+                continue;
+            }
+        }
         if (!a && b && !c && op->op == TABLE_GET && i->typed_table_arguments && i->storage &&
             native_text_key_table_type(native_table_operation(i->storage, op))) continue;
         if (i->typed_text_result && op->op == FINISH && a && !b && instruction_input_slots(op) == 1) continue;
@@ -864,7 +868,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (!returned) return false;
     }
     if (graph) {
-        bool loan = false;
+        bool loan = graph_piece_loans;
         int operations = 0;
         for (Instruction *op = i->first; op; op = op->next) {
             ++operations;
@@ -874,9 +878,14 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             unsigned char *loans = allocate((size_t)i->slots);
             for (int j = 1; j < i->slots; ++j)
                 if (text_argument_member(groups, j)) loans[j] = kinds[text_origin_root(aliases, j)];
-            bool *proven = prove_local_text_views(i, operations, loans, NULL, NULL);
+            int *pieces = NULL;
+            if (graph_piece_loans && (!piece_layout || !piece_span_plan(i, loans, piece_layout, &pieces))) return false;
+            bool *proven = prove_local_text_views(i, operations, loans, pieces, NULL);
             for (Instruction *op = i->first; op; op = op->next)
                 if (returned_span_source(op) && loans[op->dst] == 3 && (!proven || !proven[op->dst])) return false;
+            if (pieces)
+                for (int j = 1; j < i->slots; ++j)
+                    if (pieces[j] && (!proven || !proven[pieces[j]])) return false;
         }
     }
     if (layout_kinds)
@@ -2758,10 +2767,10 @@ static bool forward_text_loan(Instance *fn, const unsigned char *kinds, const in
  * each derived slot to be defined before its first read in that segment.
  * This is separate from an entry-stable owner proof; a previous iteration's
  * borrowed pointer cannot be carried across a replacement of this owner. */
-static bool iteration_text_loan(Instance *fn, const unsigned char *kinds, TextOrigin *groups,
+static bool iteration_text_loan(Instance *fn, const unsigned char *kinds, const int *pieces, TextOrigin *groups,
                                 int root, int owner, const MultiTextLoan *loan, MultiTextLoan generation,
                                 const int *rewind, int operations, size_t *budget) {
-    if (loan->owners != 1 || loan->pieces || generation.interference ||
+    if (loan->owners != 1 || generation.interference ||
         !text_loan_iteration_interval(loan->first, loan->last, generation.write, generation.drop,
                                       rewind[generation.write], rewind[loan->last]) ||
         operations < 0 || (size_t)operations > *budget || fn->resources || fn->pointers || fn->has_handlers ||
@@ -2788,12 +2797,18 @@ static bool iteration_text_loan(Instance *fn, const unsigned char *kinds, TextOr
         for (unsigned j = 0; j < 3; ++j) {
             if (!starts[j]) continue;
             for (int k = starts[j]; k < starts[j] + counts[j]; ++k)
-                if (text_loan_home(fn, kinds, k) == TEXT_HOME_SLICE && text_origin_root(groups, k) == root && !defined[k])
-                    return false;
+                if ((text_loan_home(fn, kinds, k) == TEXT_HOME_SLICE || (pieces && pieces[k])) &&
+                    text_origin_root(groups, k) == root && !defined[k]) return false;
         }
         for (int k = op->dst; op->dst && k < op->dst + outputs; ++k) {
-            if (text_loan_home(fn, kinds, k) != TEXT_HOME_SLICE || text_origin_root(groups, k) != root) continue;
-            if (defined[k] || !(text_view_shape(op) || text_alias_shape(op) || returned_span_source(op))) return false;
+            if ((text_loan_home(fn, kinds, k) != TEXT_HOME_SLICE && (!pieces || !pieces[k])) ||
+                text_origin_root(groups, k) != root) continue;
+            // A piece list and its extracted views already passed the
+            // closed piece use/producer graph. Require their exact local
+            // definition too, not just the source view definition.
+            bool piece = pieces && pieces[k] && (view_list_producer(fn, op) || view_list_copy(fn, op) ||
+                         (op->op == GET && pieces[op->a]));
+            if (defined[k] || !(text_view_shape(op) || text_alias_shape(op) || returned_span_source(op) || piece)) return false;
             defined[k] = true;
         }
     }
@@ -3001,7 +3016,7 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
                 // each possible owner to be definitely live at every
                 // reachable use. A single runtime pointer/length is enough;
                 // no owner selector or retain operation is necessary.
-                if (!lexical && !iteration_text_loan(fn, kinds, groups, root, owner, loan, generation, rewind, operations, &budget) &&
+                if (!lexical && !iteration_text_loan(fn, kinds, pieces, groups, root, owner, loan, generation, rewind, operations, &budget) &&
                     !forward_text_loan(fn, kinds, pieces, groups, root, owner, operations, &budget)) {
                     if (drops && plan_piece_owner_drop(fn, owner, loan, generation, rewind, pieces, &drops[owner]))
                         continue;
@@ -3031,18 +3046,18 @@ static void borrow_local_text_views(Instance *fn, int operations, const int *pie
  * them borrow an existing whole-string or slice allocation. Each candidate
  * list has one producer; every later read of the list or a derived text view
  * is recorded against that producer's original source. */
-static bool piece_text_range(Instance *fn, const int *pieces, int first, int count) {
+static bool piece_text_range(Instance *fn, const int *pieces, const Storage *layout, int first, int count) {
     if (!first) return false;
     if (first < 0 || first >= fn->slots || count < 0 || count > fn->slots - first) return true;
     for (int j = first; j < first + count; ++j)
-        if (pieces[j] && !fn->storage[j].view_list_home) return true;
+        if (pieces[j] && !layout[j].view_list_home) return true;
     return false;
 }
 
-static bool piece_span_plan(Instance *fn, const unsigned char *kinds, int **result) {
+static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const Storage *layout, int **result) {
     bool any = false;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (view_list_producer(fn, op) && fn->storage[op->dst].view_list_home && (kinds[op->a] == 2 || kinds[op->a] == 3)) {
+        if (view_list_producer(fn, op) && layout[op->dst].view_list_home && (kinds[op->a] == 2 || kinds[op->a] == 3)) {
             any = true;
             break;
         }
@@ -3054,25 +3069,25 @@ static bool piece_span_plan(Instance *fn, const unsigned char *kinds, int **resu
     int *pieces = allocate(slots * sizeof(*pieces));
     for (int j = 0; j < fn->slots; ++j) lists[j].parent = views[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (view_list_copy(fn, op) && fn->storage[op->dst].view_list_home)
+        if (view_list_copy(fn, op) && layout[op->dst].view_list_home)
             text_origin_link(lists, op->a, op->dst);
         if (candidate_whole_copy(fn, op)) text_origin_link(views, op->a, op->dst);
     }
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (!view_list_producer(fn, op) || !fn->storage[op->dst].view_list_home) continue;
+        if (!view_list_producer(fn, op) || !layout[op->dst].view_list_home) continue;
         int root = text_origin_root(lists, op->dst);
         ++producers[root];
         if (kinds[op->a] == 2 || kinds[op->a] == 3) sources[root] = op->a;
     }
     for (int j = 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].view_list_home) continue;
+        if (!layout[j].view_list_home) continue;
         int root = text_origin_root(lists, j);
         if (!sources[root]) continue;
         if (producers[root] != 1) return false;
         pieces[j] = sources[root];
     }
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op != GET || !pieces[op->a] || !fn->storage[op->a].view_list_home) continue;
+        if (op->op != GET || !pieces[op->a] || !layout[op->a].view_list_home) continue;
         if (op->dst <= fn->arguments || op->dst >= fn->slots || !op->b || op->c ||
             direct(op) || !string(element(instruction_type(op->imm)))) return false;
         int root = text_origin_root(views, op->dst), source = pieces[op->a];
@@ -3091,13 +3106,13 @@ static bool piece_span_plan(Instance *fn, const unsigned char *kinds, int **resu
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
-        bool dst = piece_text_range(fn, pieces, op->dst, outputs);
-        bool a = piece_text_range(fn, pieces, op->a, inputs);
-        bool b = piece_text_range(fn, pieces, op->b, second);
-        bool c = piece_text_range(fn, pieces, op->c, third);
+        bool dst = piece_text_range(fn, pieces, layout, op->dst, outputs);
+        bool a = piece_text_range(fn, pieces, layout, op->a, inputs);
+        bool b = piece_text_range(fn, pieces, layout, op->b, second);
+        bool c = piece_text_range(fn, pieces, layout, op->c, third);
         if (!dst && !a && !b && !c) continue;
         if (b || c) return false;
-        if (dst && !a && op->op == GET && pieces[op->a] && fn->storage[op->a].view_list_home &&
+        if (dst && !a && op->op == GET && pieces[op->a] && layout[op->a].view_list_home &&
             pieces[op->dst] == pieces[op->a]) continue;
         if (dst && a && candidate_whole_copy(fn, op) && pieces[op->dst] == pieces[op->a]) continue;
         if (dst || !a || inputs != 1) return false;
@@ -3127,7 +3142,7 @@ static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
     int *pieces = NULL;
     bool planned = read_whole_layout(fn, NULL, incoming, true, true, kinds, literal, literal != NULL);
     if (planned && literal) {
-        planned = piece_span_plan(fn, kinds, &pieces);
+        planned = piece_span_plan(fn, kinds, fn->storage, &pieces);
         if (planned && pieces) {
             PieceDropPlan *drops = allocate((size_t)fn->slots * sizeof(*drops));
             bool *borrowed = prove_local_text_views(fn, operations, kinds, pieces, drops);
