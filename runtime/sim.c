@@ -304,7 +304,7 @@ int rt_sim_close(State *s, Value *handle, Value *node) {
     return sim_close(s, NULL, handle);
 }
 
-int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
+int rt_sim_spawn_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
     Simulation *pool = s->simulation;
     unsigned count = layout & UINT16_MAX, results = (layout & ~TASK_STATE) >> 16;
     if (!pool || s->region || s->authority || s->request || !entry || pool->created == UINT32_MAX ||
@@ -333,7 +333,7 @@ int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned lay
     parent->last = task;
     ++pool->active;
     sim_ready(pool, task);
-    *handle = number((uintptr_t)task);
+    *handle = (uintptr_t)task;
     sim_point(s, UINT32_MAX - 1);
     return OK;
 }
@@ -374,12 +374,12 @@ static int sim_await_object(State *s, Value *out, SimTask *task) {
     return (int)s->tag;
 }
 
-int rt_sim_await(State *s, Value *out, Value *handle) {
+int rt_sim_await_raw(State *s, Value *out, uint64_t *handle) {
     Simulation *pool = s->simulation;
-    SimTask *task = (SimTask *)(uintptr_t)handle->bits;
+    SimTask *task = (SimTask *)(uintptr_t)*handle;
     if (!pool || !task || task->parent != pool->current) return failure(s, E_DENIED);
     int status = sim_await_object(s, out, task);
-    *handle = (Value){0};
+    *handle = 0;
     return status;
 }
 
@@ -396,12 +396,17 @@ int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t lay
         if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) return failure(s, E_DENIED);
     }
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
-    return rt_sim_spawn(s, handle, args, entry, (unsigned)layout, (unsigned)limit);
+    uint64_t raw = 0;
+    int status = rt_sim_spawn_raw(s, &raw, args, entry, (unsigned)layout, (unsigned)limit);
+    if (!status) *handle = number(raw);
+    return status;
 }
 
 int rt_sim_join(State *s, Value *out, Value *handle) {
     unsigned line = s->line;
-    int status = rt_sim_await(s, out, handle);
+    uint64_t raw = handle->bits;
+    int status = rt_sim_await_raw(s, out, &raw);
+    if (handle->bits && !raw) *handle = (Value){0};
     if (status != PANIC) return status;
     s->line = line;
     release_reason_payload(&s->secondary.reason);

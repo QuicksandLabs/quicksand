@@ -3,8 +3,6 @@
 #define QS_TASK_NO_HEADERS
 #define rt_scheduler_open rt_scheduler_open_values_only
 #define rt_scheduler_close rt_scheduler_close_values_only
-#define rt_task_spawn_word rt_task_spawn_values_only
 #define rt_task_spawn_word_raw rt_task_spawn_values_raw
-#define rt_task_await_word rt_task_await_values_only
 #define rt_task_await_word_raw rt_task_await_values_raw
 #include "tasks_impl.h"

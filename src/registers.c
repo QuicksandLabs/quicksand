@@ -6064,12 +6064,11 @@ static bool raw_task_range(const bool *raw, int slots, int first, int count) {
 }
 
 static void select_raw_task_handles(Instance *fn, Range *ranges, Program *p) {
-    if (!p->task_word_packets || sim_threads(fn) || fn->directives ||
-        fn->pin_slots || fn->tail_loop || fn->tail_slots) return;
+    if (!p->has_tasks) return;
     bool *raw = NULL;
     for (Instruction *op = fn->first; op; op = op->next) {
-        bool spawn = op->op == TASK_SPAWN && op->callee->task_word_packet;
-        bool await = op->op == TASK_AWAIT && op->callee->task_word_packet;
+        bool spawn = op->op == TASK_SPAWN;
+        bool await = op->op == TASK_AWAIT;
         if (!spawn && !await) continue;
         if (!raw) raw = allocate((size_t)fn->slots * sizeof(*raw));
         if (spawn) raw[op->dst] = true;
@@ -6087,11 +6086,13 @@ static void select_raw_task_handles(Instance *fn, Range *ranges, Program *p) {
         if (!raw[j]) continue;
         Storage slot = fn->storage[j];
         if (j <= fn->arguments || ranges[j].group || ranges[j].compact_word ||
-            slot.reg || slot.text_home || compact_list_storage(&slot) || slot.fixed_array || slot.memory_operand) return;
+            slot.reg || slot.text_home || compact_list_storage(&slot) || slot.fixed_array || slot.memory_operand)
+            fatal("native task handle has incompatible storage in %s (slot %d)", fn->function->name->text, j);
     }
     for (Instruction *op = fn->first; op; op = op->next) {
-        bool spawn = op->op == TASK_SPAWN && op->callee->task_word_packet;
-        bool await = op->op == TASK_AWAIT && op->callee->task_word_packet;
+        if (op->op == IF_TAG || op->op == IF_REASON) continue;
+        bool spawn = op->op == TASK_SPAWN;
+        bool await = op->op == TASK_AWAIT;
         bool copy = op->op == COPY && raw[op->a] && raw[op->dst] && value_slots(op->imm) == 1;
         bool drop = op->op == DROP && raw[op->dst];
         if ((spawn || copy || drop) && instruction_output_slots(op) == 1 &&
@@ -6105,7 +6106,8 @@ static void select_raw_task_handles(Instance *fn, Range *ranges, Program *p) {
         if (raw_task_range(raw, fn->slots, op->dst, instruction_output_slots(op)) ||
             raw_task_range(raw, fn->slots, op->a, instruction_input_slots(op)) ||
             raw_task_range(raw, fn->slots, op->b, other) ||
-            raw_task_range(raw, fn->slots, op->c, third)) return;
+            raw_task_range(raw, fn->slots, op->c, third))
+            fatal("native task handle has incompatible operation %u in %s", (unsigned)op->op, fn->function->name->text);
     }
     for (int j = 1; j < fn->slots; ++j) {
         if (!raw[j]) continue;

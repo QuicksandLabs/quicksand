@@ -24,12 +24,13 @@ static int nested(State *s, Value *out, Value *args) {
         *out = number(7);
         return OK;
     }
-    Value a = number(args->bits - 1), b = number(args->bits), child = {0}, second = {0};
-    if (rt_task_spawn(s, &child, &a, nested, VALUE_TASK)) return (int)s->tag;
-    if (rt_task_spawn(s, &second, &b, product, VALUE_TASK)) return (int)s->tag;
+    Value a = number(args->bits - 1), b = number(args->bits);
+    uint64_t child = 0, second = 0;
+    if (rt_task_spawn_managed_raw(s, &child, &a, nested, VALUE_TASK)) return (int)s->tag;
+    if (rt_task_spawn_managed_raw(s, &second, &b, product, VALUE_TASK)) return (int)s->tag;
     Value other = {0};
-    if (rt_task_await(s, &other, &second)) return (int)s->tag;
-    if (rt_task_await(s, out, &child)) return (int)s->tag;
+    if (rt_task_await_managed_raw(s, &other, &second)) return (int)s->tag;
+    if (rt_task_await_managed_raw(s, out, &child)) return (int)s->tag;
     out->bits += other.bits;
     return OK;
 }
@@ -53,24 +54,25 @@ static int broken(State *s, Value *out, Value *args) {
 }
 
 static void check_jobs(State *s) {
-    Value *handles = calloc(TOTAL, sizeof(*handles));
+    uint64_t *handles = calloc(TOTAL, sizeof(*handles));
     assert(handles);
     atomic_store(&calls, 0);
     for (unsigned i = 0; i < TOTAL; ++i) {
         Value arg = number(i);
-        assert(!rt_task_spawn(s, handles + i, &arg, product, VALUE_TASK));
+        assert(!rt_task_spawn_managed_raw(s, handles + i, &arg, product, VALUE_TASK));
     }
     for (unsigned i = 0; i < TOTAL; ++i) {
         unsigned index = i * 997 % TOTAL;
         Value out = {0};
-        assert(!rt_task_await(s, &out, handles + index));
-        assert(out.bits == index * index && !handles[index].bits);
+        assert(!rt_task_await_managed_raw(s, &out, handles + index));
+        assert(out.bits == index * index && !handles[index]);
     }
     assert(atomic_load(&calls) == TOTAL);
     free(handles);
-    Value child = {0}, input = number(12), result = {0};
-    assert(!rt_task_spawn(s, &child, &input, nested, VALUE_TASK));
-    assert(!rt_task_await(s, &result, &child));
+    uint64_t child = 0;
+    Value input = number(12), result = {0};
+    assert(!rt_task_spawn_managed_raw(s, &child, &input, nested, VALUE_TASK));
+    assert(!rt_task_await_managed_raw(s, &result, &child));
     assert(result.bits == 657);
 }
 
@@ -104,12 +106,12 @@ static int remote_word(State *s, Value *out, Value *args) {
 }
 
 static void check_remote_word(State *s, bool word_only) {
-    Value handle = {0};
+    uint64_t handle = 0;
     uint64_t input[2] = {31, 11};
     remote_origin = s;
     atomic_store(&remote_entered, 0);
     atomic_store(&remote_release, 0);
-    assert(!(word_only ? rt_task_spawn_words_only : rt_task_spawn_word)(s, &handle, input,
+    assert(!(word_only ? rt_task_spawn_words_raw : rt_task_spawn_word_raw)(s, &handle, input,
                                                                 remote_word, (1u << 16) | 2));
     struct timespec begin, now;
     assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
@@ -120,8 +122,8 @@ static void check_remote_word(State *s, bool word_only) {
     }
     input[0] = input[1] = 0;
     atomic_store_explicit(&remote_release, 1, memory_order_release);
-    TaskWord result = (word_only ? rt_task_await_words_only : rt_task_await_word)(s, &handle);
-    assert(!result.status && result.bits == 42 && !handle.bits);
+    TaskWord result = (word_only ? rt_task_await_words_raw : rt_task_await_word_raw)(s, &handle);
+    assert(!result.status && result.bits == 42 && !handle);
 }
 
 static int remote_budget_word(State *s, Value *out, Value *args) {
@@ -146,13 +148,14 @@ static int charged_word(State *s, Value *out, Value *args) {
 }
 
 static void check_shared_work_budget(State *s) {
-    Value node = {0}, meta = {0}, credit = number(3), handle = {0};
+    Value node = {0}, meta = {0}, credit = number(3);
+    uint64_t handle = 0;
     uint64_t input[] = {31,11};
     remote_origin = s;
     atomic_store(&remote_entered, 0);
     atomic_store(&remote_release, 0);
     assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
-    assert(!rt_task_spawn_word(s, &handle, input, remote_budget_word, (1u << 16) | 2));
+    assert(!rt_task_spawn_word_raw(s, &handle, input, remote_budget_word, (1u << 16) | 2));
     struct timespec begin, now;
     assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
     while (!atomic_load_explicit(&remote_entered, memory_order_acquire)) {
@@ -164,8 +167,8 @@ static void check_shared_work_budget(State *s) {
     // independently declared inner cap cannot manufacture extra credit.
     assert(!rt_charge_work(s));
     atomic_store_explicit(&remote_release, 1, memory_order_release);
-    TaskWord result = rt_task_await_word(s, &handle);
-    assert(!result.status && result.bits == 42 && !handle.bits);
+    TaskWord result = rt_task_await_word_raw(s, &handle);
+    assert(!result.status && result.bits == 42 && !handle);
     assert(rt_charge_work(s) == ERROR && s->problem == E_BUDGET);
     rt_catch(s, NULL);
     rt_exit_scope(s, &node);
@@ -175,11 +178,11 @@ static void check_shared_work_budget(State *s) {
     // must finish borrowing it before the scope record is reclaimed.
     credit = number(1);
     assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
-    assert(!rt_task_spawn_word(s, &handle, input, charged_word, (1u << 16) | 2));
+    assert(!rt_task_spawn_word_raw(s, &handle, input, charged_word, (1u << 16) | 2));
     rt_exit_scope(s, &node);
-    assert(!s->budget && !credit.bits && handle.bits);
-    result = rt_task_await_word(s, &handle);
-    assert(!result.status && result.bits == 42 && !handle.bits);
+    assert(!s->budget && !credit.bits && handle);
+    result = rt_task_await_word_raw(s, &handle);
+    assert(!result.status && result.bits == 42 && !handle);
 }
 
 static int word_custom(State *s, Value *out, Value *args) {
@@ -378,75 +381,82 @@ static void check_static_reason_transfer(State *s, bool word_only) {
 
 static void check_word_jobs(State *s) {
     enum { COUNT = 1025, PAIR = (1u << 16) | 2 };
-    Value handles[COUNT] = {0};
+    uint64_t handles[COUNT] = {0};
     size_t before = s->heap;
     for (unsigned j = 0; j < COUNT; ++j) {
         uint64_t input[2] = {j, 2u*j};
-        assert(!rt_task_spawn_word(s, &handles[j], input,
+        assert(!rt_task_spawn_word_raw(s, &handles[j], input,
                               word_pair, PAIR | (j & 1 ? TASK_STATE : 0)));
     }
     size_t words = s->heap - before;
     for (unsigned j = COUNT; j; --j) {
         if (j & 1) {
-            TaskWord result = rt_task_await_word(s, &handles[j-1]);
-            assert(!result.status && result.bits == 3u*(j-1) && !handles[j-1].bits);
+            TaskWord result = rt_task_await_word_raw(s, &handles[j-1]);
+            assert(!result.status && result.bits == 3u*(j-1) && !handles[j-1]);
         } else {
             Value result = {0};
-            assert(!rt_task_await_mixed(s, &result, &handles[j-1]));
-            assert(result.bits == 3u*(j-1) && !result.owner && !handles[j-1].bits);
+            assert(!rt_task_await_mixed_raw(s, &result, &handles[j-1]));
+            assert(result.bits == 3u*(j-1) && !result.owner && !handles[j-1]);
         }
     }
     drain_heap(s);
     before = s->heap;
     for (unsigned j = 0; j < COUNT; ++j) {
         Value input[2] = {number(j), number(2u*j)};
-        assert(!rt_task_spawn_mixed(s, &handles[j], input, value_pair, PAIR | (j & 1 ? TASK_STATE : 0)));
+        assert(!rt_task_spawn_mixed_raw(s, &handles[j], input, value_pair, PAIR | (j & 1 ? TASK_STATE : 0)));
     }
     size_t values = s->heap - before;
     for (unsigned j = 0; j < COUNT; ++j) {
         Value result = {0};
-        assert(!rt_task_await_mixed(s, &result, &handles[j]));
-        assert(result.bits == 3u*j && !result.owner && !handles[j].bits);
+        assert(!rt_task_await_mixed_raw(s, &result, &handles[j]));
+        assert(result.bits == 3u*j && !result.owner && !handles[j]);
     }
     assert(words < values);
     uint64_t line = 92;
-    assert(!rt_task_spawn_word(s, handles, &line, word_broken, VALUE_TASK));
-    TaskWord failure_result = rt_task_await_word(s, handles);
-    assert(failure_result.status == PANIC && s->problem == P_ZERO && s->line == 92 && !handles[0].bits);
+    assert(!rt_task_spawn_word_raw(s, handles, &line, word_broken, VALUE_TASK));
+    TaskWord failure_result = rt_task_await_word_raw(s, handles);
+    assert(failure_result.status == PANIC && s->problem == P_ZERO && s->line == 92 && !handles[0]);
     rt_catch(s, NULL);
     Value inputs[2] = {number(5), number(8)}, output = {0};
-    assert(!rt_task_spawn_mixed(s, handles, inputs, value_pair, PAIR));
-    TaskWord wrong = rt_task_await_word(s, handles);
-    assert(wrong.status == ERROR && s->problem == E_DENIED && handles[0].bits);
+    assert(!rt_task_spawn_mixed_raw(s, handles, inputs, value_pair, PAIR));
+    TaskWord wrong = rt_task_await_word_raw(s, handles);
+    assert(wrong.status == ERROR && s->problem == E_DENIED && handles[0]);
     rt_catch(s, NULL);
-    assert(!rt_task_await_mixed(s, &output, handles) && output.bits == 13 && !handles[0].bits);
+    assert(!rt_task_await_mixed_raw(s, &output, handles) && output.bits == 13 && !handles[0]);
     uint64_t guarded[3] = {UINT64_C(0x1122334455667788), 0, UINT64_C(0xfedcba9876543210)};
     uint64_t pair[2] = {5, 8};
     assert(!rt_task_spawn_word_raw(s, guarded + 1, pair, word_pair, PAIR));
     assert(guarded[0] == UINT64_C(0x1122334455667788) && guarded[1] &&
            guarded[2] == UINT64_C(0xfedcba9876543210));
-    assert(!rt_task_spawn_mixed(s, handles, inputs, value_pair, PAIR));
+    assert(!rt_task_spawn_mixed_raw(s, handles, inputs, value_pair, PAIR));
     output = (Value){0};
-    assert(!rt_task_await_mixed(s, &output, handles) && output.bits == 13);
+    assert(!rt_task_await_mixed_raw(s, &output, handles) && output.bits == 13);
     TaskWord raw = rt_task_await_word_raw(s, guarded + 1);
     assert(!raw.status && raw.bits == 13 && !guarded[1] &&
+           guarded[0] == UINT64_C(0x1122334455667788) && guarded[2] == UINT64_C(0xfedcba9876543210));
+    assert(!rt_task_spawn_mixed_raw(s, guarded + 1, inputs, value_pair, PAIR));
+    assert(guarded[0] == UINT64_C(0x1122334455667788) && guarded[1] &&
+           guarded[2] == UINT64_C(0xfedcba9876543210));
+    output = (Value){0};
+    assert(!rt_task_await_mixed_raw(s, &output, guarded + 1) && output.bits == 13 && !guarded[1] &&
            guarded[0] == UINT64_C(0x1122334455667788) && guarded[2] == UINT64_C(0xfedcba9876543210));
 }
 
 static void check_values(State *s) {
     enum { COUNT = 600 };
-    Value handles[COUNT] = {0}, args[2] = {0};
+    uint64_t handles[COUNT] = {0};
+    Value args[2] = {0};
     assert(!allocate_value(s, args + 1, 8193, LIST | U64));
     Value item = number(712);
     assert(!rt_append(s, args + 1, &item, NULL, LIST | U64));
     for (unsigned i = 0; i < COUNT; ++i) {
         args[0] = number(i);
-        assert(!rt_task_spawn(s, handles + i, args, make_list, TASK_STATE | (2u << 16) | 2));
+        assert(!rt_task_spawn_managed_raw(s, handles + i, args, make_list, TASK_STATE | (2u << 16) | 2));
     }
     release(args[1]);
     for (unsigned i = COUNT; i; --i) {
         Value result[2] = {0};
-        assert(!rt_task_await(s, result, handles + i - 1));
+        assert(!rt_task_await_managed_raw(s, result, handles + i - 1));
         assert(result[0].length == 128 && result[1].length == 1);
         for (unsigned j = 0; j < 128; ++j) assert(list_value(result[0], j, U32).bits == i - 1 + j);
         assert(list_value(result[1], 0, U64).bits == 712);
@@ -464,28 +474,37 @@ void task_tests(State *s, unsigned workers) {
     rt_catch(s, NULL);
     assert(!rt_scheduler_open(s, &handle, &count, &node, MAX_STACK));
     assert(frame.duties && s->tasks);
+    uint64_t managed_guard[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
+    Value managed_arg = number(7), managed_out = {0};
+    assert(!rt_task_spawn_managed_raw(s, managed_guard + 1, &managed_arg, product, VALUE_TASK));
+    assert(managed_guard[0] == UINT64_C(0x123456789abcdef0) && managed_guard[1] &&
+           managed_guard[2] == UINT64_C(0xfedcba9876543210));
+    assert(!rt_task_await_managed_raw(s, &managed_out, managed_guard + 1));
+    assert(managed_out.bits == 49 && !managed_guard[1] &&
+           managed_guard[0] == UINT64_C(0x123456789abcdef0) && managed_guard[2] == UINT64_C(0xfedcba9876543210));
     check_jobs(s);
     check_values(s);
-    Value inner = {0}, entry = {0}, child = {0}, n = number(91), one = number(1);
-    assert(!rt_task_spawn(s, &child, &n, broken, VALUE_TASK));
+    Value inner = {0}, entry = {0}, n = number(91), one = number(1);
+    uint64_t child = 0;
+    assert(!rt_task_spawn_managed_raw(s, &child, &n, broken, VALUE_TASK));
     assert(!rt_scheduler_open(s, &inner, &one, &entry, MAX_STACK));
-    assert(rt_task_await(s, NULL, &child) == ERROR && s->problem == E_DENIED);
+    assert(rt_task_await_managed_raw(s, NULL, &child) == ERROR && s->problem == E_DENIED);
     rt_catch(s, NULL);
     assert(!rt_scheduler_close(s, &inner, &entry));
-    assert(rt_task_await(s, NULL, &child) == PANIC);
+    assert(rt_task_await_managed_raw(s, NULL, &child) == PANIC);
     assert(s->problem == P_ZERO && s->line == 91);
     rt_catch(s, NULL);
     if (workers == 1) {
         s->stack = MAX_STACK - TASK_RESERVE + 1;
-        assert(!rt_task_spawn(s, &child, &n, product, VALUE_TASK));
-        assert(rt_task_await(s, NULL, &child) == PANIC);
+        assert(!rt_task_spawn_managed_raw(s, &child, &n, product, VALUE_TASK));
+        assert(rt_task_await_managed_raw(s, NULL, &child) == PANIC);
         assert(s->problem == P_STACK);
         rt_catch(s, NULL);
         s->stack = 0;
     }
     atomic_store(&calls, 0);
     for (unsigned i = 0; i < 401; ++i)
-        assert(!rt_task_spawn(s, &child, &n, i == 42 ? broken : product, VALUE_TASK));
+        assert(!rt_task_spawn_managed_raw(s, &child, &n, i == 42 ? broken : product, VALUE_TASK));
     assert(rt_scheduler_close(s, &handle, &node) == PANIC && !frame.duties && !s->tasks);
     assert(atomic_load(&calls) == 400 && s->problem == P_ZERO && s->line == 91);
     rt_catch(s, NULL);
@@ -502,9 +521,9 @@ void task_tests(State *s, unsigned workers) {
     if (workers > 1) check_static_reason_transfer(s, false);
     uint64_t pair[2] = {7, 9}, error_line = 93;
     Value mixed[2] = {number(14), number(28)};
-    assert(!rt_task_spawn_word(s, &child, pair, word_pair, (1u << 16) | 2));
-    assert(!rt_task_spawn_word(s, &child, &error_line, word_broken, VALUE_TASK));
-    assert(!rt_task_spawn_mixed(s, &child, mixed, value_pair, (1u << 16) | 2));
+    assert(!rt_task_spawn_word_raw(s, &child, pair, word_pair, (1u << 16) | 2));
+    assert(!rt_task_spawn_word_raw(s, &child, &error_line, word_broken, VALUE_TASK));
+    assert(!rt_task_spawn_mixed_raw(s, &child, mixed, value_pair, (1u << 16) | 2));
     assert(rt_scheduler_close_words(s, &handle, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
@@ -514,11 +533,11 @@ void task_tests(State *s, unsigned workers) {
     if (workers > 1) check_remote_owned_reason(s);
     uint64_t values_handle = 0;
     assert(!rt_task_spawn_values_word_raw(s, &values_handle, pair, word_pair, (1u << 16) | 2));
-    assert(!rt_task_spawn_values_mixed(s, &child, mixed, value_pair, (1u << 16) | 2));
+    assert(!rt_task_spawn_values_mixed_raw(s, &child, mixed, value_pair, (1u << 16) | 2));
     TaskWord values_result = rt_task_await_values_word_raw(s, &values_handle);
     assert(!values_result.status && values_result.bits == 16 && !values_handle);
     Value value_result = {0};
-    assert(!rt_task_await_values_mixed(s, &value_result, &child) && value_result.bits == 42);
+    assert(!rt_task_await_values_mixed_raw(s, &value_result, &child) && value_result.bits == 42);
     assert(rt_task_spawn_values_word_raw(s, &values_handle, pair, word_header_custom,
                                         VALUE_TASK | TASK_LAYOUT_REASON_HEADERS) == ERROR);
     assert(s->problem == E_DENIED && !values_handle);
@@ -602,17 +621,17 @@ void task_tests(State *s, unsigned workers) {
     TaskWord raw_result = rt_task_await_words_raw(s, guarded + 1);
     assert(!raw_result.status && raw_result.bits == 16 && !guarded[1] &&
            guarded[0] == UINT64_C(0x1122334455667788) && guarded[2] == UINT64_C(0xfedcba9876543210));
-    Value scalar_handles[513] = {0};
+    uint64_t scalar_handles[513] = {0};
     for (unsigned i = 0; i < 513; ++i) {
         uint64_t inputs[2] = {i, 2u*i};
-        assert(!rt_task_spawn_words_only(s, &scalar_handles[i], inputs, word_pair, (1u << 16) | 2));
+        assert(!rt_task_spawn_words_raw(s, &scalar_handles[i], inputs, word_pair, (1u << 16) | 2));
     }
     for (unsigned i = 513; i; --i) {
-        TaskWord result = rt_task_await_words_only(s, &scalar_handles[i-1]);
-        assert(!result.status && result.bits == 3u*(i-1) && !scalar_handles[i-1].bits);
+        TaskWord result = rt_task_await_words_raw(s, &scalar_handles[i-1]);
+        assert(!result.status && result.bits == 3u*(i-1) && !scalar_handles[i-1]);
     }
-    assert(!rt_task_spawn_words_only(s, &child, pair, word_pair, (1u << 16) | 2));
-    assert(!rt_task_spawn_words_only(s, &child, &error_line, word_broken, VALUE_TASK));
+    assert(!rt_task_spawn_words_raw(s, &child, pair, word_pair, (1u << 16) | 2));
+    assert(!rt_task_spawn_words_raw(s, &child, &error_line, word_broken, VALUE_TASK));
     assert(rt_scheduler_close_words_only(s, &handle, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);

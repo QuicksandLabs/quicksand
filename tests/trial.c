@@ -152,8 +152,13 @@ static int sim_outer(State *s, Value *result, Value *args) {
         assert(!rt_sim_start(s, &handle, args, sim_inner, layout, settings));
         assert(!rt_sim_join(s, result, &handle));
     } else {
-        assert(!rt_sim_spawn(s, &handle, args, sim_inner, SIM_ARGUMENT, 65536));
-        assert(!rt_sim_await(s, result, &handle));
+        uint64_t task[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
+        assert(!rt_sim_spawn_raw(s, task + 1, args, sim_inner, SIM_ARGUMENT, 65536));
+        assert(task[0] == UINT64_C(0x123456789abcdef0) && task[1] &&
+               task[2] == UINT64_C(0xfedcba9876543210));
+        assert(!rt_sim_await_raw(s, result, task + 1));
+        assert(task[0] == UINT64_C(0x123456789abcdef0) && !task[1] &&
+               task[2] == UINT64_C(0xfedcba9876543210));
     }
     assert(!handle.bits);
     return OK;
@@ -169,17 +174,17 @@ static int sim_case(State *s, Value *out, Value *args) {
     assert(s->simulation && frame.duties);
     Allocation *scheduler_storage = (Allocation *)((unsigned char *)(uintptr_t)scheduler.bits - offsetof(Allocation, data));
     scheduler_storage->references = 0;
-    Value handles[SIM_WORKERS] = {0};
+    uint64_t handles[SIM_WORKERS] = {0};
     for (unsigned j = 0; j < SIM_WORKERS; ++j) {
         Value input = number(j);
-        assert(!rt_sim_spawn(s, handles + j, &input, sim_outer, SIM_ARGUMENT, 65536));
-        Allocation *task_storage = (Allocation *)((unsigned char *)(uintptr_t)handles[j].bits - offsetof(Allocation, data));
+        assert(!rt_sim_spawn_raw(s, handles + j, &input, sim_outer, SIM_ARGUMENT, 65536));
+        Allocation *task_storage = (Allocation *)((unsigned char *)(uintptr_t)handles[j] - offsetof(Allocation, data));
         task_storage->references = 0;
         assert(s->line == 51 && s->frame == &frame);
     }
     for (unsigned j = SIM_WORKERS; j; --j) {
         Value result = {0};
-        assert(!rt_sim_await(s, &result, handles + j - 1));
+        assert(!rt_sim_await_raw(s, &result, handles + j - 1));
         assert(result.length == 1 && list_value(result, 0, I32).bits == (j - 1) * 3);
         assert(s->line == 51 && s->frame == &frame);
         release(result);

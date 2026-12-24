@@ -30,30 +30,25 @@
 #include <string.h>
 
 typedef struct {
-    size_t open, close, spawn, spawn_word, spawn_raw, await, await_word, await_raw;
+    size_t open, close, spawn, spawn_word, await, await_word;
 } TaskRuntimeHelpers;
 
 static const TaskRuntimeHelpers task_helpers[TASK_RUNTIME_COUNT] = {
-    [TASK_RUNTIME_GENERIC] = {rt_scheduler_open, rt_scheduler_close, rt_task_spawn, 0, 0, rt_task_await, 0, 0},
-    [TASK_RUNTIME_MIXED_VALUES] = {
-        rt_scheduler_open_values_mixed, rt_scheduler_close_values_mixed, rt_task_spawn_values_mixed,
-        rt_task_spawn_values_word, rt_task_spawn_values_word_raw, rt_task_await_values_mixed,
-        rt_task_await_values_word, rt_task_await_values_word_raw},
-    [TASK_RUNTIME_MIXED] = {
-        rt_scheduler_open_words, rt_scheduler_close_words, rt_task_spawn_mixed,
-        rt_task_spawn_word, rt_task_spawn_word_raw, rt_task_await_mixed, rt_task_await_word, rt_task_await_word_raw},
-    [TASK_RUNTIME_WORD_VALUES] = {
-        rt_scheduler_open_values_only, rt_scheduler_close_values_only, 0,
-        rt_task_spawn_values_only, rt_task_spawn_values_raw, 0, rt_task_await_values_only, rt_task_await_values_raw},
-    [TASK_RUNTIME_WORDS] = {
-        rt_scheduler_open_words_only, rt_scheduler_close_words_only, 0,
-        rt_task_spawn_words_only, rt_task_spawn_words_raw, 0, rt_task_await_words_only, rt_task_await_words_raw},
-    [TASK_RUNTIME_HEADERS] = {
-        rt_scheduler_open_headers_only, rt_scheduler_close_headers_only, 0,
-        rt_task_spawn_headers_only, rt_task_spawn_headers_raw, 0, rt_task_await_headers_only, rt_task_await_headers_raw},
-    [TASK_RUNTIME_CODES] = {
-        rt_scheduler_open_codes_only, rt_scheduler_close_codes_only, 0,
-        rt_task_spawn_codes_only, rt_task_spawn_codes_raw, 0, rt_task_await_codes_only, rt_task_await_codes_raw}
+    [TASK_RUNTIME_GENERIC] = {rt_scheduler_open, rt_scheduler_close,
+        rt_task_spawn_managed_raw, 0, rt_task_await_managed_raw, 0},
+    [TASK_RUNTIME_MIXED_VALUES] = {rt_scheduler_open_values_mixed, rt_scheduler_close_values_mixed,
+        rt_task_spawn_values_mixed_raw, rt_task_spawn_values_word_raw,
+        rt_task_await_values_mixed_raw, rt_task_await_values_word_raw},
+    [TASK_RUNTIME_MIXED] = {rt_scheduler_open_words, rt_scheduler_close_words,
+        rt_task_spawn_mixed_raw, rt_task_spawn_word_raw, rt_task_await_mixed_raw, rt_task_await_word_raw},
+    [TASK_RUNTIME_WORD_VALUES] = {rt_scheduler_open_values_only, rt_scheduler_close_values_only,
+        0, rt_task_spawn_values_raw, 0, rt_task_await_values_raw},
+    [TASK_RUNTIME_WORDS] = {rt_scheduler_open_words_only, rt_scheduler_close_words_only,
+        0, rt_task_spawn_words_raw, 0, rt_task_await_words_raw},
+    [TASK_RUNTIME_HEADERS] = {rt_scheduler_open_headers_only, rt_scheduler_close_headers_only,
+        0, rt_task_spawn_headers_raw, 0, rt_task_await_headers_raw},
+    [TASK_RUNTIME_CODES] = {rt_scheduler_open_codes_only, rt_scheduler_close_codes_only,
+        0, rt_task_spawn_codes_raw, 0, rt_task_await_codes_raw}
 };
 
 typedef struct Table {
@@ -3407,7 +3402,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [ROW_GET] = rt_rows_get, [ROW_SET] = rt_rows_set, [ROW_APPEND] = rt_rows_append,
         [ROW_EXTEND] = rt_rows_extend, [ROW_INSERT] = rt_rows_insert, [ROW_REMOVE] = rt_rows_remove,
         [ROW_REVERSE] = rt_rows_reverse, [ROW_ORDER] = rt_rows_order, [ROW_SORT] = rt_rows_sort,
-        [SCHED_OPEN] = rt_scheduler_open, [SCHED_CLOSE] = rt_scheduler_close, [TASK_AWAIT] = rt_task_await,
+        [SCHED_OPEN] = rt_scheduler_open, [SCHED_CLOSE] = rt_scheduler_close, [TASK_AWAIT] = rt_task_await_managed_raw,
         [PAR_UNIQUE] = rt_parallel_unique,
         [ENTER_SCOPE] = rt_enter_scope, [EXIT_SCOPE] = rt_exit_scope, [CHARGE_WORK] = rt_charge_work,
         [TAIL_DEPTH] = rt_tail_depth,
@@ -3776,9 +3771,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
-        bool raw_handle = e->function->storage[op->a].raw_task;
+        if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached native await");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
-        size_t helper = raw_handle ? task->await_raw : task->await_word;
+        size_t helper = task->await_word;
         if (!helper) fatal("scalar await without native task layout");
         invoke_helper(e, op, helper);
         encode(e, 0x85, 0xd2);
@@ -3824,8 +3819,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         if (simulated && worker->task_word_packet) fatal("typed task in simulation");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
-        size_t helper = simulated ? rt_sim_spawn : worker->task_word_packet ?
-                        (e->function->storage[op->dst].raw_task ? task->spawn_raw : task->spawn_word) : task->spawn;
+        if (!e->function->storage[op->dst].raw_task) fatal("boxed task handle reached native spawn");
+        size_t helper = simulated ? rt_sim_spawn_raw : worker->task_word_packet ? task->spawn_word : task->spawn;
         if (!helper) fatal("task arguments do not match scheduler layout");
         invoke_helper(e, op, helper);
         if (worker->task_word_packet) {
@@ -4079,9 +4074,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else if (op->op == SCHED_CLOSE) selected = task->close;
         else if (op->op == TASK_AWAIT) selected = task->await;
     }
+    if (op->op == TASK_AWAIT) {
+        if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached managed await");
+        selected = task_helpers[e->word_tasks].await;
+    }
     if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
     if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;
-    if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await;
+    if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await_raw;
     if (op->op == STACK_ARGS && op->contract) selected = rt_stack_rows;
     if (op->op == SET && (op->imm & STREAM_STORE)) selected = rt_stream;
     if (!selected) fatal("no native lowering");

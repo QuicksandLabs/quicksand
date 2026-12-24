@@ -494,8 +494,8 @@ int rt_scheduler_close(State *s, Value *handle, Value *node) {
 }
 
 #ifdef QS_TASK_WORD_PACKETS
-static inline __attribute__((always_inline)) int spawn_task(State *s, void *handle, const void *input,
-                                                            Entry entry, unsigned layout, bool words, bool raw_handle) {
+static inline __attribute__((always_inline)) int spawn_task(State *s, uint64_t *handle, const void *input,
+                                                            Entry entry, unsigned layout, bool words) {
     TaskScope *group = s->tasks;
     unsigned count = task_argument_count(layout);
 #if defined(QS_TASK_NO_HEADERS) || defined(QS_TASK_CODES_ONLY)
@@ -505,7 +505,8 @@ static inline __attribute__((always_inline)) int spawn_task(State *s, void *hand
 #endif
     const Value *args = input;
 #else
-int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout) {
+static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint64_t *handle, Value *args,
+                                                                   Entry entry, unsigned layout) {
     TaskScope *group = s->tasks;
     unsigned count = layout & UINT16_MAX;
     unsigned results = (layout & ~TASK_STATE) >> 16;
@@ -599,12 +600,7 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     if (group->last) group->last->next = task;
     else group->first = task;
     group->last = task;
-#ifdef QS_TASK_WORD_PACKETS
-    if (raw_handle) *(uint64_t *)handle = (uintptr_t)task;
-    else *(Value *)handle = number((uintptr_t)task);
-#else
-    *handle = number((uintptr_t)task);
-#endif
+    *handle = (uintptr_t)task;
 #ifdef QS_THREADS
     if (s->budget) {
         task->budgeted = true;
@@ -632,17 +628,13 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
 
 #ifdef QS_TASK_WORD_PACKETS
 #ifndef QS_TASK_WORD_ONLY
-int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout) {
-    return spawn_task(s, handle, args, entry, layout, false, false);
+int rt_task_spawn_managed_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout) {
+    return spawn_task(s, handle, args, entry, layout, false);
 }
 #endif
 
-int rt_task_spawn_word(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout) {
-    return spawn_task(s, handle, args, entry, layout, true, false);
-}
-
 int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout) {
-    return spawn_task(s, handle, args, entry, layout, true, true);
+    return spawn_task(s, handle, args, entry, layout, true);
 }
 
 static int task_result(State *s, Task *task, void *out, bool word_out) {
@@ -650,6 +642,10 @@ static int task_result(State *s, Task *task, void *out, bool word_out) {
     (void)word_out;
 #endif
 #else
+int rt_task_spawn_managed_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout) {
+    return spawn_value_task(s, handle, args, entry, layout);
+}
+
 static int task_result(State *s, Task *task, Value *out) {
 #endif
 #ifdef QS_THREADS
@@ -734,25 +730,15 @@ static inline bool task_admitted(State *s, const Task *task, bool word_out) {
     return s->tasks && task && task->scope == s->tasks && (!word_out || task_words(task));
 }
 
-static int task_await_value(State *s, void *out, Value *handle, bool word_out) {
-    Task *task = (Task *)(uintptr_t)handle->bits;
-    if (!task_admitted(s, task, word_out)) return failure(s, E_DENIED);
-    int status = task_await_object(s, out, task, word_out);
-    *handle = (Value){0};
+#ifndef QS_TASK_WORD_ONLY
+int rt_task_await_managed_raw(State *s, Value *out, uint64_t *handle) {
+    Task *task = (Task *)(uintptr_t)*handle;
+    if (!task_admitted(s, task, false)) return failure(s, E_DENIED);
+    int status = task_await_object(s, out, task, false);
+    *handle = 0;
     return status;
 }
-
-#ifndef QS_TASK_WORD_ONLY
-int rt_task_await(State *s, Value *out, Value *handle) {
-    return task_await_value(s, out, handle, false);
-}
 #endif
-
-TaskWord rt_task_await_word(State *s, Value *handle) {
-    TaskWord result = {0};
-    result.status = (unsigned)task_await_value(s, &result.bits, handle, true);
-    return result;
-}
 
 TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
     TaskWord result = {0};
@@ -766,11 +752,11 @@ TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
     return result;
 }
 #else
-int rt_task_await(State *s, Value *out, Value *handle) {
-    Task *task = (Task *)(uintptr_t)handle->bits;
+int rt_task_await_managed_raw(State *s, Value *out, uint64_t *handle) {
+    Task *task = (Task *)(uintptr_t)*handle;
     if (!s->tasks || !task || task->scope != s->tasks) return failure(s, E_DENIED);
     int status = task_await_object(s, out, task, false);
-    *handle = (Value){0};
+    *handle = 0;
     return status;
 }
 #endif

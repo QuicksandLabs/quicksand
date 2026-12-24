@@ -90,7 +90,9 @@ apply (sched=Scheduler(threads=WORKERS)) {
             listing=self.command("build","--asm","--no-cache","--target=x86-64-v3").stdout
             self.assertIn(b"<rt_task_spawn_word_raw>",listing)
             self.assertIn(b"<rt_task_await_word_raw>",listing)
-            self.assertTrue(b"<rt_task_spawn_mixed>" in listing, "managed task did not use the mixed scheduler")
+            self.assertIn(b"<rt_task_spawn_mixed_raw>",listing)
+            self.assertIn(b"<rt_task_await_mixed_raw>",listing)
+            self.assertNotIn(b"<rt_task_spawn_mixed>",listing)
             self.assertNotIn(b"<rt_task_spawn>",listing)
             lower=self.command("lower").stdout
             self.assertIn(b"spawn task, scalar word packet, reason codes",lower)
@@ -276,12 +278,14 @@ apply (sched=Scheduler()) {
         mixed = source.replace("START", "a=spawn worker(3,4); b=spawn worker(4,5)").replace("END", "print(await a,await b)")
         self.source(original)
         self.assertEqual(self.command("run").stdout,b"cache! again!\n")
-        self.assertIn(b"<rt_task_spawn>",self.command("build","--asm").stdout)
+        self.assertIn(b"<rt_task_spawn_managed_raw>",self.command("build","--asm").stdout)
         original_image=(self.work / "main").read_bytes()
         self.source(mixed)
         self.assertEqual(self.command("run").stdout,b"cache! again!\n7 9\n")
         listing=self.command("build","--asm").stdout
-        self.assertIn(b"<rt_task_spawn_values_mixed>",listing)
+        self.assertIn(b"<rt_task_spawn_values_mixed_raw>",listing)
+        self.assertIn(b"<rt_task_await_values_mixed_raw>",listing)
+        self.assertNotIn(b"<rt_task_spawn_values_mixed>",listing)
         self.assertIn(b"<rt_task_spawn_values_word_raw>",listing)
         self.assertNotIn(b"<rt_task_spawn_mixed>",listing)
         self.assertNotIn(b"<rt_task_spawn_word_raw>",listing)
