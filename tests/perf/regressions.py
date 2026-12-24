@@ -1678,6 +1678,22 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-header-list-mutate-live-loan": Case(f"""
+noinline measure(int n) {{
+    wrap int total=0
+    for i in 1..n {{
+        xs=[str(i & 7),str((i+1) & 7)]
+        before=xs[0]
+        xs.append(str((i+2) & 7))
+        xs.insert(0,str((i+3) & 7))
+        xs[0]=str((i+4) & 7)
+        xs.reverse()
+        total+=(wrap int)(before.len()+xs.len())
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{5*loops}\n".encode()),
         "native-header-list-remove-live-loan": Case(f"""
 noinline measure(int n) {{
     wrap int total=0

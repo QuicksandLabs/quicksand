@@ -1522,6 +1522,48 @@ selected()
             self.assertRegex(self.command("layout",*flags).stdout,
                              rb"list\(str\).*native owner 16 bytes.*stride 8.*statically owned")
 
+    def test_native_header_element_loan_survives_packet_mutation(self):
+        self.source("""
+noinline preserve() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    xs.append(read_line(stdin))
+    xs.insert(0,read_line(stdin))
+    xs[0]=read_line(stdin)
+    _=xs.remove(0)
+    xs.reverse()
+    xs.sort()
+    print(before)
+}
+preserve()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"aa\nb\nc\nd\ne\n").stdout,b"aa\n")
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_push_header_list>",b"<rt_insert_header_list>",b"<rt_set_header_list>",
+                           b"<rt_remove_header_list>",b"<rt_reverse_unique_packed>",b"<rt_sort_header_list>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_get>",b"<rt_append>",b"<rt_insert>",b"<rt_set>",b"<rt_remove>",b"<rt_sort>"):
+                self.assertNotIn(helper,asm)
+
+        self.source("""
+noinline shifted() {
+    xs=[read_line(stdin),read_line(stdin),read_line(stdin)]
+    before=xs[2]
+    _=xs.remove(0)
+    removed=xs.remove(1)
+    print(removed.len())
+    print(before)
+}
+shifted()
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nbb\nccc\n").stdout,b"3\nccc\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_remove_header_list>",asm)
+        self.assertNotIn(b"<rt_get>",asm)
+        self.assertNotIn(b"<rt_remove>",asm)
+
     def test_native_header_list_search_uses_typed_queries(self):
         self.source("""
 noinline inspect(str q) {

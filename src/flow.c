@@ -1098,8 +1098,14 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
                 int copy = i->dst + owner - i->a;
                 if (copy != owner) pending_key_fact(w, pc + 1, copy * LIST_ORIGIN_SCALE + LIST_OTHER_ALIAS + (origin & LIST_REMAINING_OWNER), loan, index, i->token);
             }
-            if (origin > 0 && i->dst == owner && i->op == SET &&
-                (removed_owner || !list_loan_survives_store(index, indices[pc]))) origin = -origin;
+            if (origin > 0 && i->dst == owner && i->op == SET) {
+                if (removed_owner || !list_loan_survives_store(index, indices[pc])) origin = -origin;
+                else origin |= LIST_REMAINING_OWNER;
+            }
+            if (origin > 0 && !removed_owner && i->dst == owner && !path_indices(i) &&
+                (i->op == APPEND || i->op == EXTEND || i->op == INSERT ||
+                 i->op == REVERSE || i->op == SORT))
+                origin |= LIST_REMAINING_OWNER;
             if (origin > 0 && !alternate && (origin & LIST_REMAINING_OWNER) && i->dst == owner &&
                 (i->op == END_BINDING || i->op == MOVE_BINDING)) origin = -origin;
             if (origin > 0 && removed_owner && i->dst == owner &&
