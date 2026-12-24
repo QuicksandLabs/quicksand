@@ -24,6 +24,38 @@ static void check_unique(const PackedList *slots) {
     }
 }
 
+/* Model a direct static-piece result crossing a callee and a relay.
+ * Caller/relay may already own older arrays. A failed call or a null
+ * result address must leave the caller's previous owner intact. */
+static void static_piece_result_transfer(void) {
+    Allocation previous = {.references = 7}, temporary = {.references = 19}, result = {.references = 42};
+    objects[0] = &previous;
+    objects[1] = &temporary;
+    objects[2] = &result;
+    for (unsigned j = 0; j < 3; ++j) reclaimed[j] = 0;
+    PackedList homes[3] = {{&previous, 2}, {&temporary, 4}, {&result, 6}};
+    bool success = (nondet_unsigned() & 1) != 0;
+    bool wanted = (nondet_unsigned() & 1) != 0;
+    if (success) rt_move_unique_packed(&homes[1], &homes[2]);
+    rt_release_unique_packed_frame(&homes[2], 1);
+    homes[2] = (PackedList){0}; // this callee frame has ceased to exist
+    check_unique(homes);
+    if (success && wanted) rt_move_unique_packed(&homes[0], &homes[1]);
+    rt_release_unique_packed_frame(&homes[1], 1);
+    homes[1] = (PackedList){0};
+    if (success && wanted) {
+        assert(homes[0].allocation == &result && homes[0].length == 6);
+        assert(reclaimed[0] == 1 && reclaimed[1] == 1 && reclaimed[2] == 0);
+    } else {
+        assert(homes[0].allocation == &previous && homes[0].length == 2);
+        assert(reclaimed[0] == 0 && reclaimed[1] == 1 && reclaimed[2] == 1);
+    }
+    check_unique(homes);
+    rt_release_unique_packed_frame(&homes[0], 1);
+    assert(reclaimed[0] == 1 && reclaimed[1] == 1 && reclaimed[2] == 1);
+    assert(previous.references == 7 && temporary.references == 19 && result.references == 42);
+}
+
 int main(void) {
     Allocation a = {.references = 7}, b = {.references = 19}, c = {.references = 42};
     objects[0] = &a;
@@ -57,5 +89,6 @@ int main(void) {
     assert(a.references == 7 && b.references == 19 && c.references == 42);
     rt_release_unique_packed_frame(slots, 3);
     for (unsigned j = 0; j < 3; ++j) assert(reclaimed[j] == 1);
+    static_piece_result_transfer();
     return 0;
 }

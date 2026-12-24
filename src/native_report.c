@@ -215,7 +215,7 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
         if (op->callee->typed_arguments) {
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
                           op->callee->typed_table_arguments ? ", borrowed native table arguments (one pointer)" : "",
@@ -224,6 +224,7 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
                           op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",
                           op->callee->typed_list_result ? ", packed list result" : "",
+                          op->callee->typed_piece_result ? ", unique static text piece result" : "",
                           op->callee->typed_table_result == TABLE_RESULT_OWNED_TEXT ? ", unique native table result (owned text)" :
                           op->callee->typed_table_result == TABLE_RESULT_STATIC_TEXT ? ", unique native table result (static text)" :
                           op->callee->typed_table_result ? ", unique native table result" : "",

@@ -3289,6 +3289,77 @@ run(3)
         self.assertIn(b"<rt_move_packed>", listing)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 5, 9] [3, 4, 5] 12\n")
 
+    def test_unique_static_piece_results_transfer_and_forward(self):
+        self.source(r"""
+noinline raw() {return "a,b,,c".split(",")}
+noinline suffix(int n) {return "abc,def,ghi"[n:].split(",")}
+noinline wide(int n) {return utf16("x😀\nβ\n")[n:].lines()}
+noinline choose(bool b) {if b {return raw()}; return "d,e".split(",")}
+noinline forward(int n) {return suffix(n)}
+run() {
+    raw()
+    a=choose(true)
+    b=choose(false)
+    w=wide(1)
+    p=forward(1)
+    print(a.len(),a[0],a[-1],b.join("|"),w[0],w[1],p.join("|"))
+    wrap int total=0
+    for i in 1..20 {
+        pieces=forward(1)
+        total+=(wrap int)(pieces.len()+pieces[0].len()+pieces[-1].len())
+    }
+    print(total)
+}
+run()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,
+                             "4 a c d|e 😀 β bc|def|ghi\n160\n".encode())
+            report=self.command("lower",*flags).stdout
+            for name in (b"raw",b"suffix",b"wide",b"choose",b"forward"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI, unique static text piece result",report)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for name in (b"rt_move_unique_packed",b"rt_split_unique_view_list_span",b"rt_lines_unique_view_list_span16",
+                         b"rt_print_text_span",b"rt_join_unique_borrowed_view_list_header",b"rt_drop_unique_packed"):
+                self.assertIn(b"<"+name,listing)
+            for name in (b"rt_result",b"rt_copy_view_list",b"rt_move_view_list",b"rt_drop_view_list",
+                         b"rt_copy_packed",b"rt_move_packed",b"rt_drop_packed",b"rt_get"):
+                self.assertNotIn(b"<"+name+b">",listing)
+            binary=(self.work/"main").read_bytes()
+            self.command("build",*flags,"-j4")
+            self.assertEqual((self.work/"main").read_bytes(),binary)
+        # An incompatible projected-element call disables all callers of
+        # that result specialization, even callers with only local reads.
+        self.source("""
+noinline parts() {return "a,b".split(",")}
+noinline show(str x) {print(x)}
+run() {
+    p=parts()
+    show(p[0])
+    print(parts()[1])
+}
+run()
+""")
+        self.assertEqual(self.command("run").stdout,b"a\nb\n")
+        self.assertNotIn(b"noinline parts, typed argument frame ABI, unique static text piece result",
+                         self.command("lower").stdout)
+        self.source("""
+noinline parts() {return "a,b".split(",")}
+noinline consume() heap(1024) {
+    for i in 1..2000 {parts()}
+    print("ok")
+}
+noinline fail() heap(0) {parts()}
+consume()
+match fail() {err(e) => print(e)}
+""")
+        self.assertEqual(self.command("run").stdout,b"ok\nOutOfMemory\n")
+        self.assertIn(b"noinline parts, typed argument frame ABI, unique static text piece result",
+                      self.command("lower").stdout)
+        self.source('noinline bad(){s=read_line(stdin);return s.split(",")}\nprint(bad()[0])')
+        self.assertIn(b"cannot escape its local owner",self.command("check",status=1).stderr)
+
     def test_unique_packed_list_results_transfer_across_calls(self):
         self.source("""
 noinline make(int n) { return [n,n+1,n+2] }

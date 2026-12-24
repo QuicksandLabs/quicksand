@@ -559,6 +559,26 @@ tainted int64 total=0
 for i in 1..{loops} {{v=choose(a,b,(i&1)==0);total+=v.len()+v[0]}}
 print(total)
 """,f"{100*(loops//2)+103*((loops+1)//2)}\n".encode(),b"xabc\nydef\n"),
+        "native-static-piece-result-split": Case(f"""
+noinline parts(int n) {{return "xabc,def"[n:].split(",")}}
+noinline relay(int n) {{return parts(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    p=relay(1)
+    total+=p.len()+p[0].len()+p[1].len()
+}}
+print(total)
+""",f"{8*loops}\n".encode()),
+        "native-static-piece-result-lines16": Case(f"""
+noinline parts(int n) {{return utf16("xabc\\ndef\\n")[n:].lines()}}
+noinline relay(int n) {{return parts(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    p=relay(1)
+    total+=p.len()+p[0].len()+p[1].len()
+}}
+print(total)
+""",f"{8*loops}\n".encode()),
         "native-borrowed-result-split": Case(f"""
 noinline suffix(tainted str text,int n) {{return text[n:]}}
 text=read_line(stdin)

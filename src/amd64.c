@@ -3520,9 +3520,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     case FINISH:
-        if (op->a && (e->function->typed_list_result || e->function->typed_table_result)) {
+        if (op->a && (e->function->typed_list_result || e->function->typed_table_result || e->function->typed_piece_result)) {
             Storage source = e->function->storage[op->a];
-            if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed collection result");
+            if (e->function->typed_piece_result) {
+                if (!source.view_list_home || !source.view_list_borrowed_source ||
+                    !source.view_list_unique || source.view_list_alias) fatal("invalid static piece result");
+            } else if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed collection result");
             if (e->function->typed_list_unique_result && !source.unique_owner)
                 fatal("native scalar list result is not a unique owner");
             if (e->function->typed_table_result && !table_result_matches(e->function, source))
@@ -3538,7 +3541,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 load_constant(e, DX, e->function->result);
                 helper(e, native_table_owned_keys(source) ? rt_move_native_owned_text_table :
                                                           rt_move_native_owned_item_table);
-            } else helper(e, (e->function->typed_table_result || e->function->typed_list_unique_result) ?
+            } else helper(e, (e->function->typed_table_result || e->function->typed_list_unique_result ||
+                              e->function->typed_piece_result) ?
                               rt_move_unique_packed : rt_move_packed);
             mark(e, discard);
             if (op->pins) preserve_pins(e, op->pins, true);
@@ -3811,7 +3815,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             runtime_context(e, op);
             if (!op->callee->typed_register_result) {
-                if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result) && !op->dst) load_constant(e, SI, 0);
+                if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result ||
+                     op->callee->typed_piece_result) && !op->dst) load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
             if (op->callee->typed_register_arguments) {

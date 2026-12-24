@@ -743,7 +743,7 @@ struct Instance {
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
-    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_text_unique_result, typed_list_result, typed_list_unique_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
+    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_text_unique_result, typed_list_result, typed_list_unique_result, typed_piece_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
@@ -1101,6 +1101,8 @@ void select_native_table_calls(Program *program);
 bool native_unique_text_result_candidates(Program *program);
 void select_native_unique_text_results(Program *program);
 bool native_unique_list_result_candidates(Program *program);
+bool native_piece_result_candidates(Program *program);
+void select_native_piece_results(Program *program);
 void select_native_unique_list_results(Program *program);
 void select_native_cells(Program *program);
 void select_accounted_frames(Program *program);

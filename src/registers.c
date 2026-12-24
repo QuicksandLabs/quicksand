@@ -315,6 +315,15 @@ static bool list_result_call(Instruction *op) {
     return direct_argument_edge(op) && op->callee->typed_list_result && op->dst;
 }
 
+static bool piece_result_edge(Instruction *op) {
+    return direct_argument_edge(op) && op->callee->typed_piece_result &&
+           !op->pins && !op->resource && !inline_call(op);
+}
+
+static bool piece_result_call(Instruction *op) {
+    return piece_result_edge(op) && op->dst;
+}
+
 static bool list_result_signature(Instance *i) {
     return scalar_list_type(i->result) && i->results == 1 && !i->receiver_result && !i->resources &&
            !i->needs_cleanup && !i->pointers && !i->recursive && !i->tail_loop && !i->tail_slots;
@@ -732,6 +741,13 @@ static uint64_t returned_span_sources(Instruction *op) {
     return text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SPAN ? text_result_loan_sources(op) : 0;
 }
 
+static bool local_piece_join(Instance *i, Instruction *op, bool local_views) {
+    return local_views && i->storage && op->op == STRING_OP && (op->imm & 255) == JOIN &&
+           op->a > 0 && op->a < i->slots && i->storage[op->a].view_list_home &&
+           op->b > 0 && op->b < i->slots && !op->c && !path_indices(op) &&
+           op->dst > i->arguments && op->dst < i->slots;
+}
+
 static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, bool text_views,
                               bool local_views, unsigned char *layout_kinds, bool *literal_spans, bool dynamic_pieces) {
     uint64_t mask = i->typed_text_arguments;
@@ -753,6 +769,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         }
         unsigned parts = whole_join_parts(i, op);
         for (unsigned j = 0; j < parts; ++j) text_origin_link(groups, op->dst, op->a + (int)j);
+        if (local_piece_join(i, op, local_views)) text_origin_link(groups, op->dst, op->b);
         if (native_format_shape_words(op))
             for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
                 if (byte_string((unsigned char)op->text[j])) text_origin_link(groups, op->dst, op->a + (int)j);
@@ -781,6 +798,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     }
     for (Instruction *op = i->first; op; op = op->next) {
         if (local_views && candidate_text_view(i, op, text_views)) text_origin_mark(groups, op->dst);
+        if (local_piece_join(i, op, local_views)) text_origin_mark(groups, op->dst);
         if (local_views && dynamic_pieces && literal_spans && view_list_producer(i, op) &&
             i->storage[op->dst].view_list_home && op->a > i->arguments)
             text_origin_mark(groups, op->a);
@@ -851,7 +869,8 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                                           op->callee->typed_text_result == TEXT_HOME_SLICE ? 3 : 2) :
                                      whole_owner && native_format_words(op) && (op->imm >> 16) ? 1 :
                                      whole_owner && (native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) || native_format_words(op) ||
-                                                     (native_format_shape_words(op) && aliases[root].result) || parts || (binary && op->op == CONCAT)) ? 2 : 0;
+                                                     (native_format_shape_words(op) && aliases[root].result) || parts ||
+                                                     local_piece_join(i, op, local_views) || (binary && op->op == CONCAT)) ? 2 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
                 kinds[root] = kind;
             }
@@ -888,6 +907,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                     return false;
             continue;
         }
+        if (whole_owner && local_piece_join(i, op, local_views) && !a && b && !c) continue;
         if (whole_owner && whole_join_parts(i, op) && a) continue;
         if (whole_owner && whole_binary_text(i, op) && a && b) continue;
         if (whole_owner && (native_text_transform(i, op) || native_repeat(i, op)) && a && !b) continue;
@@ -3292,7 +3312,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (op->op == ROW_GET || op->op == ROW_SET ||
             (op->op == POINTER_VIEW && projected_width(op->imm))) rows = true;
         if (text_view_shape(op)) text_views = true;
-        if (view_list_producer(fn, op) && fn->storage[op->dst].view_list_home) text_pieces = true;
+        if ((view_list_producer(fn, op) || piece_result_call(op)) && fn->storage[op->dst].view_list_home)
+            text_pieces = true;
         if (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SLICE || op->callee->typed_text_result == TEXT_HOME_SPAN)) slice_results = true;
         if (((op->op == NEW_LIST || (op->op == TABLE_COLLECT && native_table_operation(fn->storage, op))) &&
              scalar_list(instruction_type(op->imm))) ||
@@ -3539,6 +3560,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     if ((r->text_owned && r->text_literal) || r->scalar || r->pinned) r->pinned = true;
                     else fn->storage[op->dst].text_home = owned ? TEXT_HOME_OWNED : TEXT_HOME_STATIC;
                 } else if (op->dst) pin(ranges, op->dst, call_outputs(op));
+            } else if (op->op == FINISH && fn->typed_piece_result && op->a) {
+                ranges[op->a].pinned = true;
             } else if (whole_owner && op->op == FINISH && fn->typed_text_result && op->a) {
                 ranges[op->a].text_use = true;
             } else if (whole_text && (op->op == VIEW || text_trim_shape(op))) {
@@ -4994,7 +5017,7 @@ static bool view_list_copy(Instance *fn, Instruction *op) {
 static bool view_list_homes(Instance *fn, Range *ranges, Storage *layout) {
     bool producers = false;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (view_list_producer(fn, op)) producers = true;
+        if (view_list_producer(fn, op) || piece_result_call(op)) producers = true;
     if (!producers || fn->pointers || fn->resources) return false;
     TextOrigin local_groups[32], *groups = local_groups;
     size_t size = (size_t)fn->slots * sizeof(*groups);
@@ -5009,6 +5032,12 @@ static bool view_list_homes(Instance *fn, Range *ranges, Storage *layout) {
             groups[op->dst].defined = true;
             continue;
         }
+        if (piece_result_call(op)) {
+            if (op->dst <= fn->arguments || op->dst >= fn->slots) return false;
+            groups[op->dst].defined = groups[op->dst].whole = true;
+            fixed_block_range(groups, fn->slots, op->a, instruction_input_slots(op));
+            continue;
+        }
         if (view_list_producer(fn, op)) {
             groups[op->dst].defined = groups[op->dst].whole = true;
             fixed_block_range(groups, fn->slots, op->a, 1);
@@ -5020,7 +5049,8 @@ static bool view_list_homes(Instance *fn, Range *ranges, Storage *layout) {
         bool check = op->op == CHECK_INDEX && direct(op);
         bool get = op->op == GET && !direct(op) && view_list_type(instruction_type(op->imm));
         bool join = op->op == STRING_OP && (op->imm & 255) == JOIN && !direct(op);
-        bool read = (length || check || get || join) && !path_indices(op) && !op->c;
+        bool result = fn->typed_piece_result && op->op == FINISH && op->a && instruction_input_slots(op) == 1;
+        bool read = (length || check || get || join || result) && !path_indices(op) && !op->c;
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
@@ -5073,6 +5103,10 @@ static void view_list_source_kinds(Instance *fn, const Range *ranges, unsigned c
         if (view_list_copy(fn, op) && fn->storage[op->dst].view_list_home)
             text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = fn->first; op; op = op->next) {
+        if (piece_result_call(op) && fn->storage[op->dst].view_list_home) {
+            kinds[text_origin_root(groups, op->dst)] |= VIEW_LIST_STATIC_SOURCE;
+            continue;
+        }
         if (!view_list_producer(fn, op) || !fn->storage[op->dst].view_list_home) continue;
         unsigned home = fn->storage[op->a].text_home;
         unsigned char kind = home == TEXT_HOME_OWNED ? VIEW_LIST_OWNED_SOURCE :
@@ -5932,7 +5966,7 @@ static void unique_view_list_homes(Instance *fn) {
     int operations = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++operations;
-        if (!view_list_producer(fn, op) || !fn->storage[op->dst].view_list_home) continue;
+        if ((!view_list_producer(fn, op) && !piece_result_call(op)) || !fn->storage[op->dst].view_list_home) continue;
         LocalTextLoan *loan = &loans[text_origin_root(groups, op->dst)];
         if (loan->owner) loan->blocked = true;
         loan->owner = op->dst;
@@ -5985,7 +6019,8 @@ static void view_list_spans(Instance *fn, Range *ranges) {
     int operations = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++operations;
-        if (view_span_get(fn, op) || (op->op == STRING_OP && fn->storage[op->dst].view_list_home)) any = true;
+        if (view_span_get(fn, op) || ((op->op == STRING_OP || piece_result_call(op)) &&
+                                     fn->storage[op->dst].view_list_home)) any = true;
     }
     if (!any) return;
     size_t slots = (size_t)fn->slots;
@@ -8960,6 +8995,160 @@ void select_native_unique_list_results(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) i->typed_list_unique_result = false;
 }
 
+/* A list of immutable text pieces may cross a direct result boundary
+ * without a generic cell or an owner selector only when the actual
+ * backing text is static and the array of spans has one owner. */
+static bool static_piece_signature(Instance *i) {
+    Function *f = i->function;
+    return view_list_type(i->result) && text_view_type(element(i->result)) && i->results == 1 &&
+           !i->receiver_result && !i->resources && !i->needs_cleanup && !i->pointers && !i->has_handlers &&
+           !i->directives && !i->tail_slots && !i->tail_loop && !i->recursive && !i->external_variant &&
+           !i->exported && !i->entry_dispatch && !i->thread_entry && !typed_outcome_body(i) &&
+           !f->receiver && !f->captures && !f->test && f->inlining != INLINE_CALL;
+}
+
+bool native_piece_result_candidates(Program *p) {
+    if (!snapshot_platform(p)) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i != p->main && static_piece_signature(i)) return true;
+    return false;
+}
+
+static Storage *static_piece_layout(Instance *i) {
+    if (i->resources || i->needs_cleanup || i->pointers || i->has_handlers || i->directives ||
+        i->tail_slots || i->tail_loop || typed_outcome_body(i)) return NULL;
+    bool incoming = false;
+    size_t position = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++position;
+        if (op->op == LABEL) op->target->position = position;
+        if (op->pins || op->resource || op->tail || inline_call(op) || op->op == PIN ||
+            op->op == UNPIN || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
+            op->op == EXIT_SCOPE || op->op == SCHED_OPEN || op->op == GROUP_ENTER ||
+            op->op == OPEN_NODES || (op->op == LABEL && expand_loop(op->target))) return NULL;
+        op->native = direct(op);
+        incoming |= text_result_call(op);
+    }
+    size_t n = (size_t)i->slots;
+    Storage *layout = allocate(n * sizeof(*layout)), *old = i->storage;
+    Range *ranges = allocate(n * sizeof(*ranges));
+    if (!view_list_homes(i, ranges, layout)) return NULL;
+    TextOrigin *groups = allocate(n * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (view_list_copy(i, op)) text_origin_link(groups, op->a, op->dst);
+    unsigned char *kinds = NULL;
+    bool *literal = NULL;
+    i->storage = layout;
+    for (Instruction *op = i->first; op; op = op->next) {
+        bool producer = view_list_producer(i, op) && layout[op->dst].view_list_home;
+        bool join = local_piece_join(i, op, true);
+        if (!producer && !join) continue;
+        if (!literal) {
+            kinds = allocate(n);
+            literal = allocate(n * sizeof(*literal));
+            if (!read_whole_layout(i, NULL, incoming, true, true, kinds, literal, true)) {
+                i->storage = old;
+                return NULL;
+            }
+        }
+        if (producer) {
+            if (!literal[op->a] || kinds[op->a] != 1) {
+                i->storage = old;
+                return NULL;
+            }
+            layout[op->a].text_home = TEXT_HOME_SPAN;
+            ranges[op->a].literal_span = true;
+        } else {
+            if (kinds[op->dst] != 2 || !kinds[op->b]) {
+                i->storage = old;
+                return NULL;
+            }
+            layout[op->dst].text_home = TEXT_HOME_OWNED;
+        }
+    }
+    i->storage = old;
+    // A projected piece must remain a native span too. Reuse the same
+    // closed element-use analysis that installs final frame homes. This
+    // rejects a consumer that would send an element to an untyped call
+    // or return it through an unrelated ABI.
+    i->storage = layout;
+    view_list_spans(i, ranges);
+    i->storage = old;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == GET && layout[op->a].view_list_home &&
+            layout[op->dst].text_home != TEXT_HOME_SPAN)
+            groups[text_origin_root(groups, op->a)].blocked = true;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!(view_list_producer(i, op) || piece_result_call(op) || view_list_copy(i, op))) continue;
+        int root = text_origin_root(groups, op->dst);
+        if (!layout[op->dst].view_list_home) groups[root].blocked = true;
+        else if (view_list_copy(i, op)) {
+            if (!packed_owner_transfer(op)) groups[root].blocked = true;
+        } else groups[root].defined = true;
+    }
+    for (int j = i->arguments + 1; j < i->slots; ++j) {
+        int root = text_origin_root(groups, j);
+        if (layout[j].view_list_home && layout[j].view_list_borrowed_source &&
+            groups[root].defined && !groups[root].blocked)
+            layout[j].view_list_unique = true;
+    }
+    return layout;
+}
+
+void select_native_piece_results(Program *p) {
+    if (!native_piece_result_candidates(p)) return;
+    enum { SEEN = 1, BLOCKED = 2 };
+    for (Instance *i = p->instances; i; i = i->next)
+        i->typed_piece_result = i != p->main && static_piece_signature(i) && (i->typed_arguments || !i->arguments);
+    // Remove an entire incompatible direct result layout, not just the
+    // failing use. Reinspect dependents when a forwarded result is removed.
+    // Exhausting the bounded passes disables every remaining candidate.
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->typed_piece_result) i->compact_visit = 0;
+        for (Instance *i = p->instances; i; i = i->next) {
+            bool inspect = i->typed_piece_result;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && r->cleanup->typed_piece_result) r->cleanup->compact_visit |= BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (piece_result_edge(op)) inspect = true;
+                else for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *target = target_at(op, j);
+                    if (target->typed_piece_result) target->compact_visit |= BLOCKED;
+                }
+            }
+            if (!inspect) continue;
+            Storage *layout = static_piece_layout(i);
+            bool returned = false;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (i->typed_piece_result && op->op == FINISH && op->a) {
+                    returned = true;
+                    if (!layout || !layout[op->a].view_list_unique) i->compact_visit |= BLOCKED;
+                }
+                if (!piece_result_edge(op)) continue;
+                op->callee->compact_visit |= SEEN;
+                if (op->dst && (!layout || !layout[op->dst].view_list_unique))
+                    op->callee->compact_visit |= BLOCKED;
+            }
+            if (i->typed_piece_result && !returned) i->compact_visit |= BLOCKED;
+            reset_argument_storage(i);
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->typed_piece_result || i->compact_visit == SEEN) continue;
+            i->typed_piece_result = false;
+            changed = true;
+        }
+        if (!changed) {
+            for (Instance *i = p->instances; i; i = i->next)
+                if (i->typed_piece_result) i->typed_arguments = true;
+            return;
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next) i->typed_piece_result = false;
+}
+
 void assign_storage(Instance *fn, Program *program) {
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
@@ -9098,6 +9287,13 @@ void assign_storage(Instance *fn, Program *program) {
         slot = returning ? op->a : table_result_call(op) ? op->dst : 0;
         if (slot && !table_result_matches(returning ? fn : op->callee, fn->storage[slot]))
             fatal("native table result escaped its owned layout");
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool returned = fn->typed_piece_result && op->op == FINISH;
+        int slot = returned ? op->a : piece_result_call(op) ? op->dst : 0;
+        if (slot && (!fn->storage[slot].view_list_home || !fn->storage[slot].view_list_borrowed_source ||
+                     !fn->storage[slot].view_list_unique || fn->storage[slot].view_list_alias))
+            fatal("static piece result escaped its unique native layout");
     }
     if (leaf && drops) leaf = !program->testing && !program->coverage && native_frame(fn) != FULL_FRAME;
     if (vectors) vector_registers(fn, ranges, leaf && !drops, program->cpu);
