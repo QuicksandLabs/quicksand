@@ -597,7 +597,8 @@ invoice(3)
     def test_uncalled_function_keeps_both_branch_bounds(self):
         out = self.report("choose(flag, left, right) { return left if flag else right }", "choose").stdout
         self.assertEqual(out, b"choose(flag: t0, left: t1, right: t2) -> t3\n"
-                              b"  t0 <: bool\n  t1 <: t3\n  t2 <: t3\n")
+                              b"  t0 <: tainted bool\n  t1 <: t3\n  t2 <: t3\n"
+                              b"  conditional join if (t1, t2; predicate t0) -> t3\n")
         self.assertEqual(out, self.command("lower", "--principal", "choose", "--no-cache", "-j4").stdout)
 
     def test_implicit_typed_bindings_and_reassignments_share_storage_type(self):
@@ -867,7 +868,7 @@ print(recur(3,7,plus),recur(2,-1,flag))
 identity(x) { return x }
 choose(flag, candidate) { return identity(candidate) if flag else identity(false) }
 """, "choose").stdout
-        self.assertIn(b"t0 <: bool", out)
+        self.assertIn(b"t0 <: tainted bool", out)
         self.assertNotIn(b"t1 <: bool", out)
         self.assertIn(b"bool <: ", out)
 
@@ -885,7 +886,7 @@ second(flag, value) { return first(flag, value) }
         for name in ("first", "second"):
             out = self.report(source, name).stdout
             self.assertIn(f"{name}(flag: t0, value: t1) -> t".encode(), out)
-            self.assertIn(b"t0 <: bool", out)
+            self.assertIn(b"t0 <: tainted bool", out)
             self.assertIn(b"t1 <: t", out)
         self.source(source + "print(first(false, 7), first(true, false))")
         self.assertEqual(self.command("run", "--check-principal", "first").stdout, b"7 false\n")
@@ -1129,7 +1130,7 @@ pick(flag, a, b) { return a if flag else b }
 print(pick(read_line(stdin).len() == 0, 7, 8.5))
 """
         self.source(source)
-        self.assertIn(b"pick: checked result", self.command("lower", "--inference").stdout)
+        self.assertIn(b"pick: algebraic result tainted double", self.command("lower", "--inference").stdout)
         before = self.command("run", "--no-type-seed", stdin=b"text\n")
         after = self.command("run", stdin=b"text\n")
         self.assertEqual((before.stdout, before.stderr), (after.stdout, after.stderr))
@@ -1137,6 +1138,36 @@ print(pick(read_line(stdin).len() == 0, 7, 8.5))
         old = self.command("check", "--no-type-seed", status=1)
         new = self.command("check", status=1)
         self.assertEqual(old.stderr, new.stderr)
+
+    def test_tainted_predicates_keep_boolean_bounds_and_choice_qualifiers(self):
+        source = """
+noinline select(tainted bool flag,int a,double b) { return a if flag else b }
+noinline branch(tainted bool flag,int a,int b) { if flag { return a }; return b }
+noinline relay(tainted str text,tainted bool flag) {
+    value=text
+    if flag { value="7" }
+    return int.parse(value)
+}
+run() {
+    text=read_line(stdin)
+    flag=text.len()>2
+    print(select(flag,4,2.5),branch(flag,4,2),relay(text,flag))
+}
+run()
+"""
+        self.source(source)
+        for data, expected in ((b"12\n",b"2.5 2 12\n"), (b"123\n",b"4.0 4 7\n")):
+            self.assertEqual(self.command("run","--require-algebraic-result",stdin=data).stdout,expected)
+        report=self.command("lower","--inference").stdout
+        self.assertIn(b"select: algebraic result tainted double",report)
+        self.assertIn(b"branch: algebraic result int",report)
+        self.assertIn(b"relay: algebraic result int",report)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("bad(tainted bool flag) { int result=1 if flag else 2; return result }\nprint(bad(true))")
+        self.assertIn(b"tainted",self.command("check",status=1).stderr)
 
     def test_scalar_widths_and_conditions_match_previous_inference(self):
         kinds = ["int8", "uint8", "int16", "uint16", "int", "uint32", "int64", "uint64", "float", "double"]
@@ -1382,8 +1413,8 @@ select(flag, nested, left, center, right) {
 }
 """
         out = self.report(source, "select").stdout
-        self.assertIn(b"t0 <: bool", out)
-        self.assertIn(b"t1 <: bool", out)
+        self.assertIn(b"t0 <: tainted bool", out)
+        self.assertIn(b"t1 <: tainted bool", out)
         for param in (2, 3, 4):
             self.assertIn(f"t{param} <: t".encode(), out)
         self.source(source + """
@@ -1433,7 +1464,7 @@ print(qualified(flag, 7, 8), direct(flag, false, true))
         self.assertIn(b"qualified: algebraic result int", report)
         self.assertIn(b"direct: algebraic result bool", report)
         out = self.command("lower", "--principal", "qualified").stdout
-        self.assertIn(b"t0 <: bool", out)
+        self.assertIn(b"t0 <: tainted bool", out)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "-j4")

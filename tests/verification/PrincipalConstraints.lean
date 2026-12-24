@@ -475,4 +475,23 @@ theorem establishedTableLayoutRejectsUnknownBound (bounds : List (Option Nat)) (
   have impossible := stable.2.2 none (by simp)
   contradiction
 
+/-- The two-point integrity qualifier lattice. A clean value may enter a
+tainted context, but a tainted value may not enter a clean context. -/
+def IntegritySub (source target : Bool) : Prop :=
+  source = true → target = true
+
+/-- Selection is a computed value: its qualifier is the least upper bound
+of both alternative values and the predicate. This is a lattice lemma,
+not a refinement proof of the C solver or a rule for statement control flow. -/
+theorem conditionalIntegrityJoin (predicate yes no result : Bool) :
+    IntegritySub (predicate || yes || no) result ↔
+      IntegritySub predicate result ∧ IntegritySub yes result ∧ IntegritySub no result := by
+  cases predicate <;> cases yes <;> cases no <;> cases result <;> simp [IntegritySub]
+
+theorem conditionalIntegrityDoesNotEraseTaint (predicate yes no : Bool) :
+    IntegritySub predicate (predicate || yes || no) ∧
+      IntegritySub yes (predicate || yes || no) ∧
+      IntegritySub no (predicate || yes || no) := by
+  exact (conditionalIntegrityJoin predicate yes no (predicate || yes || no)).mp (fun h => h)
+
 end Quicksand.PrincipalConstraints

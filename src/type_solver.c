@@ -735,6 +735,25 @@ TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right
     return result;
 }
 
+/* A conditional expression's value is computed using the predicate.
+ * Keep its integrity qualifier on the selected value without narrowing a
+ * tainted boolean to a clean one. Literal contexts still belong to the
+ * same join, rather than an unrelated conversion after selection. */
+TypeTermId type_conditional_join(TypeSolver *s, TypeTermId predicate, TypeTermId left,
+                                TypeTermId right, Module *module, Token *site) {
+    TypeTermId result = type_contextual_join(s, left, right, module, site);
+    s->last_operation->join_predicate = predicate + 1;
+    // Do not obscure the structural join under an unresolved qualifier.
+    // Both nonliteral arms impose lower bounds, so requirements (e.g. a
+    // callable signature) still flow backward to each arm even before
+    // the predicate or the concrete layout has been instantiated.
+    if (type_term(s, left)->kind != LITERAL_SHAPE && type_term(s, right)->kind != LITERAL_SHAPE) {
+        type_require_subtype(s, left, result, site);
+        type_require_subtype(s, right, result, site);
+    }
+    return result;
+}
+
 /* All match arms contribute before any direct literal chooses its width.
    In particular, a typed arm after several literal arms is just as much
    of a context as one appearing first. Nonliteral joins retain the
@@ -1310,6 +1329,8 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         unsigned count = op->count ? op->count : 2;
         Type expected = op->expected_join ? type_single_atom(s, op->expected_join - 1) : UNKNOWN;
         if (op->expected_join && !expected) return UNKNOWN;
+        Type predicate = op->join_predicate ? type_single_atom(s, op->join_predicate - 1) : BOOL;
+        if (!predicate) return UNKNOWN;
         Type context = NEVER;
         for (unsigned j = 0; j < count; ++j) {
             TypeTermId arm = arms[j];
@@ -1325,7 +1346,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             Type actual = contextual_literal(s, arm, expected, context == NEVER ? UNKNOWN : context).type;
             result = type_concrete_join(result, actual, op->site);
         }
-        return result;
+        return result != NEVER && result != VOID ? result | (predicate & TAINT) : result;
     }
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
@@ -1739,7 +1760,8 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (op->solved) continue;
         if (++s->work > SOLVER_WORK) error(op->site, "type solver work limit reached");
         if (!provisional && (waits_for_operator(s, op->left) ||
-            (op->binary && waits_for_operator(s, op->right)))) continue;
+            (op->binary && waits_for_operator(s, op->right)) ||
+            (op->join_predicate && waits_for_operator(s, op->join_predicate - 1)))) continue;
         if (!provisional && op->contextual_join && op->count) {
             bool waiting = false;
             for (unsigned j = 2; j < op->count; ++j)

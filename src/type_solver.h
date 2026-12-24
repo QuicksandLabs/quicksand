@@ -76,6 +76,7 @@ typedef struct TypeOperation {
     const TypeTermId *arguments;
     unsigned count, label_count;
     TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
+    TypeTermId join_predicate; /* term ID plus one, zero means unconditional */
     bool nullable_choice, link_presence, binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, list_sum, reassociate;
     uint8_t unit_mode;
     struct TypeOperation *next;
@@ -170,6 +171,8 @@ TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token 
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
+TypeTermId type_conditional_join(TypeSolver *s, TypeTermId predicate, TypeTermId left,
+                                TypeTermId right, Module *module, Token *site);
 TypeTermId type_nullable_choice(TypeSolver *s, TypeTermId success, TypeTermId expected, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_link_presence(TypeSolver *s, TypeTermId pointer, TypeTermId expected, Module *module, Token *site);
 TypeTermId type_match_join(TypeSolver *s, const TypeTermId *arms, unsigned count, Module *module, Token *site);

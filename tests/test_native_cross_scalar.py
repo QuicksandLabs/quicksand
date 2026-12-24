@@ -170,6 +170,40 @@ print(real_span(1,2.5),branch(true,0),branch(false,2))
                 lower = self.command("lower", "--target=" + target).stdout
                 self.assertIn(b"16-byte borrowed contiguous scalar slice", lower)
 
+    def test_borrowed_scalar_span_reverse_iteration(self):
+        self.source("""
+noinline reverse(int n) {
+    int16 a[5]=[1,2,3,4,5]
+    s=a[n:]
+    int result=0
+    for x in s.reverse_iter() { result=result*10+(int)x }
+    return result
+}
+noinline pulls(int n) {
+    int16 a[4]=[-1,2,3,4]
+    v=a[n:]
+    it=v.reverse_iter()
+    x=(int)(it.next() ?? -9)
+    y=(int)(it.next() ?? -9)
+    z=(int)(it.next() ?? -9)
+    return x*100+y*10+z
+}
+noinline sumrev(int n) {
+    int a[5]=[1,2,3,4,5]
+    return sum(a[n:].reverse_iter())
+}
+print(reverse(0),reverse(2),reverse(5))
+print(pulls(1),pulls(3),pulls(4),sumrev(2),sumrev(5))
+""")
+        expected=b"54321 543 0\n432 301 -999 12 0\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target,"--no-cache")
+                self.expect(target,expected)
+                lower=self.command("lower","--target="+target).stdout
+                self.assertIn(b"16-byte borrowed contiguous scalar slice",lower)
+
     def test_scalar_slice_snapshot_requires_independent_storage(self):
         self.source("""
 noinline snapshot(int n) {

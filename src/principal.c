@@ -866,7 +866,7 @@ static void principal_pattern_arm(Inference *s, const PrincipalScope *scope, Pat
         PrincipalScope branch = *scope;
         branch.locals = first->scope;
         unsigned guard = expression_type(s, &branch, arm->c, depth + 1);
-        type_require_subtype(s->solver, guard, type_boolean(), arm->c->token);
+        type_require_subtype(s->solver, guard, type_atom(s->solver, BOOL | TAINT, arm->c->token), arm->c->token);
     }
 }
 
@@ -2453,9 +2453,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case CONDITIONAL: {
         unsigned condition = expression_type(s, scope, n->b, depth + 1);
-        type_require_subtype(s->solver, condition, type_boolean(), n->b->token);
+        type_require_subtype(s->solver, condition, type_atom(s->solver, BOOL | TAINT, n->b->token), n->b->token);
         unsigned yes = expression_type(s, scope, n->a, depth + 1);
         unsigned no = expression_type(s, scope, n->c, depth + 1);
+        const TypeTerm *predicate = type_term(s->solver, condition);
+        if (predicate->kind != ATOM_SHAPE || predicate->atom != BOOL)
+            return type_conditional_join(s->solver, condition, yes, no, scope->function->module, n->token);
         if (yes == no) return yes;
         if (type_term(s->solver, yes)->kind == LITERAL_SHAPE ||
             type_term(s->solver, no)->kind == LITERAL_SHAPE)
@@ -3607,7 +3610,8 @@ static unsigned symbolic_freeze(void *state, unsigned type, Token *site) {
 
 static bool symbolic_test(void *state, unsigned condition, Token *site) {
     SymbolicDriver *s = state;
-    type_require_subtype(s->inference->solver, condition, type_boolean(), site);
+    TypeSolver *solver = s->inference->solver;
+    type_require_subtype(solver, condition, type_atom(solver, BOOL | TAINT, site), site);
     return true;
 }
 
@@ -5025,7 +5029,7 @@ void principal_type(Program *p, const char *name) {
         if (op->solved) continue;
         const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
-                           op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
+                           op->join_predicate ? "conditional join" : op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
                            op->prefetch ? "prefetch constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
@@ -5037,6 +5041,10 @@ void principal_type(Program *p, const char *name) {
         for (unsigned j = 0; j < op->count; ++j) {
             printf(", ");
             print_shape(s, op->arguments[j]);
+        }
+        if (op->join_predicate) {
+            printf("; predicate ");
+            print_shape(s, op->join_predicate - 1);
         }
         printf(") -> ");
         print_shape(s, op->result);
