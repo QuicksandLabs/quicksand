@@ -6167,7 +6167,7 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
  * establishes whether the semantic snapshot may borrow its source. An
  * intervening source write, source final drop or any slice write means
  * the snapshot must own its bytes from the point of formation. */
-static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid, unsigned budget) {
+static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid, unsigned budget, bool nested_allowed) {
     bool any = false;
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->op == VIEW && scalar_list_type(instruction_type(op->imm)) &&
@@ -6178,7 +6178,8 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
     bool *roots = allocate((size_t)fn->slots * sizeof(*roots));
     int *selected = allocate((size_t)fn->slots * sizeof(*selected));
     size_t count = 0;
-    bool control_flow = false;
+    bool control_flow = false, nested = false;
+    unsigned *formations = allocate((size_t)fn->slots * sizeof(*formations));
     for (int j = 1; j < fn->slots; ++j) roots[j] = text_origin_marked(groups, j);
     int pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -6191,10 +6192,12 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
             inline_call(op) || (op->op == LABEL && loop_directive(op->target))) { *valid = false; return NULL; }
         if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm)) || !roots[op->a]) continue;
         int src = text_origin_root(groups, op->a), dst = text_origin_root(groups, op->dst);
-        if (op->dst <= fn->arguments || roots[op->dst] || src == dst ||
+        if (op->dst <= fn->arguments || (!nested_allowed && roots[op->dst]) || src == dst ||
             (plans[dst].view && plans[dst].source != src)) {
             *valid = false; return NULL;
         }
+        nested |= roots[op->dst];
+        ++formations[dst];
         if (!plans[dst].view) {
             plans[dst] = (CellSlice){.view = op, .source = src, .position = pc, .last = pc};
             selected[count++] = dst;
@@ -6210,8 +6213,30 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
             int root = text_origin_root(groups, op->dst);
             if (plans[root].view) plans[root].copy = true;
         }
+    // Nested scalar views follow the same static anchor rule as row
+    // snapshots. The intermediate pointer is needed at formation only;
+    // its descendants must prove the original owner's lifetime through
+    // their own final use. A conflict chooses an independent native copy
+    // at that formation, not a retained owner or runtime discriminator.
+    if (nested) {
+        int *anchors = allocate((size_t)fn->slots * sizeof(*anchors));
+        size_t remaining = (size_t)budget * 16;
+        for (size_t k = 0; k < count; ++k) {
+            int j = selected[k], source = plans[j].source;
+            CellSlice *plan = &plans[j];
+            if (formations[j] != 1 || (plans[source].view && !anchors[source])) {
+                *valid = false;
+                return NULL;
+            }
+            int anchor = snapshot_owner_anchor(source, anchors[source], plans[source].view && !plans[source].copy);
+            if (!plan->copy)
+                plan->copy = snapshot_cfg_copy(fn, groups, j, anchor, plan->view, NULL, &remaining);
+            anchors[j] = plan->copy ? j : anchor;
+        }
+        return plans;
+    }
     // Local fixed arrays and local heap-backed scalar lists share the
-    // same slice span shape. Nested snapshot origins remain separate.
+    // same slice span shape.
     if (control_flow) {
         size_t remaining = (size_t)budget * 16;
         for (size_t k = 0; k < count; ++k) {
@@ -6334,7 +6359,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
     for (int j = 1; j <= fn->arguments; ++j)
         if (text_origin_marked(groups, j)) return false;
     bool valid = true;
-    CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget);
+    CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget, slices_only);
     if (!valid) return false;
     for (int j = 1; j <= fn->arguments; ++j)
         if (text_origin_marked(groups, j)) return false;
@@ -8028,7 +8053,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             if (views[root] != op) return;
             int source = text_origin_root(groups, op->a);
             if (views[source] && !view_kind[source]) return;
-            int anchor = view_kind[source] == SLICE_BORROW ? anchors[source] : op->a;
+            int anchor = snapshot_owner_anchor(op->a, anchors[source], view_kind[source] == SLICE_BORROW);
             int anchor_root = text_origin_root(groups, anchor);
             if (!views[source] && children[source] == 1 && !children[root] && instructions <= remaining / 3) {
                 remaining -= 3 * instructions;

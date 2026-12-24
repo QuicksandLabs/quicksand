@@ -4147,7 +4147,57 @@ scan(3)
 """, "[1, 2, 3] [99, 2, 3]\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_view_words>", listing)
-        self.assertIn(b"<rt_set_slice>", listing)
+        self.assertNotIn(b"<rt_set_slice>", listing)
+        self.assertIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertIn(b"native indexed store, statically unique owner",self.command("lower").stdout)
+
+    def test_nested_scalar_snapshots_prove_the_original_owner(self):
+        self.source("""
+noinline borrow(int n,int start) {
+    xs=[i for i in 1..n]
+    a=xs[start:]
+    b=a[1:]
+    c=b[:2]
+    print(c)
+    print(xs)
+}
+noinline source_write(int n,int start) {
+    xs=[i for i in 1..n]
+    a=xs[start:]
+    b=a[1:]
+    xs[0]=99
+    print(b)
+}
+noinline parent_write(int n,int start) {
+    xs=[i for i in 1..n]
+    a=xs[start:]
+    b=a[:]
+    a[0]=99
+    print(b)
+    print(a)
+    print(xs)
+}
+borrow(6,1)
+source_write(6,2)
+parent_write(6,2)
+""")
+        expected=b"[3, 4]\n[1, 2, 3, 4, 5, 6]\n[4, 5, 6]\n[3, 4, 5, 6]\n[99, 4, 5, 6]\n[1, 2, 3, 4, 5, 6]\n"
+        for level in (1,2,3,4):
+            target=f"--target=v{level}"
+            report=self.command("lower",target).stdout
+            self.assertEqual(report.count(b"statically selected borrowed scalar snapshot"),4)
+            self.assertEqual(report.count(b"statically selected independent scalar snapshot"),3)
+            listing=self.command("build",target,"--asm","--no-cache").stdout
+            self.assertIn(b"<rt_view_borrowed_words>",listing)
+            self.assertIn(b"<rt_snapshot_unique_span>",listing)
+            for helper in (b"<rt_view_packed>",b"<rt_view_slice>",b"<rt_move_view_slice>",
+                           b"<rt_drop_slice>",b"<rt_copy_packed>",b"<rt_set_slice>"):
+                self.assertNotIn(helper,listing)
+            image=(self.work/"main").read_bytes()
+            self.command("build",target,"-j4")
+            self.assertEqual(image,(self.work/"main").read_bytes())
+            if level<4:
+                self.assertEqual(self.command("run",target).stdout,expected)
 
     def test_dynamic_slice_layout_nested_reads_and_reductions(self):
         self.source("""

@@ -6,6 +6,12 @@
 #include <stdint.h>
 #include <limits.h>
 
+/* A derived borrowed window inherits the physical owner of its
+ * parent. An independent parent is itself the physical owner. */
+static inline int snapshot_owner_anchor(int source, int parent_anchor, bool parent_borrowed) {
+    return parent_borrowed ? parent_anchor : source;
+}
+
 typedef struct {
     int next, branch;             // -1 denotes termination
     int move_from, move_to;       // a proven sole-owner transfer

@@ -43,5 +43,26 @@ int main(void) {
         for (unsigned j = 0; j <= STATES; ++j)
             if (reach[j] & (1u << k)) reach[j] |= reach[k];
     assert(copy == ((reach[0] & (1u << BAD)) != 0));
+
+    /* Compose two already classified parent windows with another
+       formation. A mutation or destruction of the physical anchor
+       invalidates the child; dropping only its intermediate borrowed
+       binding does not. Exercise all borrow/copy combinations and the
+       same production graph walk. */
+    bool parent_borrowed = (bits >> 7) & 1;
+    bool child_borrowed = (bits >> 8) & 1;
+    int first_anchor = snapshot_owner_anchor(0, 0, false);
+    int parent_anchor = snapshot_owner_anchor(1, first_anchor, parent_borrowed);
+    int child_anchor = snapshot_owner_anchor(2, parent_anchor, child_borrowed);
+    assert(child_anchor == (!child_borrowed ? 2 : !parent_borrowed ? 1 : 0));
+    int changed = (int)((bits >> 9) & 3);
+    SnapshotNode descendant[2] = {
+        {.next=1, .branch=-1, .move_from=-1, .move_to=-1, .destroy=-1,
+         .invalidates=changed==child_anchor},
+        {.next=-1, .branch=-1, .move_from=-1, .move_to=-1, .destroy=-1, .read=true}
+    };
+    unsigned char child_seen[4];
+    size_t child_queue[4];
+    assert(snapshot_graph_requires_copy(descendant,2,1,0,0,child_seen,child_queue) == (changed==child_anchor));
     return 0;
 }
