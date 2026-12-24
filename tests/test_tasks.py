@@ -348,6 +348,25 @@ apply (sched=Scheduler(threads=WORKERS)) {
             listing=self.command("lower","--no-cache").stdout
             self.assertIn(b"spawn task, native word packet, no result payload",listing)
 
+    def test_shared_task_and_thread_worker_uses_one_native_packet(self):
+        self.source("""
+struct Pair { int a; int b }
+noinline worker(Pair p,int n) {return p.a+n,p.b+n}
+apply (sched=Scheduler(threads=3)) {
+    t=spawn worker(Pair(1,2),7)
+    h=thread.start(worker,Pair(3,4),9)
+    print(await t,join(h))
+}
+""")
+        expected=b"(8, 9) (12, 13)\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"spawn task, native product word packet",report)
+        self.assertIn(b"start OS thread, native handle, native word packet",report)
+        self.assertIn(b"await task, native product word result",report)
+        self.assertIn(b"join OS thread, native handle, native word packet",report)
+        self.assertEqual(self.command("run").stdout,expected)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

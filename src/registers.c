@@ -2185,9 +2185,18 @@ static TaskReasonStorage task_custom_reasons(Instance *i, unsigned depth) {
     return storage;
 }
 
-static void select_word_task_packets(Program *p, bool simulation_only) {
+static void select_worker_word_packets(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
+    bool simulation_only = p->coverage || p->testing;
+    bool any = false;
+    for (Instance *i = p->instances; i && !any; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if ((op->op == TASK_SPAWN || op->op == THREAD_START) && (!simulation_only || sim_threads(i))) any = true;
+    if (!any) return;
+    enum { PACKET_CANDIDATE = 1, PACKET_TASK = 2, PACKET_THREAD = 4 };
     for (Instance *i = p->instances; i; i = i->next)
-        i->compact_visit = (!simulation_only || sim_threads(i)) && scalar_task_worker(i, simulation_only);
+        i->compact_visit = (!simulation_only || sim_threads(i)) && !i->typed_register_result &&
+                           !typed_outcome_return(i) && scalar_task_worker(i, simulation_only) ? PACKET_CANDIDATE : 0;
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->compact_visit = 0;
@@ -2195,16 +2204,20 @@ static void select_word_task_packets(Program *p, bool simulation_only) {
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *target = target_at(op, j);
                 if (!target->compact_visit) continue;
-                if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch && op->op == TASK_SPAWN)
-                    target->compact_visit = 2;
-                else if (op->op != SCHED_CLOSE && (op->pins || op->dispatch || op->op != TASK_AWAIT))
+                if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch &&
+                    (op->op == TASK_SPAWN || op->op == THREAD_START))
+                    target->compact_visit |= op->op == TASK_SPAWN ? PACKET_TASK : PACKET_THREAD;
+                else if (op->op != SCHED_CLOSE && op->op != GROUP_EXIT &&
+                         (op->pins || op->dispatch || (op->op != TASK_AWAIT && op->op != THREAD_JOIN)))
                     target->compact_visit = 0;
             }
         }
     }
     for (Instance *i = p->instances; i; i = i->next) {
-        if (i->compact_visit == 2) {
-            i->task_word_packet = i->typed_arguments = true;
+        if (i->compact_visit & (PACKET_TASK | PACKET_THREAD)) {
+            i->task_word_packet = (i->compact_visit & PACKET_TASK) != 0;
+            i->thread_word_packet = (i->compact_visit & PACKET_THREAD) != 0;
+            i->typed_arguments = true;
             if (i->results > 1) i->typed_plain_packet = true;
             reset_argument_storage(i);
         }
@@ -2233,6 +2246,10 @@ static void select_word_task_packets(Program *p, bool simulation_only) {
     for (Instance *i = p->instances; i; i = i->next) {
         bool real = sim_threads(i) == 0, typed = false;
         for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op == THREAD_START || op->op == THREAD_JOIN) {
+                typed |= op->callee->thread_word_packet;
+                continue;
+            }
             if (op->op != TASK_SPAWN && op->op != TASK_AWAIT) continue;
             if (op->callee->task_word_packet) typed = true;
             else if (p->task_word_packets && real) p->task_word_packets = TASK_RUNTIME_MIXED;
@@ -2533,13 +2550,6 @@ static void select_typed_arguments_inner(Program *p) {
     }
     if (p->arch == ARCH_AMD64 && !p->coverage)
         for (Instance *i = p->instances; i; i = i->next) prove_repeat_sources(i);
-    if (p->arch == ARCH_AMD64 && p->has_tasks && !p->library && !p->cpu_regions) {
-        bool simulation_only = p->testing || p->coverage;
-        bool simulated_tasks = false;
-        if (simulation_only)
-            for (Instance *i = p->instances; i && !simulated_tasks; i = i->next) simulated_tasks = sim_threads(i) != 0;
-        if (!simulation_only || simulated_tasks) select_word_task_packets(p, simulation_only);
-    }
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions) {
         select_plain_call_components(p);
@@ -2622,49 +2632,9 @@ static void select_typed_arguments_inner(Program *p) {
     select_plain_call_components(p);
 }
 
-static void select_thread_word_packets(Program *p) {
-    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
-    bool simulation_only = p->coverage || p->testing;
-    bool any = false;
-    for (Instance *i = p->instances; i && !any; i = i->next)
-        for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == THREAD_START && (!simulation_only || sim_threads(i))) any = true;
-    if (!any) return;
-    for (Instance *i = p->instances; i; i = i->next)
-        i->compact_visit = !i->task_word_packet && !i->typed_register_result && !typed_outcome_body(i) &&
-                           (!simulation_only || sim_threads(i)) && scalar_task_worker(i, simulation_only);
-    for (Instance *i = p->instances; i; i = i->next) {
-        for (Resource *r = i->resources; r; r = r->next)
-            if (r->cleanup) r->cleanup->compact_visit = 0;
-        for (Instruction *op = i->first; op; op = op->next)
-            for (size_t j = 0; j < target_count(op); ++j) {
-                Instance *target = target_at(op, j);
-                if (!target->compact_visit) continue;
-                if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch && op->op == THREAD_START)
-                    target->compact_visit = 2;
-                else if (op->op != GROUP_EXIT && (op->pins || op->dispatch || op->op != THREAD_JOIN))
-                    target->compact_visit = 0;
-            }
-    }
-    for (Instance *i = p->instances; i; i = i->next) {
-        if (i->compact_visit == 2) {
-            i->thread_word_packet = i->typed_arguments = true;
-            if (i->results > 1) i->typed_plain_packet = true;
-            reset_argument_storage(i);
-        }
-        i->compact_visit = 0;
-    }
-    for (Instance *i = p->instances; i; i = i->next)
-        for (Instruction *op = i->first; op; op = op->next)
-            if ((op->op == THREAD_START || op->op == THREAD_JOIN) && op->callee->thread_word_packet) {
-                reset_argument_storage(i);
-                break;
-            }
-}
-
 void select_typed_arguments(Program *p) {
     select_typed_arguments_inner(p);
-    select_thread_word_packets(p);
+    select_worker_word_packets(p);
 }
 
 /* Select a closed direct-call component. A whole-text field is a static
