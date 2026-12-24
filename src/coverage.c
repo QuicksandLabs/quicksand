@@ -5,6 +5,7 @@
 #include "trial_internal.h"
 #include "pipeline.h"
 #include "listing.h"
+#include "incremental.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -107,7 +108,7 @@ static void collect(Coverage *all) {
     if (munmap(data, (size_t)end)) fatal("cannot release coverage storage: %s", strerror(errno));
 }
 
-int cover_program(Program *p, char *path, const char *mode) {
+int cover_program(Program *p, char *path, const char *mode, bool inference, bool inference_all) {
     bool json = mode && !strcmp(mode, "json");
     p->coverage = allocate(sizeof(Coverage));
     p->artifact.kind = EXECUTABLE;
@@ -118,6 +119,11 @@ int cover_program(Program *p, char *path, const char *mode) {
     p->parsing_ns = nanos() - start;
     start = nanos();
     analyze(p);
+    if (inference) {
+        print_inference(p, inference_all);
+        finish_incremental(p);
+        return 0;
+    }
     prepare_samples(p);
     p->analysis_ns = nanos() - start;
     trial_prepare(p);

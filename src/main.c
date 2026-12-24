@@ -47,7 +47,7 @@ static void usage(void) {
          "   qs cover [file.q] [--examples] [--format text|json]\n"
          "   qs doc [file.q] [-o directory]   qs doc file.q.md [-o file.html]\n"
          "   qs build|check|test [member] [--root directory] [--affected --since REV]\n"
-         "   qs lower|build|run|check|test [file.q] --inference-all   report analysis without execution\n"
+         "   qs lower|build|run|check|test|cover|fuzz|sim [file.q] --inference-all   report analysis without execution\n"
          "   qs check [file.q] [--patch[=file]|--interleave N]\n"
          "   qs prove [--status|--show|--assumptions] [NAME] [--file ENTRY]\n"
          "   qs prove --find PATTERN [--file ENTRY]\n"
@@ -241,7 +241,7 @@ static int compile(Program *program, int argc, char **argv) {
         } else if (equal(arg, "--require-algebraic-result")) {
             program->require_algebraic_result = true;
             program->explain_type_seed = true;
-        } else if ((equal(command, "lower") || build || check || (testing && !covering) || equal(command, "run")) &&
+        } else if ((equal(command, "lower") || build || check || testing || equal(command, "run")) &&
                    (equal(arg, "--inference") || equal(arg, "--inference-all"))) {
             inference_report = true;
             inference_all = equal(arg, "--inference-all");
@@ -423,7 +423,7 @@ static int compile(Program *program, int argc, char **argv) {
     }
     struct stat st;
     if (path && !stat(path, &st) && S_ISDIR(st.st_mode)) path = format("%s/%s.q", path, program->library ? "lib" : "main");
-    if (covering) return cover_program(program, path, mode);
+    if (covering) return cover_program(program, path, mode, inference_report, inference_all);
     if (document) {
         document_program(program, path, output ? output : "docs");
         return 0;
@@ -497,27 +497,7 @@ static int compile(Program *program, int argc, char **argv) {
         if (program->notebook_tests) notebook_guard(program, &run_options);
     }
     if (inference_report) {
-        unsigned count = 0;
-        for (Instance *i = program->instances; i; i = i->next) {
-            if (!i->retained || i->function->implicit || i->function->test ||
-                (!inference_all && i->function->name->source != &program->root->source)) continue;
-            ++count;
-            printf("%s: %s result %s\n", i->function->name->text,
-                   i->seed_result ? (i->recursive ? "recursive seed" : "algebraic") : "checked", type_string(i->result));
-            if (inference_all) {
-                Token *name = i->function->name;
-                printf("  inference instance: %s:%u:%u\t%s(", name->source->path, name->line, name->column, name->text);
-                for (int j = 0; j < i->function->count; ++j) {
-                    printf("%s%s", j ? ", " : "", type_string(i->args[j]));
-                    uint32_t shape = parameter_shape(i, j);
-                    if (shape) printf("[%u]", shape);
-                }
-                printf(")\t%s\n", context_key(i));
-            }
-            if (!i->seed_result && i->principal_gap)
-                printf("  inference gap: %s\n", i->principal_gap);
-        }
-        if (inference_all) printf("inference report complete: %u instances\n", count);
+        print_inference(program, inference_all);
         finish_incremental(program);
         return 0;
     }

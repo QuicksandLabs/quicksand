@@ -80,7 +80,7 @@ class CompilerCase(unittest.TestCase):
     def _principal_test_report(self, args, env, original):
         # Optional independent analysis replay; leave the original command
         # and its cache, output, and execution semantics untouched.
-        commands = {"run", "build", "check", "test", "lower"}
+        commands = {"run", "build", "check", "test", "lower", "sim", "fuzz", "cover"}
         if not args or args[0] not in commands:
             return
         options = tuple(map(str, args))

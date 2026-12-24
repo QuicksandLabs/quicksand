@@ -1207,6 +1207,7 @@ bool scalar_export(Instance *instance);
 void scalar_boundary(Encoder *encoder, Instance *instance, bool result);
 void foreign_record(Record *record);
 Buffer formatted(Source *source);
+void print_inference(Program *p, bool inference_all);
 void inspect(Program *program);
 void native_report(Program *program, Instance *instance);
 const char *scalar_description(ScalarLocal *local);

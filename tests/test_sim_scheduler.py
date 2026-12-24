@@ -146,6 +146,11 @@ sim "thread call packets" (runs=25,sched=Sim(threads=4)) {
         self.assertEqual(detail["clock"]["matches"],50)
         self.assertEqual(detail["scheduling"]["status"],"matched")
         self.assertEqual(data,self.report("--seed=1")[0])
+        inference=self.command("sim","--seed=1","--inference-all","--require-algebraic-result","--format=json")
+        self.assertIn(b"fork: algebraic result Thread(int)",inference.stdout)
+        self.assertIn(b"task: algebraic result int",inference.stdout)
+        self.assertIn(b"inference report complete: 5 instances",inference.stdout)
+        self.assertNotIn(b"PASS thread call packets",inference.stderr)
 
     def test_native_scalar_and_product_task_packets(self):
         self.source("""struct Pair { int a; float b }

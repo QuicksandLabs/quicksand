@@ -6,7 +6,7 @@
 typedef struct Coverage Coverage;
 typedef struct CoverPlan CoverPlan;
 
-int cover_program(Program *p, char *path, const char *mode);
+int cover_program(Program *p, char *path, const char *mode, bool inference, bool inference_all);
 int run_covered(Buffer image, int descriptor, bool redirect);
 void cover_inventory(Program *p);
 void cover_cases(Program *p);

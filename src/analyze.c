@@ -757,6 +757,30 @@ void analyze(Program *program) {
     if (program->coverage) cover_cases(program);
 }
 
+void print_inference(Program *p, bool inference_all) {
+    unsigned count = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained || i->function->implicit || i->function->test ||
+            (!inference_all && i->function->name->source != &p->root->source)) continue;
+        ++count;
+        printf("%s: %s result %s\n", i->function->name->text,
+               i->seed_result ? (i->recursive ? "recursive seed" : "algebraic") : "checked", type_string(i->result));
+        if (inference_all) {
+            Token *name = i->function->name;
+            printf("  inference instance: %s:%u:%u\t%s(", name->source->path, name->line, name->column, name->text);
+            for (int j = 0; j < i->function->count; ++j) {
+                printf("%s%s", j ? ", " : "", type_string(i->args[j]));
+                uint32_t shape = parameter_shape(i, j);
+                if (shape) printf("[%u]", shape);
+            }
+            printf(")\t%s\n", context_key(i));
+        }
+        if (!i->seed_result && i->principal_gap)
+            printf("  inference gap: %s\n", i->principal_gap);
+    }
+    if (inference_all) printf("inference report complete: %u instances\n", count);
+}
+
 void inspect(Program *p) {
     printf("target %s, vector width %u bytes\n", target_label(p), target_width(p));
     for (Instance *i = p->instances; i; i = i->next) {
