@@ -47,6 +47,53 @@ match read("") {ok(v)=>print(v) panic(InvariantFailed _)=>print("empty refused")
         self.source(prefix + 'bad(){let p=Packet([1,2]);p.write(3)}\nbad()')
         self.command("check","--require-algebraic-result",status=1)
 
+    def test_methods_of_constructed_generic_values_keep_exact_storage(self):
+        source = """
+generic T
+class Deque {
+    list(T) values
+    int capacity
+    Deque(int capacity = 0) { values = []; this.capacity = capacity }
+    push(T item) { values.append(item) }
+    pop() { return values.pop() }
+}
+generic T, N
+class Buffer {
+    T cells[N]
+    Buffer(T values[N]) { cells = values }
+    size() { return N }
+    put(T values[N]) { cells = values }
+}
+"""
+        self.source(source + """
+q = Deque(capacity=4)
+q.push(12)
+q.push(5)
+p = q.pop()
+s = Deque()
+s.push("ok")
+a = Buffer([2, 4])
+b = Buffer(uint8,3)([1, 2, 3])
+b.put([9, 8, 7])
+print(q.values, p, q.capacity, s.values)
+print(a.size(), a.cells, b.size(), b.cells)
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"[12] 5 4 [ok]\n2 [2, 4] 3 [9, 8, 7]\n")
+        report = self.command("check","--require-algebraic-result","--inference-all").stdout
+        for result in (b"push: algebraic result void",b"pop: algebraic result int",
+                       b"size: algebraic result int",b"put: algebraic result void"):
+            self.assertIn(result,report)
+        self.command("build","--no-type-seed","--no-cache")
+        old = (self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),old)
+        for bad in ('q=Deque(int)();q.push("wrong")',
+                    'b=Buffer(int,2)([1,2]);b.put([3,4,5])',
+                    'let b=Buffer([1,2]);b.put([3,4])'):
+            self.source(source + "bad(){"+bad+"}\nbad()")
+            self.command("check","--require-algebraic-result",status=1)
+
     def test_goto_selectors_and_label_flow_have_algebraic_constraints(self):
         source = """
 generic T

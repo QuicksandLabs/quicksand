@@ -3845,7 +3845,38 @@ static bool symbolic_receiver_storage(SymbolicDriver *driver, Token *site, FlowB
     if (!field) return false;
     bool writable = !constant_name(field->name);
     TypeSolver *solver = driver->inference->solver;
-    unsigned storage = type_variable(solver, site);
+    unsigned storage;
+    if (field->shape) {
+        // Fixed storage must carry its dimension as a term, not a fresh
+        // unconstrained field variable. For a generic receiver, the
+        // instantiated projection already contains the precise dimension
+        // and element constraints, including any renamed formal.
+        const TypeTerm *receiver = type_term(solver, scope->parameters[0]);
+        if (receiver->kind == APPLICATION_SHAPE) receiver = type_term(solver, receiver->result);
+        bool found = false;
+        storage = 0;
+        if (receiver->kind == RECORD_SHAPE)
+            for (unsigned j = 0; j < receiver->count; ++j) {
+                const TypeTerm *member = type_term(solver, type_arguments_of(receiver)[j]);
+                if (member->kind != FIELD_SHAPE || !is(site, member->field->text)) continue;
+                storage = member->result;
+                found = true;
+                break;
+            }
+        if (!found) {
+            if (field->shape & SHAPE_VARIABLE || open_type(field->type))
+                unsupported(site, "this unresolved fixed receiver field in principal inference");
+            TypeTermId dimension = type_size(solver, field->shape, site);
+            if (string(field->type)) storage = type_fixed_text(solver, field->type, dimension, site);
+            else {
+                TypeTermId layout = concrete_shape(driver->inference, field->type, f->module, site, 1);
+                storage = type_fixed_record_list(solver, layout, dimension, site);
+            }
+        }
+        const TypeTerm *shape = type_term(solver, storage);
+        if (shape->kind != TEXT_CAPACITY_SHAPE && !(shape->kind == LIST_SHAPE && shape->count))
+            unsupported(site, "this unresolved fixed receiver field in principal inference");
+    } else storage = type_variable(solver, site);
     unsigned access = type_field(solver, field->name, f->module, storage, writable);
     type_require_subtype(solver, scope->parameters[0], access, site);
     *binding = (FlowBinding){.name = field->name, .type = storage, .writable = writable,
@@ -4562,7 +4593,10 @@ static bool principal_application(Type type, unsigned count, bool *typed, bool *
     if (!r || r->type != type || !r->application || !r->application->open) return false;
     const RecordApplication *app = r->application;
     Record *model = app->model;
-    if (model == r || model->count > MAX_ARGS || !model->module || model->constructor ||
+    // A constructor governs creation, not the nominal field shape of a
+    // value that already exists. Project applied arguments independently;
+    // constructor calls themselves still require their own constraints.
+    if (model == r || model->count > MAX_ARGS || !model->module ||
         model->properties || model->base || model->invariants || model->destroyers || model->pool ||
         model->links || model->view_of || model->capability || model->constrained || model->dynamic)
         return false;
