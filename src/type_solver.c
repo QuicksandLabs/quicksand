@@ -2565,10 +2565,40 @@ static bool solve_property_read(TypeSolver *s, const TypeTerm *from, const TypeT
     return true;
 }
 
+/* A source-level simple member assignment may invoke a setter. It
+ * accepts the setter parameter's representation, not the getter's
+ * result or an addressable field layout. The concrete member checker
+ * still performs the transactional receiver update and its outcomes. */
+static bool solve_property_write(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
+    if (!request->member || !request->writable ||
+        (from->kind != ATOM_SHAPE && from->kind != RECORD_SHAPE)) return false;
+    Type receiver=from->atom;
+    if (!receiver || pointer_type(receiver) || (receiver & LIST) || table_type(receiver)) return false;
+    Record *r=record(receiver);
+    if (!r || r->view_of || r->capability) return false;
+    Function *setter=find_property_declaration(r,request->field,PROPERTY_SET);
+    if (!setter) {
+        if (find_property_declaration(r,request->field,PROPERTY_GET))
+            error(site,"read-only property '%s'",request->field->text);
+        return false;
+    }
+    if (private_name(setter->name) && setter->module != request->scope)
+        error(site,"private property '%s'",request->field->text);
+    TypeOperation lookup={.site=site};
+    if (setter->count != 2 || (setter->scheme && !applied_method_scheme(setter,receiver)))
+        unsupported(site,"this property setter signature in principal inference");
+    Type expected=method_parameter(&lookup,setter,receiver,1,0);
+    if (!expected) unsupported(site,"this inferred property setter parameter in principal inference");
+    TypeTermId formal=projected_type(s,expected,setter->module,site);
+    type_require_subtype(s,formal,request->result,site);
+    type_effect_add(s,request->effects,0,true);
+    return true;
+}
+
 static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
     Record *opaque = (from->kind == ATOM_SHAPE || from->kind == RECORD_SHAPE) ? record(from->atom) : NULL;
     if (opaque && opaque->capability) error(site, "opaque capability has no public fields");
-    if (solve_property_read(s, from, request, site)) return true;
+    if (solve_property_read(s, from, request, site) || solve_property_write(s, from, request, site)) return true;
     if (from->kind != ATOM_SHAPE) return false;
     Record *r = record(from->atom);
     if (!r || (r->type != from->atom && !(vector_type(from->atom) && r->type == unqualified(from->atom))) ||
@@ -3576,6 +3606,13 @@ TypeTermId type_member_read(TypeSolver *s, Token *name, Module *scope, TypeTermI
     TypeTermId id = type_field(s, name, scope, result, false);
     s->nodes[id].term.member = true;
     s->nodes[id].term.effects = effects;
+    return id;
+}
+
+TypeTermId type_member_write(TypeSolver *s, Token *name, Module *scope, TypeTermId value, EffectRowId effects) {
+    TypeTermId id=type_field(s,name,scope,value,true);
+    s->nodes[id].term.member=true;
+    s->nodes[id].term.effects=effects;
     return id;
 }
 

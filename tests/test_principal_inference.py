@@ -976,6 +976,31 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_property_setter_has_declared_input_and_transactional_outcome(self):
+        source="""
+class A {
+    int x
+    set radius(int n) { x=n; err("failed") }
+    set missing(int n) { x=n; return none }
+    void panic set checked(int n) requires n>=0 { x=n }
+}
+fail(A a) { a.radius=9; return a }
+absent(A a) { a.missing=9; return a }
+change() { a=A(1); a.checked=-5; return a }
+a=A(-1)
+match fail(a) { ok(_)=>assert false err(e)=>print(e,a) }
+match absent(a) { ok(_)=>assert false none=>print("absent",a) }
+match change() { ok(_)=>assert false panic(e)=>print(e) }
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for name in (b"fail",b"absent",b"change"):
+            self.assertIn(name+b": algebraic result A",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"failed A(x=-1)\nabsent A(x=-1)\nPreconditionFailed\n")
+        self.source(source.replace("a.radius=9",'a.radius="wrong"'))
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_mock_call_keeps_original_success_contract(self):
         source="""
 read(bool valid) { if !valid { return err("invalid") }; return 42 }

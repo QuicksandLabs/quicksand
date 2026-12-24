@@ -4128,7 +4128,7 @@ static bool symbolic_update(void *state, const FlowBinding *locals, Node *n, uns
     return true;
 }
 
-static TypeTermId symbolic_place(Inference *inference, const PrincipalScope *scope, Node *n, unsigned depth) {
+static TypeTermId symbolic_place(Inference *inference, const PrincipalScope *scope, Node *n, unsigned depth, bool property_write) {
     TypeSolver *s = inference->solver;
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal writable place nesting limit reached");
     unsigned storage = type_variable(s, n->token);
@@ -4140,9 +4140,10 @@ static TypeTermId symbolic_place(Inference *inference, const PrincipalScope *sco
         receiver = expression_type(inference, scope, n->a->a, depth + 1);
         access = type_pointer_field(s, n->name, scope->function->module, storage, true);
     } else if (n->kind == FIELD) {
-        receiver = indirect_field(n->a) ? symbolic_place(inference, scope, n->a, depth + 1) :
+        receiver = indirect_field(n->a) ? symbolic_place(inference, scope, n->a, depth + 1, false) :
                                           expression_type(inference, scope, n->a, depth + 1);
-        access = type_field(s, n->name, scope->function->module, storage, true);
+        access = property_write ? type_member_write(s,n->name,scope->function->module,storage,scope->effects) :
+                                  type_field(s, n->name, scope->function->module, storage, true);
     } else {
         if (n->b->next) unsupported(n->token, "this multi-index assignment in principal inference");
         unsigned index = expression_type(inference, scope, n->b, depth + 1);
@@ -4230,7 +4231,7 @@ static bool symbolic_write_place_mode(void *state, const FlowBinding *locals, No
         type_effect_add(solver, scope.effects, 0, true);
         return true;
     }
-    unsigned storage = symbolic_place(s->inference, &scope, n->a, depth + 1);
+    unsigned storage = symbolic_place(s->inference, &scope, n->a, depth + 1, n->kind == ASSIGN);
     unsigned value = n->b ? (n->kind == ASSIGN ? symbolic_storage_value(s->inference, &scope, n->b, storage, depth) :
                                                 expression_type(s->inference, &scope, n->b, depth + 1)) : storage;
     if (n->kind == UPDATE)
