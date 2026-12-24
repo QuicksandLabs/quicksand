@@ -1,5 +1,7 @@
 #include "risc_frame.h"
 #include "direct_array_layout.h"
+#include "product_packet.h"
+#include "risc_packet.h"
 #include "text_loan.h"
 #include "generic.h"
 #include "risc_float.h"
@@ -45,13 +47,36 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
     r_unsupported(e, site, format("calling a %s value", callable_view_rule(view)->name->text));
 }
 
+static bool native_packet_leaf(Type type) {
+    type = unit_storage(type);
+    return scalar_word(type) || string(type);
+}
+
+static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
+                           Type type, uint32_t count, bool array, size_t payload_words) {
+    bool by_value = array && payload_words <= 2;
+    bool pair = string(type) || (by_value && payload_words == 2);
+    f->slots[index + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
+    if (array) {
+        RSlot *slot = f->slots + index + 1;
+        slot->array_count = count;
+        slot->array_type = type;
+        slot->array_root = index + 1;
+        slot->array_indirect = !by_value;
+        slot->addressed = by_value;
+    }
+    if (floating(type)) f->uses_real = true;
+    RiscArgumentLocation location = risc_argument_location(p, e->arm, floating(type), pair);
+    f->args[index] = (RArgument){location.index, location.fp, unqualified(type) == F32};
+}
+
 static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
     if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
         indirect_call(e, fn->name, i->args[0]);
     if (fn->stack || fn->heap || fn->recursion)
         r_unsupported(e, fn->name, "explicit resource limits");
-    if (i->arguments != fn->count || i->results != 1 || i->receiver_result ||
+    if (i->results != 1 || i->receiver_result ||
         (!basic(i->result) && i->result != VOID && i->result != NEVER))
         r_unsupported(e, fn->name, "this function signature");
     if (i->pointers && i->pointers->links) r_unsupported(e, fn->name, "linked nodes");
@@ -61,42 +86,32 @@ static void signature(Risc *e, Instance *i) {
     f->instance = i;
     f->first = native_order(native_body(i));
     f->slots = allocate((size_t)native_body(i)->slots * sizeof(*f->slots));
-    f->args = allocate((size_t)fn->count * sizeof(*f->args));
-    unsigned gp = 0, fp = 0, stack = 0;
+    f->args = allocate((size_t)i->arguments * sizeof(*f->args));
+    RiscPacket packet = {0};
+    unsigned index = 0;
     for (int j = 0; j < fn->count; ++j) {
         Type type = unit_storage(i->args[j]);
         uint32_t count = parameter_shape(i, j);
-        size_t payload_words;
+        size_t payload_words = 0;
         bool array = count && r_fixed_array_type(type) && !fn->params[j].copy &&
                      direct_array_words(count, element_bytes(element(type)), &payload_words);
-        if (!basic(type) && !array) r_unsupported(e, fn->params[j].name, "this argument type");
-        bool by_value = array && payload_words <= 2;
-        bool pair = string(type) || (by_value && payload_words == 2);
-        f->slots[j + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
-        if (array) {
-            RSlot *slot = f->slots + j + 1;
-            slot->array_count = count;
-            slot->array_type = type;
-            slot->array_root = (unsigned)j + 1;
-            slot->array_indirect = !by_value;
-            slot->addressed = by_value;
-        }
-        if (floating(type)) f->uses_real = true;
-        if (floating(type) && fp < 8) f->args[j] = (RArgument){fp++, true};
-        else if (floating(type) && e->arm) f->args[j].index = 8 + stack++;
-        else {
-            if (e->arm && gp == 7 && pair) ++gp;
-            if (gp < 8) {
-                f->args[j].index = gp;
-                gp += 1 + pair;
-                if (gp > 8) ++stack;
-            } else {
-                f->args[j].index = 8 + stack;
-                stack += 1 + pair;
-            }
+        Record *r = product_packet_record(type, native_packet_leaf);
+        unsigned width = r ? (unsigned)r->slots : 1;
+        if (index > (unsigned)i->arguments || width > (unsigned)i->arguments - index)
+            fatal("invalid native argument slot extent");
+        if (r) {
+            if (count || fn->params[j].reference)
+                r_unsupported(e, fn->params[j].name, "this aggregate argument mode");
+            for (unsigned k = 0; k < width; ++k)
+                signature_leaf(e, f, &packet, index++, unit_storage(r->flat[k]), 0, false, 0);
+        } else {
+            if ((!basic(type) && !array) || value_slots(i->args[j]) != 1)
+                r_unsupported(e, fn->params[j].name, "this argument type");
+            signature_leaf(e, f, &packet, index++, type, count, array, payload_words);
         }
     }
-    f->incoming = stack;
+    if (index != (unsigned)i->arguments) fatal("invalid native argument slot count");
+    f->incoming = packet.stack;
 }
 
 static void note(RFunction *f, int slot) {
@@ -693,7 +708,7 @@ void r_prologue(Risc *e, RFunction *f) {
     } else if (f->frame) r_step(e, RR_SP, RR_SP, -(int)f->frame);
     preserve(e, f, false);
     for (int j = 0; j < f->instance->arguments; ++j) {
-        bool single = unqualified(unit_storage(f->instance->args[j])) == F32;
+        bool single = f->args[j].single;
         if (f->args[j].fp) {
             if (f->slots[j + 1].fp) continue;
             r_from_float(e, RR_T0, r_argument_float(e, f->args[j].index), single);
@@ -773,7 +788,7 @@ static RRegister fixed_argument_word(Risc *e, RFunction *f, int slot, unsigned p
 void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     RFunction *callee = r_callee(e, op->callee);
     for (int j = 0; j < op->callee->arguments; ++j) {
-        bool single = unqualified(unit_storage(op->callee->args[j])) == F32;
+        bool single = callee->args[j].single;
         if (callee->args[j].fp) {
             unsigned reg = r_argument_float(e, callee->args[j].index);
             r_to_float(e, reg, r_read(e, f, op->a + j, 0, RR_T0), single);

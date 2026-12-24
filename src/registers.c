@@ -21,6 +21,7 @@
 #include "snapshot_graph.h"
 #include "static_loan_region.h"
 #include "argument_layout.h"
+#include "product_packet.h"
 #include "layout_components.h"
 #include "text_result.h"
 #include "direct_array_layout.h"
@@ -265,23 +266,12 @@ static bool candidate_list_slot(Instance *i, int slot) {
            (i->typed_list_arguments & (UINT64_C(1) << (slot - 1)));
 }
 
-/* Only ordinary product records can be flattened into a borrowing packet.
- * Every child must have the same transparent layout contract. Dynamic
- * dispatch, union payloads, custom destruction and inline storage require
- * their own ABI, not a reinterpretation of these leaves. */
+static bool native_packet_leaf(Type type) {
+    return abi_scalar(type) || string(type) || scalar_list_type(type);
+}
+
 static Record *native_packet_record(Type type) {
-    if (vector_type(type) || pointer_type(type)) return NULL;
-    Record *r = record(type);
-    if (!r || !r->count || r->slots > MAX_ARGS || r->tag_type || r->base || r->has_subclass || r->dynamic ||
-        r->view_of || r->view || r->capability || r->destroyers || r->worker || r->task ||
-        r->callable || r->inline_sizes || r->borrows || r->links || r->pool || r->view_capture)
-        return NULL;
-    for (int j = 0; j < r->count; ++j) {
-        Type field = r->fields[j].type;
-        if (abi_scalar(field) || string(field) || scalar_list_type(field)) continue;
-        if (!native_packet_record(field)) return NULL;
-    }
-    return r;
+    return product_packet_record(type, native_packet_leaf);
 }
 
 static bool managed_packet_record(const Record *r) {

@@ -503,6 +503,31 @@ run() {{
 }}
 run()
 """,f"{13*loops} abc 2\n".encode(),b"abc\n"),
+        "native-static-product-call": Case(f"""
+dataclass Data {{ int flag; str_view raw; utf16 wide }}
+noinline measure(Data p) {{return p.flag+p.raw.len()+p.wide.len()}}
+noinline relay(Data p) {{return measure(p)}}
+run() {{
+    raw="xabc"
+    p=Data(7,raw[1:],utf16("é𐐨"))
+    int64 total=0
+    for i in 1..{loops} {{total+=relay(p)}}
+    print(total,raw)
+}}
+run()
+""",f"{13*loops} xabc\n".encode(),reference_source=f"""
+noinline measure(int flag,str_view raw,utf16 wide) {{return flag+raw.len()+wide.len()}}
+noinline relay(int flag,str_view raw,utf16 wide) {{return measure(flag,raw,wide)}}
+run() {{
+    raw="xabc"
+    v=raw[1:]
+    wide=utf16("é𐐨")
+    int64 total=0
+    for i in 1..{loops} {{total+=relay(7,v,wide)}}
+    print(total,raw)
+}}
+run()
+"""),
         "native-flat-wide-view-record-call": Case(f"""
 dataclass Data {{ tainted str_view raw; tainted utf16_view wide }}
 dataclass Packet {{ int flag; Data data }}

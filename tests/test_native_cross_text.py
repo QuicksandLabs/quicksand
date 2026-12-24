@@ -68,6 +68,57 @@ a="xabc"; b="ydef"
 print(identity(choose(a,b,true)),identity(choose(a,b,false)),literal(),a,b)
 """, "abc def abc xabc ydef\n")
 
+    def test_flat_product_text_and_real_arguments_across_frames(self):
+        self.source("""
+dataclass Numbers {
+    int a; int b; int c; int d; int e; int f; int g; float x; double y
+}
+dataclass Packet { Numbers n; str_view raw; utf16 wide; int tail; float z }
+noinline score(Packet p,int extra) {
+    return p.n.a+p.n.b+p.n.c+p.n.d+p.n.e+p.n.f+p.n.g+
+           (int)p.n.x+(int)p.n.y+(int)p.z+p.raw.len()+p.wide.len()+p.tail+extra
+}
+noinline relay(Packet p,int extra) {
+    print(p.n.a,p.n.g,p.n.x,p.n.y,p.raw,p.wide,p.tail,p.z)
+    return score(p,extra)
+}
+noinline make_view(str text,int start) {return text[start:]}
+text="abcd"
+p=Packet(Numbers(1,2,3,4,5,6,7,2.5,3.75),make_view(text,1),utf16("é𐐨"),19,4.5)
+print(relay(p,10),score(p,20),text)
+""")
+        expected = b"1 7 2.5 3.75 bcd \xc3\xa9\xf0\x90\x90\xa8 19 4.5\n72 82 abcd\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, _ = self.build(target,"--asm")
+                self.assertEqual(image,self.build(target,"--no-cache")[0])
+                self.expect(target,expected)
+
+    def test_flat_product_arguments_spill_mixed_float_pairs(self):
+        for gp in (0,7,8,9):
+            # More than eight floating leaves, so both integer-register and
+            # stack fallback rules are exercised inside a single product.
+            integers = [(f"int a{j}",str(j+1)) for j in range(gp)]
+            floats = [(f"{'float' if j%2 else 'double'} r{j}",str((j+1)*0.125))
+                      for j in range(12)]
+            fields = integers+floats+[("str raw",'"xy"'),("utf16 wide",'utf16("é𐐨")')]
+            header = "; ".join(name for name,_ in fields)
+            values = ", ".join(value for _,value in fields)
+            refs = ",".join("p."+name.split()[-1] for name,_ in fields)
+            self.source(f"""
+dataclass Packet {{{header}}}
+noinline leaf(Packet p) {{ return p.r11+(float)p.r10 }}
+noinline report(Packet p) {{ print({refs}); return leaf(p) }}
+p=Packet({values})
+print(report(p),leaf(p))
+""")
+            expected = self.command("run").stdout
+            for target in TARGETS:
+                with self.subTest(gp=gp,target=target):
+                    self.build(target)
+                    self.expect(target,expected)
+
     def test_strip_byte_sets_in_contiguous_views(self):
         rng = random.Random(42608)
         source = ["""

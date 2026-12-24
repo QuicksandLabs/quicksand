@@ -1,4 +1,5 @@
 #include "risc_relocation.h"
+#include "risc_packet.h"
 #include <assert.h>
 
 extern uint32_t nondet_uint32_t(void);
@@ -63,7 +64,38 @@ static void pages(uint64_t origin, uint64_t target, uint32_t first, uint32_t sec
     } else assert(!(words[0] & 0x60ffffe0) && !(words[1] & 0x3ffc00));
 }
 
+/* One arbitrary reachable packet-prefix extension. These register and
+ * stack ranges must be disjoint regardless of record grouping or nesting. */
+static void packet_leaf(void) {
+    bool arm = (nondet_uint32_t() & 1) != 0;
+    bool real = (nondet_uint32_t() & 1) != 0;
+    bool pair = !real && (nondet_uint32_t() & 1) != 0;
+    RiscPacket before = {nondet_uint32_t() & 15, nondet_uint32_t() & 15, nondet_uint32_t() & 4095};
+    if (before.gp > (arm ? 8u : 9u) || before.fp > 8 ||
+        (!arm && before.gp < 8 && before.stack) ||
+        (!arm && before.gp == 9 && !before.stack)) return;
+    RiscPacket after = before;
+    RiscArgumentLocation loc = risc_argument_location(&after, arm, real, pair);
+    unsigned words = 1 + pair;
+    assert(after.gp >= before.gp && after.fp >= before.fp && after.stack >= before.stack);
+    assert(after.gp <= (arm ? 8u : 9u) && after.fp <= 8);
+    if (loc.fp) {
+        assert(real && !pair && loc.index == before.fp && loc.index < 8);
+        assert(after.fp == before.fp + 1 && after.gp == before.gp && after.stack == before.stack);
+    } else if (loc.index < 8) {
+        assert(loc.index == before.gp && after.gp == loc.index + words);
+        assert(after.fp == before.fp);
+        if (loc.index + words > 8) {
+            assert(!arm && pair && loc.index == 7 && before.stack == 0 && after.stack == 1);
+        } else assert(after.stack == before.stack);
+    } else {
+        assert(loc.index == 8 + before.stack && after.stack == before.stack + words);
+        assert(after.fp == before.fp);
+    }
+}
+
 int main(void) {
+    packet_leaf();
     branch(nondet_int64_t(), nondet_uint32_t());
     paired(nondet_int64_t(), nondet_uint32_t(), nondet_uint32_t());
     pages(nondet_uint64_t(), nondet_uint64_t(), nondet_uint32_t(), nondet_uint32_t());

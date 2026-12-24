@@ -16,7 +16,7 @@ typedef struct {
 
 typedef struct {
     unsigned index;
-    bool fp;
+    bool fp, single;
 } RArgument;
 
 typedef struct RFunction {
