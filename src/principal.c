@@ -108,6 +108,7 @@ typedef struct {
     TypeSolver *solver;
     Program *program;
     Function *root;
+    Context *context;
     OperatorSpecialization *operators;
     PrincipalMethod *methods;
     PrincipalCallable *callables;
@@ -2678,6 +2679,17 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 error(n->token, "private constructor for %s", aggregate->name->text);
         } else if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
         if (!named) named = plain_call(scope->function, scope->locals, n);
+        if (named && context_has_mocks(s->context)) {
+            Check lookup = {.context=s->context};
+            // A mock implements the original specialization's success
+            // signature, even if this replacement only fails. Infer
+            // against that original contract; do not commit to closed
+            // effects for a context-specific replacement. Its actual
+            // body, outcomes and effect bounds are checked by mock_contract
+            // and the ordinary specialization before code generation.
+            if (context_function(&lookup,named) != named)
+                type_effect_add(s->solver,scope->effects,0,true);
+        }
         if (!named && n->kind == CALL && n->a->kind == IDENT &&
             scope_parameter(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
             unsupported(n->token, "this named application in principal inference");
@@ -5686,7 +5698,7 @@ static Type materialize_closure_plan(Inference *s, ClosureSeed *seed, Context *c
 
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
                        Context *context, TypeSolver *solver, bool *recursive, PrincipalThreadSeed *thread) {
-    Inference s = {.solver = solver, .program = p, .root = f, .concrete = true};
+    Inference s = {.solver = solver, .program = p, .root = f, .context = context, .concrete = true};
     TypeTermId captures[MAX_ARGS];
     int visible = f->count - f->captures;
     for (int j = 0; j < f->captures; ++j) {
@@ -5869,10 +5881,9 @@ Type principal_result_seed(Program *p, Function *f, const Type *args, const Type
     *recursive = false;
     if (thread) *thread = (PrincipalThreadSeed){0};
     if (gap) *gap = NULL;
-    if (p->skip_type_seed || context_has_mocks(context) ||
+    if (p->skip_type_seed || (f->constraint && f->constraint->mock_original) ||
         f->implicit || f->test || f->result || (f->scheme && f->scheme->result)) {
         if (gap) *gap = p->skip_type_seed ? "disabled by --no-type-seed" :
-            context_has_mocks(context) ? "mocked call replacement is not inferred by the principal pass" :
             "declaration outside the current principal result inference";
         return UNKNOWN;
     }

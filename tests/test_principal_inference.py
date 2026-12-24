@@ -976,6 +976,26 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_mock_call_keeps_original_success_contract(self):
+        source="""
+read(bool valid) { if !valid { return err("invalid") }; return 42 }
+double_read(bool valid) { return read(valid)+read(valid) }
+test "injected" {
+    mock read(valid) { return err("injected") }
+    match double_read(true) { ok(_)=>assert false err(e)=>assert e=="injected" }
+}
+test "baseline" { assert double_read(true)==84 }
+print(double_read(true))
+"""
+        self.source(source)
+        result=self.command("test","--require-algebraic-result").stdout
+        self.assertIn(b"PASS injected",result)
+        self.assertIn(b"PASS baseline",result)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"84\n")
+        self.source(source.replace('mock read(valid) { return err("injected") }',
+                                   'mock read(valid) { return "wrong" }'))
+        self.command("test","--require-algebraic-result",status=1)
+
     def test_principal_generic_projection_with_fixed_fields_and_properties(self):
         source="""
 generic T
