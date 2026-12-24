@@ -144,7 +144,7 @@ bool bind_pool(Check *s, Node *n, Type declared) {
     LinkGraph *graph = link_graph(s);
     int anchor = slots(s, name, 2);
     LinkRegion *region = allocate(sizeof(*region));
-    *region = (LinkRegion){graph->regions, pool->region ? (int)pool->region - 2 : 0, anchor, true};
+    *region = (LinkRegion){graph->regions, region_owner(s), anchor, true};
     graph->regions = region;
     int handle = base.slot + layout->slot;
     emit(s, name, POINTER_ADDRESS, handle, anchor, 0, U64);

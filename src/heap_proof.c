@@ -955,23 +955,23 @@ static void allocators(Program *p, HeapBound *bounds, Instance **queue) {
         return;
     }
     size_t tail = 0;
-    uint8_t *kinds = allocate(MAX_SLOTS);
+    uint8_t *kinds = allocate(MAX_SLOTS + 1);
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->caller_count || i == p->main || i->exported || i->function->test)
             add_allocator(bounds, queue, &tail, i, GLOBAL);
         bool guarded = false;
         for (Instruction *op = i->first; op; op = op->next) {
             if (op->op == ENTER_SCOPE && (op->imm == SCOPE_POOL || op->imm == SCOPE_ARENA)) {
-                kinds[op->dst] = op->imm == SCOPE_POOL ? POOL : ARENA;
+                kinds[op->region_boundary] = op->imm == SCOPE_POOL ? POOL : ARENA;
                 guarded = true;
             }
             if (op->op != INVOKE || !op->region_boundary) continue;
-            unsigned kind = kinds[op->region_boundary - 2];
+            unsigned kind = kinds[op->region_boundary];
             for (size_t j = 0; j < target_count(op); ++j)
                 add_allocator(bounds, queue, &tail, target_at(op, j), kind ? kind : ARENA);
         }
         if (guarded) {
-            memset(kinds, 0, (size_t)i->slots);
+            memset(kinds, 0, (size_t)i->slots + 1);
             for (Resource *r = i->resources; r; r = r->next)
                 if (r->cleanup) add_allocator(bounds, queue, &tail, r->cleanup, ARENA);
         }

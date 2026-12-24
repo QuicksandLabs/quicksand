@@ -9,9 +9,8 @@ LinkGraph *link_graph(Check *s) {
 
 int node_anchor(Check *s, Token *site) {
     LinkGraph *graph = link_graph(s);
-    int boundary = region_boundary(s);
-    if (boundary) {
-        int guard = boundary - 2;
+    int guard = region_owner(s);
+    if (guard) {
         for (LinkRegion *r = graph->regions; r; r = r->next)
             if (!r->named && r->guard == guard) return r->anchor;
         LinkRegion *region = allocate(sizeof(*region));

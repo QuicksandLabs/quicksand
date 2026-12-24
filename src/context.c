@@ -772,6 +772,7 @@ static void enter_guard(Check *s, Token *t, unsigned kind, Ref arg, Variable *bo
     *guard = (Guard){kind, node, s->instance->slots, s->loop, borrowed, s->guards, NULL};
     s->guards = guard;
     Instruction *op = emit(s, t, ENTER_SCOPE, node, arg.slot, meta ? node + 1 : 0, kind);
+    if (kind == SCOPE_POOL || kind == SCOPE_ARENA) op->region_boundary = guard->boundary;
     op->reasons = 1u << (kind == SCOPE_FUEL ? E_BUDGET : kind == SCOPE_AUTHORITY ? E_DENIED : E_MEMORY);
     if (placed_scope(kind)) op->reasons |= 1u << E_DENIED;
     fallible(s, op, ERROR);
@@ -834,6 +835,12 @@ static bool contains_storage(Type type) {
 
 static bool region_guard(Guard *g) {
     return g->kind == SCOPE_ARENA || g->kind == SCOPE_POOL;
+}
+
+int region_owner(Check *s) {
+    for (Guard *g = s->guards; g; g = g->outer)
+        if (region_guard(g)) return g->node;
+    return 0;
 }
 
 int region_boundary(Check *s) {

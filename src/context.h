@@ -100,6 +100,7 @@ bool bind_fuel(Check *s, Node *n);
 bool metered(Check *s);
 void check_escape(Check *s, Token *site, Type type, int slot);
 int region_boundary(Check *s);
+int region_owner(Check *s);
 void check_region_write(Check *s, Token *site, Type type, int slot);
 void context_bounds(Instance *i);
 void enforce_instances(Function *f, Type *args, Context *context, unsigned count);
