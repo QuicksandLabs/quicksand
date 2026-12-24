@@ -42,6 +42,16 @@ static inline size_t native_diagnostic_bytes(uint32_t payload_bytes) {
     return sizeof(NativeDiagnosticPacket) + (size_t)payload_bytes;
 }
 
+static inline bool native_cleanup_frame_layout(size_t frame, size_t stride, unsigned *base, unsigned *end) {
+    if (frame > MAX_STACK || stride < sizeof(NativeDiagnosticPacket) || stride > MAX_STACK / 2) return false;
+    size_t offset = (frame + 15u) & ~(size_t)15u;
+    size_t bytes = 2 * stride;
+    if (bytes > MAX_STACK || offset > MAX_STACK - bytes) return false;
+    *base = (unsigned)offset;
+    *end = (unsigned)(offset + bytes);
+    return true;
+}
+
 static inline const NativeDiagnosticAlternative *native_outcome_alternative(const NativeDiagnosticPlan *plan, unsigned tag) {
     for (unsigned j = 0; j < plan->count; ++j) {
         const NativeDiagnosticAlternative *item = plan->alternatives + j;

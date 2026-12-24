@@ -1336,6 +1336,52 @@ static void initialize_diagnostic_destination(Encoder *e) {
     frame_access(e, 0x89, AX, i->diagnostic_target_offset + 24);
 }
 
+static Label *native_cleanup_thunk(Encoder *e, Instruction *op) {
+    Resource *r = op->resource;
+    unsigned source = displacement(e, op->a);
+    if (indirect_table_home(e->function, op->a) || r->diagnostic_offset < source)
+        fatal("invalid native cleanup argument layout");
+    unsigned delta = r->diagnostic_offset - source;
+    for (NativeCleanupThunk *thunk = e->cleanup_thunks; thunk; thunk = thunk->next)
+        if (thunk->entry == r->cleanup && thunk->delta == delta && thunk->stride == r->diagnostic_stride)
+            return &thunk->start;
+    NativeCleanupThunk *thunk = allocate(sizeof(*thunk));
+    thunk->entry = r->cleanup;
+    thunk->delta = delta;
+    thunk->stride = r->diagnostic_stride;
+    thunk->next = e->cleanup_thunks;
+    e->cleanup_thunks = thunk;
+    return &thunk->start;
+}
+
+static void emit_native_cleanup_thunks(Encoder *e) {
+    for (NativeCleanupThunk *thunk = e->cleanup_thunks; thunk; thunk = thunk->next) {
+        mark(e, &thunk->start);
+        byte(e, 0x57);
+        adjust_frame(e, 4 * WHOLE_SLOT_SIZE, true);
+        encode(e, 0x48, 0x8d);
+        address_bytes(e, DX, AX, thunk->delta);
+        encode(e, 0x48, 0x89);
+        address_bytes(e, SP, AX, 0);
+        encode(e, 0x4c, 0x8d);
+        address_bytes(e, AX, 8, sizeof(NativeDiagnosticPacket));
+        encode(e, 0x48, 0x8d);
+        address_bytes(e, DX, AX, thunk->delta + thunk->stride);
+        encode(e, 0x48, 0x89);
+        address_bytes(e, SP, AX, WHOLE_SLOT_SIZE);
+        load_constant(e, AX, thunk->stride);
+        encode(e, 0x48, 0x89);
+        address_bytes(e, SP, AX, 2 * WHOLE_SLOT_SIZE);
+        encode(e, 0x48, 0x89);
+        address_bytes(e, SP, AX, 3 * WHOLE_SLOT_SIZE);
+        move_scalar(e, 9, SP, false);
+        encode(e, 0x31, 0xc9);
+        call_instance(e, thunk->entry);
+        adjust_frame(e, 4 * WHOLE_SLOT_SIZE, false);
+        encode(e, 0x5f, 0x8b, 0x07, 0xc3);
+    }
+}
+
 static void diagnostic_destination(Encoder *e, unsigned reg) {
     if (!e->function->diagnostic_stride) fatal("native diagnostic caller lacks a destination");
     frame_access(e, 0x8d, reg, e->function->diagnostic_target_offset);
@@ -3918,6 +3964,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             cleanup->helper = true;
             cleanup->data = rt_thread_cleanup;
         }
+        else if (op->resource->diagnostic_stride) {
+            encode(e, 0x48, 0x8d, 0x0d);
+            Patch *reference = patch(e);
+            reference->label = native_cleanup_thunk(e, op);
+            reference->local_address = true;
+        }
         else {
             encode(e, 0x48, 0x8d, 0x0d);
             patch(e)->instance = op->resource->cleanup;
@@ -5150,12 +5202,14 @@ static void function(Encoder *e, Instance *i) {
         byte(e, 0xe9);
         runtime_reference(e, rt_fail_code);
     }
+    emit_native_cleanup_thunks(e);
     if (e->coverage) cover_exits(e);
 }
 
 enum { PATCH_DATA, PATCH_HELPER, PATCH_CALL };
 
 static bool restore_fragment(Encoder *part, Instance *i) {
+    if (i->diagnostic_stride || i->native_cleanup_entry) return false;
     if (!i->reuse || !i->reuse->code.size) return false;
     Reader r = reader(i->reuse->code);
     if (read_number(&r, 7) != (unsigned)(part->scalar | (part->tagged << 1) | (part->compact_call << 2))) return false;
@@ -5269,7 +5323,8 @@ static void encode_instance(Program *p, Instance *i) {
     JumpTable *tables = part->jumps;
     resolve_branches(part);
     if (p->listing && tables) check_jump_tables(part, tables);
-    if (!part->coverage && !i->function->trial && !sim_threads(i)) save_fragment(part, i);
+    if (!part->coverage && !i->function->trial && !sim_threads(i) && !i->diagnostic_stride && !i->native_cleanup_entry)
+        save_fragment(part, i);
     if (started) i->encoding_ns = nanos() - started;
 }
 

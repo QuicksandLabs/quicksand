@@ -24,6 +24,7 @@ void resolve_destroyers(Program *program) {
                 if (d->failure) {
                     if (f->count != 1) error(d->name, "failure destroyer must take exactly one parameter");
                     r->failure = f;
+                    program->has_failure_destroyers = true;
                 }
             }
         }

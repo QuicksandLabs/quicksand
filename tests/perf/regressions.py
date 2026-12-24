@@ -173,6 +173,40 @@ apply(sched=Scheduler()) {
 }
 print(total)
 """),
+        "native-typed-linear-cleanup": Case("""
+linear(close,fail=rollback) struct Ticket {int id}
+struct Cleanup {int code}
+close(Ticket t) {_=destruct t}
+rollback(Ticket t) {id=destruct t;panic(Cleanup(id))}
+noinline visit(int n) {
+    t=Ticket(n)
+    if n%2==0 {return err("original")}
+    close(t)
+    return n
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {
+    match visit(i) {ok(v)=>total+=(int64)v panic(Cleanup c)=>total+=(int64)c.code err(_)=>total-=1}
+}
+print(total)
+""", f"{loops*(loops+1)//2}\n".encode(), f"{loops}\n".encode(), reference_source="""
+linear(close,fail=rollback) struct Ticket {int id}
+close(Ticket t) {_=destruct t}
+rollback(Ticket t) {_=destruct t;panic("cleanup")}
+noinline visit(int n) {
+    t=Ticket(n)
+    if n%2==0 {return err("original")}
+    close(t)
+    return n
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {
+    match visit(i) {ok(v)=>total+=(int64)v panic(_)=>total+=(int64)i err(_)=>total-=1}
+}
+print(total)
+"""),
         "native-cfg-snapshot-copy": Case(f"""
 xs=[1,2,3,4]
 int64 total=0

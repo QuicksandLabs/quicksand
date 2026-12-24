@@ -194,8 +194,99 @@ match attempt(n) {
             "    close(t)\n    return n", "    return n")
         self.source(released)
         self.assertEqual(self.command("run", stdin=b"-3\n").stdout, b"-3 -3\n")
-        self.reject(fallible.replace('panic("cleanup")', 'panic(Bad(id))'),
-                    "typed outcome from a failure destroyer")
+        typed_cleanup = fallible.replace('panic("cleanup")', 'panic(Bad(id))')
+        self.source(typed_cleanup[:typed_cleanup.index("n=read_int(stdin)")] + "print(attempt(read_int(stdin)))\n")
+        for value, expected in ((b"-3\n", b"panic at line 4: Bad {code=-3}\nsecondary err at line 9: Bad {code=-3}\n"),
+                                (b"0\n", b"panic at line 10: Wide {code=17, extra=42}\nsecondary panic at line 4: Bad {code=0}\n")):
+            result = self.command("run", stdin=value, status=1)
+            self.assertEqual(result.stderr, expected)
+        self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
+
+    def test_native_typed_failure_destroyer_nominal_catch_and_owned_field(self):
+        source = """linear(close,fail=rollback) struct Ticket {int id}
+close(Ticket t) {_=destruct t}
+struct Cleanup { str label; int code }
+rollback(Ticket t) {
+    id=destruct t
+    match str(id) {
+        ok(label)=>{panic(Cleanup(label,id))}
+        err(_)=>{panic("allocation failed")}
+    }
+}
+struct Bad {int code}
+noinline attempt(int n) {
+    t=Ticket(n)
+    if n<0 {return err(Bad(n))}
+    close(t)
+    return n
+}
+"""
+        self.source(source + "print(attempt(read_int(stdin)))\n")
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, b"panic at line 7: Cleanup {label=-3, code=-3}\n"
+                         b"secondary err at line 14: Bad {code=-3}\n")
+        self.source(source + """match attempt(read_int(stdin)) {
+    ok(v)=>print(v)
+    panic(Cleanup c)=>print(c.label,c.code)
+    err(Bad b)=>print("bad",b.code)
+    panic(_)=>print("cleanup failed")
+}
+""")
+        self.assertEqual(self.command("run", stdin=b"-3\n").stdout, b"-3 -3\n")
+        self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
+
+    def test_native_typed_failure_destroyer_propagates_from_builtin_failure(self):
+        source = """linear(close,fail=rollback) struct Ticket {int id}
+close(Ticket t) {_=destruct t}
+struct Cleanup { int code }
+rollback(Ticket t) {id=destruct t;panic(Cleanup(id))}
+noinline attempt(int n) {
+    t=Ticket(n)
+    if n<0 {return err("original")}
+    close(t)
+    return n
+}
+"""
+        self.source(source + """match attempt(read_int(stdin)) {
+    ok(v)=>print(v)
+    panic(Cleanup c)=>print("cleanup",c.code)
+    err(_)=>print("original")
+}
+""")
+        self.assertEqual(self.command("run", stdin=b"-3\n").stdout, b"cleanup -3\n")
+        self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
+        self.source(source.replace('err("original")', 'panic("original")') + "print(attempt(read_int(stdin)))\n")
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, b"panic at line 7: original\nsecondary panic at line 4: Cleanup {code=-3}\n")
+
+    def test_nested_typed_failure_destroyers_preserve_original_cause(self):
+        self.source("""struct OuterPanic {int code}
+struct InnerPanic {int code}
+struct Bad {int code}
+linear(close_inner,fail=rollback_inner) struct Inner {int id}
+close_inner(Inner t) {_=destruct t}
+rollback_inner(Inner t) {id=destruct t;panic(InnerPanic(id))}
+linear(close_outer,fail=rollback_outer) struct Outer {int id}
+close_outer(Outer t) {_=destruct t}
+rollback_outer(Outer t) {
+    id=destruct t
+    inner=Inner(id)
+    if id>=0 {close_inner(inner)}
+    panic(OuterPanic(id))
+}
+noinline attempt(int n) {
+    t=Outer(n)
+    if n<0 {return err(Bad(n))}
+    close_outer(t)
+    return n
+}
+print(attempt(read_int(stdin)))
+""")
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, b"panic at line 13: OuterPanic {code=-3}\n"
+                         b"secondary err at line 17: Bad {code=-3}\n"
+                         b"additional cleanup failures\n")
+        self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
 
     def test_native_typed_secondary_survives_ordinary_cleanup_calls(self):
         source = """linear(close,fail=rollback) struct Ticket { int id }
@@ -272,6 +363,23 @@ match attempt(read_int(stdin)) {
         (self.work / "main").unlink()
         self.reject(source.replace("    close(t)\n    if n<0", "    if n<0").replace(
             "    return n\n", "    close(t)\n    return n\n"), "undeclared outcome")
+
+    def test_dead_typed_failure_destroyer_adds_no_unreachable_panic(self):
+        self.source("""struct Bad {int code}
+linear(close,fail=rollback) struct Ticket {int id}
+close(Ticket t) {_=destruct t}
+rollback(Ticket t) {id=destruct t;panic(Bad(id))}
+noinline int err(Bad) attempt(int n) {
+    t=Ticket(n)
+    close(t)
+    if n<0 {return err(Bad(n))}
+    return n
+}
+match attempt(read_int(stdin)) {ok(v)=>print(v) err(Bad b)=>print(b.code)}
+""")
+        result = self.command("run", "-Werror", stdin=b"-3\n")
+        self.assertEqual(result.stdout, b"-3\n")
+        self.assertEqual(result.stderr, b"")
 
     def test_unhandled_typed_outcomes_report_native_payload_fields(self):
         self.source("""struct BadOffset { int offset; uint8 code }

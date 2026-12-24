@@ -85,10 +85,31 @@ static void resolve_tables(Encoder *e, Jump *jumps, size_t count) {
     e->jumps = NULL;
 }
 
+static void resolve_local_addresses(Encoder *e, Jump *jumps, size_t count) {
+    Patch **tail = &e->patches;
+    while (*tail) {
+        Patch *p = *tail;
+        if (!p->local_address) {
+            tail = &p->next;
+            continue;
+        }
+        if (!p->label || !p->label->bound || p->label->position >= e->code.size ||
+            p->offset > e->code.size || e->code.size - p->offset < 4)
+            fatal("invalid native local address");
+        size_t from = mapped(jumps, count, p->offset);
+        size_t to = mapped(jumps, count, p->label->position);
+        int64_t delta = (int64_t)to - (int64_t)from - 4;
+        if (!put_displacement32(e->code.data, e->code.size, p->offset, delta))
+            fatal("native local address out of range");
+        *tail = p->next;
+    }
+}
+
 void resolve_branches(Encoder *e) {
     size_t count = 0;
-    for (Patch *p = e->patches; p; p = p->next) count += p->label != NULL;
+    for (Patch *p = e->patches; p; p = p->next) count += p->label != NULL && !p->local_address;
     if (!count) {
+        resolve_local_addresses(e, NULL, 0);
         if (e->jumps) resolve_tables(e, NULL, 0);
         return;
     }
@@ -99,7 +120,7 @@ void resolve_branches(Encoder *e) {
     Patch **tail = &e->patches;
     while (*tail) {
         Patch *p = *tail;
-        if (!p->label) {
+        if (!p->label || p->local_address) {
             tail = &p->next;
             continue;
         }
@@ -116,6 +137,7 @@ void resolve_branches(Encoder *e) {
     }
     if (!e->alignment) relax(jumps, count);
     if (e->jumps) resolve_tables(e, jumps, count);
+    resolve_local_addresses(e, jumps, count);
     for (Patch *p = e->patches; p; p = p->next) p->offset = mapped(jumps, count, p->offset);
     rewrite(&e->code, jumps, count);
 }

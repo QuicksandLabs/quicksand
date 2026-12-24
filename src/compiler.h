@@ -221,6 +221,7 @@ struct Resource {
     Token *name;
     Record *record;
     int slot, flag;
+    unsigned diagnostic_offset, diagnostic_stride;
     bool destroyer_input;
     Instance *cleanup, *dead_cleanup;
     Resource *next;
@@ -769,7 +770,7 @@ struct Instance {
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
     unsigned diagnostic_offset, diagnostic_target_offset, diagnostic_raw_bytes, diagnostic_stride, diagnostic_scope_stride, diagnostic_result_stride;
-    bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices, has_row_slices;
+    bool outcome_register, outcome_leaf, native_cleanup_entry, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
@@ -980,7 +981,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_outcome_text, has_owned_native_outcomes;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_outcome_text, has_owned_native_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset;
     int module_count, instance_count, analysis_depth, record_depth;

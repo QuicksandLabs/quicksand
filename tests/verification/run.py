@@ -224,6 +224,7 @@ def commands(tool, large):
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "-D", f"DIRECT_WIDTH={width}", "tests/verification/direct_array.c"]
         yield [*checked, "--multi-property", "tests/verification/cleanup_order.c"]
+        yield [*checked, "--multi-property", "tests/verification/native_cleanup_frame.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
         yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",

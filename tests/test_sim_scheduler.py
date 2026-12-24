@@ -332,6 +332,29 @@ sim "owned messages" (runs=10,sched=Sim(threads=3)) {
         self.assertEqual(detail["scheduling"]["status"], "matched")
         self.assertEqual(detail["clock"]["status"], "matched")
 
+    def test_native_typed_failure_destroyer_inside_simulated_worker(self):
+        self.source("""linear(close,fail=rollback) struct Ticket {int id}
+close(Ticket t) { _=destruct t }
+struct Cleanup {int code}
+rollback(Ticket t) {id=destruct t;panic(Cleanup(id))}
+struct Bad {int code}
+noinline worker(int n) {
+    sleep(1ms)
+    t=Ticket(n)
+    if n<0 {return err(Bad(n))}
+    close(t)
+    return n
+}
+sim "typed cleanup" (runs=5,sched=Sim(threads=3)) {
+    for n in [-3,7] {
+        a=spawn worker(n)
+        match await a {ok(v)=>{assert v==7} panic(Cleanup c)=>{assert c.code==-3} err(Bad b)=>{assert false} err(_)=>{assert false}}
+    }
+}
+""")
+        data, _ = self.report("--seed=1", "--no-cache")
+        self.assertEqual(data["search"][0]["determinism"]["outcome"]["matches"], 5)
+
     def test_native_static_and_owned_fields_in_simulated_outcome(self):
         self.source("""struct Bad {str label; str message; int code}
 noinline worker(int n) { sleep(1ms);return err(Bad("static",f"error {n}",n)) }

@@ -2098,11 +2098,13 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
     Function *f = i->function;
     bool native_duties = i->diagnostic_stride || i->diagnostic_scope_stride;
     for (Resource *r = i->resources; r; r = r->next)
-        if (!r->record->task) native_duties = false;
+        if (!r->record->task && (r->record->worker || !r->record->destroyers ||
+                                r->record->callable || r->destroyer_input))
+            native_duties = false;
     bool text_result = allow_text && whole_text_return(i);
     if (owning && (!text_result || worker_text_mask(i))) return false;
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
-        i->pointers || (i->resources && !native_duties) || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
+        i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || i->recursive ||
         i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
         (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result) ||
@@ -11778,6 +11780,14 @@ void assign_storage(Instance *fn, Program *program) {
             fn->outcome_payload_offset = (unsigned)offset + sizeof(NativeDiagnosticPacket);
         fn->diagnostic_target_offset = (unsigned)(offset + 2 * stride);
         fn->frame_bytes = (unsigned)(offset + 2 * stride + 4 * WHOLE_SLOT_SIZE);
+    }
+    for (Resource *r = fn->resources; r; r = r->next) {
+        if (!r->cleanup || !r->cleanup->diagnostic_result_stride) continue;
+        unsigned stride = r->cleanup->diagnostic_result_stride, end;
+        if (!native_cleanup_frame_layout(fn->frame_bytes, stride, &r->diagnostic_offset, &end))
+            error(r->name, "typed cleanup diagnostic exceeds the native frame limit");
+        r->diagnostic_stride = stride;
+        fn->frame_bytes = end;
     }
     if (program->has_native_task_outcomes)
         for (Instruction *op = fn->first; op; op = op->next) {

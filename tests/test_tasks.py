@@ -1104,6 +1104,41 @@ int err main() {
         self.assertEqual(result.stdout, b"-3\n")
         self.assertEqual(result.stderr, b"")
 
+    def test_native_typed_failure_destroyer_inside_worker(self):
+        source = """linear(close,fail=rollback) struct Ticket {int id}
+close(Ticket t) { _=destruct t }
+struct Cleanup {int code}
+rollback(Ticket t) {id=destruct t;panic(Cleanup(id))}
+struct Bad {int code}
+noinline worker(int n) {
+    t=Ticket(n)
+    if n<0 {return err(Bad(n))}
+    close(t)
+    return n
+}
+apply(sched=Scheduler(threads=WORKERS)) {
+    for n in [-3,7] {
+        a=spawn worker(n)
+        match await a {ok(v)=>print(v) panic(Cleanup c)=>print(c.code) err(Bad b)=>print("bad",b.code)}
+    }
+}
+"""
+        for workers in (1, 3):
+            self.source(source.replace("WORKERS", str(workers)))
+            self.assertEqual(self.command("run").stdout, b"-3\n7\n")
+            self.assertEqual(self.command("run", "--no-cache").stdout, b"-3\n7\n")
+            listing = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(b"<rt_task_spawn_native_outcome_raw>", listing)
+            self.assertIn(b"<rt_native_diagnostics_transfer>", listing)
+        self.source(source[:source.index("apply(sched=")] + """apply(sched=Scheduler(threads=3)) {
+    a=spawn worker(-3)
+    print(await a)
+}
+""")
+        failure = self.command("run", status=1)
+        self.assertEqual(failure.stderr, b"panic at line 4: Cleanup {code=-3}\n"
+                         b"secondary err at line 8: Bad {code=-3}\n")
+
     def test_native_typed_await_with_fallible_linear_cleanup(self):
         source = """linear(close,fail=rollback) struct Ticket { int id }
 close(Ticket t) { _ = destruct t }

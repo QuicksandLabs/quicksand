@@ -1473,8 +1473,8 @@ static void duties(Graph *g, Instance *fn, bool pending) {
             unsigned escaping = advance(g, &paths, pc, state, false);
             if (escaping & fn->typed_return_mask) {
                 if (r->record->worker || (r->record->task && !fn->diagnostic_stride) ||
-                    (r->cleanup && (typed_outcome_return(r->cleanup) ||
-                     (r->cleanup->reason_mask && !fn->diagnostic_stride))))
+                    (r->cleanup && (r->cleanup->reason_mask || typed_outcome_return(r->cleanup)) &&
+                     !fn->diagnostic_stride))
                     unsupported(op->token, "typed outcome across fallible cleanup");
             }
             if (escaping) leaving(r, op->token, true);

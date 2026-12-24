@@ -9,7 +9,7 @@ typedef struct Patch {
     Label *label;
     Instance *instance;
     size_t data;
-    bool helper, short_jump, global;
+    bool helper, short_jump, global, local_address;
     struct Patch *next;
 } Patch;
 
@@ -20,6 +20,13 @@ typedef struct Cold {
     bool upper_dirty;
     struct Cold *next;
 } Cold;
+
+typedef struct NativeCleanupThunk {
+    struct NativeCleanupThunk *next;
+    Instance *entry;
+    unsigned delta, stride;
+    Label start;
+} NativeCleanupThunk;
 
 typedef struct JumpTable {
     struct JumpTable *next;
@@ -46,6 +53,7 @@ struct Encoder {
     struct Table *tables;
     struct RowLiteral *rows;
     struct DiagnosticLiteral *diagnostic_plans;
+    NativeCleanupThunk *cleanup_thunks;
     Dispatch *dispatches;
     unsigned cpu, features, alignment, scalar_input_offset;
     bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged, compact_call, plain_typed_catches;

@@ -420,8 +420,6 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
 static void check_outcomes(Program *program) {
     for (Instance *i = program->instances; i; i = i->next) {
         Function *f = i->function;
-        if (typed_outcome_return(i) && f->count && linear(i->args[0]) && record(i->args[0])->failure == f)
-            unsupported(f->name, "typed outcome from a failure destroyer");
         if (f->count && linear(i->args[0]) && record(i->args[0])->failure == f &&
             ((i->reason_mask & (ERROR_MASK | ABSENT_MASK)) || (f->outcomes & (NONE | ERROR))))
             error(f->name, "failure destroyer must not propagate err or none");
@@ -552,6 +550,11 @@ static void select_native_diagnostics(Program *program) {
             unsigned own = diagnostic_row_stride(i->outcome_active);
             unsigned stride = i->diagnostic_stride, scope = i->diagnostic_scope_stride, outgoing = i->diagnostic_result_stride;
             bool can_secondary = outgoing != 0;
+            if (i->native_cleanup_entry) {
+                unsigned bytes = diagnostic_worker_stride(i);
+                if (own > bytes) bytes = own;
+                if (bytes > stride) stride = bytes;
+            }
             if (program->has_owned_native_outcomes)
                 for (size_t j = 0; j < i->outcome_active.count; ++j)
                     if (native_outcome_has_owned_text(i->outcome_active.items[j].payload) && own > stride)
@@ -565,8 +568,10 @@ static void select_native_diagnostics(Program *program) {
                 }
             }
             for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && own && (!cleanup_reasons || cleanup_reasons[r->cleanup->ordinal])) {
+                if (r->cleanup && (own || r->cleanup->diagnostic_result_stride) &&
+                    (!cleanup_reasons || cleanup_reasons[r->cleanup->ordinal] || r->cleanup->native_cleanup_entry)) {
                     if (own > stride) stride = own;
+                    if (r->cleanup->diagnostic_result_stride > stride) stride = r->cleanup->diagnostic_result_stride;
                     can_secondary = true;
                 }
             for (Instruction *op = i->first; op; op = op->next) {
@@ -613,9 +618,6 @@ static void select_native_diagnostics(Program *program) {
         if (i->diagnostic_stride && (i->tail_slots || i->tail_loop || i->exported || i->external_variant ||
                                      i->entry_dispatch || i->pin_slots || i->function->inlining == INLINE_CALL))
             unsupported(i->function->name, "native diagnostic output in this constrained entry");
-        for (Resource *r = i->resources; r; r = r->next)
-            if (r->cleanup && r->cleanup->diagnostic_result_stride)
-                unsupported(r->name, "typed diagnostic output from failure destroyer");
         for (Instruction *op = i->first; op; op = op->next)
             if ((op->op == THREAD_START || op->op == PAR_FOR) && op->callee->diagnostic_result_stride)
                 unsupported(op->token, "native typed diagnostic across OS thread entry");
@@ -833,7 +835,15 @@ void analyze(Program *program) {
     if (program->contexts) resolve_view_calls(program);
     if (program->conformance) prepare_conformance(program);
     link_cleanup(program);
+    for (Instance *i = program->instances; i && !program->has_native_cleanup_outcomes; i = i->next)
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup && typed_outcome_return(r->cleanup)) {
+                program->has_native_cleanup_outcomes = true;
+                break;
+            }
     if (program->has_tasks) resolve_tasks(program);
+    if (program->has_native_task_outcomes && program->has_failure_destroyers)
+        program->has_native_cleanup_outcomes = true;
     for (Instance *i = program->instances; i && !program->has_native_outcome_text; i = i->next) {
         OutcomeRow rows[] = {i->outcome_active, i->outcome_result, i->function->outcome_row};
         for (unsigned k = 0; k < sizeof(rows) / sizeof(*rows) && !program->has_native_outcome_text; ++k)
@@ -843,7 +853,8 @@ void analyze(Program *program) {
                     break;
                 }
     }
-    program->has_native_diagnostics = program->has_native_task_outcomes || program->has_native_outcome_text;
+    program->has_native_diagnostics = program->has_native_task_outcomes || program->has_native_outcome_text ||
+                                      program->has_native_cleanup_outcomes;
     if (!program->has_native_diagnostics && program->arch == ARCH_AMD64)
         for (Instance *i = program->instances; i && !program->has_native_diagnostics; i = i->next)
             if (i->outcome_active.count)
@@ -868,10 +879,21 @@ void analyze(Program *program) {
         frame_register_candidates(program)) {
         parallel(program, prepare_instance);
         if (program->has_native_diagnostics) {
-            if (program->has_native_task_outcomes) {
+            if (program->has_tasks && (program->has_native_task_outcomes || program->has_native_cleanup_outcomes))
                 connect_tasks(program);
-                propagate_task_outcomes(program);
-            }
+            if (program->has_native_cleanup_outcomes) {
+                unsigned *ordinals = allocate((program->instance_count + 1u) * sizeof(*ordinals));
+                unsigned *reasons = diagnostic_cleanup_reasons(program, ordinals);
+                propagate_native_outcomes(program, reasons);
+                for (Instance *i = program->instances; i; i = i->next) {
+                    i->ordinal = ordinals[i->ordinal];
+                    for (Resource *r = i->resources; r; r = r->next)
+                        if (r->cleanup && typed_outcome_return(r->cleanup)) r->cleanup->native_cleanup_entry = true;
+                    for (Instruction *op = i->first; op; op = op->next)
+                        if (op->op == TASK_SPAWN && typed_outcome_return(op->callee))
+                            program->has_native_task_outcomes = true;
+                }
+            } else if (program->has_native_task_outcomes) propagate_native_outcomes(program, NULL);
             select_native_outcome_text_modes(program);
             select_native_diagnostics(program);
             program->has_native_diagnostics = program->has_native_task_outcomes;
@@ -916,7 +938,7 @@ void analyze(Program *program) {
         select_frame_register_results(program);
         parallel(program, finish_instance);
     } else parallel(program, check_instance);
-    if (program->has_tasks && !program->has_native_task_outcomes) connect_tasks(program);
+    if (program->has_tasks && !program->has_native_task_outcomes && !program->has_native_cleanup_outcomes) connect_tasks(program);
     index_callers(program);
     propagate_ranges(program);
     for (Instance *i = program->instances; i; i = i->next)

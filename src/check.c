@@ -132,7 +132,8 @@ static bool deferred_outcome_edge(const Instruction *op) {
 }
 
 static bool deferred_outcome_use(Check *s, Instruction *op) {
-    return deferred_outcome_edge(op) && (s->program->has_tasks || (op->callee && op->callee->active));
+    return deferred_outcome_edge(op) &&
+           (s->program->has_tasks || s->program->has_failure_destroyers || (op->callee && op->callee->active));
 }
 
 static OutcomeUse *outcome_use(Check *s, Instruction *op) {
@@ -214,7 +215,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
     s->instance->reason_mask |= i->reasons & ~i->handled;
 }
 
-void propagate_task_outcomes(Program *program) {
+void propagate_native_outcomes(Program *program, const unsigned *cleanup_reasons) {
     size_t budget = 50000000;
     bool changed;
     do {
@@ -222,6 +223,23 @@ void propagate_task_outcomes(Program *program) {
         for (Instance *i = program->instances; i; i = i->next) {
             size_t original = i->outcome_result.count;
             unsigned legacy_before = i->legacy_custom_mask;
+            if (cleanup_reasons && (cleanup_reasons[i->ordinal] || i->reason_mask))
+                for (Resource *r = i->resources; r; r = r->next) {
+                    Instance *destroyer = r->cleanup;
+                    if (!destroyer) continue;
+                    OutcomeRow row = destroyer->outcome_result;
+                    if (!row.count && typed_outcome_return(destroyer)) row = destroyer->function->outcome_row;
+                    if (row.count >= budget) error(r->name, "typed cleanup outcome analysis limit reached");
+                    budget -= row.count + 1;
+                    i->legacy_custom_mask |= destroyer->legacy_custom_mask & PANIC_MASK;
+                    for (size_t j = 0; j < row.count; ++j) {
+                        OutcomeAlternative item = row.items[j];
+                        if (item.payload && item.family == PANIC) {
+                            note_instance_outcome(program, i, r->name, item, 0, (OutcomeRow){0});
+                            i->reason_mask |= typed_outcome_marker(PANIC);
+                        }
+                    }
+                }
             for (Instruction *op = i->first; op; op = op->next) {
                 if (!deferred_outcome_edge(op) || (op->inactive && op->op != SCHED_CLOSE && op->op != SCHED_OPEN)) continue;
                 OutcomeUse *use = i->outcome_uses;
