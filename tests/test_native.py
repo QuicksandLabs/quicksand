@@ -1530,6 +1530,37 @@ print(wide_find(utf16("𐐨")),wide_find(utf16("z")) ?? -1)
             for helper in (b"<rt_find>",b"<rt_count>",b"<rt_compare>"):
                 self.assertNotIn(helper,asm)
 
+    def test_native_nested_scalar_list_updates_transfer_cells(self):
+        self.source("""
+noinline mutate(int idx) {
+    xs=[[1,2],[3,4],[5]]
+    xs[idx]=[7,8,9]
+    xs.insert(1,[10,11])
+    xs.reverse()
+    print(xs.remove(2)[0],xs.pop().len(),xs[0][0],xs.len())
+}
+mutate(0)
+mutate(1)
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"10 3 5 2\n10 2 5 2\n")
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for operation in (b"set",b"insert",b"remove",b"pop",b"reverse"):
+                self.assertIn(b"<rt_"+operation+b"_nested_list>",asm)
+                self.assertNotIn(b"<rt_"+operation+b">",asm)
+            self.assertNotIn(b"<rt_get>",asm)
+        for statement,index in (("xs[i]=[3]",2),("xs.insert(i,[3])",3),("print(xs.remove(i).len())",2)):
+            self.source(f"""
+noinline broken(int i) {{
+    xs=[[1],[2]]
+    {statement}
+    print(xs.len())
+}}
+broken({index})
+""")
+            self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+
     def test_native_nested_scalar_list_borrow_and_last_use_transfer(self):
         self.source("""
 noinline measure(int i,int j) {

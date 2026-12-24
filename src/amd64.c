@@ -1862,22 +1862,46 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             invoke_helper(e, op, op->op == COPY ? rt_move_nested_list : rt_drop_nested_list);
             return;
         }
-        if (op->op == NEW_LIST || op->op == APPEND) {
+        int source = nested_list_store_operand(op);
+        if (op->op == NEW_LIST || source) {
             location(e, op->token);
-            runtime_context(e, op);
+            int index = op->op == INSERT ? op->a : op->b;
+            if (index) runtime_scalar_context(e, op, 0, index);
+            else runtime_context(e, op);
             address(e, SI, op->dst);
             if (op->op == NEW_LIST) load_constant(e, DX, list_reserve((unsigned)op->imm));
             else {
-                Storage item = e->function->storage[op->a];
+                Storage item = e->function->storage[source];
                 if (!item.list_home || !item.unique_owner || item.borrowed_list || item.slice_home)
                     fatal("nested list item escaped unique scalar-list ownership");
-                address(e, DX, op->a);
+                address(e, DX, source);
+                if (index) load_constant(e, 8, (unsigned)op->imm);
             }
-            invoke_helper(e, op, op->op == NEW_LIST ? rt_new_nested_list : rt_push_nested_list);
+            size_t helper = op->op == NEW_LIST ? rt_new_nested_list : op->op == APPEND ? rt_push_nested_list :
+                op->op == SET ? rt_set_nested_list : rt_insert_nested_list;
+            invoke_helper(e, op, helper);
             if (op->reasons) check(e, op->target);
             return;
         }
+        if (op->op == REVERSE) {
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            invoke_helper(e, op, rt_reverse_nested_list);
+            return;
+        }
         fatal("unsupported native nested list operation");
+    }
+    if ((op->op == POP || op->op == REMOVE) && native_nested_list_home(e->function->storage[op->a])) {
+        if (!e->function->storage[op->dst].unique_owner) fatal("nested cell removal requires a unique result");
+        location(e, op->token);
+        if (op->op == REMOVE) runtime_scalar_context(e, op, 0, op->b);
+        else runtime_context(e, op);
+        address(e, SI, op->a);
+        address(e, DX, op->dst);
+        if (op->op == REMOVE) load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, op->op == POP ? rt_pop_nested_list : rt_remove_nested_list);
+        if (op->reasons) check(e, op->target);
+        return;
     }
     if (op->op == GET && native_nested_list_home(e->function->storage[op->a])) {
         Storage child = e->function->storage[op->dst];

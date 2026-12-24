@@ -2182,12 +2182,16 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         Type type = instruction_type(op->imm);
-        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
-            mark_list_width(&ranges[op->a], element_bytes(element(element(type))));
-            layout_root(ranges, op->a);
+        int nested_store = nested_list_store_operand(op);
+        if (nested_store && native_nested_list_home(fn->storage[op->dst])) {
+            mark_list_width(&ranges[nested_store], element_bytes(element(element(type))));
+            layout_root(ranges, nested_store);
+            int index = op->op == INSERT ? op->a : op->b;
+            pin_layout(ranges, index, 1, true);
             continue;
         }
-        if (op->op == GET && native_nested_list_home(fn->storage[op->a])) {
+        if ((op->op == GET || op->op == POP || op->op == REMOVE) &&
+            native_nested_list_home(fn->storage[op->a])) {
             Range *r = &ranges[op->dst];
             r->list_create = true;
             r->list_borrowed = fn->storage[op->dst].borrowed_list;
@@ -3056,11 +3060,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (packed_reduction(op)) {
                 ranges[op->a].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
-            } else if (op->op == GET && native_nested_list_home(fn->storage[op->a])) {
+            } else if ((op->op == GET || op->op == POP || op->op == REMOVE) &&
+                       native_nested_list_home(fn->storage[op->a])) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
-                touch(&ranges[op->b], pc, block, weight, false);
-            } else if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
-                ranges[op->dst].pinned = ranges[op->a].pinned = true;
+                if (op->b) touch(&ranges[op->b], pc, block, weight, false);
+            } else if (nested_list_store_operand(op) && native_nested_list_home(fn->storage[op->dst])) {
+                int source = nested_list_store_operand(op), index = op->op == INSERT ? op->a : op->b;
+                ranges[op->dst].pinned = ranges[source].pinned = true;
+                if (index) touch(&ranges[index], pc, block, weight, false);
             } else if (op->op == GET && fn->storage[op->a].view_list_home) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
                 touch(&ranges[op->b], pc, block, weight, false);
@@ -4149,6 +4156,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native_cell) return false;
             break;
         case POP: case REMOVE: case INSERT: case REVERSE: case SORT:
+            if (((op->op == POP || op->op == REMOVE) && native_nested_list_home(fn->storage[op->a])) ||
+                ((op->op == INSERT || op->op == REVERSE) && native_nested_list_home(fn->storage[op->dst]))) break;
             if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;
             break;
         case VIEW:
@@ -5286,7 +5295,9 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
                     op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
                     op->op == GET || op->op == PRINT || op->op == FIND || op->op == COUNT ||
                     op->op == REDUCE || op->op == COMPARE || (op->op == POINTER_VIEW && op->native_cell);
-        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst]) && a) continue;
+        int nested_store = nested_list_store_operand(op);
+        if (nested_store && native_nested_list_home(fn->storage[op->dst]) &&
+            local_packed_owner(fn->storage[nested_store])) continue;
         bool mutation = plain && !op->c && ((op->native && (op->op == APPEND || op->op == SET)) ||
                         packed_mutation_list(op));
         bool extension = packed_extension(op) && dst && a;
@@ -5894,15 +5905,16 @@ static void nested_item_uses(NestedItemUse *items, int slots, int first, int cou
     for (int j = first; j && j < slots && j - first < count; ++j) {
         NestedItemUse *item = &items[j];
         if (!item->producer) continue;
-        if (!item->born || item->dropped || !primary || count != 1) {
+        if (!item->born || item->dropped || count != 1) {
             item->blocked = true;
             continue;
         }
         if (item->producer->op == NEW_LIST) {
-            if (item->consumer || op->op != APPEND || !nested_scalar_list_type(instruction_type(op->imm)) ||
-                element(instruction_type(op->imm)) != item->type || op->b || op->c) item->blocked = true;
+            if (item->consumer || nested_list_store_operand(op) != j ||
+                primary != (op->op != INSERT) || element(instruction_type(op->imm)) != item->type)
+                item->blocked = true;
             else item->consumer = op;
-        } else if (!nested_item_read(op, item->type)) item->blocked = true;
+        } else if (!primary || !nested_item_read(op, item->type)) item->blocked = true;
         item->last_read = op;
         item->last = pc;
     }
@@ -5914,7 +5926,12 @@ static bool nested_clean_drop(Instruction *drop, int slot, Instruction *previous
 }
 
 static bool nested_read_closed(Instance *fn, TextOrigin *groups, NestedItemUse *item, Instruction *get) {
-    if (item->blocked || item->producer != get || item->last <= item->born) return false;
+    if (item->blocked || item->producer != get) return false;
+    if (get->op == POP || get->op == REMOVE) {
+        item->take = true;
+        return item->last > item->born || nested_clean_drop(get->next, get->dst, get);
+    }
+    if (item->last <= item->born) return false;
     bool take = nested_clean_drop(get->next, get->a, get) &&
                 nested_clean_drop(item->last_read->next, get->dst, item->last_read);
     int root = text_origin_root(groups, get->a), pc = item->born;
@@ -5953,12 +5970,13 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
             text_origin_link(groups, op->a, op->dst);
         if (op->dst <= fn->arguments) continue;
         if ((op->op == NEW_LIST && scalar_list_type(type)) ||
-            (op->op == GET && nested_scalar_list_type(type) && op->a > fn->arguments && !op->c)) {
+            ((op->op == GET || op->op == POP || op->op == REMOVE) && nested_scalar_list_type(type) &&
+             op->a > fn->arguments && !op->c)) {
             NestedItemUse *item = &items[op->dst];
             if (item->producer) item->blocked = true;
             else {
                 item->producer = op;
-                item->type = op->op == GET ? element(type) : type;
+                item->type = op->op == NEW_LIST ? type : element(type);
             }
         }
     }
@@ -6004,15 +6022,15 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
             types[root] = type;
             continue;
         }
-        if (nested && op->op == APPEND && op->a > fn->arguments && !op->b && !op->c) {
-            NestedItemUse *child = &items[op->a];
-            Instruction *drop = op->next;
-            if (!child->blocked && child->consumer == op && drop && drop->op == DROP &&
-                drop->dst == op->a && !drop->target && !drop->inactive && !drop->pins &&
-                drop->profile == op->profile) continue;
+        int source = nested_list_store_operand(op);
+        if (source > fn->arguments) {
+            NestedItemUse *child = &items[source];
+            if (!child->blocked && child->consumer == op && nested_clean_drop(op->next, source, op)) continue;
         }
+        if (nested && op->op == REVERSE && !op->a && !op->b && !op->c) continue;
         bool read = op->op == LENGTH || op->op == CHECK_INDEX ||
-                    (nested && op->op == GET && nested_read_closed(fn, groups, &items[op->dst], op));
+                    (nested && (op->op == GET || op->op == POP || op->op == REMOVE) &&
+                     nested_read_closed(fn, groups, &items[op->dst], op));
         int bn = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                  op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
@@ -6033,12 +6051,14 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
         ranges[j].pinned = true;
     }
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
-            Storage *child = &fn->storage[op->a];
+        int source = nested_list_store_operand(op);
+        if (source && native_nested_list_home(fn->storage[op->dst])) {
+            Storage *child = &fn->storage[source];
             child->list_home = child->unique_owner = child->packed = true;
-            child->slice_width = element_bytes(element(items[op->a].type));
-            ranges[op->a].pinned = true;
-        } else if (op->op == GET && native_nested_list_home(fn->storage[op->a])) {
+            child->slice_width = element_bytes(element(items[source].type));
+            ranges[source].pinned = true;
+        } else if ((op->op == GET || op->op == POP || op->op == REMOVE) &&
+                   native_nested_list_home(fn->storage[op->a])) {
             Storage *child = &fn->storage[op->dst];
             unsigned width = element_bytes(element(items[op->dst].type));
             if (items[op->dst].take) {
@@ -8302,12 +8322,13 @@ void assign_storage(Instance *fn, Program *program) {
         unique_whole_text_homes(fn, program->proof_budget);
     }
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op == APPEND && native_nested_list_home(fn->storage[op->dst])) {
-            Storage child = fn->storage[op->a];
+        int source = nested_list_store_operand(op);
+        if (source && native_nested_list_home(fn->storage[op->dst])) {
+            Storage child = fn->storage[source];
             if (!child.list_home || !child.unique_owner || child.borrowed_list || child.slice_home)
                 fatal("native nested list source lost its unique owner");
         }
-        if (op->op == GET && native_nested_list_home(fn->storage[op->a]) &&
+        if ((op->op == GET || op->op == POP || op->op == REMOVE) && native_nested_list_home(fn->storage[op->a]) &&
             (!fn->storage[op->dst].list_home ||
              (!fn->storage[op->dst].borrowed_list && !fn->storage[op->dst].unique_owner)))
             fatal("native nested list read lost its statically selected layout");

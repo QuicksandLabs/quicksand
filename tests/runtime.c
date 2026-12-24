@@ -2382,6 +2382,55 @@ static void unique_header_lists(State *s) {
     assert(s->heap == baseline);
 }
 
+static PackedList nested_test_item(State *s, uint64_t word) {
+    PackedList item = {0};
+    assert(!rt_new_unique_packed(s, &item, LIST | U64));
+    assert(!rt_push_unique_packed(s, &item, word, LIST | U64));
+    return item;
+}
+
+static uint64_t nested_test_word(PackedList item) {
+    uint64_t word = 0;
+    assert(item.length == 1);
+    memcpy(&word, item.allocation->data, sizeof(word));
+    return word;
+}
+
+static void native_nested_mutation(State *s) {
+    size_t baseline = s->heap;
+    PackedList list = {0}, item = nested_test_item(s, 1);
+    assert(!rt_push_nested_list(s, &list, &item));
+    item = nested_test_item(s, 2);
+    assert(!rt_push_nested_list(s, &list, &item));
+    item = nested_test_item(s, 3);
+    Allocation *held = item.allocation;
+    assert(rt_set_nested_list(s, &list, &item, 3, 0) == PANIC);
+    assert(item.allocation == held && list.length == 2);
+    rt_catch(s, NULL);
+    assert(!rt_set_nested_list(s, &list, &item, 1, 0) && !item.allocation);
+    item = nested_test_item(s, 4);
+    assert(!rt_insert_nested_list(s, &list, &item, 0, 0) && !item.allocation);
+    assert(list.length == 3);
+    assert(!rt_reverse_nested_list(s, &list));
+    uint64_t expected[] = {3,1,4};
+    for (size_t j = 0; j < list.length; ++j) {
+        PackedList cell;
+        memcpy(&cell, list.allocation->data + j*sizeof(cell), sizeof(cell));
+        assert(nested_test_word(cell) == expected[j]);
+    }
+    item = nested_test_item(s, 99);
+    assert(!rt_remove_nested_list(s, &list, &item, 1, 0));
+    assert(list.length == 2 && nested_test_word(item) == 1);
+    assert(!rt_pop_nested_list(s, &list, &item) && list.length == 1 && nested_test_word(item) == 4);
+    assert(!rt_pop_nested_list(s, &list, &item) && !list.length && nested_test_word(item) == 3);
+    held = item.allocation;
+    assert(rt_pop_nested_list(s, &list, &item) == PANIC && item.allocation == held);
+    rt_catch(s, NULL);
+    rt_drop_unique_packed(&item);
+    rt_drop_nested_list(&list);
+    assert(s->heap == baseline);
+}
+
 static void native_nested_lists(State *s) {
     size_t baseline = s->heap, prior = *heap_limit(s);
     PackedList outer = {0}, child = {0}, moved = {0};
@@ -4685,6 +4734,7 @@ int main(void) {
     native_header_sort(&s);
     native_header_insert(&s);
     native_nested_lists(&s);
+    native_nested_mutation(&s);
     unique_plain_rows(&s, 1);
     unique_plain_rows(&s, 0);
     unique_plain_rows(&s, 4);

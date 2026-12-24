@@ -1678,6 +1678,22 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-nested-scalar-list-mutation": Case(f"""
+noinline measure(int n) {{
+    xs=[[1,2],[3,4],[5]]
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs[1]=[i & 7,2]
+        xs.insert(1,[3,4])
+        total+=(tainted wrap int)(xs.remove(1)[0]+xs[1][0])
+        xs.reverse()
+        xs.reverse()
+    }}
+    total+=(tainted wrap int)xs.len()
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{sum(3+(i&7) for i in range(1,loops+1))+3}\n".encode()),
         "native-nested-scalar-list-read": Case(f"""
 noinline measure(int n) {{
     xs=[[1,2],[3,4,5]]

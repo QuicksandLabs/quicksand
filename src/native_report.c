@@ -530,8 +530,13 @@ void native_report(Program *p, Instance *i) {
             if (op->op == ROW_GET && !op->native) name = "read plain aggregate through native scalar row packet";
             else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
         }
-        if (op->op == APPEND && i->storage && native_nested_list_home(i->storage[op->dst]))
-            name = "transfer native nested scalar-list owner";
+        if (nested_list_store_operand(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
+            name = op->op == SET ? "replace native nested scalar-list owner" :
+                   op->op == INSERT ? "insert native nested scalar-list owner" : "transfer native nested scalar-list owner";
+        if ((op->op == POP || op->op == REMOVE) && i->storage && native_nested_list_home(i->storage[op->a]))
+            name = "transfer removed native nested scalar-list owner";
+        if (op->op == REVERSE && i->storage && native_nested_list_home(i->storage[op->dst]))
+            name = "reverse native nested scalar-list cells";
         if (op->op == GET && i->storage && native_nested_list_home(i->storage[op->a]))
             name = i->storage[op->dst].unique_owner ? "take last-use native nested scalar-list owner" :
                    "borrow native nested scalar-list span";
@@ -606,7 +611,8 @@ void native_report(Program *p, Instance *i) {
                        "read-only fixed-array alias, no payload copy";
             else if (op->op == SET && i->storage[op->dst].fixed_array)
                 name = "direct fixed-array store, no copy on write";
-            else if (op->op == SET && i->storage[op->dst].list_home && i->storage[op->dst].unique_owner)
+            else if (op->op == SET && i->storage[op->dst].list_home && i->storage[op->dst].unique_owner &&
+                     !native_nested_list_home(i->storage[op->dst]))
                 name = "native indexed store, statically unique owner";
             int searched = packed_search_list(op);
             if (searched && i->storage[searched].fixed_array)

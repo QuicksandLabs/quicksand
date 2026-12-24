@@ -605,6 +605,14 @@ static inline bool nested_scalar_list_type(Type type) {
            (integer(leaf) || floating(leaf) || unqualified(leaf) == BOOL);
 }
 
+static inline int nested_list_store_operand(Instruction *op) {
+    if (!nested_scalar_list_type(instruction_type(op->imm)) || op->c || path_indices(op)) return 0;
+    if (op->op == APPEND && !op->b) return op->a;
+    if (op->op == SET && op->b) return op->a;
+    if (op->op == INSERT && op->a) return op->b;
+    return 0;
+}
+
 static inline Type native_nested_list_home(Storage slot) {
     return slot.nested_list_home ? slot.table_kind : UNKNOWN;
 }

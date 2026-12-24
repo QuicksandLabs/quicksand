@@ -5,6 +5,11 @@
 
 int rt_new_nested_list(State *, PackedList *, unsigned);
 int rt_push_nested_list(State *, PackedList *, PackedList *);
+int rt_set_nested_list(State *, PackedList *, PackedList *, uint64_t, unsigned);
+int rt_insert_nested_list(State *, PackedList *, PackedList *, uint64_t, unsigned);
+int rt_pop_nested_list(State *, PackedList *, PackedList *);
+int rt_remove_nested_list(State *, PackedList *, PackedList *, uint64_t, unsigned);
+int rt_reverse_nested_list(State *, PackedList *);
 void rt_drop_nested_list(PackedList *);
 void rt_move_nested_list(PackedList *, PackedList *);
 void rt_release_nested_list_frame(const void *, size_t);

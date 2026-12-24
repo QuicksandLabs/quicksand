@@ -144,6 +144,9 @@ def commands(tool, large):
         for take in (0, 1):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
                    "--quiet", "-D", f"NESTED_TAKE={take}", "tests/verification/nested_list_ownership.c"]
+        for mode in range(6):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
+                   "--quiet", "-D", f"NESTED_UPDATE_MODE={mode}", "tests/verification/nested_list_update.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
                "--quiet", "tests/verification/header_list_index.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
