@@ -572,7 +572,7 @@ void analyze(Program *program) {
         for (Record *r = m->records; r; r = r->next)
             if (!generic_record(r)) value_slots(r->type);
         for (Function *f = m->functions; f; f = f->next) {
-            if (f->test || (f->yields && !f->implicit)) continue;
+            if (f->test || (f->yields && !f->implicit) || f->inlined) continue;
             if (batches && m->name_count >= 32) {
                 Function *last = infer_batch(program, f);
                 if (last) {
@@ -634,7 +634,7 @@ void analyze(Program *program) {
         Instance *checked = program->instances;
         for (Module *m = program->modules; m; m = m->next) {
             for (Function *f = m->functions; f; f = f->next) {
-                if (f->test || (f->yields && !f->implicit) || f->specializations || generic_record(f->receiver) ||
+                if (f->test || (f->yields && !f->implicit) || f->inlined || f->specializations || generic_record(f->receiver) ||
                     (f->scheme && f->scheme->dimensions)) continue;
                 Type types[MAX_ARGS];
                 int j = 0;

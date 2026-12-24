@@ -3229,6 +3229,40 @@ static Node *resumed(Node *call) {
     return result;
 }
 
+static Token *derived_token(Token *site, const char *text);
+
+static void abortive_bare(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == RETURN && n->a && n->a->kind == LITERAL && is(n->a->token, "none")) n->a = NULL;
+        abortive_bare(n->a);
+        abortive_bare(n->b);
+        abortive_bare(n->c);
+        abortive_bare(n->d);
+    }
+}
+
+static unsigned abortive_arm(Node **link, Token *k, Token *none) {
+    unsigned resumes = 0;
+    for (; *link; link = &(*link)->next) {
+        Node *n = *link;
+        if (n->kind == LAMBDA) continue;
+        if (resume_call(n, k)) {
+            if (n->next) error(n->token, "a continuation is resumed only as the last statement of its block");
+            *link = resumed(n);
+            return resumes + 1;
+        }
+        if (n->kind == RETURN) {
+            if (n->a) error(n->token, "a handler arm returns only by resuming its continuation or with a bare return");
+            n->a = node(LITERAL, none);
+            continue;
+        }
+        resumes += abortive_arm(&n->a, k, none) + abortive_arm(&n->b, k, none) + abortive_arm(&n->c, k, none) +
+                   abortive_arm(&n->d, k, none);
+    }
+    return resumes;
+}
+
 static Function **handler_arms(Parser *p, Record *r, Function **tail) {
     Token *open = ++p->at;
     expect(p, "{");
@@ -3257,13 +3291,34 @@ static Function **handler_arms(Parser *p, Record *r, Function **tail) {
         expect(p, "=>");
         Token *first = p->at;
         Node *last;
+        unsigned resumes = 1;
         if (is(p->at, "{")) {
             f->body = block(p);
             Node **at = &f->body->a;
             while (*at && (*at)->next) at = &(*at)->next;
             last = *at;
-            if (!resume_call(last, k)) unsupported(first, "a handler arm that does not end by resuming its continuation");
-            *at = resumed(last);
+            bool leaves = false;
+            unsigned named = 0;
+            for (Token *scan = first; scan < p->at; ++scan) {
+                if (scan->kind == NAME && is(scan, k->text)) ++named;
+                leaves |= is(scan, "return");
+            }
+            if (resume_call(last, k) && named == 1 && !leaves) *at = resumed(last);
+            else {
+                f->abortive = true;
+                resumes = abortive_arm(&f->body->a, k, derived_token(first, "none"));
+                Node *end = f->body->a;
+                while (end && end->next) end = end->next;
+                if (!resumes) {
+                    f->drops = true;
+                    abortive_bare(f->body->a);
+                } else if (!end || end->kind != RETURN) {
+                    Node *dropped = node(RETURN, p->at - 1);
+                    dropped->a = node(LITERAL, derived_token(p->at - 1, "none"));
+                    if (end) end->next = dropped;
+                    else f->body->a = dropped;
+                }
+            }
         } else {
             last = expression(p, 1);
             if (!resume_call(last, k)) unsupported(first, "a handler arm that does not end by resuming its continuation");
@@ -3273,11 +3328,9 @@ static Function **handler_arms(Parser *p, Record *r, Function **tail) {
         f->end = p->at;
         p->function = owner;
         unsigned uses = 0;
-        for (Token *at = first; at < f->end; ++at) {
+        for (Token *at = first; at < f->end; ++at)
             if (at->kind == NAME && is(at, k->text)) ++uses;
-            if (is(at, "return")) unsupported(at, "leaving a handler arm without resuming its continuation");
-        }
-        if (uses != 1) unsupported(k, "a continuation used other than as the arm's final resume");
+        if (uses != resumes) unsupported(k, "a continuation used other than to resume it");
         HandlerArm *arm = allocate(sizeof(HandlerArm));
         *arm = (HandlerArm){.operation = operation, .function = f};
         *arms = arm;

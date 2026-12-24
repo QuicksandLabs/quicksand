@@ -243,7 +243,7 @@ struct Function {
     OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined;
     Function *resumable, *step;
     struct Record *frame;
     Type yield_type;

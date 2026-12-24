@@ -486,6 +486,12 @@ static bool handled_outside(Check *s, Token *operation) {
     return here && here == entry;
 }
 
+bool aborting_operation(Check *s, Token *operation) {
+    Binding *b = NULL;
+    HandlerArm *arm = s->program->contexts ? handler_arm(s->context, operation, &b) : NULL;
+    return arm && arm->function->abortive && b->abort && b->abort_instance == s->instance;
+}
+
 bool operation_handled(Check *s, Token *operation) {
     Binding *b = NULL;
     return s->program->contexts && handler_arm(s->context, operation, &b);
@@ -566,7 +572,7 @@ Function *perform_arm(Check *s, Node *n, HandlerExit *saved) {
         *exit = (Scope){.module = b->handler->module, .token = b->slot, .exit = b, .index = -1};
         b->exit = exit;
     }
-    *saved = (HandlerExit){s->context, s->path};
+    *saved = (HandlerExit){s->context, s->path, b};
     ContextPath *path = allocate(sizeof(ContextPath));
     *path = (ContextPath){b->exit, s->path};
     s->context = bind_scope(s->program, s->context, b->exit);
@@ -993,6 +999,10 @@ bool thread_scope(Check *s, Node *n) {
     return exits;
 }
 
+void leave_guards(Check *s, Token *t, Guard *stop) {
+    for (Guard *g = s->guards; g && g != stop; g = g->outer) exit_guard(s, t, g);
+}
+
 void leave_context(Check *s, Token *t, bool loop) {
     for (Guard *g = s->guards; g && (!loop || g->loop == s->loop); g = g->outer)
         exit_guard(s, t, g);
@@ -1041,7 +1051,28 @@ bool apply_context(Check *s, Node *n) {
     narrow_cpu(s);
     install_allocator(s, scope);
     install_scheduler(s, scope, count);
+    Label *aborted = NULL;
+    Binding *kept[16];
+    unsigned keeping = 0;
+    for (Binding *b = scope->bindings; b; b = b->next) {
+        if (b->kind != HANDLER_SLOT) continue;
+        bool abortive = false;
+        for (HandlerArm *arm = b->handler->arms; arm; arm = arm->next) abortive |= arm->function->abortive;
+        if (!abortive) continue;
+        if (keeping == 16) unsupported(b->slot, "this many handlers whose arms may not resume in one apply");
+        if (!aborted) aborted = label();
+        kept[keeping++] = b;
+        b->abort = aborted;
+        b->abort_instance = s->instance;
+        b->abort_guards = s->guards;
+        b->abort_vars = s->vars;
+    }
     bool exits = statement(s, n->a);
+    if (aborted) {
+        bind_label(s, aborted);
+        exits = false;
+        for (unsigned j = 0; j < keeping; ++j) kept[j]->abort = NULL;
+    }
     while (s->guards != outer) {
         Guard *g = s->guards;
         if (!exits) exit_guard(s, n->token, g);

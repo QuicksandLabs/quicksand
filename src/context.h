@@ -22,6 +22,10 @@ struct Binding {
     Token *threaded;
     struct TaskHandle *handles;
     bool concurrent, runtime, interleave_atomics;
+    struct Label *abort;
+    struct Instance *abort_instance;
+    struct Guard *abort_guards;
+    struct Variable *abort_vars;
     Binding *next;
 };
 
@@ -53,6 +57,7 @@ bool builtin_slot(Token *name);
 typedef struct {
     Context *context;
     void *path;
+    Binding *binding;
 } HandlerExit;
 
 Function *perform_arm(Check *s, Node *n, HandlerExit *saved);
@@ -81,6 +86,8 @@ bool restricted_thread(Check *s);
 bool restricted_task(Check *s);
 void enter_context(Check *s);
 void leave_context(Check *s, Token *t, bool loop);
+void leave_guards(Check *s, Token *t, struct Guard *stop);
+bool aborting_operation(Check *s, Token *operation);
 void charge_work(Check *s, Token *t);
 bool work_allowance_constructor(Module *module, Node *expr);
 Node *work_allowance_input(Node *expr);
