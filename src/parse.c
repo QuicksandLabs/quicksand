@@ -3289,6 +3289,101 @@ static Function **handler_arms(Parser *p, Record *r, Function **tail) {
     return tail;
 }
 
+static Token *derived_token(Token *site, const char *text) {
+    Token *t = allocate(sizeof(Token));
+    *t = *site;
+    t->kind = NAME;
+    t->text = (char *)text;
+    t->length = (uint32_t)strlen(text);
+    return t;
+}
+
+static int handler_field(Record *r, Token *name) {
+    if (name->kind != NAME) return -1;
+    for (int j = 0; j < r->count; ++j)
+        if (is(name, r->fields[j].name->text)) return j;
+    return -1;
+}
+
+static Node *state_call(Record *r, int field, Token *site, const char *action, Node *stored) {
+    Node *cell = node(IDENT, derived_token(site, r->handler_state[field]->name->text));
+    Node *call = node(METHOD, derived_token(site, "."));
+    call->a = cell;
+    call->name = derived_token(site, action);
+    Node *order = node(ARGUMENT, site);
+    order->a = node(IDENT, derived_token(site, "relaxed"));
+    if (stored) {
+        call->b = node(ARGUMENT, site);
+        call->b->a = stored;
+        call->b->next = order;
+    } else call->b = order;
+    return call;
+}
+
+static Node *state_access(Record *r, Function *arm, Node *n) {
+    if (!n) return NULL;
+    if (n->kind == LAMBDA) return n;
+    if ((n->kind == ASSIGN || n->kind == UPDATE) && n->a && n->a->kind == IDENT) {
+        int field = handler_field(r, n->a->token);
+        if (field >= 0) {
+            if (n->kind == ASSIGN && (n->type || n->mode || n->name))
+                error(n->a->token, "a handler arm cannot declare a local named after the field '%s'", n->a->token->text);
+            Node *stored = state_access(r, arm, n->b);
+            if (n->kind == UPDATE) {
+                Node *sum = node(BINARY, n->token);
+                sum->mode = n->mode;
+                sum->a = state_call(r, field, n->a->token, "load", NULL);
+                if (stored) sum->b = stored;
+                else {
+                    Token *one = derived_token(n->token, "1");
+                    one->kind = NUMBER;
+                    sum->b = node(LITERAL, one);
+                }
+                stored = sum;
+            }
+            Node *statement = node(EVAL, n->token);
+            statement->a = state_call(r, field, n->a->token, "store", stored);
+            statement->next = n->next ? state_access(r, arm, n->next) : NULL;
+            return statement;
+        }
+    }
+    if (n->kind == IDENT && handler_field(r, n->token) >= 0) {
+        Node *load = state_call(r, handler_field(r, n->token), n->token, "load", NULL);
+        load->next = state_access(r, arm, n->next);
+        return load;
+    }
+    n->a = state_access(r, arm, n->a);
+    n->b = state_access(r, arm, n->b);
+    n->c = state_access(r, arm, n->c);
+    n->d = state_access(r, arm, n->d);
+    n->bound = state_access(r, arm, n->bound);
+    n->next = state_access(r, arm, n->next);
+    return n;
+}
+
+static void handler_state(Parser *p, Record *r) {
+    if (!r->arms || !r->count) return;
+    r->handler_state = allocate((size_t)r->count * sizeof(AtomicCell *));
+    for (int j = 0; j < r->count; ++j) {
+        Field *field = &r->fields[j];
+        Type type = unqualified(field->type);
+        if ((!integer(type) && type != BOOL) || field->shape)
+            unsupported(field->name, "handler state other than integer and bool fields");
+        AtomicCell *cell = allocate(sizeof(AtomicCell));
+        *cell = (AtomicCell){.name = derived_token(field->name, format("%s.%s", r->name->text, field->name->text)),
+                             .type = type, .next = p->module->atomics};
+        p->module->atomics = cell;
+        r->handler_state[j] = cell;
+    }
+    for (HandlerArm *arm = r->arms; arm; arm = arm->next) {
+        Function *f = arm->function;
+        for (int j = 0; j < f->count; ++j)
+            if (handler_field(r, f->params[j].name) >= 0)
+                error(f->params[j].name, "an arm parameter cannot shadow the handler field '%s'", f->params[j].name->text);
+        f->body = state_access(r, f, f->body);
+    }
+}
+
 static Function **record_body(Parser *p, Function **tail, bool hidden) {
     Token *kind = p->at++;
     Token *t = name(p, false);
@@ -3379,6 +3474,7 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
             doc_declaration(p->program->documentation, first, p->at, subject, t, method);
     }
     r->defined = true;
+    handler_state(p, r);
     return tail;
 }
 

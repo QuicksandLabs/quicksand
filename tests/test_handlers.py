@@ -113,8 +113,9 @@ apply (loop = Loop()) { print(perform Ask(1)) }
     def test_handler_declaration_errors(self):
         self.reject("class H {\n    handle {\n        A(), k => k(1)\n        A(), k => k(2)\n    }\n}\n",
                     "duplicate handler arm 'A'")
-        self.reject("class H {\n    int base\n    handle {\n        A(), k => k(base)\n    }\n}\n"
-                    "apply (h = H(1)) { print(perform A()) }", "handler state")
+        self.reject("class H {\n    str base\n    handle {\n        A(), k => k(base)\n    }\n}\n"
+                    "apply (h = H(\"x\")) { print(perform A()) }", "handler state other than integer and bool fields")
+        self.reject(STUB + "apply (stub = Stub(1)) { print(1) }", "a handler without fields takes no arguments")
         self.reject("apply (foo = 3) { print(1) }", "unknown slot 'foo'")
         self.reject("class Plain { int x }\napply (foo = Plain(1)) { print(1) }", "unknown slot 'foo'")
         self.reject("apply (clock = 3) { print(1) }", "this implementation slot")
@@ -143,3 +144,51 @@ apply (outer = Outer()) {
     }
 }
 """, "21 111\n")
+
+    def test_handler_fields_keep_state_for_the_apply_block(self):
+        self.output("""
+class FakeClock {
+    int now
+    handle {
+        Now(), k => k(now)
+        Sleep(ms), k => {
+            now += ms
+            k()
+        }
+    }
+}
+class Counter {
+    int calls
+    bool seen
+    handle {
+        Tick(), k => {
+            calls++
+            seen = true
+            k(calls)
+        }
+        Seen(), k => k(seen)
+    }
+}
+wait_twice() {
+    perform Sleep(5)
+    perform Sleep(7)
+    return perform Now()
+}
+apply (clock = FakeClock(100)) { print(wait_twice(), perform Now()) }
+apply (clock = FakeClock(0), count = Counter(0, false)) {
+    print(perform Seen(), wait_twice(), perform Tick(), perform Tick(), perform Seen())
+}
+""", "112 112\nfalse 12 1 2 true\n")
+
+    def test_stateful_handler_limits(self):
+        clock = "class Clock {\n    int now\n    handle {\n        Now(), k => k(now)\n    }\n}\n"
+        self.reject(clock + "apply (a = Clock(1)) {\n    apply (b = Clock(2)) { print(perform Now()) }\n}",
+                    "a stateful handler installed inside another instance of itself")
+        self.reject(clock + "inner() { apply (b = Clock(2)) { return perform Now() } }\n"
+                    "apply (a = Clock(1)) { print(inner()) }",
+                    "a stateful handler installed inside another instance of itself")
+        self.reject("#from <sched> import Scheduler\n" + clock + "now() { return perform Now() }\n"
+                    "apply (a = Clock(1)) {\n    apply (sched = Scheduler()) {\n        let t = spawn now()\n"
+                    "        print(await t)\n    }\n}", "a task under a stateful handler")
+        self.reject("class H {\n    int now\n    handle {\n        Set(now), k => k()\n    }\n}\n",
+                    "an arm parameter cannot shadow the handler field 'now'")
