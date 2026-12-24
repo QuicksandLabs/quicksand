@@ -54,6 +54,14 @@ typedef struct TypeStore {
     unsigned latent_row_plus_one;
 } TypeStore;
 
+typedef enum { VALUE_DISCARDABLE, VALUE_ROW_LAYOUT } TypeValueRequirementKind;
+typedef struct TypeValueRequirement {
+    TypeTermId value;
+    Token *site;
+    TypeValueRequirementKind kind;
+    struct TypeValueRequirement *next;
+} TypeValueRequirement;
+
 typedef struct TypeEquality {
     TypeEdge edge;
     Token *site;
@@ -235,6 +243,8 @@ void type_require_type_list(TypeSolver *s, TypeTermId value, const struct TypeRu
 void type_check_lists(TypeSolver *s, bool concrete);
 void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId row);
 void type_check_literals(TypeSolver *s, bool concrete);
+void type_require_value(TypeSolver *s, TypeTermId value, TypeValueRequirementKind kind, Token *site);
+void type_check_value_requirements(TypeSolver *s);
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Module *module, Token *site);
 void type_goto_selector(TypeSolver *s, TypeTermId selector, unsigned labels, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
@@ -267,6 +277,7 @@ void type_infer_database(TypeSolver *s, TypeDatabaseInference inference, void *c
 void type_check_operators(TypeSolver *s, bool latent, EffectRowId row);
 bool type_unique_function_lower(const TypeSolver *s, TypeTermId id, TypeTermId *arrow);
 const TypeStore *type_stores(const TypeSolver *s);
+const TypeValueRequirement *type_value_requirements(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);
 Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site);
 Type type_single_atom(const TypeSolver *s, TypeTermId id);

@@ -50,7 +50,7 @@ static bool principal_atom(Type type) {
 static bool plain_binding(Node *n) {
     return n->kind == ASSIGN && n->mode <= 3 &&
            (!n->name || is(n->name, "scalar") || register_token(n->name)) && !n->bound &&
-           (!n->type || principal_atom(n->type) || open_type(n->type) || callable_view_rule(list_leaf(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
+           (!n->type || principal_atom(n->type) || open_type(n->type) || callable_view_rule(list_leaf(n->type))) && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
 static int scope_parameter(Function *f, Token *name) {
@@ -2901,6 +2901,8 @@ typedef struct {
     bool (*goto_statement)(void *, const FlowBinding *, Node *, unsigned);
     const FlowLabelScope *(*set_label_scope)(void *, const FlowLabelScope *);
     bool (*fuel_binding)(void *, const FlowBinding *, Node *, unsigned, FlowBinding *);
+    bool (*discard)(void *, const FlowBinding *, Node *, unsigned, bool *);
+    void (*row_layout)(void *, unsigned, Node *, Token *);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -3076,6 +3078,7 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             if (!prior && !n->mode && driver->parameter_storage &&
                 driver->parameter_storage(driver_state, name, &parameter)) prior = &parameter;
             if (n->mode == 0 && prior) {
+                if (n->row_layout) error(name, "a layout annotation requires a new binding");
                 if (!prior->writable) {
                     driver->reject(name, "assignment to this binding in principal inference");
                     return (ResultFlow){0};
@@ -3109,6 +3112,7 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             } else {
                 type = driver->freeze(driver_state, type, name);
             }
+            if (n->row_layout && driver->row_layout) driver->row_layout(driver_state, type, n->b, name);
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
             *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = (n->mode == 0 || n->mode == 2) && !constant_name(name),
                                     .constant = n->mode != 2 && (!n->type || n->type == I32) ? n->b : NULL,
@@ -3136,6 +3140,9 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             if (matched.returned) merge_result(driver, driver_state, &flow, matched.result, n->token);
             flow.complete = matched.complete;
             flow.assigned = matched.assigned;
+        } else if (n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound && !n->row_layout &&
+                   n->a->kind == IDENT && is(n->a->token, "_") && driver->discard) {
+            if (!driver->discard(driver_state, bindings, n->b, depth, &flow.complete)) return (ResultFlow){0};
         } else if (n->kind == EVAL && driver->evaluate) {
             if (!driver->evaluate(driver_state, bindings, n->a, depth, &flow.complete)) return (ResultFlow){0};
         } else if (n->kind == ASSERT && driver->predicate_clause) {
@@ -3216,7 +3223,7 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             const FlowBinding *loop_scope = bindings;
             if (n->a) {
                 Node *setup = n->a;
-                if (!plain_binding(setup) || (!setup->mode && function->explicit_locals) ||
+                if (!plain_binding(setup) || setup->row_layout || (!setup->mode && function->explicit_locals) ||
                     scope_parameter(function, setup->a->token) >= 0 ||
                     local_binding(bindings, setup->a->token)) {
                     driver->reject(setup->token, "this counted-loop initializer in principal inference");
@@ -3407,6 +3414,30 @@ static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, u
     const TypeTerm *shape = type_term(s->inference->solver, term);
     *complete = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
     return true;
+}
+
+static bool symbolic_discard(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool *complete) {
+    SymbolicDriver *s = state;
+    PrincipalScope scope = s->scope;
+    scope.locals = locals;
+    TypeTermId term = expression_type(s->inference, &scope, n, depth + 1);
+    TypeSolver *solver = s->inference->solver;
+    const TypeTerm *shape = type_term(solver, term);
+    *complete = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
+    type_require_value(solver, term, VALUE_DISCARDABLE, n->token);
+    return true;
+}
+
+static void symbolic_row_layout(void *state, unsigned value, Node *initializer, Token *site) {
+    SymbolicDriver *s = state;
+    TypeSolver *solver = s->inference->solver;
+    type_require_value(solver, value, VALUE_ROW_LAYOUT, site);
+    // A literal/comprehension is constructed directly in the selected
+    // layout. Other initializers may allocate while converting a packet.
+    if (initializer->kind != ARRAY && initializer->kind != COMPREHENSION) {
+        type_effect_add(solver, s->scope.effects, 1u << EFFECT_ALLOC, true);
+        type_reason_defer(solver, s->scope.effects, 1u << E_MEMORY);
+    }
 }
 
 static bool symbolic_tuple_binding(void *state, unsigned tuple, Node *target, TypeTermId *fields) {
@@ -4045,7 +4076,7 @@ static const FlowDriver symbolic_driver = {
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
     symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope,
-    symbolic_fuel_binding
+    symbolic_fuel_binding, symbolic_discard, symbolic_row_layout
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -5002,6 +5033,7 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_keyword_fallbacks(s->solver, infer_keyword_fallback, s);
     type_infer_database(s->solver, infer_database_operation, s);
     type_solve(s->solver);
+    type_check_value_requirements(s->solver);
     if (s->concrete)
         for (const PrincipalKeywordFallback *entry = s->keyword_fallbacks; entry; entry = entry->next)
             if (!type_term(s->solver, entry->requirement)->indexed)
@@ -5404,6 +5436,11 @@ void principal_type(Program *p, const char *name) {
         print_shape(s, store->edge.lower);
         printf(" into ");
         print_shape(s, store->edge.upper);
+        printf("\n");
+    }
+    for (const TypeValueRequirement *entry = type_value_requirements(s->solver); entry; entry = entry->next) {
+        printf(entry->kind == VALUE_DISCARDABLE ? "  discardable " : "  row list ");
+        print_shape(s, entry->value);
         printf("\n");
     }
 }

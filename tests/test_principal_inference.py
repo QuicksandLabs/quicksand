@@ -1070,6 +1070,61 @@ bad() { return apply(1,small,2) }
 """
         self.assertIn(b"incompatible types in algebraic inference",self.report(bad,"bad",1).stderr)
 
+    def test_explicit_discard_preserves_constraints_and_rejects_linear_owners(self):
+        source="""
+ignore(v) { _=v; return 3 }
+worker(int x) {return x+1}
+consume(list(int) xs) {
+    _=xs.pop()
+    _=ignore(xs[0])
+    t=thread.start(worker,4)
+    _=join(t)
+    return xs.len()
+}
+print(ignore("abc"),consume([1,2,3]))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"ignore: algebraic result int",report)
+        self.assertIn(b"consume: algebraic result int",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"3 2\n")
+        self.assertIn(b"discardable t0",self.report(source,"ignore").stdout)
+        for invalid in (
+            "worker(int x){return x}\nbad(){_=thread.start(worker,1)}",
+            "ignore(v){_=v}\nworker(int x){return x}\nbad(){ignore(thread.start(worker,1))}",
+        ):
+            self.assertIn(b"cannot discard a linear value",self.report(invalid,"bad",1).stderr)
+
+    def test_row_layout_annotations_keep_logical_list_constraints(self):
+        source = """
+dataclass Entry {int8 x; int y; int8 z}
+gather() {
+    soa xs=[Entry(1,2,3),Entry(4,5,6)]
+    return xs
+}
+empty() {
+    aos list(Entry) xs=[]
+    xs.append(Entry(1,2,3))
+    return xs[0].y
+}
+generic T
+relayout(list(T) xs) { aosoa(8) rows=xs; return rows }
+print(gather()[1].z,empty(),relayout(gather())[1].y)
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"gather: algebraic result list(Entry)",report)
+        self.assertIn(b"empty: algebraic result int",report)
+        self.assertIn(b"relayout: algebraic result list(Entry)",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"6 2 5\n")
+        self.assertIn(b"row list",self.report(source,"relayout").stdout)
+        self.assertIn(b"layout annotation requires a list of records or tuples",
+                      self.report("bad(){ soa xs=[1,2];return xs }","bad",1).stderr)
+        self.assertIn(b"layout annotation requires a new binding",
+                      self.report("dataclass R {int x}\nbad(){ xs=[R(1)];soa xs=[R(2)] }","bad",1).stderr)
+
     def test_generic_defaults_use_supplied_type_witness(self):
         source = """
 generic T

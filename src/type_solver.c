@@ -89,6 +89,7 @@ struct TypeSolver {
     DeferredApplication *deferred_applications;
     unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
+    TypeValueRequirement *value_requirements, *last_value_requirement;
     TypeEquality *same;
     TypeDefault *defaults;
     TextCapacityGuard *text_guards;
@@ -334,6 +335,51 @@ static void require_index_key(TypeSolver *s, TypeTermId key, TypeTermId storage,
 
 const TypeStore *type_stores(const TypeSolver *s) {
     return s->stores;
+}
+
+/* These observations constrain the operand without supplying a new
+ * representation. A discard excludes linear owners, while a row layout
+ * requires an ordinary record/tuple list rather than a scalar collection. */
+void type_require_value(TypeSolver *s, TypeTermId value, TypeValueRequirementKind kind, Token *site) {
+    if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
+    TypeValueRequirement *entry = allocate(sizeof(*entry));
+    *entry = (TypeValueRequirement){.value = value, .site = site, .kind = kind};
+    if (s->last_value_requirement) s->last_value_requirement->next = entry;
+    else s->value_requirements = entry;
+    s->last_value_requirement = entry;
+}
+
+const TypeValueRequirement *type_value_requirements(const TypeSolver *s) {
+    return s->value_requirements;
+}
+
+static void check_value_bound(TypeSolver *s, TypeTermId value, const TypeValueRequirement *entry) {
+    const TypeTerm *term = type_term(s, value);
+    Type concrete = type_single_atom(s, value);
+    if (entry->kind == VALUE_DISCARDABLE) {
+        if (term->kind == TASK_SHAPE || term->kind == THREAD_SHAPE || (concrete && linear(concrete)))
+            error(entry->site, "cannot discard a linear value");
+    } else if (entry->kind == VALUE_ROW_LAYOUT) {
+        if ((concrete && concrete != NEVER && !row_record(concrete)) ||
+            (!concrete && (term->kind == TASK_SHAPE || term->kind == THREAD_SHAPE ||
+                           term->kind == GENERATOR_SHAPE || term->kind == TABLE_SHAPE ||
+                           term->kind == FUNCTION_SHAPE || term->kind == RECORD_SHAPE ||
+                           term->kind == TUPLE_SHAPE)))
+            error(entry->site, "a layout annotation requires a list of records or tuples");
+    }
+}
+
+void type_check_value_requirements(TypeSolver *s) {
+    for (const TypeValueRequirement *entry = s->value_requirements; entry; entry = entry->next) {
+        check_value_bound(s, entry->value, entry);
+        const TypeSlot *slot = &s->nodes[entry->value];
+        if (slot->term.kind != VARIABLE_SHAPE) continue;
+        for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+            if (++s->work > SOLVER_WORK) error(entry->site, "type solver work limit reached");
+            TypeTermId lower = s->edges[edge].lower;
+            if (s->nodes[lower].term.kind != VARIABLE_SHAPE) check_value_bound(s, lower, entry);
+        }
+    }
 }
 
 static bool principal_subtype(Type from, Type to, Token *site) {
