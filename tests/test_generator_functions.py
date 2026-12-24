@@ -550,7 +550,35 @@ walk(int n) {
     }
 }
 for x in walk(2) { print(x) }
-""", "an apply inside a generator other than of handlers without state whose arms resume")
+""", "an apply inside a generator other than of handlers without state")
+
+    def test_generator_handler_arms_may_end_the_generators_apply(self):
+        self.output("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 2) { return }
+            k(v * 10)
+        }
+    }
+}
+walk(int n) {
+    apply (s = Stop()) {
+        for i in 1..n { perform Yield(perform Check(i)) }
+        perform Yield(-1)
+    }
+    perform Yield(99)
+}
+for x in walk(5) { print(x) }
+print("--")
+for x in walk(2) { print(x) }
+print("--")
+let g = walk(4)
+for x in g { print("g", x) }
+mut h = walk(1)
+print(h.next() ?? 0, h.next() ?? 0, h.next() ?? 0)
+print(h.next() ?? 0)
+""", "10\n20\n99\n--\n10\n20\n-1\n99\n--\ng 10\ng 20\ng 99\n10 -1 99\n0\n")
 
     def test_a_match_catches_failures_from_a_generator_body(self):
         source = """
