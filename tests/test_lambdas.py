@@ -2162,6 +2162,33 @@ class CapturedDynamicViews(CompilerCase):
     def test_lambdas_capture_dynamic_views_and_lists_of_them(self):
         self.output(DYNAMIC_CAPTURES, "41! 41! cat cat 41! greets ann\n41!;cat; 41!;cat; 41!?\n")
 
+    def test_dynamic_view_list_capture_and_reads_use_principal_inference(self):
+        self.source(DYNAMIC_CAPTURES)
+        output=self.command("run","--require-algebraic-result").stdout
+        self.assertEqual(output,b"41! 41! cat cat 41! greets ann\n41!;cat; 41!;cat; 41!?\n")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"lambda: algebraic result str",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.source("""
+interface Speaker { str speak() }
+class Dog { str name; speak() { return this.name } }
+class Cat { speak() { return "cat" } }
+noinline first(list(dyn Speaker) values,int position) { return values[position].speak() }
+noinline together(list(dyn Speaker) values) {
+    mut result=""
+    for value in values { result=result+value.speak()+";" }
+    return result
+}
+let dog=Dog("dog")
+let cat=Cat()
+let list(dyn Speaker) all=[dog,cat]
+print(first(all,0),first(all,1),together(all))
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"dog cat dog;cat;\n")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"first: algebraic result str",report)
+        self.assertIn(b"together: algebraic result str",report)
+
     def test_the_view_owner_cannot_change_while_the_lambda_lives(self):
         program = ("interface Speaker { str speak() }\nclass Dog { str name; speak() { return this.name } }\n"
                    "dog = Dog(\"first\")\ndyn Speaker pet = dog\nsay = () { return pet.speak() }\n")

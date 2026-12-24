@@ -2190,6 +2190,12 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         type_require_subtype(s, item, result, site);
         return true;
     }
+    if (!member && !writable && receiver->kind == ATOM_SHAPE && view_list(receiver->atom)) {
+        index->indexed = index->integer_index = true;
+        TypeTermId item = type_atom(s, element(receiver->atom), site);
+        type_require_subtype(s, item, result, site);
+        return true;
+    }
     if (receiver->kind == LIST_SHAPE || (receiver->kind == ATOM_SHAPE && type_plain_list(receiver->atom))) {
         index->indexed = true;
         index->integer_index |= !member;
@@ -2770,7 +2776,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                 continue;
             }
             Type source = a->term.kind == ATOM_SHAPE ? a->term.atom : UNKNOWN;
-            Type element_type = type_plain_list(source) || string(source) ? element(source) :
+            Type element_type = type_plain_list(source) || view_list(source) || string(source) ? element(source) :
                                 table_type(source) ? table_key(source) | table_taint(source) : UNKNOWN;
             if (!element_type) unsupported(bound.site, "this iterable shape in principal inference");
             TypeTermId concrete = type_atom(s, element_type, bound.site);

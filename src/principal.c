@@ -39,7 +39,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    if (pool_layout(type) || vector_type(type) || quantity(type) || integer(type) || type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
+    if (pool_layout(type) || vector_type(type) || quantity(type) || integer(type) || type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || view_list(type) || pointer_type(type) ||
         (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
