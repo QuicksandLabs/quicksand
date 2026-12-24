@@ -707,6 +707,26 @@ static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, Princ
 
 static bool supported_principal_scheme(const Function *f, uint64_t *dimensions);
 
+/* The concrete call binds a generic parameter from its supplied
+ * arguments before evaluating defaults. A default literal must then fit
+ * that representation; it is not a second independent by-type witness.
+ * Preserve ordinary literal inference when the default itself is the
+ * first source of the type argument. */
+static bool anchored_default_literal(Inference *s, Function *f, const PrincipalArguments *actual,
+                                     int index, int visible) {
+    if (!f->scheme) return false;
+    Type variable = f->scheme->parameters[index].variable;
+    if (!variable || list_depth(variable) || pointer_type(variable) ||
+        type_term(s->solver, actual->values[index])->kind != LITERAL_SHAPE) return false;
+    for (int j = 0; j < visible; ++j) {
+        if (j == index || !actual->filled[j] || f->params[j].rest) continue;
+        TypePattern pattern = f->scheme->parameters[j];
+        if ((pattern.variable && principal_pointee_anchors(pattern.variable, variable, 0)) ||
+            (pattern.application && principal_pointee_anchors(pattern.application, variable, 0))) return true;
+    }
+    return false;
+}
+
 static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                                       PrincipalArguments *actual, Token *site, TypeTermId *args,
                                       unsigned depth, const PrincipalCallable *closure) {
@@ -728,7 +748,8 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
             actual->values[j] = type_named_tuple_shape(s->solver, extras ? extras->values : NULL,
                                                        extras ? extras->names : NULL, extras ? extras->count : 0, site);
         }
-        if (!actual->filled[j]) {
+        bool omitted = !actual->filled[j];
+        if (omitted) {
             Param *param = &f->params[j];
             if (!param->value) error(site, "missing argument '%s'", param->name->text);
             defaults.default_before = j;
@@ -752,6 +773,9 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
                 type_term(s->solver, formal)->kind == VARIABLE_SHAPE &&
                 type_term(s->solver, actual->values[j])->kind == LITERAL_SHAPE) {
                 rest_literal_hint(s, actual, actual->values[j], formal, actual->sites[j]);
+                actual->values[j] = formal;
+            } else if (omitted && anchored_default_literal(s, f, actual, j, visible)) {
+                type_require_storage(s->solver, actual->values[j], formal, actual->sites[j], STORE_CONVERTIBLE);
                 actual->values[j] = formal;
             } else actual->values[j] = principal_argument(s, f, callee, (unsigned)j, actual->values[j], actual->sites[j]);
         }

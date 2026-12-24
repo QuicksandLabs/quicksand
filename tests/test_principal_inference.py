@@ -1070,6 +1070,43 @@ bad() { return apply(1,small,2) }
 """
         self.assertIn(b"incompatible types in algebraic inference",self.report(bad,"bad",1).stderr)
 
+    def test_generic_defaults_use_supplied_type_witness(self):
+        source = """
+generic T
+T choose(T x, T y=2) { return y }
+narrow(fn(uint8) -> uint8 f, uint8 x) { return f(x) }
+direct(uint8 x) { return choose(x) }
+generic U
+relay(U x) { return choose(x) }
+generic T
+T select(T x=2,T y=3) {return x}
+leading(uint8 n) {return select(y=n)}
+generic T
+T from_list(list(T) xs,T y=2) {return y}
+list_default(list(uint8) xs) {return from_list(xs)}
+generic T
+defaulted(T x=2) {return x}
+list(uint8) xs=[1,2]
+print(narrow(choose,10),direct(10),relay((uint8)10),leading(7),list_default(xs),defaulted())
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for name in (b"narrow",b"direct",b"relay",b"leading",b"list_default"):
+            self.assertIn(name+b": algebraic result uint8",report)
+        self.assertIn(b"defaulted: algebraic result int",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"2 2 2 2 2 2\n")
+        self.assertIn(b"store int into",self.report(source,"relay").stdout)
+        self.command("build","--no-type-seed","--no-cache")
+        baseline=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),baseline)
+        invalid="""
+generic T
+T bad_default(T x,T y=256) {return y}
+bad(uint8 n) {return bad_default(n)}
+"""
+        self.assertIn(b"literal does not fit uint8",self.report(invalid,"bad",1).stderr)
+
     def test_default_recursive_seed_handles_open_callable_result(self):
         source="""
 generic T,U
