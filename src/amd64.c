@@ -1066,7 +1066,7 @@ static unsigned native_loop_alignment(const Instruction *head) {
 // sequence of native-frame drops cannot run cleanup or be entered separately.
 static Instruction *forwarded_register_finish(Encoder *e, Instruction *op) {
     if (e->coverage || e->reporting || e->function->preserve_ymm ||
-        !e->function->typed_register_result || (e->function->typed_plain_packet || e->function->native_frame_register_result) || op->op != INVOKE ||
+        !e->function->typed_register_result || e->function->typed_plain_packet || e->frame_mode == FULL_FRAME || op->op != INVOKE ||
         !op->callee->typed_register_result || op->dispatch || op->tail || op->pins ||
         op->inactive || op->profile || !op->dst || e->function->storage[op->dst].reg) return NULL;
     Instruction *next = op->next;

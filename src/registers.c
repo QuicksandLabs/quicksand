@@ -2652,11 +2652,14 @@ void select_static_stack_guards(Program *p) {
  * arguments still using the legacy layout cannot require a generic
  * scalar result slot. Only closed direct edges are eligible. */
 static bool frame_register_candidate(Program *p, Instance *i) {
-    bool arguments = i->typed_arguments ?
-        (i->typed_text_arguments || i->typed_list_arguments || i->typed_table_arguments) :
-        !i->function->receiver && i->function->inlining != INLINE_CALL;
+    bool mixed = i->typed_arguments && (i->typed_text_arguments || i->typed_list_arguments || i->typed_table_arguments);
+    bool arguments = i->typed_arguments ? mixed : !i->function->receiver && i->function->inlining != INLINE_CALL;
+    // A typed mixed packet can return its scalar directly even if it
+    // needs a full frame solely for a text/list kernel, not an explicit
+    // resource ceiling or handler. Ordinary legacy leaf arguments keep
+    // their existing selection rules.
     return i != p->main && arguments && !i->typed_plain_packet &&
-           plain_word_frame(i) && !i->tail_slots && !i->tail_loop && !i->compact_call &&
+           (mixed || plain_word_frame(i)) && !i->tail_slots && !i->tail_loop && !i->compact_call &&
            !i->directives && !i->pin_slots && !i->entry_dispatch && !i->external_variant &&
            !i->exported && !i->thread_entry && !i->receiver_result && !typed_outcome_body(i) &&
            i->results == 1 && abi_scalar(unit_storage(i->result));
@@ -2727,7 +2730,17 @@ void select_typed_register_results(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next) {
         Instance *body = native_body(i);
-        if (i->typed_plain_packet || i->native_frame_register_result) continue;
+        if (i->typed_plain_packet) continue;
+        if (i->native_frame_register_result) {
+            // Early result selection must not erase the small incoming
+            // packet optimization when placement still produced a leaf.
+            size_t words=typed_argument_packet_word(typed_pair_arguments(i),(size_t)i->arguments);
+            if (i->typed_arguments && body == i && native_frame(body) != FULL_FRAME &&
+                !body->typed_text_borrowed && words && words <= 2 && i->caller_count &&
+                !(invalid_expanded && invalid_expanded[i->ordinal]))
+                i->typed_register_arguments = (uint8_t)words;
+            continue;
+        }
         if (body->outcome_leaf) {
             bool valid = i->typed_arguments && i->caller_count && i->arguments > 0 && i->arguments <= 2 &&
                          !body->directives && !i->pin_slots && !body->pin_slots &&

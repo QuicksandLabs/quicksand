@@ -289,6 +289,28 @@ xs.append(4)
 print(ys,xs)
 """, "[1, 2, 3] [1, 2, 3, 4]\n")
 
+    def test_native_scalar_register_result_for_mixed_kernel_frames(self):
+        self.source("""
+struct Bag { list(int) xs; list(int) ys }
+noinline measure(Bag b) { return b.xs.sum()+b.ys.sum() }
+noinline work(int n) { return measure(Bag([n,1],[2,3])) }
+print(work(4))
+match work(2147483647) { ok(v)=>print(v) panic(e)=>print(e) }
+print(work(-8))
+""")
+        for target in ("v1","v2","v3","v4"):
+            self.assertEqual(self.command("run","--target="+target).stdout,b"10\nIntegerOverflow\n-2\n")
+            lower=self.command("lower","--target="+target).stdout
+            self.assertIn(b"measure, typed argument frame ABI, packed list arguments, register scalar result",lower)
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            body=re.split(rb"(?m)^\w+:\n",asm.split(b"measure:\n",1)[1],maxsplit=1)[0]
+            self.assertIn(b"<rt_sum_packed_i32>",body)
+            self.assertIn(b"mov rdx, r13",body)
+            self.assertNotIn(b"<rt_result>",body)
+            binary=(self.work/"main").read_bytes()
+            self.command("build","--target="+target)
+            self.assertEqual(binary,(self.work/"main").read_bytes())
+
     def test_affix_predicates_do_not_create_managed_boolean_slots(self):
         self.source("""
 struct Bytes { str text; str query }
