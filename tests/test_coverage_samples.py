@@ -54,6 +54,29 @@ class CoverageSamples(CompilerCase):
             self.assertEqual(bins(joint), {f"({i}, {str(i < 3).lower()})": 2 for i in range(9)})
             self.assertNotIn("(1, false)", joint["samples"])
 
+    def test_native_eight_word_sample_packet_preserves_live_pins(self):
+        self.source("""
+union Mode { Off(); On(int data) }
+noinline observe(int n,double real,Mode mode) {
+    edi int x=n
+    r8d int y=n+1
+    a=n+2
+    b=n+5
+    c=n+6
+    sim.track((x,y,a,n<0,real,mode,b,c))
+    assert x==n && y==n+1
+}
+test "packet" { observe(-7,1.25,On(42)); observe(3,-2.5,Off()) }
+""")
+        for target in ("v1","v2","v3"):
+            with self.subTest(target=target):
+                row,=self.rows("--target="+target,"--no-cache")
+                self.assertEqual(bins(row),{
+                    "(-7, -6, -5, true, 1.25, On, -2, -1)":1,
+                    "(3, 4, 5, false, -2.5, Off, 8, 9)":1,
+                })
+                self.assertEqual(row["hits"],2)
+
     def test_targets_do_not_stop_when_they_reach_the_bound(self):
         self.source(SERIES)
         rows = self.rows()

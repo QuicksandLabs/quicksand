@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-void rt_cover_sample(State *, Value *, uint64_t, uint64_t, uint64_t);
+void rt_cover_sample(State *, const uint64_t *, uint64_t, uint64_t, uint64_t);
 
 enum { PREFIX = 17, SITES = 3, WORKERS = 6, VISITS = 2048, PACKETS = 128 };
 
@@ -41,8 +41,8 @@ static void *sample_worker(void *argument) {
     uint64_t tags = (1u << 16) | (UINT64_C(64) << 40) | ((uint64_t)(SAMPLE_RECORDS - 64) << 47) | 1;
     for (unsigned j = 0; j < VISITS; ++j) {
         unsigned n = j + job->worker;
-        Value choice = {.bits = n & 1};
-        Value tagged = {.bits = ((uint64_t)(n & 63) << 48) | n};
+        uint64_t choice = n & 1;
+        uint64_t tagged = ((uint64_t)(n & 63) << 48) | n;
         rt_cover_sample(job->state, &choice, boolean, job->layout, 0);
         rt_cover_sample(job->state, &tagged, tags, job->layout, 48);
     }
@@ -88,9 +88,9 @@ static void concurrent(State *s, uint64_t layout, SamplePacket *packets) {
 static void truncated(State *s, uint64_t layout, SamplePacket *packets) {
     uint64_t schema = (SIGNED_SAMPLE << 24) | (1u << 20) | (1u << 16) | 2;
     s->targets[PREFIX] = SAMPLE_RECORDS - 1;
-    Value pair[] = {{.bits = INT64_MAX}, {.bits = 11}};
+    uint64_t pair[] = {INT64_MAX, 11};
     rt_cover_sample(s, pair, schema, layout, 0);
-    pair[0].bits = UINT64_C(1) << 63;
+    pair[0] = UINT64_C(1) << 63;
     rt_cover_sample(s, pair, schema, layout, 0);
     assert(collect(s, layout, packets) == 1);
     assert(s->targets[PREFIX] == SAMPLE_RECORDS);
@@ -106,8 +106,8 @@ static void truncated(State *s, uint64_t layout, SamplePacket *packets) {
         assert(packets[j].id == sample_id(2, j));
         assert(packets[j].stats.hits == 1);
     }
-    assert(packets[3].values[0] == pair[1].bits);
-    assert(packets[3].values[1] == pair[0].bits);
+    assert(packets[3].values[0] == pair[1]);
+    assert(packets[3].values[1] == pair[0]);
 }
 
 void sample_tests(void) {

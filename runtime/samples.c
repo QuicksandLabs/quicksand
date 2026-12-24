@@ -86,7 +86,7 @@ static SamplePacket *sample_cell(uint64_t *heads, SamplePacket *table, unsigned 
     return NULL;
 }
 
-void rt_cover_sample(State *s, Value *values, uint64_t schema, uint64_t layout, uint64_t shifts) {
+void rt_cover_sample(State *s, const uint64_t *values, uint64_t schema, uint64_t layout, uint64_t shifts) {
     unsigned ordinal = (uint16_t)schema;
     unsigned samples = (schema >> 16) & 15;
     unsigned keys = (schema >> 20) & 15;
@@ -100,7 +100,7 @@ void rt_cover_sample(State *s, Value *values, uint64_t schema, uint64_t layout, 
     SamplePacket *table = summary + sites;
     uint64_t data[SAMPLE_FIELDS];
     for (unsigned j = 0; j < samples + keys; ++j) {
-        uint64_t bits = values[j].bits >> ((shifts >> (8 * j)) & 63);
+        uint64_t bits = values[j] >> ((shifts >> (8 * j)) & 63);
         if (reals & (1u << j)) {
             if (!(bits << 1)) bits = 0;
             if ((bits & INT64_MAX) > UINT64_C(0x7ff0000000000000)) bits = UINT64_C(0x7ff8000000000000);

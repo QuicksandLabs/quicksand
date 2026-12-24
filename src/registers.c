@@ -2898,7 +2898,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (level) loop_branch(ranges, op);
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
-            if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
+            if (op->op == COV_SAMPLE) {
+                for (unsigned j = 0; j < op->imm; ++j)
+                    touch(&ranges[op->a + (int)j], pc, block, weight, false);
+                unsigned reserve = (unsigned)typed_argument_bytes(op->imm);
+                if (fn->call_stack_bytes < reserve) fn->call_stack_bytes = reserve;
+            } else if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
             else if (native_table_operation(fn->storage, op)) {
                 int home = native_table_slot(op);
                 ranges[home].pinned = ranges[home].length_mutated = true;
@@ -4334,6 +4339,7 @@ static void outgoing_frames(Instance *fn) {
         unsigned bytes = 0;
         unsigned parts = text_span_parts(fn, op);
         if (parts) bytes = (unsigned)typed_argument_bytes(2 * parts);
+        else if (op->op == COV_SAMPLE) bytes = (unsigned)typed_argument_bytes(op->imm);
         else if (native_format_words(op) && fn->storage[op->dst].text_home ==
                  (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
             bytes = (unsigned)typed_argument_bytes(native_format_words(op));

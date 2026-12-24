@@ -25,6 +25,7 @@
 #include "image.h"
 #include <elf.h>
 #include "scalar_input.h"
+#include "sample_layout.h"
 #include <limits.h>
 #include <string.h>
 
@@ -3240,12 +3241,28 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         } else invoke_helper(e, op, site->action == DRAW_SEQUENCE ? rt_trial_sequence : rt_trial_operation);
         return;
     }
-    case COV_SAMPLE:
+    case COV_SAMPLE: {
+        unsigned count = (unsigned)op->imm;
+        unsigned reserve = (unsigned)typed_argument_bytes(count);
+        if (!count || count > SAMPLE_FIELDS || reserve > e->function->call_stack_bytes || e->temporary_stack)
+            fatal("invalid native sample packet: count=%u reserve=%u available=%u temporary=%u", count, reserve, e->function->call_stack_bytes, e->temporary_stack);
+        // All sample components have already been projected to numeric
+        // scalars, lengths or union tag words. Pass only those words.
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        for (unsigned j = 0; j < count; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * 8);
+        }
         runtime_context(e, op);
-        address(e, 6, op->a);
+        encode(e, 0x48, 0x89, 0xe6); // RSI = scalar packet
         cover_sample(e, op);
         invoke_helper(e, op, rt_cover_sample);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
         return;
+    }
     case LABEL: {
         unsigned alignment = e->frame_mode == FULL_FRAME && !e->function->function->optimize_size ?
                              native_loop_alignment(op) : 0;
