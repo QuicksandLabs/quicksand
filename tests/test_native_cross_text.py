@@ -46,6 +46,19 @@ print(a,b,choose(1,true),choose(1,false),wide(1),wide(1).len())
 print(suffix(6).len())
 """, "bcdef cdef bc vwxyz 😀z 3\n0\n")
 
+    def test_caller_text_view_results_across_call_frames(self):
+        self.output("""
+noinline suffix(str text,int n) {return text[n:]}
+noinline forward(str text,int n) {return suffix(text,n)}
+noinline wide(utf16 text,int n) {return text[n:]}
+text="abcdef"
+a=forward(text,1)
+b=suffix(text,2)
+print(a,b,text)
+view=wide(utf16("x😀z"),1)
+print(view,view.len())
+""", "bcdef cdef abcdef\n😀z 3\n")
+
     def test_strip_byte_sets_in_contiguous_views(self):
         rng = random.Random(42608)
         source = ["""

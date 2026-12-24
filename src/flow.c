@@ -7,6 +7,7 @@
 #include "rows.h"
 #include "instruction_slots.h"
 #include "list_loan.h"
+#include "text_call_loan.h"
 #include "table_origin_mask.h"
 #include "sample_layout.h"
 #include "trial.h"
@@ -1505,6 +1506,7 @@ enum { LOCAL_TEXT_VIEW = 1, LOCAL_TEXT_VIEWS = 2 };
 
 static unsigned straight_text_loan(Instruction *op) {
     if (!op->a || !op->dst) return 0;
+    if (text_result_loan_source(op)) return LOCAL_TEXT_VIEW;
     if (op->op == VIEW && string(instruction_type(op->imm)) && !op->c) return LOCAL_TEXT_VIEW;
     if (op->op != STRING_OP || !string(op->imm >> 8)) return 0;
     unsigned method = op->imm & 255;
@@ -1528,11 +1530,20 @@ static bool local_text_step(Instruction *op) {
         // A closed direct call producing a fresh whole string may anchor
         // later local subviews just like concatenation or input. Calls that
         // can return aliases, update receivers or carry pointer duties are
-        // not part of this local lifetime proof.
-        return op->callee && !op->dispatch && !op->writes_receiver && !inline_call(op) &&
-               !op->callee->pointers && !op->callee->resources &&
-               string(op->callee->result) && !text_view_type(op->callee->result) &&
-               !op->callee->result_text_view && !op->callee->text_result_aliases;
+        // not part of this local lifetime proof, except the explicit
+        // single caller-origin loan handled below.
+        if (text_result_loan_source(op)) return true;
+        if (!op->callee || op->dispatch || op->writes_receiver || inline_call(op) ||
+            op->callee->pointers || op->callee->resources || op->callee->result_text_view ||
+            op->callee->text_result_aliases) return false;
+        // An unrelated read-only direct call does not terminate a loan.
+        // Anchored operands are checked separately below.
+        for (int j = 0; j < op->callee->function->count; ++j)
+            if (string(op->callee->args[j]) && op->callee->text_access && op->callee->text_access[j] != TEXT_READ)
+                return false;
+        Type result = op->callee->result;
+        return (string(result) && !text_view_type(result)) || result == VOID || result == NEVER ||
+            integer(result) || floating(result) || unqualified(result) == BOOL;
     case STRING_OP:
         return straight_text_loan(op) || ((op->imm & 255) == JOIN) ||
                (string(op->imm >> 8) && ((op->imm & 255) == STARTS || (op->imm & 255) == ENDS));
@@ -1584,17 +1595,24 @@ static void local_text_anchors(Graph *g, Instance *fn) {
         if (op->op == FINISH && op->a)
             for (int j = 0; j < value_slots(op->imm); ++j)
                 if (anchors[op->a + j]) return;
+        int call_source = text_result_loan_source(op);
         if (op->op == INVOKE)
             for (int j = 0; j < call_inputs(op); ++j)
-                if (anchors[op->a + j]) return;
+                if (anchors[op->a + j] && op->a + j != call_source) return;
+        int source = call_source ? call_source : op->a;
         if (op->dst && defs[op->dst] != 1) {
-            if (op->a && anchors[op->a]) return;
+            if (source && anchors[source]) return;
             continue;
         }
         unsigned kind = straight_text_loan(op);
         if (kind) {
-            if (defs[op->a] != 1 || !g->index[op->a] || (entry && !anchors[op->a] && !entry[op->a])) continue;
-            anchors[op->dst] = anchors[op->a] ? anchors[op->a] : op->a;
+            // A call packet may be defined inside a loop. Its derived
+            // result still extends that exact packet generation; native
+            // selection independently proves a closed per-iteration loan
+            // before it chooses the owner-free result representation.
+            if (defs[source] != 1 || !g->index[source] ||
+                (entry && !call_source && !anchors[source] && !entry[source])) continue;
+            anchors[op->dst] = anchors[source] ? anchors[source] : source;
             kinds[op->dst] = (unsigned char)kind;
         } else if (op->op == GET && kinds[op->a] == LOCAL_TEXT_VIEWS) {
             anchors[op->dst] = anchors[op->a];

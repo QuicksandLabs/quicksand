@@ -37,6 +37,20 @@ static inline bool text_loan_interval(int first, int last, int write, int drop,
            (!drop || rewind_use < drop);
 }
 
+/* A fresh owner and all uses finish inside one straight loop segment.
+ * Actual definitions, reads and edge closure are verified separately. */
+static inline bool text_loan_iteration_interval(int first, int last, int write, int drop,
+                                                int rewind_write, int rewind_use) {
+    return write > 0 && write < first && first <= last && (!drop || last < drop) &&
+           last < rewind_write && rewind_use == rewind_write;
+}
+
+/* Explicit edges cannot enter past the owner definition or interrupt
+ * the segment. A backedge to the definition itself begins a fresh loan. */
+static inline bool text_loan_iteration_edge(int write, int last, int source, int target) {
+    return !(write < target && target <= last) && !(write <= source && source <= last);
+}
+
 /* Select the exact lexical owner generation that covers a loan. A write
  * before formation may replace an earlier generation; after the last
  * use, either replacement or destruction closes the generation. No

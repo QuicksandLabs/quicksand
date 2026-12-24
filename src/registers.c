@@ -16,6 +16,7 @@
 #include "unit.h"
 #include "text_origin.h"
 #include "text_loan.h"
+#include "text_call_loan.h"
 #include "snapshot_lifetime.h"
 #include "snapshot_graph.h"
 #include "static_loan_region.h"
@@ -487,7 +488,7 @@ static bool static_text_result_span(Instance *i) {
             text_alias_shape(op) || text_view_shape(op)) continue;
         bool literal = op->op == TEXT || op->op == TEXT16 ||
             (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_STATIC ||
-                                     op->callee->typed_text_result == TEXT_HOME_SPAN));
+                                     (op->callee->typed_text_result == TEXT_HOME_SPAN && !op->callee->text_result_aliases)));
         int outputs = instruction_output_slots(op);
         for (int j = 0; j < outputs; ++j)
             text_origin_classify(origins, kinds, op->dst + j, literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
@@ -551,7 +552,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
     }
     i->typed_text_result = result == RESULT_OWNED ? TEXT_HOME_OWNED :
                            result == RESULT_STATIC ? TEXT_HOME_STATIC :
-                           result == RESULT_SLICE ? (static_text_result_span(i) ? TEXT_HOME_SPAN : TEXT_HOME_SLICE) : TEXT_HOME_VALUE;
+                           result == RESULT_SLICE ? ((text_result_loan_argument(i) || static_text_result_span(i)) ? TEXT_HOME_SPAN : TEXT_HOME_SLICE) : TEXT_HOME_VALUE;
     i->compact_visit = 2;
     return i->typed_text_result;
 }
@@ -664,7 +665,7 @@ static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool
         if (candidate_whole_copy(i, op) || candidate_text_view(i, op, text_views)) continue;
         bool literal = op->op == TEXT || op->op == TEXT16 ||
             (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_STATIC ||
-                                     op->callee->typed_text_result == TEXT_HOME_SPAN));
+                                     (op->callee->typed_text_result == TEXT_HOME_SPAN && !op->callee->text_result_aliases)));
         unsigned char kind = literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN;
         int count = instruction_output_slots(op);
         if (op->dst <= 0 || op->dst >= i->slots || count > i->slots - op->dst)
@@ -673,6 +674,14 @@ static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool
             text_origin_classify(groups, origins, op->dst + j, kind);
     }
     return origins;
+}
+
+typedef struct PieceDropPlan PieceDropPlan;
+static bool *prove_local_text_views(Instance *fn, int operations, const unsigned char *kinds,
+                                    const int *pieces, PieceDropPlan *drops);
+
+static int returned_span_source(Instruction *op) {
+    return text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SPAN ? text_result_loan_source(op) : 0;
 }
 
 static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, bool text_views,
@@ -699,6 +708,11 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (native_format_shape_words(op))
             for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
                 if (byte_string((unsigned char)op->text[j])) text_origin_link(groups, op->dst, op->a + (int)j);
+        int result_source = returned_span_source(op);
+        if (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SPAN && op->callee->text_result_aliases) {
+            if (!result_source || result_source >= i->slots) return false;
+            text_origin_link(groups, result_source, op->dst);
+        }
         if (candidate_whole_copy(i, op)) {
             text_origin_link(groups, op->a, op->dst);
             text_origin_link(aliases, op->a, op->dst);
@@ -769,7 +783,11 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             } else if (!whole_owner || !candidate_whole_copy(i, op)) {
                 if (native_repeat(i, op) && (op->imm & REPEAT_OWNED_SOURCE) &&
                     kinds[text_origin_root(aliases, op->a)] != 2) return false;
+                int result_source = returned_span_source(op);
+                unsigned char result_kind = result_source ? kinds[text_origin_root(aliases, result_source)] : 0;
                 unsigned char kind = (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons ? 1 :
+                                     whole_owner && result_source ?
+                                         (result_kind == 1 ? 1 : result_kind == 2 || result_kind == 3 ? 3 : 0) :
                                      whole_owner && text_result_call(op) ?
                                          ((op->callee->typed_text_result == TEXT_HOME_STATIC || op->callee->typed_text_result == TEXT_HOME_SPAN) ? 1 :
                                           op->callee->typed_text_result == TEXT_HOME_SLICE ? 3 : 2) :
@@ -844,6 +862,22 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             returned = true;
         }
         if (!returned) return false;
+    }
+    if (graph) {
+        bool loan = false;
+        int operations = 0;
+        for (Instruction *op = i->first; op; op = op->next) {
+            ++operations;
+            loan |= returned_span_source(op) && kinds[text_origin_root(aliases, op->dst)] == 3;
+        }
+        if (loan) {
+            unsigned char *loans = allocate((size_t)i->slots);
+            for (int j = 1; j < i->slots; ++j)
+                if (text_argument_member(groups, j)) loans[j] = kinds[text_origin_root(aliases, j)];
+            bool *proven = prove_local_text_views(i, operations, loans, NULL, NULL);
+            for (Instruction *op = i->first; op; op = op->next)
+                if (returned_span_source(op) && loans[op->dst] == 3 && (!proven || !proven[op->dst])) return false;
+        }
     }
     if (layout_kinds)
         for (int j = 1; j < i->slots; ++j)
@@ -1575,6 +1609,14 @@ static void select_word_task_packets(Program *p) {
         else if (!static_reason) p->task_word_packets = TASK_RUNTIME_WORD_VALUES;
     } else if (p->task_word_packets == TASK_RUNTIME_MIXED && !static_reason)
         p->task_word_packets = TASK_RUNTIME_MIXED_VALUES;
+}
+
+bool borrowed_text_result_candidates(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
+        p->contexts || p->cpu_regions) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i != p->main && text_result_signature(i) && text_result_loan_argument(i)) return true;
+    return false;
 }
 
 void select_typed_arguments(Program *p) {
@@ -2624,7 +2666,7 @@ typedef struct {
     bool blocked, interference, pieces;
 } MultiTextLoan;
 
-typedef struct { Instruction *drop, *after, *original_next; } PieceDropPlan;
+struct PieceDropPlan { Instruction *drop, *after, *original_next; };
 
 static unsigned text_loan_home(Instance *fn, const unsigned char *kinds, int slot) {
     if (!kinds) return fn->storage[slot].text_home;
@@ -2708,6 +2750,54 @@ static bool forward_text_loan(Instance *fn, const unsigned char *kinds, const in
             text_owner_flow_merge(states + pc + 1, live);
     }
     return true;
+}
+
+/* A loan created and consumed inside one straight segment of a loop
+ * does not need to keep its temporary owner alive on the backedge. Check
+ * the exact generation, exclude all entries into its interior, and require
+ * each derived slot to be defined before its first read in that segment.
+ * This is separate from an entry-stable owner proof; a previous iteration's
+ * borrowed pointer cannot be carried across a replacement of this owner. */
+static bool iteration_text_loan(Instance *fn, const unsigned char *kinds, TextOrigin *groups,
+                                int root, int owner, const MultiTextLoan *loan, MultiTextLoan generation,
+                                const int *rewind, int operations, size_t *budget) {
+    if (loan->owners != 1 || loan->pieces || generation.interference ||
+        !text_loan_iteration_interval(loan->first, loan->last, generation.write, generation.drop,
+                                      rewind[generation.write], rewind[loan->last]) ||
+        operations < 0 || (size_t)operations > *budget || fn->resources || fn->pointers || fn->has_handlers ||
+        fn->tail_loop || fn->tail_slots) return false;
+    *budget -= (size_t)operations;
+    bool *defined = allocate((size_t)fn->slots * sizeof(*defined));
+    int pc = 0;
+    unsigned owner_defs = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL &&
+            !text_loan_iteration_edge(generation.write, loan->last, pc, (int)op->target->position)) return false;
+        if (generation.drop && pc == generation.drop && (op->op != DROP || op->dst != owner)) return false;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int outputs = instruction_output_slots(op);
+        if (op->dst && op->dst <= owner && owner - op->dst < outputs) ++owner_defs;
+        if (pc < generation.write || pc > loan->last) continue;
+        if (op->op == FINISH || op->op == PROPAGATE || op->resource || op->pins || op->tail || inline_call(op)) return false;
+        int other = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                    op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        int starts[] = {op->a, op->b, op->c};
+        int counts[] = {instruction_input_slots(op),other,third};
+        for (unsigned j = 0; j < 3; ++j) {
+            if (!starts[j]) continue;
+            for (int k = starts[j]; k < starts[j] + counts[j]; ++k)
+                if (text_loan_home(fn, kinds, k) == TEXT_HOME_SLICE && text_origin_root(groups, k) == root && !defined[k])
+                    return false;
+        }
+        for (int k = op->dst; op->dst && k < op->dst + outputs; ++k) {
+            if (text_loan_home(fn, kinds, k) != TEXT_HOME_SLICE || text_origin_root(groups, k) != root) continue;
+            if (defined[k] || !(text_view_shape(op) || text_alias_shape(op) || returned_span_source(op))) return false;
+            defined[k] = true;
+        }
+    }
+    return owner_defs == 1;
 }
 
 /* The old retained-slice lowering sometimes drops a header immediately
@@ -2814,7 +2904,7 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
     // Direct whole-string split/lines can create a loan without a VIEW.
     bool any = pieces != NULL;
     for (Instruction *op = fn->first; !any && op; op = op->next)
-        if (text_view_shape(op) && text_loan_home(fn, kinds, op->dst) == TEXT_HOME_SLICE) {
+        if ((text_view_shape(op) || returned_span_source(op)) && text_loan_home(fn, kinds, op->dst) == TEXT_HOME_SLICE) {
             any = true;
             break;
         }
@@ -2823,12 +2913,15 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
     MultiTextLoan *loans = allocate((size_t)fn->slots * sizeof(*loans));
     int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
-    for (Instruction *op = fn->first; op; op = op->next)
-        if ((text_view_shape(op) || text_alias_shape(op)) && text_loan_home(fn, kinds, op->dst) == TEXT_HOME_SLICE) {
-            unsigned source = text_loan_home(fn, kinds, op->a);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        int result_source = returned_span_source(op);
+        if ((text_view_shape(op) || text_alias_shape(op) || result_source) && text_loan_home(fn, kinds, op->dst) == TEXT_HOME_SLICE) {
+            int anchor = result_source ? result_source : op->a;
+            unsigned source = text_loan_home(fn, kinds, anchor);
             if (source != TEXT_HOME_OWNED && source != TEXT_HOME_SLICE) fatal("inconsistent text slice origin");
-            text_origin_link(groups, op->dst, op->a);
+            text_origin_link(groups, op->dst, anchor);
         }
+    }
     if (pieces)
         for (int j = 1; j < fn->slots; ++j)
             if (pieces[j]) text_origin_link(groups, j, pieces[j]);
@@ -2908,7 +3001,8 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
                 // each possible owner to be definitely live at every
                 // reachable use. A single runtime pointer/length is enough;
                 // no owner selector or retain operation is necessary.
-                if (!lexical && !forward_text_loan(fn, kinds, pieces, groups, root, owner, operations, &budget)) {
+                if (!lexical && !iteration_text_loan(fn, kinds, groups, root, owner, loan, generation, rewind, operations, &budget) &&
+                    !forward_text_loan(fn, kinds, pieces, groups, root, owner, operations, &budget)) {
                     if (drops && plan_piece_owner_drop(fn, owner, loan, generation, rewind, pieces, &drops[owner]))
                         continue;
                     safe = false;
@@ -3327,7 +3421,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     text_slot_width(fn, ranges, op->dst, (unsigned)text_width(op->callee->result));
                     Range *r = &ranges[op->dst];
                     r->text_use = true;
-                    bool owned = op->callee->typed_text_result == TEXT_HOME_OWNED || op->callee->typed_text_result == TEXT_HOME_SLICE;
+                    bool owned = op->callee->typed_text_result == TEXT_HOME_OWNED || op->callee->typed_text_result == TEXT_HOME_SLICE || r->text_slice;
                     if (owned) r->text_owned = true;
                     else r->text_literal = true;
                     if ((r->text_owned && r->text_literal) || r->scalar || r->pinned) r->pinned = true;
@@ -3733,7 +3827,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         }
     if (whole_text && (fn->typed_text_spans || text_views || slice_results)) {
         borrowed_text_homes(fn, ranges);
-        if (whole_owner && text_views) borrow_local_text_views(fn, n, piece_anchors);
+        if (whole_owner && (text_views || slice_results)) borrow_local_text_views(fn, n, piece_anchors);
     }
     if (whole_owner) project_borrowed_packets(fn, ranges, packed_lists, whole_text);
     if (whole_text) {
@@ -7176,8 +7270,12 @@ static bool native_loan_read_call(Instruction *op, int slot, bool text) {
         slot < op->a || slot - op->a >= op->callee->arguments) return false;
     if (!text) return typed_table_argument(op->callee, slot - op->a);
     Instance *callee = op->callee;
-    // A call producing a borrowed view may extend the loan beyond the
-    // argument packet. Do not infer that lifetime from the call itself.
+    // The native result-span graph independently proved that this exact
+    // packet remains live through every returned-view use. A borrowed
+    // whole-header alias can therefore use that same closed packet loan;
+    // its original owner is kept live through the packet's destruction.
+    if (returned_span_source(op) == slot) return typed_text_argument(callee, slot - op->a);
+    // Other view results may extend an unproven loan beyond the packet.
     return typed_text_argument(callee, slot - op->a) && !callee->result_text_view &&
            !callee->text_result_aliases && !text_view_type(callee->result) &&
            (abi_scalar(callee->result) || string(callee->result) || callee->result == VOID || callee->result == NEVER);

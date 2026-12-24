@@ -763,7 +763,7 @@ run(int n) {
 run(42)
 """)
         report = self.command("lower").stdout
-        self.assertNotIn(b"noinline escape, typed argument frame ABI", report)
+        self.assertIn(b"noinline escape, typed argument frame ABI", report)
         self.assertIn(b"noinline other, typed argument frame ABI", report)
         self.assertIn(b"16-byte borrowed text subview", report)
         self.assertNotIn(b"16-byte owned text slice", report)

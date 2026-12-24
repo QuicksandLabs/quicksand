@@ -536,6 +536,98 @@ print(view,owned)
         self.assertNotIn(b"<rt_result>",asm)
         self.assertNotIn(b"<rt_drop>",asm)
 
+    def test_caller_owned_view_results_have_static_loans(self):
+        self.source("""
+noinline suffix(tainted str text,int n) { return text[n:] }
+noinline forward(tainted str text,int n) { return suffix(text,n) }
+text=read_line(stdin)
+a=forward(text,1)
+b=suffix(text,2)
+print(a,b,text)
+""")
+        self.assertEqual(self.command("run",stdin=b"abcdef\n").stdout,b"bcdef cdef abcdef\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        for symbol in (b"<rt_unique_input_whole>",b"<rt_view_text_span>",b"<rt_drop_unique_whole_text>"):
+            self.assertIn(symbol,asm)
+        for symbol in (b"<rt_copy_whole_text>",b"<rt_drop_whole_text>",b"<rt_result>",b"<rt_move_slice>",b"<rt_drop_slice>",b"<rt_drop>"):
+            self.assertNotIn(symbol,asm)
+        self.source("""
+noinline suffix(tainted str_view text,int n) {return text[n:]}
+text=read_line(stdin)
+window=text[1:-1]
+view=suffix(window,1)
+print(view,view.len(),window)
+""")
+        self.assertEqual(self.command("run",stdin=b"xabcdefy\n").stdout,b"bcdef 5 abcdef\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_view_text_span>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
+        self.source("""
+noinline suffix(tainted utf16 text,int n) {return text[n:]}
+text=utf16(read_line(stdin))
+view=suffix(text,1)
+print(view,view.len())
+""")
+        self.assertEqual(self.command("run",stdin="x🙂z\n".encode()).stdout,"🙂z 3\n".encode())
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_view_text_span16>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
+        for change in ('text=read_line(stdin)','text[1]=90'):
+            self.source("""
+noinline suffix(tainted str text,int n){return text[n:]}
+text=read_line(stdin)
+view=suffix(text,1)
+CHANGE
+print(view)
+""".replace("CHANGE",change))
+            self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
+
+    def test_post_flow_span_selection_checks_actual_owner_destruction(self):
+        self.source("""
+noinline suffix(tainted str text,int n) {return text[n:]}
+text=read_line(stdin)
+view=suffix(text,1)
+items=[1,2]
+items.append(3)
+print(view,items)
+""")
+        self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"bc [1, 2, 3]\n")
+        # The unsupported local loan region must remain executable after
+        # rechecking the ABI against the actual inserted DROP operations.
+        self.command("build","--no-cache")
+
+    def test_borrowed_result_packets_end_inside_each_iteration(self):
+        self.source("""
+noinline suffix(tainted str text,int n) {return text[n:]}
+n=read_int(stdin)
+text=read_line(stdin)
+tainted int total=0
+for i in 1..n {view=suffix(text,i&1); total+=view.len()+view[0]}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"3\nabcdef\n").stdout,b"309\n")
+        self.assertEqual(self.command("run",stdin=b"0\nabcdef\n").stdout,b"0\n")
+        self.assertIn(b"OutOfBounds",self.command("run",stdin=b"1\na\n",status=1).stderr)
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_input_whole>",asm)
+        self.assertIn(b"<rt_view_text_span>",asm)
+        for symbol in (b"<rt_copy_whole_text>",b"<rt_drop_whole_text>",b"<rt_result>",b"<rt_drop_slice>"):
+            self.assertNotIn(symbol,asm)
+        self.source("""
+noinline suffix(tainted str text,int n) {return text[n:]}
+n=read_int(stdin)
+tainted int total=0
+for i in 1..n {text=read_line(stdin); view=suffix(text,1); total+=view.len()+view[0]}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"2\nabcdef\nxyz\n").stdout,b"226\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_view_text_span>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_drop_whole_text>",asm)
+
     def test_static_return_spans_feed_compact_piece_lists(self):
         self.source("""
 noinline body(int n) { return "xa,b,cy"[n:-1] }

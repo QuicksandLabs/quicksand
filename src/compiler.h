@@ -1095,6 +1095,7 @@ void assign_storage(Instance *instance, Program *program);
 bool compact_calls_allowed(Program *program);
 void select_compact_calls(Program *program);
 void select_typed_arguments(Program *program);
+bool borrowed_text_result_candidates(Program *program);
 bool projected_cell_candidates(Program *program);
 bool native_table_call_candidates(Program *program);
 void select_native_table_calls(Program *program);

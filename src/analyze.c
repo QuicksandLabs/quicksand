@@ -659,13 +659,25 @@ void analyze(Program *program) {
     resolve_stack_arguments(program);
     infer_table_result_loans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
-    select_typed_arguments(program);
+    bool borrowed_results = borrowed_text_result_candidates(program);
+    if (!borrowed_results) select_typed_arguments(program);
     bool cells = projected_cell_candidates(program);
     bool tables = native_table_call_candidates(program);
     bool text_results = native_unique_text_result_candidates(program);
     bool list_results = native_unique_list_result_candidates(program);
-    if (cells || tables || text_results || list_results) {
+    if (cells || tables || text_results || list_results || borrowed_results) {
         parallel(program, prepare_instance);
+        if (borrowed_results) {
+            // Borrowed results need the exact scheduled owner deaths,
+            // not the pre-liveness instruction graph. Select the closed
+            // ABI components after flow checking, before any frame layout.
+            // This also avoids running the entire selection twice.
+            select_typed_arguments(program);
+            cells = projected_cell_candidates(program);
+            tables = native_table_call_candidates(program);
+            text_results = native_unique_text_result_candidates(program);
+            list_results = native_unique_list_result_candidates(program);
+        }
         if (cells) select_native_cells(program);
         if (tables) select_native_table_calls(program);
         if (text_results) select_native_unique_text_results(program);

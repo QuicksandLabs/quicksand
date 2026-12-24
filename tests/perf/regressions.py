@@ -491,6 +491,26 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-borrowed-view-result": Case(f"""
+noinline suffix(tainted str text,int n) {{ return text[n:] }}
+text=read_line(stdin)
+tainted int64 total=0
+for i in 1..{loops} {{
+    view=suffix(text,i&1)
+    total+=view.len()+view[0]
+}}
+print(total)
+""",f"{103*loops}\n".encode(),b"abcdef\n"),
+        "native-borrowed-wide-view-result": Case(f"""
+noinline suffix(tainted utf16 text,int n) {{ return text[n:] }}
+text=utf16(read_line(stdin))
+tainted int64 total=0
+for i in 1..{loops} {{
+    view=suffix(text,i&1)
+    total+=view.len()+view[0]
+}}
+print(total)
+""",f"{103*loops}\n".encode(),b"abcdef\n"),
         "native-static-view-result": Case(f"""
 noinline suffix(int n) {{ return "abcdef"[n:] }}
 n=read_int(stdin)

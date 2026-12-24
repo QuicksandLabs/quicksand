@@ -55,6 +55,28 @@ int main(void) {
         if (drop)
             for (int k = 0; k <= last; ++k) assert(edge[k] < drop);
     }
+    if (text_loan_iteration_interval(first, last, write, drop, closed[write], closed[last])) {
+        assert(write > 0 && write < first && first <= last && last < closed[write]);
+        assert(!drop || last < drop);
+        // Every admitted explicit edge leaves the straight segment
+        // uninterrupted. Independently traverse a bounded CFG, including
+        // backedges, and check that a new generation and view definition
+        // precede every read. The constructor/slot scans are separate.
+        int jump[LOAN_OPS + 1] = {0};
+        for (int k = 1; k <= LOAN_OPS; ++k) {
+            int target = (int)(nondet_unsigned() % (LOAN_OPS + 1));
+            if (target && text_loan_iteration_edge(write, last, k, target)) jump[k] = target;
+        }
+        int pc = 1;
+        bool live = false, defined = false;
+        for (int steps = 0; steps < 2 * LOAN_OPS + 1 && pc <= LOAN_OPS; ++steps) {
+            if (pc == write) { live = true; defined = false; }
+            if (pc == first) { assert(live); defined = true; }
+            if (pc >= first && pc <= last) assert(live && defined);
+            if (drop && pc == drop) live = false;
+            pc = jump[pc] ? jump[pc] : pc + 1;
+        }
+    }
     int closing = text_loan_closing_position(last, closed[last]);
     assert(closing >= last && closing >= closed[last] && closing <= LOAN_OPS);
     if (write > 0 && write < first && first <= last && closed[write] < first &&
