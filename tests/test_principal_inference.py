@@ -110,6 +110,24 @@ main() { print(tile(), dynamic()) }
         self.source("bad(int n) { return comptime n+1 }\nprint(bad(1))")
         self.assertIn(b"deterministic constant", self.command("check", status=1).stderr)
 
+    def test_stream_store_constrains_writable_native_cell_types(self):
+        source="""
+noinline write(xs,n,value) { stream(xs[n],value); return xs }
+print(write([1,2,3],1,99))
+match write([1,2,3],3,99) { ok(v)=>print(v) panic(e)=>print(e) }
+"""
+        self.assertIn(b"stream storage constraint",self.report(source,"write").stdout)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"[1, 99, 3]\nOutOfBounds\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        invalid="bad(list(int8) xs) { stream(xs[0],1); return xs }"
+        self.assertIn(b"stream requires a list of 32-bit or 64-bit integers or floats",
+                      self.report(invalid,"bad",1).stderr)
+        self.source("stream(int a,int b) { return a+b }\nrun(int n) { return stream(n,2) }\nprint(run(4))")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"6\n")
+
     def test_work_allowance_lexical_linear_constraints(self):
         source = """
 noinline work(int n) {

@@ -448,6 +448,7 @@ static bool principal_namespace(const PrincipalScope *scope, Node *n, const char
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
+static unsigned principal_stream_store(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 static unsigned principal_output_call(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 
 static TypeTermId principal_argument(Inference *s, Function *f, TypeTermId callee, unsigned index,
@@ -2222,6 +2223,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         if (builtin_named(scope->function, scope->locals, n, "print"))
             return principal_output_call(s, scope, n, depth);
+        if (builtin_named(scope->function, scope->locals, n, "stream"))
+            return principal_stream_store(s, scope, n, depth);
         if (builtin_named(scope->function, scope->locals, n, "prefetch")) {
             Node *arg = n->b;
             if (!arg || arg->name || arg->mode || (arg->next &&
@@ -3528,7 +3531,7 @@ static unsigned symbolic_storage_value(Inference *s, const PrincipalScope *scope
     return expression_type(s, scope, n, depth + 1);
 }
 
-static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+static bool symbolic_write_place_mode(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool streaming) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
@@ -3552,6 +3555,10 @@ static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n
     if (n->a->kind == INDEX) {
         Node *place = n->a;
         unsigned receiver = expression_type(s->inference, &scope, place->a, depth + 1);
+        if (streaming) {
+            if (place->b->next) error(place->token, "stream requires exactly one index");
+            (void)type_stream_operation(solver, receiver, scope.function->module, n->token);
+        }
         TypeTermId indices[MAX_ARGS];
         unsigned count = 0;
         for (Node *index = place->b; index; index = index->next) {
@@ -3582,6 +3589,22 @@ static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n
     type_require_storage(solver, value, storage, n->token, STORE_ELEMENT);
     type_effect_add(solver, scope.effects, 0, true);
     return true;
+}
+
+static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+    return symbolic_write_place_mode(state, locals, n, depth, false);
+}
+
+static unsigned principal_stream_store(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+    Node *arg = n->b;
+    if (!arg || !arg->next || arg->next->next || arg->name || arg->next->name ||
+        arg->mode || arg->next->mode || arg->a->kind != INDEX)
+        error(n->token, "stream(xs[i], x) requires an indexed destination and a value");
+    if (scope->contract) error(n->token, "contract requires a pure expression");
+    Node store = {.kind = ASSIGN, .token = n->token, .a = arg->a, .b = arg->next->a};
+    SymbolicDriver driver = {.inference = s, .scope = *scope};
+    (void)symbolic_write_place_mode(&driver, scope->locals, &store, depth, true);
+    return type_atom(s->solver, VOID, n->token);
 }
 
 static TypeTermId symbolic_declared_shape(SymbolicDriver *s, Type declared, Token *site) {
@@ -5053,7 +5076,7 @@ void principal_type(Program *p, const char *name) {
         const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
                            op->join_predicate ? "conditional join" : op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
-                           op->prefetch ? "prefetch constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
+                           op->prefetch ? "prefetch constraint" : op->stream_store ? "stream storage constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);
