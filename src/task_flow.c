@@ -175,13 +175,25 @@ static void prepare_tasks(Instance *i) {
     i->tasks->scanned = true;
 }
 
+/* Nothing closes a scope that only ends by failure, so connect_tasks cannot
+ * attach there what its tasks panic with. */
+static bool only_unwinds(Instance *i) {
+    for (Instruction *open = i->schedulers ? i->first : NULL; open; open = open->next) {
+        if (open->op != SCHED_OPEN) continue;
+        Instruction *close = open->next;
+        while (close && (close->op != SCHED_CLOSE || close->group != open->group)) close = close->next;
+        if (!close) return true;
+    }
+    return false;
+}
+
 /* A program without typed failures needs only the reasons connect_tasks adds.
  * Otherwise an await or a scheduler's scope must know the exact types before
  * its handlers are final, so bodies are lowered again until this settles. */
 bool update_task_results(Program *program) {
-    Instance *typed = program->instances;
-    while (typed && !typed_outcome_body(typed)) typed = typed->next;
-    if (!typed) return false;
+    Instance *exact = program->instances;
+    while (exact && !typed_outcome_body(exact) && !only_unwinds(exact)) exact = exact->next;
+    if (!exact) return false;
     for (Instance *i = program->instances; i; i = i->next) prepare_tasks(i);
     size_t budget = TASK_ANALYSIS_LIMIT;
     bool changed = false, grew;

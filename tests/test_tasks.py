@@ -932,6 +932,43 @@ apply (sched = Scheduler(threads = 4)) {
 print("after")
 """, "child failure\ndone\nafter\n")
 
+    def test_a_block_that_only_fails_still_declares_what_its_tasks_panic_with(self):
+        program = """worker(int d) {
+    if d == 7 { panic("seven") }
+    return d
+}
+noinline ROW step(int d) {
+    apply (sched = Scheduler(threads = 2)) {
+        BODY
+        return err("late")
+    }
+}
+for d in 6..7 {
+    match step(d) {
+        ok(v) => print("ok", v)
+        err(e) => print("err", e)
+        PANIC
+    }
+}
+"""
+        leave = """noinline int err leave(int d) {
+    let t = spawn worker(d)
+    err("early")
+}
+"""
+        handled = 'panic(p) => print("panic", p)'
+        for text, body, failure in ((program, "spawn worker(d)", "late"), (leave + program, "_ = leave(d)", "early")):
+            with self.subTest(body=body):
+                source = text.replace("BODY", body)
+                self.reject(source.replace("ROW", "int err").replace("PANIC", ""),
+                            "'step' can propagate an undeclared outcome, add 'panic'")
+                source, output = source.replace("PANIC", handled), f"err {failure}\npanic seven\n"
+                self.output(source.replace("ROW", "int err panic"), output)
+                self.output(source.replace("ROW ", "").replace('ok(v) => print("ok", v)', ""), output)
+        # A worker that cannot panic leaves the declared row as it is.
+        self.output(program.replace("BODY", "spawn worker(d)").replace('panic("seven")', 'err("seven")')
+                    .replace("ROW", "int err").replace("PANIC", ""), "err late\nerr late\n")
+
     def test_await_parent_reports_unhandled_child_outcome(self):
         self.reject("""
 bad() { panic("child") }
