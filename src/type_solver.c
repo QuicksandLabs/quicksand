@@ -117,8 +117,14 @@ bool type_concrete_subtype(Type from, Type to) {
     from = unqualified(from);
     to = unqualified(to);
     if (from == to || from == NEVER) return true;
-    if (record(from) && record(to))
-        return derives(record(from), record(to)) || unnamed_tuple_target(record(from), record(to));
+    // Upcasting an already borrowed dynamic packet preserves its
+    // receiver and original dispatch identity. This is not a new
+    // receiver borrow or covariance of mutable collection storage.
+    Record *source = record(from), *target = record(to);
+    if (source && target) {
+        if (source->view_of && target->view_of) return derives(source->view_of, target->view_of);
+        return derives(source, target) || unnamed_tuple_target(source, target);
+    }
     if (byte_string(from) && byte_string(to)) return from < to;
     if (from == F32 && to == F64) return true;
     if (!integer(from)) return false;
@@ -464,6 +470,12 @@ static unsigned char *latent_effect_memo(const TypeSolver *s, bool latent) {
     return memo;
 }
 
+static Record *view_list_base(Type type) {
+    if (list_depth(type) != 1 || table_type(type) || pointer_type(type)) return NULL;
+    Record *item = record(element(type));
+    return item ? item->view_of : NULL;
+}
+
 void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId row) {
     unsigned char *memo = latent_effect_memo(s, latent);
     for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
@@ -480,6 +492,22 @@ void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId ro
             if (concrete && !(bound->latent_row_plus_one &&
                 latent_effect_flow(s, bound->latent_row_plus_one - 1, row, memo, 0)))
                 unsupported(bound->site, "unresolved mutable storage type in principal inference");
+        } else if (bound->kind == STORE_VIEW_LIST_BORROW) {
+            // A view-list parameter is read-only in the concrete
+            // checker. Borrowing its packet at an ancestor contract is
+            // different from covariantly assigning mutable list storage.
+            Record *from = view_list_base(value), *to = view_list_base(storage);
+            if (value != NEVER && (!from || !to || !derives(from, to)))
+                error(bound->site, "cannot borrow this dynamic view list as the requested ancestor view list");
+        } else if (bound->kind == STORE_DYNAMIC_BORROW) {
+            // An ordinary object can supply a nominal ancestor view at
+            // the call boundary, without becoming an ABI-identical view
+            // subtype. The concrete borrow checker proves its lifetime.
+            Record *from = record(value), *to = record(storage);
+            if (from && from->view_of) from = from->view_of;
+            if (value != NEVER && (!from || !to || !to->view_of || to->view_of->interface ||
+                (value & TAINT) || !derives(from, to->view_of)))
+                error(bound->site, "cannot borrow %s as %s in principal inference", type_string(value), type_string(storage));
         } else if (bound->kind != STORE_CONVERTIBLE && text_view_type(value) && string(storage) &&
                    !text_view_type(storage)) {
             const char *message = bound->kind == STORE_REASON ? "a string failure requires whole text" :

@@ -635,6 +635,18 @@ static void put_term_argument(Inference *s, Function *f, TypeTermId callee, Prin
         term = formal;
     }
     Type param_type = f->params[position].type;
+    const TypeTerm *source = type_term(s->solver, term);
+    if (view_list(param_type) && !(source->kind == LIST_SHAPE && source->fresh)) {
+        TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[position];
+        type_require_storage(s->solver, term, formal, site, STORE_VIEW_LIST_BORROW);
+        term = formal;
+    }
+    Record *dynamic = record(param_type);
+    if (dynamic && dynamic->view_of && !dynamic->view_of->interface) {
+        TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[position];
+        type_require_storage(s->solver, term, formal, site, STORE_DYNAMIC_BORROW);
+        term = formal;
+    }
     if (linked_pointer(param_type) && !(param_type & OPTIONAL_POINTER)) {
         TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[position];
         term = type_link_presence(s->solver, term, formal, f->module, site);
@@ -5490,7 +5502,8 @@ void principal_type(Program *p, const char *name) {
         printf("\n");
     }
     for (const TypeStore *store = type_stores(s->solver); store; store = store->next) {
-        printf("  store ");
+        printf(store->kind == STORE_VIEW_LIST_BORROW ? "  borrow view list " :
+               store->kind == STORE_DYNAMIC_BORROW ? "  borrow view " : "  store ");
         print_shape(s, store->edge.lower);
         printf(" into ");
         print_shape(s, store->edge.upper);

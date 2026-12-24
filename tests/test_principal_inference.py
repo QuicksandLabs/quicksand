@@ -1096,6 +1096,41 @@ print(ignore("abc"),consume([1,2,3]))
         ):
             self.assertIn(b"cannot discard a linear value",self.report(invalid,"bad",1).stderr)
 
+    def test_dynamic_view_upcasts_preserve_receiver_and_readonly_list_contract(self):
+        source="""
+dyn class A {str name(){return "A"}}
+dyn class B extends A {str name(){return "B"};int age(){return 3}}
+class C extends B {str name(){return "C"};int age(){return 5}}
+show(dyn A x){return x.name()}
+forward(dyn B y){return y.age(),show(y)}
+read_all(list(dyn A) xs){return xs[0].name()}
+forward_all(list(dyn B) xs){return read_all(xs)}
+from_owner(C c){return show(c)}
+c=C()
+b=B()
+dyn B primary=c
+dyn A alias=primary
+print(forward(c),forward(b),primary.age(),alias.name(),forward_all([c,b]),from_owner(c))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"forward: algebraic result (int, str)",report)
+        self.assertIn(b"forward_all: algebraic result str",report)
+        self.assertIn(b"from_owner: algebraic result str",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"(5, C) (3, B) 5 C C C\n")
+        self.assertIn(b"borrow view list",self.report(source,"forward_all").stdout)
+        self.command("build","--no-cache","--no-type-seed")
+        baseline=(self.work/"main").read_bytes()
+        self.command("build","--no-cache","--require-algebraic-result")
+        self.assertEqual((self.work/"main").read_bytes(),baseline)
+        head="dyn class A{}\ndyn class B extends A{int bar(){return 2}}\n"
+        scalar=head+"read(dyn B x){return x.bar()}\nbad(dyn A y){return read(y)}"
+        self.assertIn(b"cannot borrow",self.report(scalar,"bad",1).stderr)
+        owner=head+"read(dyn B x){return x.bar()}\nbad(A y){return read(y)}"
+        self.assertIn(b"cannot borrow",self.report(owner,"bad",1).stderr)
+        lists=head+"read(list(dyn B) xs){return xs[0].bar()}\nbad(list(dyn A) ys){return read(ys)}"
+        self.assertIn(b"cannot borrow this dynamic view list",self.report(lists,"bad",1).stderr)
+
     def test_property_reads_use_the_shared_accessor_contract(self):
         source="""
 interface Measure { int get value() }
