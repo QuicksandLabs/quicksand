@@ -108,7 +108,7 @@ void *worker_map(State *s, size_t bytes) {
     return (void *)(uintptr_t)base;
 }
 
-static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t stack, bool words) {
+static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t stack, bool words, bool marked) {
     size_t data_bytes = sizeof(Worker) + task_payload_bytes(arguments, results, words);
     size_t offset = (data_bytes + GUARD_BYTES - 1) & ~(size_t)(GUARD_BYTES - 1);
     size_t bytes = offset + GUARD_BYTES + STACK_RECOVERY + stack;
@@ -120,7 +120,7 @@ static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t 
     }
     State *root = heap_root(s);
     w->bytes = bytes;
-    w->arguments = arguments | (words ? TASK_WORDS : 0);
+    w->arguments = arguments | (marked ? TASK_WORDS : 0);
     w->results = results;
     w->local.root = root;
 #ifdef QS_NUMA
@@ -147,7 +147,7 @@ static void drop_arguments(Worker *w) {
 
 static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t *handle, const void *input,
                                                                  ThreadEntry entry, uint64_t layout,
-                                                                 const Value *options, bool words) {
+                                                                 const ThreadOptions *options, bool words, bool mixed) {
     if (s->region || s->request || s->authority) return failure(s, E_DENIED);
     unsigned count = task_argument_count((unsigned)layout);
     unsigned results = ((unsigned)layout & ~TASK_WORDS) >> 16;
@@ -155,22 +155,21 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
         return failure(s, E_DENIED);
     size_t stack = layout >> 32;
     uint64_t core = UINT64_MAX;
-    Value name = {0};
+    uint64_t name_bytes = options ? options->name_bytes : 0;
     if (options) {
-        name = options[0];
-        if ((uint64_t)name.length >= NAME_BYTES) return failure(s, E_LONG);
-        for (int64_t i = 0; i < name.length; ++i)
-            if (!data(name)[name.stride * i]) return failure(s, E_ENCODING);
-        if (options[1].bits) stack = options[1].bits;
-        if (options[2].bits != UINT64_C(1) << 32) {
-            core = options[2].bits;
+        if (name_bytes >= NAME_BYTES) return failure(s, E_LONG);
+        for (uint64_t i = 0; i < name_bytes; ++i)
+            if (!options->name[i]) return failure(s, E_ENCODING);
+        if (options->stack) stack = options->stack;
+        if (options->core != UINT64_C(1) << 32) {
+            core = options->core;
             if (core >= THREAD_CORES) return failure(s, E_DENIED);
         }
     }
     if (!stack || stack > MAX_STACK) return failure(s, E_MEMORY);
     stack = (stack + 15) & ~(size_t)15;
     drain_heap(s);
-    Worker *w = workspace(s, count, results, stack, words);
+    Worker *w = workspace(s, count, results, stack, words, mixed && words);
     if (!w) return failure(s, E_MEMORY);
     if (words) {
         const uint64_t *args = input;
@@ -187,7 +186,7 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
         }
         for (unsigned i = 0; i < count; ++i) packet[i] = retain(args[i]);
     }
-    for (int64_t i = 0; i < name.length; ++i) w->name[i] = (char)data(name)[name.stride * i];
+    for (uint64_t i = 0; i < name_bytes; ++i) w->name[i] = (char)options->name[i];
     w->core = (unsigned)core;
     w->entry = entry;
     long status = start_thread(w, (unsigned char *)(void *)w + w->bytes, &w->tid,
@@ -213,13 +212,13 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
 }
 
 int rt_thread_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
-                    const Value *options) {
-    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0);
+                    const ThreadOptions *options) {
+    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true);
 }
 
 int rt_thread_start_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
-                          const Value *options) {
-    return start_worker(s, handle, args, entry, layout, options, true);
+                          const ThreadOptions *options) {
+    return start_worker(s, handle, args, entry, layout, options, true, false);
 }
 
 static inline __attribute__((always_inline)) int collect(State *s, Worker *w, void *out, bool words) {

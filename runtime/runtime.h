@@ -10,6 +10,7 @@
 #include "number_text.h"
 #include "scalar_input.h"
 #include "scalar_cell.h"
+#include "task_layout.h"
 
 typedef struct Allocation Allocation;
 typedef struct Segment Segment;
@@ -160,10 +161,10 @@ typedef int (*TailEntry)(State *, Value *, Value *, Value *);
 typedef int (*WordTailEntry)(State *, uint64_t *, const uint64_t *, uint64_t *);
 
 #ifdef QS_THREADS
-typedef int (*ThreadSpawn)(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const Value *);
-int rt_thread_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const Value *)
+typedef int (*ThreadSpawn)(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
+int rt_thread_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *)
     __attribute__((visibility("hidden")));
-int rt_thread_start_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const Value *)
+int rt_thread_start_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *)
     __attribute__((visibility("hidden")));
 int rt_thread_join(State *, void *, uint64_t *) __attribute__((visibility("hidden")));
 int rt_thread_join_words(State *, void *, uint64_t *) __attribute__((visibility("hidden")));

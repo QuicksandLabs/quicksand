@@ -1304,6 +1304,8 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                 continue;
             }
         }
+        if (!a && b && !c && op->op == THREAD_START && text_argument_member(groups, op->b) &&
+            !text_argument_member(groups, op->b + 1) && !text_argument_member(groups, op->b + 2)) continue;
         if (!a && b && !c && op->op == TABLE_GET && i->typed_table_arguments && i->storage &&
             native_text_key_table_type(native_table_operation(i->storage, op))) continue;
         if (i->typed_product_text && op->op == FINISH && a && !b && !op->native_product_forward && instruction_input_slots(op) == i->results) {
@@ -4630,13 +4632,25 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) {
                 ranges[op->dst].pinned = true;
                 if (op->op == SCHED_OPEN) touch(&ranges[op->a], pc, block, weight, false);
-            } else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) ||
-                       (op->op == THREAD_START && op->callee->thread_word_packet)) {
-                if (op->op == THREAD_START && op->b) pin(ranges, op->b, 3);
-                unsigned outgoing = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
+            } else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) || op->op == THREAD_START) {
+                bool words = op->op == TASK_SPAWN || op->callee->thread_word_packet;
+                unsigned outgoing = words ? (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) : 0;
+                if (op->op == THREAD_START && op->b) {
+                    outgoing += THREAD_OPTIONS_BYTES;
+                    if (whole_text && !op->pins) {
+                        ranges[op->b].text_use = true;
+                        text_slot_width(fn, ranges, op->b, 1);
+                    } else ranges[op->b].pinned = true;
+                    for (int j = 1; j < 3; ++j) {
+                        if (op->pins) ranges[op->b + j].pinned = true;
+                        else touch(&ranges[op->b + j], pc, block, weight, false);
+                    }
+                }
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
-                for (int j = 0; j < op->callee->arguments; ++j)
-                    touch(&ranges[op->a + j], pc, block, weight, false);
+                if (words) {
+                    for (int j = 0; j < op->callee->arguments; ++j)
+                        touch(&ranges[op->a + j], pc, block, weight, false);
+                } else pin(ranges, op->a, call_inputs(op));
                 ranges[op->dst].pinned = true;
             } else if ((op->op == TASK_AWAIT && op->callee->task_word_packet) ||
                        (op->op == THREAD_JOIN && op->callee->thread_word_packet)) {
@@ -6357,8 +6371,10 @@ static void outgoing_frames(Instance *fn) {
         else if ((op->op == ROW_REMOVE || (op->op == ROW_GET && !op->native)) && native_row_home(fn->storage[op->a]))
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0)) +
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
-        else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) ||
-                 (op->op == THREAD_START && op->callee->thread_word_packet))
+        else if (op->op == THREAD_START)
+            bytes = (op->callee->thread_word_packet ? (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) : 0) +
+                    (op->b ? THREAD_OPTIONS_BYTES : 0);
+        else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
         else if (op->dst && ((op->op == TASK_AWAIT && op->callee->task_word_packet && op->callee->results > 1) ||
                             (op->op == THREAD_JOIN && op->callee->thread_word_packet)))

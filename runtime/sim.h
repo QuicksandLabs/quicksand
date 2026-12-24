@@ -21,7 +21,7 @@ int rt_sim_await_raw(State *, Value *, uint64_t *);
 int rt_sim_spawn_words_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, unsigned);
 int rt_sim_await_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
 TaskWord rt_sim_await_word_raw(State *, uint64_t *);
-int rt_sim_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const Value *);
+int rt_sim_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_sim_join(State *, void *, uint64_t *);
 
 #endif

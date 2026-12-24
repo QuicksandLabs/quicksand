@@ -3902,17 +3902,29 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     case THREAD_START: {
         Instance *worker = op->callee;
-        unsigned reserve = 0;
+        unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments) : 0;
+        unsigned reserve = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack || (worker->thread_word_packet && op->pins))
+            fatal("invalid native thread arguments");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
         if (worker->thread_word_packet) {
-            reserve = (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments);
-            if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->pins)
-                fatal("invalid native thread arguments");
-            adjust_frame(e, reserve, true);
-            e->temporary_stack = reserve;
             for (int j = 0; j < worker->arguments; ++j) {
                 load_scalar(e, AX, op->a + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
+            }
+        }
+        if (op->b) {
+            text_span_words(e, op->b, AX, DX);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, arguments);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, DX, arguments + WHOLE_SLOT_SIZE);
+            for (int j = 1; j < 3; ++j) {
+                load_scalar(e, AX, op->b + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, arguments + (unsigned)(j + 1) * WHOLE_SLOT_SIZE);
             }
         }
         location(e, op->token);
@@ -3927,13 +3939,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         word(e, (unsigned)worker->arguments | (worker_packet_results(worker) << 16) |
                 (worker->thread_word_packet ? TASK_WORDS : 0));
         word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
-        if (op->b) address(e, 9, op->b);
-        else encode(e, 0x45, 0x31, 0xc9);
+        if (op->b) {
+            encode(e, 0x4c, 0x8d);
+            address_bytes(e, SP, 9, arguments);
+        } else encode(e, 0x45, 0x31, 0xc9);
         encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
-        if (worker->thread_word_packet) {
-            adjust_frame(e, reserve, false);
-            e->temporary_stack = 0;
-        }
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
         if (op->pins) preserve_pins(e, op->pins, true);
         check(e, op->target);
         return;

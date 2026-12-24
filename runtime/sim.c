@@ -440,16 +440,15 @@ TaskWord rt_sim_await_word_raw(State *s, uint64_t *handle) {
     return (TaskWord){bits, status};
 }
 
-int rt_sim_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const Value *options) {
+int rt_sim_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const ThreadOptions *options) {
     if (!s->simulation) return failure(s, E_DENIED);
     uint64_t limit = layout >> 32;
     if (options) {
-        Value name = options[0];
-        if ((uint64_t)name.length >= 16) return failure(s, E_LONG);
-        for (int64_t j = 0; j < name.length; ++j)
-            if (!unit(name, j)) return failure(s, E_ENCODING);
-        if (options[1].bits) limit = options[1].bits;
-        uint64_t core = options[2].bits;
+        if (options->name_bytes >= 16) return failure(s, E_LONG);
+        for (uint64_t j = 0; j < options->name_bytes; ++j)
+            if (!options->name[j]) return failure(s, E_ENCODING);
+        if (options->stack) limit = options->stack;
+        uint64_t core = options->core;
         if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) return failure(s, E_DENIED);
     }
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);

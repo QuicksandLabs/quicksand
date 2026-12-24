@@ -11,7 +11,18 @@
 
 typedef enum { TASK_REASON_CODES, TASK_REASON_HEADERS, TASK_REASON_VALUES } TaskReasonLayout;
 
-enum { TASK_MAX_WORD_CELLS = 64, THREAD_GROUP_BYTES = 3 * WHOLE_SLOT_SIZE };
+enum { TASK_MAX_WORD_CELLS = 64, THREAD_GROUP_BYTES = 3 * WHOLE_SLOT_SIZE,
+       THREAD_OPTIONS_BYTES = 4 * WHOLE_SLOT_SIZE };
+
+typedef struct {
+    const unsigned char *name;
+    uint64_t name_bytes, stack, core;
+} ThreadOptions;
+
+_Static_assert(sizeof(ThreadOptions) == THREAD_OPTIONS_BYTES &&
+               offsetof(ThreadOptions, name_bytes) == WHOLE_SLOT_SIZE &&
+               offsetof(ThreadOptions, stack) == 2 * WHOLE_SLOT_SIZE &&
+               offsetof(ThreadOptions, core) == 3 * WHOLE_SLOT_SIZE, "native thread options layout");
 
 enum { TASK_RUNTIME_GENERIC, TASK_RUNTIME_MIXED_VALUES, TASK_RUNTIME_MIXED, TASK_RUNTIME_WORD_VALUES,
        TASK_RUNTIME_WORDS, TASK_RUNTIME_HEADERS, TASK_RUNTIME_CODES, TASK_RUNTIME_PRODUCT, TASK_RUNTIME_PRODUCT_CODES, TASK_RUNTIME_PRODUCT_HEADERS, TASK_RUNTIME_COUNT };

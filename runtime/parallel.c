@@ -141,10 +141,10 @@ static int prepare(State *s, unsigned workers, size_t stack, bool pin) {
         }
         if (lane->stack >= stack && (!pin || lane->core == selected)) continue;
         if (lane->stack && retire(s, lane)) return (int)s->tag;
-        Value options[3] = {{0}, {0}, number(selected)};
+        ThreadOptions options = {.core = selected};
         uint64_t input = (uintptr_t)lane;
         uint64_t layout = (uint64_t)stack << 32 | TASK_WORDS | 1;
-        if (s->spawn(s, &lane->handle, &input, (ThreadEntry){.word = parallel_worker}, layout, options))
+        if (s->spawn(s, &lane->handle, &input, (ThreadEntry){.word = parallel_worker}, layout, &options))
             return (int)s->tag;
         lane->core = pin ? (unsigned)selected : UINT32_MAX;
         lane->stack = stack;

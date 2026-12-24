@@ -24,7 +24,7 @@ static void *run(void *arg) {
     return NULL;
 }
 
-static int spawn(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const Value *options) {
+static int spawn(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const ThreadOptions *options) {
     (void)options;
     assert((unsigned)layout == (TASK_WORDS | 1));
     if (started == limit) return failure(s, E_DENIED);

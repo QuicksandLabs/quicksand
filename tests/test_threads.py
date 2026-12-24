@@ -374,6 +374,28 @@ join(t)
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"err at line 3: TooLong", result.stderr)
 
+    def test_native_thread_options_accept_contiguous_names(self):
+        self.source("""
+noinline worker(int n) {return n+1}
+noinline run(int n) {
+    name="worker-"+str(n)
+    t=thread.start(worker,n,name=name[1:7],stack=128KiB)
+    return join(t)
+}
+print(run(7))
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"8\n")
+        self.assertEqual(self.command("run").stdout,b"8\n")
+        self.source(r"""
+noinline worker() { print("unexpected") }
+name="worker"+str(7)+"\0"
+t=thread.start(worker,name=name)
+join(t)
+""")
+        result=self.command("run","--no-cache",status=1)
+        self.assertEqual(result.stdout,b"")
+        self.assertIn(b"InvalidEncoding",result.stderr)
+
     def test_pin_to_allowed_cpu(self):
         cpu = min(os.sched_getaffinity(0))
         self.output(self.worker + f"t = thread.start(square, 7, core = {cpu})\nprint(join(t))", "49\n")

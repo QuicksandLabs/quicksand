@@ -148,9 +148,10 @@ static int sim_inner(State *s, Value *result, Value *args) {
 static int sim_outer(State *s, Value *result, Value *args) {
     uint64_t handle[3] = {UINT64_C(0xfedcba9876543210), 0, UINT64_C(0x123456789abcdef0)};
     if (args->bits % 2) {
-        Value settings[] = {bytes("worker", 6), number(65536), number(args->bits % 16)};
+        ThreadOptions settings = {.name = (const unsigned char *)"worker", .name_bytes = 6,
+                                  .stack = 65536, .core = args->bits % 16};
         uint64_t layout = SIM_ARGUMENT | (UINT64_C(32768) << 32);
-        assert(!rt_sim_start(s, handle + 1, args, (ThreadEntry){.value = sim_inner}, layout, settings));
+        assert(!rt_sim_start(s, handle + 1, args, (ThreadEntry){.value = sim_inner}, layout, &settings));
         assert(!rt_sim_join(s, result, handle + 1));
     } else {
         uint64_t task[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
