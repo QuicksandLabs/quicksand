@@ -4597,7 +4597,8 @@ scan(6, 3)
             asm = self.command("build", "--asm", "--no-cache", target).stdout
             for kind in ("unique_packed", "slice"):
                 for op in ("insert", "remove", "pop", "reverse"):
-                    self.assertIn(f"<rt_{op}_{kind}>".encode(), asm)
+                    home = "packed" if op == "pop" and kind == "unique_packed" else kind
+                    self.assertIn(f"<rt_{op}_{home}>".encode(), asm)
             if level < 4:
                 self.assertEqual(self.command("run", target).stdout, output)
 
