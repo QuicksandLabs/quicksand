@@ -20,3 +20,23 @@ uint64_t rt_native_outcome_extract(State *s, unsigned char *dst, unsigned capaci
     if (item->payload_bytes && dst != packet->data) __builtin_memcpy(dst, packet->data, item->payload_bytes);
     return ((uint64_t)s->tag << 32) | item->payload_type;
 }
+
+int rt_native_outcome_publish(State *s, const NativeDiagnosticPlan *plan, unsigned tag,
+                              const unsigned char *payload, unsigned char *storage) {
+    const NativeDiagnosticAlternative *item = native_outcome_alternative(plan, tag);
+    if (!item) __builtin_trap();
+    NativeDiagnosticPacket *packet = (NativeDiagnosticPacket *)(void *)storage;
+    if (item->payload_bytes && packet->data != payload) __builtin_memcpy(packet->data, payload, item->payload_bytes);
+    s->tag = outcome_tag_family(tag);
+    s->problem = s->tag == PANIC ? P_CUSTOM : E_CUSTOM;
+    replace_reason_payload(&s->reason, reason_native_payload(plan, tag, storage));
+    return (int)s->tag;
+}
+
+int rt_native_diagnostics_transfer(State *s, const NativeDiagnosticTarget *target) {
+    if (s->reason.form == REASON_NATIVE &&
+        (!target || !copy_native_reason(&s->reason, target->primary, target->primary_bytes))) __builtin_trap();
+    if (s->secondary.reason.form == REASON_NATIVE &&
+        (!target || !copy_native_reason(&s->secondary.reason, target->secondary, target->secondary_bytes))) __builtin_trap();
+    return (int)s->tag;
+}

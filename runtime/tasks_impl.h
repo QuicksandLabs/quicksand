@@ -165,8 +165,13 @@ static inline size_t diagnostic_stride(size_t bytes) {
     return ((size_t)bytes + WHOLE_SLOT_SIZE - 1u) & ~(size_t)(WHOLE_SLOT_SIZE - 1u);
 }
 
+static inline size_t task_primary_bytes(const NativeDiagnosticPlan *plan) {
+    size_t bytes = diagnostic_stride(native_diagnostic_bytes(plan->payload_bytes));
+    return bytes < plan->secondary_bytes ? plan->secondary_bytes : bytes;
+}
+
 static inline size_t task_native_bytes(const NativeDiagnosticPlan *plan) {
-    return plan ? diagnostic_stride(native_diagnostic_bytes(plan->payload_bytes)) + diagnostic_stride(plan->secondary_bytes) +
+    return plan ? task_primary_bytes(plan) + diagnostic_stride(plan->secondary_bytes) +
                   4 * diagnostic_stride(plan->scope_bytes) : 0;
 }
 
@@ -181,16 +186,16 @@ static void task_call_native(State *s, Task *task) {
     const NativeDiagnosticPlan *plan = task->outcome;
     unsigned char *packet = task_native_payload(task);
     unsigned char *payload = packet + sizeof(NativeDiagnosticPacket);
-    unsigned char *secondary = packet + diagnostic_stride(native_diagnostic_bytes(plan->payload_bytes));
+    size_t primary_bytes = task_primary_bytes(plan);
+    unsigned char *secondary = packet + primary_bytes;
+    NativeDiagnosticTarget target = {packet, secondary, primary_bytes, plan->secondary_bytes};
     const uint64_t *args = (const uint64_t *)(const void *)task_payload(task);
     uint64_t *out = task_result_word(task);
     NativeOutcomePair result = {0};
     if (plan->register_result) {
-        typedef NativeOutcomePair (*TypedEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *, unsigned char *);
-        result = ((TypedEntry)task->entry.address)(s, out, args, 0, payload, secondary);
+        result = ((NativeDiagnosticRegisterEntry)task->entry.address)(s, out, args, 0, payload, &target);
     } else {
-        typedef unsigned (*TypedEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *, unsigned char *);
-        result.tag = ((TypedEntry)task->entry.address)(s, out, args, 0, payload, secondary);
+        result.tag = ((NativeDiagnosticIndirectEntry)task->entry.address)(s, out, args, 0, payload, &target);
     }
     if (result.tag >= OUTCOME_ERROR_TAG) {
         const NativeDiagnosticAlternative *item = native_outcome_alternative(plan, (unsigned)result.tag);
@@ -226,8 +231,13 @@ static void capture_task_diagnostic(Task *task, State *s) {
     }
     const unsigned char **headers = task_reason_headers(task);
     if (headers) {
+#ifdef QS_TASK_NATIVE_OUTCOMES
+        if (capture_native_reason_header(s->problem, s->reason, headers) &&
+            capture_native_reason_header(s->secondary.problem, s->secondary.reason, headers + 1)) return;
+#else
         if (capture_reason_header(s->problem, s->reason, headers) &&
             capture_reason_header(s->secondary.problem, s->secondary.reason, headers + 1)) return;
+#endif
         headers[0] = headers[1] = NULL;
     } else if (!custom_reason(s->problem) && !custom_reason(s->secondary.problem) &&
                !reason_payload_owns(&s->reason) && !reason_payload_owns(&s->secondary.reason)) return;
@@ -327,7 +337,7 @@ static void task_call(State *s, Task *task, unsigned lane) {
     TaskScope scope = {.pool = task->scope->pool, .lane = lane};
 #ifdef QS_TASK_NATIVE_OUTCOMES
     if (task->outcome) {
-        scope.diagnostics = task_native_payload(task) + diagnostic_stride(native_diagnostic_bytes(task->outcome->payload_bytes)) +
+        scope.diagnostics = task_native_payload(task) + task_primary_bytes(task->outcome) +
                             diagnostic_stride(task->outcome->secondary_bytes);
         scope.diagnostic_stride = diagnostic_stride(task->outcome->scope_bytes);
     }

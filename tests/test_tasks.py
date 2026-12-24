@@ -806,6 +806,143 @@ apply(sched=Scheduler(threads=3)) {
         self.assertEqual(result.stdout, b"")
         self.assertEqual(result.stderr, b"err at line 2: Bad {code=-7}\n")
 
+    def test_native_typed_orphan_promotion_and_secondary_through_call(self):
+        source = """struct Bad { int code }
+struct Other { int code }
+struct Wide { int64 code; int64 extra }
+noinline first(int n) { return err(Bad(n)) }
+noinline second(int n) { return panic(Wide(n,42)) }
+noinline third(int n) { return err(Other(n)) }
+last() { print("finished") }
+noinline collect(int n) {
+    apply(sched=Scheduler(threads=WORKERS)) {
+        spawn first(n)
+        spawn third(n+3)
+        spawn second(n+2)
+        spawn last()
+    }
+}
+collect(7)
+"""
+        for workers in (1, 3):
+            self.source(source.replace("WORKERS", str(workers)))
+            result = self.command("run", status=1)
+            self.assertEqual(result.stdout, b"finished\n")
+            self.assertEqual(result.stderr, b"panic at line 5: Wide {code=9, extra=42}\n"
+                             b"secondary err at line 4: Bad {code=7}\nadditional cleanup failures\n")
+
+    def test_native_typed_orphan_during_guaranteed_parent_failure(self):
+        self.source("""struct Bad { int code }
+noinline first(int n) { return err(Bad(n)) }
+void err(OutOfMemory | Denied) panic main() {
+    apply(sched=Scheduler(threads=3)) {
+        spawn first(7)
+        panic("parent")
+    }
+}
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stderr, b"panic at line 6: parent\nsecondary err at line 2: Bad {code=7}\n")
+        self.source("""struct First { int code }
+struct Second { int64 code; int64 extra }
+noinline child(int n) { return panic(Second(n,42)) }
+apply(sched=Scheduler(threads=3)) {
+    spawn child(9)
+    err(First(17))
+}
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stderr, b"panic at line 3: Second {code=9, extra=42}\n"
+                         b"secondary err at line 6: First {code=17}\n")
+
+    def test_native_typed_nested_task_completion_and_propagation(self):
+        source = """struct Bad { int code }
+noinline child(int n) { if n<0 { return err(Bad(n)) }; return n }
+noinline worker(int n) { CHILD }
+apply(sched=Scheduler(threads=3)) {
+    for n in [-2,4] {
+        a=spawn worker(n)
+        match await a { ok(v)=>print(v) err(Bad b)=>print("child",b.code) }
+    }
+}
+"""
+        for body, expected in (("spawn child(n); return n+1", b"child -2\n5\n"),
+                               ("a=spawn child(n); return await a", b"child -2\n4\n")):
+            self.source(source.replace("CHILD", body))
+            self.assertEqual(self.command("run", "--no-cache").stdout, expected)
+            self.assertEqual(self.command("run").stdout, expected)
+
+    def test_native_typed_and_legacy_reason_arms(self):
+        source = """struct Bad { int code }
+noinline worker(int n) {
+    if n<0 {return err(Bad(n))}
+    if n==0 {return err("legacy")}
+    return n
+}
+apply(sched=Scheduler(threads=3)) {
+    for n in [-3,0,7] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>print(v)
+            err(Bad b)=>print(b.code)
+            err(reason)=>print(reason)
+        }
+    }
+}
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"-3\nlegacy\n7\n")
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(source.replace("            err(Bad b)=>print(b.code)\n", ""),
+                    "an untyped family binding over typed outcome alternatives")
+
+    def test_native_typed_nested_secondary_and_root_success(self):
+        self.source("""struct Bad { int code }
+struct Wide { int64 code; int64 extra }
+noinline first(int n) { return err(Bad(n)) }
+noinline second(int n) { return panic(Wide(n,42)) }
+noinline worker(int n) { spawn first(n); spawn second(n+2); return 7 }
+apply(sched=Scheduler(threads=3)) {
+    a=spawn worker(7)
+    print(await a)
+}
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stderr, b"panic at line 4: Wide {code=9, extra=42}\n"
+                         b"secondary err at line 3: Bad {code=7}\n")
+        self.source("""struct Bad { int code }
+noinline worker(int n) { if n<0 {return err(Bad(n))}; return n }
+int err main() {
+    apply(sched=Scheduler(threads=3)) {
+        a=spawn worker(-3)
+        match await a { ok(v)=>print(v) err(Bad b)=>print(b.code) }
+    }
+    return 7
+}
+""")
+        result = self.command("run", status=7)
+        self.assertEqual(result.stdout, b"-3\n")
+        self.assertEqual(result.stderr, b"")
+
+    def test_native_typed_await_with_fallible_linear_cleanup(self):
+        self.source("""linear(close,fail=rollback) struct Ticket { int id }
+close(Ticket t) { _ = destruct t }
+rollback(Ticket t) { _ = destruct t; panic("cleanup") }
+struct Bad { int code }
+noinline worker(int n) { if n<0 {return err(Bad(n))}; return n }
+noinline attempt(int n) {
+    t=Ticket(n)
+    apply(sched=Scheduler(threads=3)) {
+        a=spawn worker(n)
+        await a
+    }
+    close(t)
+}
+attempt(-7)
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stderr, b"panic at line 3: cleanup\nsecondary err at line 5: Bad {code=-7}\n")
+
     def test_none(self):
         self.output("""
 select(int x) { if x < 0 { none }; return x }
@@ -842,6 +979,21 @@ print("unreached")
         result = self.command("run", status=1)
         self.assertEqual(result.stdout, b"last\n")
         self.assertIn(b"panic at line 3: second failure\nsecondary err at line 2: first failure", result.stderr)
+
+    def test_cleanup_promotion_keeps_original_error_not_earlier_secondary(self):
+        self.source("""
+first(int n) { err("original "+str(n)) }
+middle(int n) { err("middle "+str(n)) }
+last(int n) { panic("final "+str(n)) }
+apply(sched=Scheduler(threads=3)) {
+    spawn first(7)
+    spawn middle(8)
+    spawn last(9)
+}
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stderr, b"panic at line 4: final 9\n"
+                         b"secondary err at line 2: original 7\nadditional cleanup failures\n")
 
     def test_parent_failure_drains_tasks(self):
         self.source("""

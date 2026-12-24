@@ -631,7 +631,7 @@ static void check_values(State *s) {
 }
 
 static NativeOutcomePair native_register_worker(State *s, uint64_t *out, const uint64_t *args,
-                                                 uint64_t unused, unsigned char *payload, unsigned char *secondary) {
+                                                 uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
     (void)unused;
     (void)payload;
@@ -642,7 +642,7 @@ static NativeOutcomePair native_register_worker(State *s, uint64_t *out, const u
 }
 
 static unsigned native_indirect_worker(State *s, uint64_t *out, const uint64_t *args,
-                                        uint64_t unused, unsigned char *payload, unsigned char *secondary) {
+                                        uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
     (void)unused;
     (void)secondary;
@@ -653,7 +653,7 @@ static unsigned native_indirect_worker(State *s, uint64_t *out, const uint64_t *
 }
 
 static NativeOutcomePair native_nested_worker(State *s, uint64_t *out, const uint64_t *args,
-                                               uint64_t unused, unsigned char *payload, unsigned char *secondary) {
+                                               uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
     (void)unused;
     (void)payload;

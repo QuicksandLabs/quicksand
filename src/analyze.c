@@ -1,5 +1,6 @@
 #include "check.h"
 #include "task_layout.h"
+#include "native_outcome.h"
 #include "text_call_loan.h"
 #include "unit.h"
 #include "pointers.h"
@@ -482,6 +483,89 @@ static void check_outcomes(Program *program) {
     }
 }
 
+static unsigned diagnostic_row_stride(OutcomeRow row) {
+    size_t bytes = 0;
+    for (size_t j = 0; j < row.count; ++j) {
+        Type type = row.items[j].payload;
+        if (!type) continue;
+        size_t n = native_diagnostic_bytes(native_outcome_payload_layout(type).bytes);
+        if (n > bytes) bytes = n;
+    }
+    if (bytes > MAX_STACK - 15u) fatal("native diagnostic exceeds the stack ceiling");
+    return (unsigned)((bytes + 15u) & ~(size_t)15u);
+}
+
+static unsigned diagnostic_worker_stride(Instance *worker) {
+    unsigned size = diagnostic_row_stride(worker->outcome_result);
+    if (typed_outcome_return(worker) && !size) size = diagnostic_row_stride(worker->function->outcome_row);
+    if (worker->diagnostic_stride > size) size = worker->diagnostic_stride;
+    if (worker->diagnostic_scope_stride > size) size = worker->diagnostic_scope_stride;
+    return size;
+}
+
+static void select_task_diagnostics(Program *program) {
+    size_t budget = 50000000;
+    bool changed;
+    do {
+        changed = false;
+        for (Instance *i = program->instances; i; i = i->next) {
+            unsigned own = diagnostic_row_stride(i->outcome_active);
+            unsigned stride = i->diagnostic_stride, scope = i->diagnostic_scope_stride;
+            if (has_pending_tasks(i)) {
+                ThreadGroup *group = inherited_tasks(i);
+                for (unsigned j = 0; j < group->count; ++j) {
+                    if (!budget--) error(i->function->name, "native diagnostic analysis limit reached");
+                    unsigned size = diagnostic_worker_stride(group->entries[j]);
+                    if (size > scope) scope = size;
+                }
+            }
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && own > stride) stride = own;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (op->inactive && op->op != SCHED_CLOSE && op->op != SCHED_OPEN) continue;
+                if (op->op == INVOKE || op->op == TASK_AWAIT || op->op == SCHED_CLOSE || op->op == SCHED_OPEN) {
+                    unsigned size = 0;
+                    size_t targets = op->op == SCHED_OPEN ? op->group->count : target_count(op);
+                    for (size_t j = 0; j < targets; ++j) {
+                        if (!budget--) error(op->token, "native diagnostic analysis limit reached");
+                        Instance *callee = op->op == SCHED_OPEN ? op->group->entries[j] : target_at(op, j);
+                        unsigned n = op->op == INVOKE ? callee->diagnostic_stride : diagnostic_worker_stride(callee);
+                        if (n > size) size = n;
+                    }
+                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN) && op->group->count && own > stride) stride = own;
+                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN) && size > op->group->diagnostic_stride)
+                        op->group->diagnostic_stride = size;
+                    if (size) {
+                        if (own > stride) stride = own;
+                        if (size > stride) stride = size;
+                        if (op->op == TASK_AWAIT) {
+                            size_t result_bytes = (size_t)op->callee->results * WHOLE_SLOT_SIZE;
+                            if (result_bytes > stride) stride = (unsigned)((result_bytes + 15u) & ~(size_t)15u);
+                        }
+                    }
+                }
+            }
+            if (stride != i->diagnostic_stride || scope != i->diagnostic_scope_stride) {
+                i->diagnostic_stride = stride;
+                i->diagnostic_scope_stride = scope;
+                changed = true;
+            }
+        }
+    } while (changed);
+    for (Instance *i = program->instances; i; i = i->next) {
+        if (i->diagnostic_stride && (i->tail_slots || i->tail_loop || i->exported || i->external_variant ||
+                                     i->entry_dispatch || i->pin_slots || i->function->inlining == INLINE_CALL))
+            unsupported(i->function->name, "native diagnostic output in this constrained entry");
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup && r->cleanup->diagnostic_stride)
+                unsupported(r->name, "typed diagnostic output from failure destroyer");
+        for (Instruction *op = i->first; op; op = op->next)
+            if ((op->op == THREAD_START || op->op == PAR_FOR) && op->callee->diagnostic_stride)
+                unsupported(op->token, "native typed diagnostic across OS thread entry");
+            else if (i->diagnostic_stride && op->tail) unsupported(op->token, "native typed diagnostic across tail transfer");
+    }
+}
+
 static void prepare_outcome_layout(Program *program, Instance *i) {
     if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 ||
         i->pin_slots || i->thread_entry || i->external_variant ||
@@ -712,6 +796,7 @@ void analyze(Program *program) {
         if (program->has_native_task_outcomes) {
             connect_tasks(program);
             propagate_task_outcomes(program);
+            select_task_diagnostics(program);
             parallel(program, prepare_outcome_layout);
 
         }
@@ -739,8 +824,10 @@ void analyze(Program *program) {
                 for (Instruction *op = i->first; op; op = op->next) {
                     if (op->op == TASK_SPAWN && (!op->callee->task_word_packet || sim_threads(i)))
                         unsupported(op->token, "typed task outcomes require native word workers on the real scheduler");
-                    if (op->op == SCHED_CLOSE && op->group->count)
-                        unsupported(op->token, "typed task outcome across an orphan scheduler drain");
+                    if (op->op == TASK_AWAIT && op->callee->typed_text_unique_result &&
+                        (typed_outcome_return(op->callee) || op->callee->diagnostic_stride || op->callee->diagnostic_scope_stride))
+                        unsupported(op->token, "owned task results with native typed diagnostics");
+
                 }
             program->task_word_packets = TASK_RUNTIME_NATIVE_OUTCOMES;
         }

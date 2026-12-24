@@ -467,6 +467,8 @@ static inline bool custom_reason(unsigned problem) {
 }
 
 Value rt_reason_view(unsigned problem, const ReasonPayload *payload);
+Value rt_reason_view_native_checked(unsigned problem, const ReasonPayload *payload);
+void rt_report_reason_native_checked(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload);
 #define reason_view rt_reason_view
 
 unsigned quota_bound(const char *quota, const char *period, unsigned limit);
@@ -554,6 +556,8 @@ TaskWord rt_task_await_native_word_raw(State *, uint64_t *);
 int rt_task_await_native_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
 int rt_task_await_native_unique_text_raw(State *, unsigned char **, uint64_t *);
 uint64_t rt_native_outcome_extract(State *, unsigned char *, unsigned);
+int rt_native_outcome_publish(State *, const NativeDiagnosticPlan *, unsigned, const unsigned char *, unsigned char *);
+int rt_native_diagnostics_transfer(State *, const NativeDiagnosticTarget *);
 int rt_task_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_await_native_outcome_raw(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *, unsigned);
 int rt_task_spawn_typed_mixed_raw(State *, uint64_t *, Value *, Entry, unsigned);

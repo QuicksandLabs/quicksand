@@ -210,12 +210,14 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
         fatal("native code reason span escaped code-only image proof");
     if (live[image->helpers[rt_catch_static_header_span]] && !runtime_reason_static_headers_only(outside,generic,owned_header))
         fatal("native static reason span escaped immutable header image proof");
-    if (!runtime_reason_headers_only(outside, generic)) return NULL;
+    bool native = program->has_native_task_outcomes;
+    if (!native && !runtime_reason_headers_only(outside, generic)) return NULL;
     const unsigned pairs[][2] = {
-        {rt_fail_code, codes ? rt_fail_code_only : rt_fail_code},
-        {rt_release_reason_payload, owned_header ? rt_release_reason_header : rt_release_reason_code},
-        {rt_reason_view, codes ? rt_reason_view_code : rt_reason_view_header},
-        {rt_report_reason, codes ? rt_report_code : rt_report_header}
+        {rt_fail_code, !native && codes ? rt_fail_code_only : rt_fail_code},
+        {rt_release_reason_payload, native ? rt_release_reason_payload :
+            owned_header ? rt_release_reason_header : rt_release_reason_code},
+        {rt_reason_view, native ? rt_reason_view_native_checked : codes ? rt_reason_view_code : rt_reason_view_header},
+        {rt_report_reason, native ? rt_report_reason_native_checked : codes ? rt_report_code : rt_report_header}
     };
     unsigned *redirect = allocate(image->count * sizeof(*redirect));
     bool any = false;
@@ -622,7 +624,7 @@ static bool saved_result_register(Instance *i, bool leaf) {
 static unsigned frame_header(Instance *i, bool leaf) {
     if (i->outcome_leaf || (leaf && register_cell_leaf(i))) return 0; // no calls or alignment-sensitive spills
     return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, !saved_result_register(i, leaf)) +
-           (i->tail_slots ? 16 : 0) + (typed_outcome_indirect(i) ? 16 : 0);
+           (i->tail_slots ? 16 : 0) + (typed_outcome_indirect(i) ? 16 : 0) + (i->diagnostic_stride ? 16 : 0);
 }
 
 static bool saved_frame_base(const Instance *i) {
@@ -1141,7 +1143,29 @@ static void finish_typed_call(Encoder *e, Instruction *op) {
  * offsets. The caller owns the destination; the current frame has one
  * aligned scratch union for the alternatives its operations may produce.
  * The tag is a 16-bit row-local index, not a runtime type or ownership tag. */
-static Buffer native_outcome_plan(Instance *i);
+typedef struct DiagnosticLiteral {
+    Instance *instance;
+    size_t offset;
+    bool active;
+    struct DiagnosticLiteral *next;
+} DiagnosticLiteral;
+
+static Buffer native_outcome_plan(Instance *i, bool active);
+
+static void native_plan_address(Encoder *e, unsigned reg, Instance *i, bool active) {
+    DiagnosticLiteral *literal = e->diagnostic_plans;
+    while (literal && (literal->instance != i || literal->active != active)) literal = literal->next;
+    if (!literal) {
+        Buffer plan = native_outcome_plan(i, active);
+        padding(&e->data, _Alignof(NativeDiagnosticPlan));
+        literal = allocate(sizeof(*literal));
+        *literal = (DiagnosticLiteral){.instance = i, .offset = e->data.size, .active = active,
+                                        .next = e->diagnostic_plans};
+        e->diagnostic_plans = literal;
+        append(&e->data, plan.data, plan.size);
+    }
+    text_reference(e, reg, literal->offset);
+}
 
 static OutcomeRow native_outcome_result(Instance *i) {
     return i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
@@ -1253,14 +1277,51 @@ static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relati
     }
 }
 
+static void initialize_diagnostic_destination(Encoder *e) {
+    Instance *i = e->function;
+    frame_access(e, 0x8d, AX, i->diagnostic_offset);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset);
+    frame_access(e, 0x8d, AX, i->diagnostic_offset + i->diagnostic_stride);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 8);
+    load_constant(e, AX, i->diagnostic_stride);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 16);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 24);
+}
+
+static void diagnostic_destination(Encoder *e, unsigned reg) {
+    if (!e->function->diagnostic_stride) fatal("native diagnostic caller lacks a destination");
+    frame_access(e, 0x8d, reg, e->function->diagnostic_target_offset);
+}
+
+static void publish_active_outcome(Encoder *e, Instruction *op) {
+    runtime_context(e, op);
+    native_plan_address(e, SI, e->function, true);
+    load_outcome_tag(e, DX);
+    frame_access(e, 0x8d, CX, e->function->outcome_payload_offset);
+    frame_access(e, 0x8d, 8, e->function->diagnostic_offset);
+    invoke_helper(e, op, rt_native_outcome_publish);
+}
+
+static void publish_called_outcome(Encoder *e, Instruction *op) {
+    if (!e->function->diagnostic_stride) return;
+    Label *ready = allocate(sizeof(Label));
+    load_outcome_tag(e, CX);
+    encode(e, 0x85, 0xc9);
+    branch(e, 0x84, ready);
+    publish_active_outcome(e, op);
+    mark(e, ready);
+}
+
 static void typed_call_destination(Encoder *e, Instance *callee) {
+    if (callee->diagnostic_stride) diagnostic_destination(e, 9);
     if (!typed_outcome_return(callee)) return;
     if (!e->function->outcome_active.count) fatal("typed call lacks caller-owned native payload storage");
     store_outcome_tag(e, 0);
     if (typed_outcome_indirect(callee)) frame_access(e, 0x8d, 8, e->function->outcome_payload_offset);
 }
 
-static void typed_call_tag(Encoder *e, Instance *callee) {
+static void typed_call_tag(Encoder *e, Instruction *op) {
+    Instance *callee = op->callee;
     if (!typed_outcome_return(callee)) return;
     OutcomeRow row = native_outcome_result(callee);
     Label *done = allocate(sizeof(Label));
@@ -1291,6 +1352,7 @@ static void typed_call_tag(Encoder *e, Instance *callee) {
             }
         }
         mark(e, done);
+        publish_called_outcome(e, op);
         return;
     }
     for (size_t j = 0; j < row.count; ++j) {
@@ -1322,37 +1384,21 @@ static void typed_call_tag(Encoder *e, Instance *callee) {
     // A high-bit tag from a typed entry must belong to its declared row.
     encode(e, 0x0f, 0x0b);
     mark(e, done);
+    publish_called_outcome(e, op);
 }
 
-static void typed_task_await(Encoder *e, Instruction *op) {
+static void remap_native_diagnostic(Encoder *e, Instruction *op) {
     Instance *i = e->function;
-    unsigned results = worker_packet_results(op->callee);
-    if (!i->diagnostic_stride || results > 1) fatal("invalid native typed await layout");
+    if (!i->outcome_active.count) return;
     store_outcome_tag(e, 0);
-    frame_access(e, 0x8d, AX, i->diagnostic_offset);
-    frame_access(e, 0x89, AX, i->diagnostic_target_offset);
-    load_constant(e, AX, 0);
-    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 8);
-    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 24);
-    load_constant(e, AX, i->diagnostic_stride);
-    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 16);
-    location(e, op->token);
-    runtime_context(e, op);
-    if (results) frame_access(e, 0x8d, SI, i->diagnostic_offset);
-    else load_constant(e, SI, 0);
-    address(e, DX, op->a);
-    frame_access(e, 0x8d, CX, i->diagnostic_target_offset);
-    load_constant(e, 8, results);
-    invoke_helper(e, op, rt_task_await_native_outcome_raw);
-    Label *success = allocate(sizeof(Label)), *failure = allocate(sizeof(Label));
-    encode(e, 0x85, 0xc0);
-    branch(e, 0x84, success);
-    runtime_context(e, op);
+    if (op) runtime_context(e, op); else context(e);
     frame_access(e, 0x8d, SI, i->outcome_payload_offset);
     load_constant(e, DX, i->diagnostic_raw_bytes);
-    invoke_helper(e, op, rt_native_outcome_extract);
+    if (op) invoke_helper(e, op, rt_native_outcome_extract);
+    else helper(e, rt_native_outcome_extract);
+    Label *mapped = allocate(sizeof(Label));
     encode(e, 0x48, 0x85, 0xc0);
-    branch(e, 0x84, failure);
+    branch(e, 0x84, mapped);
     for (size_t j = 0; j < i->outcome_active.count; ++j) {
         OutcomeAlternative item = i->outcome_active.items[j];
         if (!item.payload) continue;
@@ -1361,17 +1407,43 @@ static void typed_task_await(Encoder *e, Instruction *op) {
         encode(e, 0x48, 0x39, 0xc8);
         branch(e, 0x85, next);
         store_outcome_tag(e, active_outcome_tag(e, item.family, item.payload));
-        branch(e, 0, failure);
+        branch(e, 0, mapped);
         mark(e, next);
     }
     encode(e, 0x0f, 0x0b);
-    mark(e, failure);
+    mark(e, mapped);
+    state_operand(e, 0x8b, AX, 0);
+}
+
+static bool native_task_diagnostics(Instance *worker) {
+    return typed_outcome_return(worker) || worker->diagnostic_stride || worker->diagnostic_scope_stride;
+}
+
+static void typed_task_await(Encoder *e, Instruction *op) {
+    Instance *i = e->function;
+    unsigned results = worker_packet_results(op->callee);
+    if (!i->diagnostic_stride || (size_t)results * WHOLE_SLOT_SIZE > i->diagnostic_stride)
+        fatal("invalid native typed await layout");
+    if (typed_outcome_frame(i)) store_outcome_tag(e, 0);
+    location(e, op->token);
+    runtime_context(e, op);
+    diagnostic_destination(e, CX);
+    if (results) frame_access(e, 0x8d, SI, i->diagnostic_offset);
+    else load_constant(e, SI, 0);
+    address(e, DX, op->a);
+    load_constant(e, 8, results);
+    invoke_helper(e, op, rt_task_await_native_outcome_raw);
+    Label *success = allocate(sizeof(Label));
+    encode(e, 0x85, 0xc0);
+    branch(e, 0x84, success);
+    remap_native_diagnostic(e, op);
     branch(e, 0, op->target);
     mark(e, success);
-    if (op->dst && results) {
-        frame_access(e, 0x8b, AX, i->diagnostic_offset);
-        store_scalar(e, op->dst, AX);
-    }
+    if (op->dst)
+        for (unsigned j = 0; j < results; ++j) {
+            frame_access(e, 0x8b, AX, i->diagnostic_offset + j * WHOLE_SLOT_SIZE);
+            store_scalar(e, op->dst + (int)j, AX);
+        }
 }
 
 static void typed_register_success(Encoder *e, Instruction *op) {
@@ -3556,7 +3628,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             move_outcome_fields(e, payload, op->a, 0, PAYLOAD_FROM_SLOTS);
             store_outcome_tag(e, active_outcome_tag(e, typed_outcome_family(op), payload));
-            signal_failure(e, op, (Reason)(uint32_t)op->imm);
+            if (e->function->diagnostic_stride) {
+                location(e, op->token);
+                publish_active_outcome(e, op);
+                branch(e, 0, op->target);
+            } else signal_failure(e, op, (Reason)(uint32_t)op->imm);
             return;
         }
         if (op->a && (op->imm == P_CUSTOM || op->imm == E_CUSTOM)) {
@@ -3915,8 +3991,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             } else {
                 load_constant(e, CX, (unsigned)op->imm);
                 if (e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES) {
-                    load_constant(e, 8, 0);
-                    load_constant(e, 9, 0);
+                    if (op->group->diagnostic_stride) frame_access(e, 0x8d, 8, op->group->diagnostic_offset);
+                    else load_constant(e, 8, 0);
+                    load_constant(e, 9, op->group->diagnostic_stride);
                 }
             }
             invoke_helper(e, op, simulated ? rt_sim_open : task->open);
@@ -3925,12 +4002,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             runtime_context(e, op);
             address(e, SI, op->dst);
             invoke_helper(e, op, simulated ? rt_sim_close : task->close);
+            if (!simulated && e->function->diagnostic_stride) {
+                Label *ready = allocate(sizeof(Label));
+                encode(e, 0x85, 0xc0);
+                branch(e, 0x84, ready);
+                remap_native_diagnostic(e, op);
+                mark(e, ready);
+            }
         }
         check(e, op->target);
         return;
     }
     case TASK_AWAIT: {
-        if (typed_outcome_return(op->callee)) { typed_task_await(e, op); return; }
+        if (native_task_diagnostics(op->callee)) { typed_task_await(e, op); return; }
         if (!op->callee->task_word_packet) break;
         if (!e->function->storage[op->a].raw_handle) fatal("boxed task handle reached native await");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
@@ -4003,7 +4087,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case TASK_SPAWN: {
         Instance *worker = op->callee;
         unsigned layout = (unsigned)worker->arguments | (worker_packet_results(worker) << 16);
-        bool typed_failure = typed_outcome_return(worker);
+        bool typed_failure = native_task_diagnostics(worker);
         if (typed_failure) layout |= TASK_STATE | TASK_LAYOUT_REASON_VALUES;
         else if (worker->task_word_packet && worker->task_reason_values)
             layout |= worker->task_reason_owned ? TASK_LAYOUT_REASON_VALUES : TASK_LAYOUT_REASON_HEADERS;
@@ -4056,8 +4140,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, 9, stack);
         }
         if (typed_failure) {
-            Buffer plan = native_outcome_plan(worker);
-            literal_address(e, 9, (const char *)plan.data, plan.size);
+            native_plan_address(e, 9, worker, false);
         } else if (!simulated && (e->word_tasks == TASK_RUNTIME_TYPED_DROPS ||
                            e->word_tasks == TASK_RUNTIME_WORD_TYPED_DROPS ||
                            e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES) && worker->task_word_packet) {
@@ -4217,7 +4300,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (typed_register_packet(e, op)) {
                 typed_call_destination(e, op->callee);
                 call_instance(e, op->callee);
-                typed_call_tag(e, op->callee);
+                typed_call_tag(e, op);
                 finish_typed_call(e, op);
                 typed_register_success(e, op);
                 return;
@@ -4318,7 +4401,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
             if (op->pins && !product) preserve_pins(e, op->pins, true);
-            typed_call_tag(e, op->callee);
+            typed_call_tag(e, op);
             finish_typed_call(e, op);
             typed_register_success(e, op);
             return;
@@ -4336,7 +4419,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x48, 0x01, 0xc8, 0xff, 0xd0);
         } else call_instance(e, op->callee);
         if (op->pins) preserve_pins(e, op->pins, true);
-        typed_call_tag(e, op->callee);
+        typed_call_tag(e, op);
         check(e, op->target);
         if (op->callee->native_frame_register_result && op->dst)
             store_scalar(e, op->dst, DX);
@@ -4757,6 +4840,10 @@ static void function(Encoder *e, Instance *i) {
             address_bytes(e, SP, 8, FRAME_HEADER);
         }
         if (i->tail_slots) encode(e, 0x48, 0x89, 0x4c, 0x24, FRAME_HEADER);
+        if (i->diagnostic_stride) {
+            encode(e, 0x4c, 0x89);
+            address_bytes(e, SP, 9, FRAME_HEADER + (typed_outcome_indirect(i) ? 16 : 0));
+        }
         encode(e, 0x48, 0x89, 0xe2);
         if (f->heap || f->stack || f->recursion) {
             encode(e, 0x48, 0x8d, 0x0d);
@@ -4845,6 +4932,7 @@ static void function(Encoder *e, Instance *i) {
         }
     }
     if (typed_outcome_frame(i)) store_outcome_tag(e, 0);
+    if (i->diagnostic_stride) initialize_diagnostic_destination(e);
     if (e->coverage) cover_entry(e);
     operations(e, i);
     mark(e, e->leave);
@@ -4958,6 +5046,16 @@ static void function(Encoder *e, Instance *i) {
                 load_constant(e, CX, i->whole_slots);
                 helper(e, e->cleanup ? rt_leave_whole : rt_leave_whole_plain);
             } else helper(e, e->cleanup ? rt_leave : rt_leave_plain);
+        }
+        if (i->diagnostic_stride) {
+            Label *ready = allocate(sizeof(Label));
+            encode(e, 0x85, 0xc0);
+            branch(e, 0x84, ready);
+            context(e);
+            frame_access(e, 0x8b, SI, i->frame_bytes + FRAME_HEADER + (typed_outcome_indirect(i) ? 16 : 0));
+            helper(e, rt_native_diagnostics_transfer);
+            if (typed_outcome_return(i)) remap_native_diagnostic(e, NULL);
+            mark(e, ready);
         }
         typed_outcome_exit(e, i);
         if ((i->typed_plain_packet || i->native_frame_register_result) && i->typed_register_result)
@@ -5341,15 +5439,24 @@ static unsigned root_payload_bytes(Instance *i) {
 }
 
 static unsigned root_stack_extra(Instance *i) {
-    if (!typed_outcome_indirect(i)) return 0;
-    return (unsigned)((native_diagnostic_bytes(root_payload_bytes(i)) + STACK_GRANULE - 1u) & ~(size_t)(STACK_GRANULE - 1u));
+    size_t bytes = i->diagnostic_stride ? 2 * (size_t)i->diagnostic_stride :
+                   typed_outcome_indirect(i) ? native_diagnostic_bytes(root_payload_bytes(i)) : 0;
+    if (bytes > MAX_STACK) error(i->function->name, "root native diagnostics exceed the stack ceiling");
+    return (unsigned)((bytes + STACK_GRANULE - 1u) & ~(size_t)(STACK_GRANULE - 1u));
 }
 
-static Buffer native_outcome_plan(Instance *i) {
-    OutcomeRow row = native_outcome_result(i);
+static Buffer native_outcome_plan(Instance *i, bool active) {
+    OutcomeRow row = active ? i->outcome_active : native_outcome_result(i);
+    unsigned payload = 0;
+    for (size_t j = 0; j < row.count; ++j) {
+        if (!row.items[j].payload) continue;
+        unsigned bytes = native_outcome_payload_layout(row.items[j].payload).bytes;
+        if (bytes > payload) payload = bytes;
+    }
     size_t count = 0;
     for (size_t j = 0; j < row.count; ++j) count += row.items[j].payload != 0;
-    NativeDiagnosticPlan plan = {.payload_bytes = root_payload_bytes(i), .stack_extra = root_stack_extra(i),
+    NativeDiagnosticPlan plan = {.payload_bytes = payload, .stack_extra = active ? 0 : root_stack_extra(i),
+                           .secondary_bytes = i->diagnostic_stride, .scope_bytes = i->diagnostic_scope_stride,
                            .success_type = unit_storage(i->result),
                            .count = (uint16_t)count, .register_result = i->outcome_register};
     Buffer blob = {0};
@@ -5405,7 +5512,7 @@ static unsigned launch_profile(Program *p) {
         if (i->stack_bound > peak) peak = i->stack_bound;
     }
     unsigned size = ((unsigned)peak + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
-    if (p->main && typed_outcome_return(p->main)) {
+    if (p->main && (typed_outcome_return(p->main) || p->main->diagnostic_stride)) {
         unsigned extra = root_stack_extra(p->main);
         if (extra > MAX_STACK || size > MAX_STACK - extra)
             error(p->main->function->name, "root typed outcome and native frames exceed the stack ceiling");
@@ -5458,12 +5565,11 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         entry_address(e, i);
     }
     bool controlled = p->trials && f->test;
-    bool typed_root = typed_outcome_return(i);
+    bool typed_root = typed_outcome_return(i) || i->diagnostic_stride;
     if (typed_root) {
         if (i != p->main || controlled || e->reads_cpu)
             unsupported(f->name, "typed outcome in this test or CPU-dispatched launcher");
-        Buffer plan = native_outcome_plan(i);
-        literal_address(e, SI, (const char *)plan.data, plan.size);
+        native_plan_address(e, SI, i, false);
     } else if (controlled) {
         TrialHeader header = trial_header(p, i);
         literal_address(e, 6, (const char *)&header, sizeof(header));
@@ -5735,7 +5841,7 @@ Buffer executable(Program *p) {
     }
     const RuntimeImage *image = runtime_image(&e);
     if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
-    unsigned entry_helper = p->main && typed_outcome_return(p->main) ? rt_typed_launch :
+    unsigned entry_helper = p->main && (typed_outcome_return(p->main) || p->main->diagnostic_stride) ? rt_typed_launch :
                             p->trials ? trial_helper(&e) : launch_helper(&e, p->main && p->main->typed_plain_packet);
     unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
     unsigned start_helper = slots ? rt_target_startup : rt_startup;

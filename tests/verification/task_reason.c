@@ -87,7 +87,7 @@ int main(void) {
     payload = reason_native_payload(plan, tag, packet_bytes);
     assert(payload.form == REASON_NATIVE && payload.address == packet_bytes && !payload.view_owner && !payload.count_or_owned);
     assert(!reason_payload_owner(&payload) && !reason_payload_owns(&payload));
-    assert(!capture_reason_header(E_CUSTOM, payload, &header) && !header);
+    assert(!capture_native_reason_header(E_CUSTOM, payload, &header) && !header);
     const NativeDiagnosticAlternative *native = native_reason_packet(payload)->alternative;
     assert(native && native->payload_type == 256u + tag - OUTCOME_ERROR_TAG && native->payload_bytes == 8);
     assert(native_diagnostic_plan(native) == plan);

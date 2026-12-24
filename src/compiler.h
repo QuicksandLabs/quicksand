@@ -316,7 +316,7 @@ struct Module {
 
 typedef struct {
     Instance **entries;
-    unsigned count, capacity;
+    unsigned count, capacity, diagnostic_stride, diagnostic_offset;
     bool active, *needed;
 } ThreadGroup;
 
@@ -399,7 +399,7 @@ enum { SLICE_LEGACY, SLICE_BORROW, SLICE_COPY };
 
 struct OutcomeUse {
     Instruction *op;
-    OutcomeRow handled;
+    OutcomeRow handled, before_untyped;
     unsigned base_handled, untyped;
     Token *binding;
     OutcomeUse *next;
@@ -766,7 +766,7 @@ struct Instance {
     OutcomeUse *outcome_uses;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
-    unsigned diagnostic_offset, diagnostic_target_offset, diagnostic_raw_bytes, diagnostic_stride;
+    unsigned diagnostic_offset, diagnostic_target_offset, diagnostic_raw_bytes, diagnostic_stride, diagnostic_scope_stride;
     bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
     Context *context;
@@ -819,7 +819,7 @@ static inline bool typed_outcome_return(const Instance *i) {
 }
 
 static inline bool typed_outcome_body(const Instance *i) {
-    return i->outcome_active.count || typed_outcome_return(i);
+    return i->outcome_active.count || typed_outcome_return(i) || i->diagnostic_stride;
 }
 
 static inline bool typed_outcome_indirect(const Instance *i) {
@@ -914,7 +914,7 @@ static inline unsigned frame_size(Instance *i) {
     Instance *body = native_body(i);
     if (body->compact_frame) return body->compact_frame;
     return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0) +
-           (typed_outcome_indirect(i) ? 16 : 0);
+           (typed_outcome_indirect(i) ? 16 : 0) + (i->diagnostic_stride ? 16 : 0);
 }
 
 typedef struct {

@@ -93,6 +93,22 @@ int64 total=0
 for i in 1..n { total+=(int64)visit(i) }
 print(total)
 """, f"{loops*(loops+3)//2}\n".encode(), f"{loops}\n".encode()),
+        "native-typed-task-outcome": Case("""
+struct Bad { int code }
+noinline worker(int n) {
+    if n%2==0 {return err(Bad(n))}
+    return n
+}
+int64 total=0
+n=read_int(stdin)
+apply(sched=Scheduler()) {
+    for i in 1..n {
+        a=spawn worker(i)
+        match await a {ok(v)=>total+=(int64)v err(Bad b)=>total+=(int64)b.code}
+    }
+}
+print(total)
+""", f"{loops*(loops+1)//2}\n".encode(), f"{loops}\n".encode()),
         "native-cfg-snapshot-copy": Case(f"""
 xs=[1,2,3,4]
 int64 total=0

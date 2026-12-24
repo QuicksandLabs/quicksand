@@ -75,8 +75,7 @@ static inline bool reason_payload_owns(const ReasonPayload *reason) {
 
 /* Convert only at the remaining legacy catch/report ABI boundary. */
 static inline Value reason_payload_value(const ReasonPayload *reason) {
-    if (reason->form == REASON_NATIVE) __builtin_trap();
-    if (reason->form == REASON_SPAN)
+    if (reason->form)
         return (Value){.bits = (uintptr_t)reason->address, .owner = reason->view_owner,
                        .length = reason->count_or_owned, .stride = 1};
     const unsigned char *header = reason->address;
@@ -88,9 +87,9 @@ static inline Value reason_payload_value(const ReasonPayload *reason) {
 
 static inline bool capture_reason_header(unsigned problem, ReasonPayload reason, const unsigned char **header) {
     *header = NULL;
-    if (reason.form == REASON_NATIVE || reason_payload_owns(&reason)) return false;
+    if (reason_payload_owns(&reason)) return false;
     if (!custom_reason(problem)) return true;
-    if (reason.form == REASON_HEADER) {
+    if (!reason.form) {
         *header = reason.address;
         return true;
     }
@@ -102,6 +101,15 @@ static inline bool capture_reason_header(unsigned problem, ReasonPayload reason,
     if (whole_text_length(base) != reason.count_or_owned) return false;
     *header = base;
     return true;
+}
+
+
+static inline bool capture_native_reason_header(unsigned problem, ReasonPayload reason, const unsigned char **header) {
+    if (reason.form == REASON_NATIVE) {
+        *header = NULL;
+        return false;
+    }
+    return capture_reason_header(problem, reason, header);
 }
 
 #endif

@@ -57,14 +57,17 @@ int rt_typed_launch(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned 
     if (plan->stack_extra > state.stack_limit) return 125;
     state.stack_limit -= plan->stack_extra;
     size_t size = native_diagnostic_bytes(plan->register_result ? WHOLE_SLOT_SIZE : plan->payload_bytes);
-    _Alignas(16) unsigned char scratch[size];
+    if (plan->secondary_bytes > size) size = plan->secondary_bytes;
+    size_t second = plan->secondary_bytes ? plan->secondary_bytes : 1;
+    _Alignas(16) unsigned char scratch[size], secondary[second];
+    NativeDiagnosticTarget target = {scratch, secondary, size, plan->secondary_bytes};
     unsigned char *payload = scratch + sizeof(NativeDiagnosticPacket);
     uint64_t success = 0;
     NativeOutcomePair result;
     if (plan->register_result)
-        result = ((NativeOutcomeRegisterEntry)entry)(&state, &success, NULL, 0, payload);
+        result = ((NativeDiagnosticRegisterEntry)entry)(&state, &success, NULL, 0, payload, &target);
     else {
-        result.tag = ((NativeOutcomeIndirectEntry)entry)(&state, &success, NULL, 0, payload);
+        result.tag = ((NativeDiagnosticIndirectEntry)entry)(&state, &success, NULL, 0, payload, &target);
         result.payload = success;
     }
     launch_join(&state);

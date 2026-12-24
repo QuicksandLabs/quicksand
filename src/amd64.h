@@ -45,6 +45,7 @@ struct Encoder {
     JumpTable *jumps;
     struct Table *tables;
     struct RowLiteral *rows;
+    struct DiagnosticLiteral *diagnostic_plans;
     Dispatch *dispatches;
     unsigned cpu, features, alignment, scalar_input_offset;
     bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged, compact_call, plain_typed_catches;

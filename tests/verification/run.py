@@ -217,6 +217,7 @@ def commands(tool, large):
                "tests/verification/fixed_lifetime.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "-D", f"DIRECT_WIDTH={width}", "tests/verification/direct_array.c"]
+        yield [*checked, "--multi-property", "tests/verification/cleanup_order.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
         yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",

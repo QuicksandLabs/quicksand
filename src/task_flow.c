@@ -89,7 +89,7 @@ static void complete(Instruction *op, size_t *budget) {
     if (op->op == TASK_AWAIT && has_pending_tasks(op->callee)) {
         op->group = allocate(sizeof(ThreadGroup));
         add_worker(op->group, op->callee);
-    } else if (op->op != SCHED_CLOSE) return;
+    } else if (op->op != SCHED_CLOSE && op->op != SCHED_OPEN) return;
     ThreadGroup *group = op->group;
     if (group->active) return;
     group->active = true;

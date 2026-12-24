@@ -2096,10 +2096,13 @@ static uint64_t worker_text_mask(Instance *i) {
 
 static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool allow_text) {
     Function *f = i->function;
+    bool native_duties = i->diagnostic_stride || i->diagnostic_scope_stride;
+    for (Resource *r = i->resources; r; r = r->next)
+        if (!r->record->task) native_duties = false;
     bool text_result = allow_text && whole_text_return(i);
     if (owning && (!text_result || worker_text_mask(i))) return false;
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
-        i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
+        i->pointers || (i->resources && !native_duties) || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
         i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
         (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result) ||
@@ -2693,6 +2696,12 @@ static bool root_target(Instance *root, Instance *candidate) {
 
 static void select_plain_root(Program *p) {
     Instance *root = p->main;
+    if (root && root->diagnostic_stride && !typed_outcome_return(root) && !root->arguments &&
+        (root->result == VOID || root->result == NEVER || root->result == I32)) {
+        root->typed_plain_packet = true;
+        reset_argument_storage(root);
+        return;
+    }
     if (p->arch != ARCH_AMD64 || p->library || p->testing || p->coverage || p->trials ||
         !root || root->typed_plain_packet || !plain_root_signature(root)) return;
     if (root->entry_dispatch)
@@ -8484,7 +8493,7 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
  * or shared diagnostic payload is necessary. All accepted instructions
  * are scalar machine operations or terminating typed outcomes. */
 static bool typed_outcome_leaf(Instance *fn, Program *p) {
-    if (!fn->outcome_register || p->arch != ARCH_AMD64 || p->coverage || p->testing ||
+    if (!fn->outcome_register || fn->diagnostic_stride || p->arch != ARCH_AMD64 || p->coverage || p->testing ||
         fn->resources || fn->needs_cleanup || fn->recursive || fn->pin_slots || fn->pointers ||
         fn->tail_loop || fn->tail_slots || fn->function->stack || fn->function->heap || fn->function->recursion)
         return false;
@@ -11516,32 +11525,40 @@ void assign_storage(Instance *fn, Program *program) {
         if (!outcome_register_scratch(layout, &reserved) || reserved > MAX_STACK - fn->frame_bytes)
             error(fn->function->name, "typed outcome scratch exceeds the native frame limit");
         fn->outcome_tag_offset = fn->frame_bytes;
-        fn->outcome_payload_offset = fn->frame_bytes + layout.payload_offset;
-        fn->frame_bytes += reserved;
-    }
-    if (program->has_native_task_outcomes) {
-        bool typed_await = false;
-        for (Instruction *op = fn->first; op; op = op->next)
-            if (op->op == TASK_AWAIT && typed_outcome_return(op->callee)) typed_await = true;
-        if (typed_await) {
-            unsigned raw = 0;
-            for (size_t j = 0; j < fn->outcome_active.count; ++j) {
-                if (!fn->outcome_active.items[j].payload) continue;
-                unsigned bytes = native_outcome_payload_layout(fn->outcome_active.items[j].payload).bytes;
-                if (bytes > raw) raw = bytes;
-            }
-            size_t stride = (native_diagnostic_bytes(raw) + 15u) & ~(size_t)15u;
-            size_t offset = (fn->frame_bytes + 15u) & ~(size_t)15u;
-            if (stride > MAX_STACK || offset > MAX_STACK - stride ||
-                offset + stride > MAX_STACK - 4 * WHOLE_SLOT_SIZE)
-                error(fn->function->name, "typed task outcome exceeds the native frame limit");
-            fn->diagnostic_raw_bytes = raw;
-            fn->diagnostic_stride = (unsigned)stride;
-            fn->diagnostic_offset = (unsigned)offset;
-            fn->diagnostic_target_offset = (unsigned)(offset + stride);
-            fn->frame_bytes = (unsigned)(offset + stride + 4 * WHOLE_SLOT_SIZE);
+        if (fn->diagnostic_stride) fn->frame_bytes += 16;
+        else {
+            fn->outcome_payload_offset = fn->frame_bytes + layout.payload_offset;
+            fn->frame_bytes += reserved;
         }
     }
+    if (fn->diagnostic_stride) {
+        unsigned raw = 0;
+        for (size_t j = 0; j < fn->outcome_active.count; ++j) {
+            if (!fn->outcome_active.items[j].payload) continue;
+            unsigned bytes = native_outcome_payload_layout(fn->outcome_active.items[j].payload).bytes;
+            if (bytes > raw) raw = bytes;
+        }
+        size_t stride = fn->diagnostic_stride;
+        size_t offset = (fn->frame_bytes + 15u) & ~(size_t)15u;
+        if (stride > MAX_STACK / 2 || offset > MAX_STACK - 2 * stride ||
+            offset + 2 * stride > MAX_STACK - 4 * WHOLE_SLOT_SIZE)
+            error(fn->function->name, "typed diagnostic exceeds the native frame limit");
+        fn->diagnostic_raw_bytes = raw;
+        fn->diagnostic_offset = (unsigned)offset;
+        if (typed_outcome_frame(fn)) fn->outcome_payload_offset = (unsigned)offset + sizeof(NativeDiagnosticPacket);
+        fn->diagnostic_target_offset = (unsigned)(offset + 2 * stride);
+        fn->frame_bytes = (unsigned)(offset + 2 * stride + 4 * WHOLE_SLOT_SIZE);
+    }
+    if (program->has_native_task_outcomes)
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (op->op != SCHED_OPEN || !op->group->diagnostic_stride) continue;
+            size_t bytes = 4 * (size_t)op->group->diagnostic_stride;
+            size_t offset = (fn->frame_bytes + 15u) & ~(size_t)15u;
+            if (bytes > MAX_STACK || offset > MAX_STACK - bytes)
+                error(op->token, "typed scheduler diagnostics exceed the native frame limit");
+            op->group->diagnostic_offset = (unsigned)offset;
+            fn->frame_bytes = (unsigned)(offset + bytes);
+        }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TEXT_FORMAT || !(op->imm >> 16)) continue;
         size_t n = (op->imm >> 16) * 16;

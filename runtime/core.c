@@ -1,4 +1,5 @@
 #include "task_reason.h"
+#include "cleanup_order.h"
 #include "launch.h"
 
 _Static_assert(offsetof(State, machine) == MACHINE_OFFSET, "machine state offset");
@@ -86,6 +87,13 @@ static __attribute__((noinline)) ReasonText reason_text(unsigned problem) {
 }
 
 __attribute__((noinline)) Value rt_reason_view(unsigned problem, const ReasonPayload *payload) {
+    if (custom_reason(problem)) return reason_payload_value(payload);
+    ReasonText text = reason_text(problem);
+    return bytes(text.bytes, (int64_t)text.length);
+}
+
+Value rt_reason_view_native_checked(unsigned problem, const ReasonPayload *payload) {
+    if (payload->form == REASON_NATIVE) __builtin_trap();
     if (custom_reason(problem)) return reason_payload_value(payload);
     ReasonText text = reason_text(problem);
     return bytes(text.bytes, (int64_t)text.length);
@@ -300,16 +308,9 @@ void end_cleanup(State *s, CleanupState *saved, int status) {
     if (status) {
         Diagnostic failure = {s->tag, s->line, s->problem, s->secondary.tag != 0, s->reason};
         release_reason_payload(&s->secondary.reason);
-        if (primary->tag != PANIC && status == PANIC) {
-            Diagnostic cause = *primary;
-            *primary = failure;
-            failure = cause;
-            failure.more = primary->more;
-        }
-        if (secondary->tag) {
-            secondary->more = true;
-            release_reason_payload(&failure.reason);
-        } else *secondary = failure;
+        ReasonPayload discarded;
+        if (merge_cleanup_diagnostic(primary, secondary, failure, status, &discarded))
+            release_reason_payload(&discarded);
     }
     s->tag = primary->tag;
     s->line = primary->line;
@@ -594,6 +595,11 @@ static inline __attribute__((always_inline)) void report_impl(unsigned status, u
 }
 
 __attribute__((noinline)) void rt_report_reason(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload) {
+    report_impl(status, line, problem, payload, REPORT_VIEWS);
+}
+
+void rt_report_reason_native_checked(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload) {
+    if (payload->form == REASON_NATIVE) __builtin_trap();
     report_impl(status, line, problem, payload, REPORT_VIEWS);
 }
 
