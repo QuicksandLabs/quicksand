@@ -2273,17 +2273,22 @@ static bool foreign_word_type(Type type) {
     return foreign_word_leaf(type) || product_packet_record(type, foreign_word_leaf) != NULL;
 }
 
-static bool foreign_word_signature(Instance *i) {
+static bool thread_word_type(Type type) {
+    Record *r = record(type);
+    return r && r->worker && r->slots == 1;
+}
+
+static bool word_signature(Instance *i, bool threads) {
     if (typed_outcome_body(i) || i->function->receiver || i->receiver_result || i->thread_entry ||
         i->function->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results > MAX_ARGS) return false;
     int slots = 0;
     for (int j = 0; j < i->function->count; ++j) {
-        if (!foreign_word_type(i->args[j]) || i->function->params[j].shape) return false;
+        if ((!foreign_word_type(i->args[j]) && !(threads && thread_word_type(i->args[j]))) || i->function->params[j].shape) return false;
         slots += value_slots(i->args[j]);
     }
     return slots == i->arguments && (i->result == VOID || i->result == NEVER ||
-           (foreign_word_type(i->result) && value_slots(i->result) == i->results));
+           ((foreign_word_type(i->result) || (threads && thread_word_type(i->result))) && value_slots(i->result) == i->results));
 }
 
 static bool disable_foreign_words(Instance *i) {
@@ -2295,7 +2300,7 @@ static bool disable_foreign_words(Instance *i) {
 static void select_foreign_words(Program *p) {
     if (p->coverage) return;
     for (Instance *i = p->instances; i; i = i->next) {
-        if (!foreign_word_signature(i)) continue;
+        if (!word_signature(i, false)) continue;
         i->typed_plain_packet = i->typed_arguments = true;
     }
     bool changed;
@@ -2353,9 +2358,9 @@ static void select_foreign_words(Program *p) {
         }
     } while (changed);
     for (Instance *i = p->instances; i; i = i->next) {
-        bool inspect = foreign_word_signature(i);
+        bool inspect = word_signature(i, false);
         for (Instruction *op = i->first; op; op = op->next)
-            if (op->callee && foreign_word_signature(op->callee)) inspect = true;
+            if (op->callee && word_signature(op->callee, false)) inspect = true;
         if (inspect) reset_argument_storage(i);
     }
 }
@@ -2365,6 +2370,8 @@ static void select_foreign_words(Program *p) {
  * direct register/field lowering until their caller homes are native. */
 static bool plain_word_frame(Instance *i) {
     Function *f = i->function;
+    if (thread_word_type(i->result)) return true;
+    for (int j = 0; j < f->count; ++j) if (thread_word_type(i->args[j])) return true;
     return i->recursive || i->resources || i->has_handlers || f->stack ||
            f->heap || f->recursion;
 }
@@ -2403,7 +2410,7 @@ static void select_plain_call_components(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next)
         choices[i->ordinal].eligible = choices[i->ordinal].member && i != p->main &&
-            !i->compact_call && foreign_word_signature(i);
+            !i->compact_call && word_signature(i, true);
     bool changed;
     do {
         changed = false;
@@ -2444,7 +2451,7 @@ static void select_plain_call_components(Program *p) {
         bool inspect = native || i->typed_plain_packet;
         if (native || i->typed_plain_packet)
             i->typed_register_result = native && !choices[i->ordinal].tail && !choices[i->ordinal].register_blocked &&
-                i->results == 1 && abi_scalar(unit_storage(i->result)) &&
+                i->results == 1 && (abi_scalar(unit_storage(i->result)) || thread_word_type(i->result)) &&
                 !i->pin_slots && !i->directives;
         i->typed_plain_packet = native;
         if (native) i->typed_arguments = true;
@@ -6173,6 +6180,27 @@ static int thread_handle_slot(Instruction *op) {
     return 0;
 }
 
+static bool native_thread_parameter(Instance *fn, int slot) {
+    return fn->typed_arguments && slot > 0 && slot <= fn->arguments &&
+           thread_word_type(packet_argument_type(fn, slot - 1));
+}
+
+static bool native_thread_return(Instance *fn) {
+    return fn->typed_plain_packet && thread_word_type(fn->result);
+}
+
+static bool native_thread_function(Instance *fn) {
+    if (!fn->typed_arguments && !fn->typed_plain_packet) return false;
+    if (native_thread_return(fn)) return true;
+    for (int j = 1; j <= fn->arguments; ++j)
+        if (native_thread_parameter(fn, j)) return true;
+    return false;
+}
+
+static bool native_thread_call(Instruction *op) {
+    return direct_argument_edge(op) && native_thread_function(op->callee);
+}
+
 static void block_thread_handles(TextOrigin *aliases, int slots, int first, int count, int allowed) {
     if (first <= 0 || first >= slots) return;
     for (int j = 0; j < count && j < slots - first; ++j)
@@ -6183,23 +6211,32 @@ static void block_thread_handles(TextOrigin *aliases, int slots, int first, int 
 }
 
 static void select_raw_thread_handles(Instance *fn, Range *ranges) {
-    TextOrigin *aliases = NULL;
-    for (Instruction *op = fn->first; op && !aliases; op = op->next)
-        if (thread_handle_slot(op)) aliases = allocate((size_t)fn->slots * sizeof(*aliases));
-    if (!aliases) return;
+    bool any = native_thread_function(fn);
+    for (Instruction *op = fn->first; op && !any; op = op->next)
+        any = thread_handle_slot(op) || native_thread_call(op);
+    if (!any) return;
+    TextOrigin *aliases = allocate((size_t)fn->slots * sizeof(*aliases));
     for (int j = 0; j < fn->slots; ++j) aliases[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->op == COPY && op->a && op->dst && !op->b && !op->c && value_slots(op->imm) == 1)
             text_origin_link(aliases, op->a, op->dst);
+    for (int j = 1; j <= fn->arguments; ++j)
+        if (native_thread_parameter(fn, j)) text_origin_mark(aliases, j);
     for (Instruction *op = fn->first; op; op = op->next) {
         int slot = thread_handle_slot(op);
         if (slot) text_origin_mark(aliases, slot);
+        if (op->op == FINISH && op->a && native_thread_return(fn)) text_origin_mark(aliases, op->a);
+        if (native_thread_call(op)) {
+            if (op->dst && native_thread_return(op->callee)) text_origin_mark(aliases, op->dst);
+            for (int j = 1; j <= op->callee->arguments; ++j)
+                if (native_thread_parameter(op->callee, j)) text_origin_mark(aliases, op->a + j - 1);
+        }
     }
     for (int j = 1; j < fn->slots; ++j) {
         TextOrigin *root = aliases + text_origin_root(aliases, j);
         if (!root->whole) continue;
         Storage slot = fn->storage[j];
-        if (j <= fn->arguments || ranges[j].group || ranges[j].compact_word ||
+        if ((j <= fn->arguments && !native_thread_parameter(fn, j)) || ranges[j].group || ranges[j].compact_word ||
             slot.reg || slot.text_home || compact_list_storage(&slot) || slot.fixed_array || slot.memory_operand)
             root->blocked = true;
     }
@@ -6210,6 +6247,9 @@ static void select_raw_thread_handles(Instance *fn, Range *ranges) {
         if (outputs < 1) outputs = 1;
         if (op->op == THREAD_START || (op->op == DROP && outputs == 1)) output = op->dst;
         else input = thread_handle_slot(op);
+        if (op->op == FINISH && native_thread_return(fn)) input = op->a;
+        bool call = native_thread_call(op);
+        if (call && native_thread_return(op->callee)) output = op->dst;
         if (op->op == COPY && op->a && op->dst && !op->b && !op->c && value_slots(op->imm) == 1) {
             output = op->dst;
             input = op->a;
@@ -6218,7 +6258,13 @@ static void select_raw_thread_handles(Instance *fn, Range *ranges) {
                     op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         block_thread_handles(aliases, fn->slots, op->dst, outputs, output);
-        block_thread_handles(aliases, fn->slots, op->a, instruction_input_slots(op), input);
+        if (call) {
+            for (int j = 1; j <= op->callee->arguments; ++j) {
+                int slot = op->a + j - 1;
+                block_thread_handles(aliases, fn->slots, slot, 1,
+                                     native_thread_parameter(op->callee, j) ? slot : 0);
+            }
+        } else block_thread_handles(aliases, fn->slots, op->a, instruction_input_slots(op), input);
         block_thread_handles(aliases, fn->slots, op->b, other, 0);
         block_thread_handles(aliases, fn->slots, op->c, third, 0);
     }

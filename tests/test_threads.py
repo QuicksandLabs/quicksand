@@ -63,6 +63,38 @@ print(join(h))
 """)
         self.assertEqual(self.command("run","--no-cache").stdout,b"64\n")
 
+    def test_native_linear_thread_call_packets(self):
+        self.source("""
+noinline square(int x) {return x*x}
+noinline fork(int x) {return thread.start(square,x)}
+noinline relay(h) {return h}
+noinline choose(bool b,a,c) {
+    if b { join(a); return c }
+    join(c)
+    return a
+}
+noinline combine(a,b) {return join(a)+join(b)}
+print(join(relay(fork(9))),join(choose(true,fork(2),fork(3))),join(choose(false,fork(4),fork(5))),combine(fork(6),fork(7)))
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"81 9 16 85\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline fork, typed argument frame ABI, register scalar result",report)
+        self.assertIn(b"noinline relay, typed argument frame ABI, register scalar result",report)
+        self.assertIn(b"noinline choose, typed argument frame ABI, register scalar result",report)
+        self.assertIn(b"noinline combine, typed argument frame ABI, register scalar result",report)
+        self.assertIn(b"start OS thread, native handle",report)
+        self.assertIn(b"join OS thread, native handle",report)
+        self.assertEqual(self.command("run").stdout,b"81 9 16 85\n")
+        self.source("""
+noinline worker(int x) { if x<0 {panic("bad worker")}; print(x); return x }
+noinline fork(int x) {return thread.start(worker,x)}
+noinline combine(a,b) {return join(a)+join(b)}
+a=fork(-1)
+b=fork(42)
+match combine(a,b) { err(reason)=>print(reason) }
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"42\nPanicked\n")
+
     def test_principal_thread_result_keeps_actual_worker_identity(self):
         self.source("""
 square(int x) {return x*x}
