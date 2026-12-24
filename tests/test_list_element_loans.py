@@ -168,3 +168,61 @@ noinline other() {
 other()
 """)
         self.assertEqual(self.command("run",stdin=b"a\nb\nc\nd\n").stdout,b"b b\n")
+
+    def test_named_removed_owner_cannot_be_rebound_while_loan_live(self):
+        self.source("""
+noinline conflict() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    removed=xs.remove(0)
+    removed=read_line(stdin)
+    print(before)
+}
+conflict()
+""")
+        self.assertIn(b"borrowed list element may outlive its source",
+                      self.command("check",status=1).stderr)
+
+    def test_removed_owner_survives_its_last_explicit_read(self):
+        self.source("""
+noinline preserve(int index) {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    removed=xs.remove(index)
+    print(removed.len())
+    print(before)
+}
+preserve(0)
+preserve(1)
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nbb\nccc\ndddd\n").stdout,b"1\na\n4\nccc\n")
+
+    def test_removed_owner_cannot_escape_scope(self):
+        self.source("""
+noinline conflict(bool remove) {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    if remove {
+        removed=xs.remove(0)
+        print(removed)
+    }
+    print(before)
+}
+conflict(true)
+""")
+        self.assertIn(b"borrowed list element may outlive its source",
+                      self.command("check",status=1).stderr)
+
+    def test_removed_result_can_replace_the_borrowing_binding(self):
+        self.source("""
+noinline consume() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    before=xs.remove(0)
+    print(before)
+    before=read_line(stdin)
+    print(before)
+}
+consume()
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\nc\n").stdout,b"a\nc\n")

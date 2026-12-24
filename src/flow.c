@@ -32,6 +32,10 @@ typedef struct {
 } Outputs;
 
 typedef struct Incoming Incoming;
+typedef struct ListKeep {
+    int owner;
+    struct ListKeep *next;
+} ListKeep;
 
 struct Graph {
     Instruction **code;
@@ -39,6 +43,7 @@ struct Graph {
     int count, words, *index, *slots, *text_anchors, *array_anchors, *list_indices;
     Outputs *outputs;
     Incoming **table_inputs;
+    ListKeep **list_keeps;
     bool addresses, row_addresses;
 };
 
@@ -514,6 +519,8 @@ static void enqueue(Work *w, int pc, int a, int b, Token *t) {
     pending_fact(w, pc, a < b ? a : b, a < b ? b : a, t);
 }
 
+enum { LIST_OTHER_ALIAS = 1, LIST_REMOVED_OWNER = 2, LIST_REMAINING_OWNER = 4, LIST_ORIGIN_SCALE = 8 };
+
 static bool list_owned_element_read(Instruction *i) {
     return i->op == GET && i->owned_element_read && !i->c;
 }
@@ -846,7 +853,7 @@ static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans
             if (loans) seed_table_origin_loan(g, fn, pc, i->a, i->dst, loans);
             if (list_owned_element_read(i)) {
                 list_loan_indices(g, fn);
-                pending_key_fact(list_loans, pc + 1, i->a * 2, i->dst, g->list_indices[pc], i->token);
+                pending_key_fact(list_loans, pc + 1, i->a * LIST_ORIGIN_SCALE, i->dst, g->list_indices[pc], i->token);
             }
             if (i->op == INVOKE) seed_table_call_loans(g, fn, pc, key_loans, value_loans, 0, 0);
         }
@@ -868,7 +875,7 @@ static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans
                 if (loans) pending_fact(loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst, i->token);
                 if (list_owned_element_read(i)) {
                     list_loan_indices(g, fn);
-                    pending_key_fact(list_loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst,
+                    pending_key_fact(list_loans, pc + 1, (i->a == a ? b : a) * LIST_ORIGIN_SCALE + LIST_OTHER_ALIAS, i->dst,
                         g->list_indices[pc], i->token);
                 }
             }
@@ -1021,6 +1028,30 @@ static bool *list_read_slots(Graph *g, Instance *fn, int length) {
     return reads;
 }
 
+/* A direct named receiver takes the returned owner. Begin the reanchored
+ * loan after its initial binding marker, not before it is defined.
+ * Transfer through more general expressions remains a separate case. */
+static int list_removal_binding(Graph *g, int pc, int length) {
+    if (pc + 2 >= length) return 0;
+    Instruction *remove = g->code[pc], *copy = g->code[pc+1], *bind = g->code[pc+2];
+    if (copy->op != COPY || copy->inactive || copy->a != remove->dst || copy->dst == copy->a ||
+        !owned_type(copy->imm) || text_view_type(copy->imm) || copy->target || copy->reasons ||
+        bind->op != WRITE_BINDING || bind->dst != copy->dst || bind->a) return 0;
+    return copy->dst;
+}
+
+/* The owner may be defined after the loan, so a global slot-to-anchor
+ * mapping is not sufficient. Record the dependency only at real reads
+ * reached after the transfer. Backward drop analysis sees it as a use. */
+static void list_keep_owner(Graph *g, int length, int pc, int owner) {
+    if (!g->list_keeps) g->list_keeps = allocate((size_t)length * sizeof(*g->list_keeps));
+    for (ListKeep *keep = g->list_keeps[pc]; keep; keep = keep->next)
+        if (keep->owner == owner) return;
+    ListKeep *keep = allocate(sizeof(*keep));
+    *keep = (ListKeep){owner, g->list_keeps[pc]};
+    g->list_keeps[pc] = keep;
+}
+
 /* Non-copying reads of managed list elements are directed loans.
  * Beginning with replacement and rebinding, track valid ownership on each
  * CFG path. Reordering/growing a list does not destroy an allocated
@@ -1035,8 +1066,10 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
         Fact *f = w->queue;
         w->queue = f->next;
         int origin = f->first, loan = f->second, index = f->key;
-        int owner = (origin < 0 ? -origin : origin) / 2;
-        bool alternate = (origin < 0 ? -origin : origin) & 1;
+        int encoded = origin < 0 ? -origin : origin;
+        int owner = encoded / LIST_ORIGIN_SCALE;
+        bool alternate = encoded & LIST_OTHER_ALIAS;
+        bool removed_owner = encoded & LIST_REMOVED_OWNER;
         for (int pc = f->pc; pc < length; ++pc) {
             Instruction *i = g->code[pc];
             if (++steps > 50000000) error(i->token, "list element lifetime analysis limit reached");
@@ -1050,32 +1083,55 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
                                   (i->c && loan >= i->c && loan - i->c < cn)));
             if (origin < 0 && read)
                 error(i->token, "borrowed list element may outlive its source, use copy(element) before replacing the element");
+            if (origin > 0 && (removed_owner || (!alternate && (origin & LIST_REMAINING_OWNER))) && read && instruction) {
+                if (i->op == FINISH && loan_in_a && (removed_owner || owner > fn->arguments))
+                    error(i->token, "cannot return a borrowed list element as an owned value, use copy(element)");
+                list_keep_owner(g, length, pc, owner);
+            }
             if (i->a == loan && i->dst && i->dst != loan && dependent_element_projection(i))
                 pending_key_fact(w, pc + 1, origin, i->dst, index, i->token);
             if (i->op == COPY && loan_in_a && !i->tuple_stage) {
                 int copy = i->dst + loan - i->a;
                 if (copy != loan) pending_key_fact(w, pc + 1, origin, copy, index, i->token);
             }
-            if (origin > 0 && i->op == COPY && i->a && owner >= i->a && owner - i->a < an) {
+            if (origin > 0 && !removed_owner && i->op == COPY && i->a && owner >= i->a && owner - i->a < an) {
                 int copy = i->dst + owner - i->a;
-                if (copy != owner) pending_key_fact(w, pc + 1, copy * 2 + 1, loan, index, i->token);
+                if (copy != owner) pending_key_fact(w, pc + 1, copy * LIST_ORIGIN_SCALE + LIST_OTHER_ALIAS + (origin & LIST_REMAINING_OWNER), loan, index, i->token);
             }
             if (origin > 0 && i->dst == owner && i->op == SET &&
-                !list_loan_survives_store(index, indices[pc])) origin = -origin;
+                (removed_owner || !list_loan_survives_store(index, indices[pc]))) origin = -origin;
+            if (origin > 0 && !alternate && (origin & LIST_REMAINING_OWNER) && i->dst == owner &&
+                (i->op == END_BINDING || i->op == MOVE_BINDING)) origin = -origin;
+            if (origin > 0 && removed_owner && i->dst == owner &&
+                (i->op == END_BINDING || i->op == MOVE_BINDING || i->op == MUTATE_BINDING ||
+                 i->op == TEXT_EXTEND || (i->op == TEXT_REPEAT && i->a == owner)))
+                origin = -origin;
             if (origin > 0 && i->dst == owner && i->op == WRITE_BINDING && i->a != owner) {
                 if (alternate) break;
                 origin = -origin;
             }
             if (origin > 0 && i->dst == owner && i->op == NEW_LIST && !path_indices(i))
                 origin = -origin;
-            if (origin > 0 && i->a == owner && (i->op == POP || i->op == REMOVE)) {
-                // An unused owning result is destroyed, not a new
-                // lifetime anchor. Only a proved other position survives.
+            bool stop_after_success = false;
+            if (origin > 0 && !removed_owner && i->a == owner && (i->op == POP || i->op == REMOVE)) {
                 int removed = indices[pc];
-                if (!path_indices(i) && list_loan_survives_store(index, removed))
+                if (!path_indices(i) && list_loan_survives_store(index, removed)) {
                     index = list_loan_after_distinct_remove(index, removed);
-                else {
-                    if (!path_indices(i) && i->dst && !reads[i->dst]) origin = -origin;
+                    origin |= LIST_REMAINING_OWNER;
+                } else {
+                    if (!path_indices(i) && i->dst) {
+                        int binding = list_removal_binding(g, pc, length);
+                        if (binding) {
+                            // The successful selected-removal path now
+                            // borrows the named owner, not the old list.
+                            // Unknown indices also retain the disjoint
+                            // possibility on the source-list path.
+                            if (binding != loan && i->direction != ONLY_JUMP)
+                                pending_key_fact(w, pc + 3, binding * LIST_ORIGIN_SCALE + LIST_REMOVED_OWNER, loan, -1, i->token);
+                            stop_after_success = index >= 0 && index == removed;
+                            if (!stop_after_success) origin |= LIST_REMAINING_OWNER;
+                        } else if (!reads[i->dst]) origin = -origin;
+                    }
                     index = -1;
                 }
             }
@@ -1092,7 +1148,7 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
             if ((overwritten && !(i->op == COPY && loan_in_a && i->dst + loan - i->a == loan)) ||
                 (i->op == END_BINDING && i->dst == loan)) break;
             if (alternate && i->dst == owner && i->op == END_BINDING) break;
-            if (!falls_through(i->op) || i->direction == ONLY_JUMP) break;
+            if (stop_after_success || !falls_through(i->op) || i->direction == ONLY_JUMP) break;
         }
     }
 }
@@ -1555,7 +1611,8 @@ static void visit(int slot, Graph *g, uint64_t *live, bool write, Instruction *a
     else *word |= mask;
 }
 
-static void transfer(Graph *g, Instruction *op, uint64_t *live, bool drop, bool edge) {
+static void transfer(Graph *g, int pc, uint64_t *live, bool drop, bool edge) {
+    Instruction *op = g->code[pc];
     if (op->op >= READ_BINDING || op->op == IF_TAG || op->op == IF_REASON) return;
     Instruction *after = drop ? op : NULL;
     bool modifies = op->dst == op->a || op->dst == op->b || op->dst == op->c ||
@@ -1604,6 +1661,9 @@ static void transfer(Graph *g, Instruction *op, uint64_t *live, bool drop, bool 
         visit(op->c, g, live, false, after);
         for (unsigned j = 1; j < path_indices(op); ++j) visit(op->c + (int)j, g, live, false, after);
     }
+    if (g->list_keeps)
+        for (ListKeep *keep = g->list_keeps[pc]; keep; keep = keep->next)
+            visit(keep->owner, g, live, false, after);
 }
 
 static void merge(uint64_t *dst, uint64_t *src, int words) {
@@ -1631,7 +1691,7 @@ static void lifetimes(Graph *g, Instance *fn) {
         for (int j = g->count - 1; j >= 0; --j) {
             Block *b = &g->blocks[j];
             live_out(g, b, live);
-            for (int pc = b->end; pc > b->begin;) transfer(g, g->code[--pc], live, false, false);
+            for (int pc = b->end; pc > b->begin;) transfer(g, --pc, live, false, false);
             if (memcmp(b->in, live, bytes)) {
                 memcpy(b->in, live, bytes);
                 changed = true;
@@ -1643,7 +1703,7 @@ static void lifetimes(Graph *g, Instance *fn) {
         live_out(g, b, live);
         Instruction *last = g->code[b->end - 1];
         if (terminator(last)) {
-            transfer(g, last, live, false, true);
+            transfer(g, b->end - 1, live, false, true);
             if (tag_arm(last) && !(last->imm & TAG_FIRST)) {
                 merge(live, b->arrivals, g->words);
                 memset(b->arrivals, 0, bytes);
@@ -1655,7 +1715,7 @@ static void lifetimes(Graph *g, Instance *fn) {
         }
         for (int pc = b->end; pc > b->begin;) {
             Instruction *op = g->code[--pc];
-            transfer(g, op, live, !terminator(op), false);
+            transfer(g, pc, live, !terminator(op), false);
         }
     }
     Instruction head = {.token = fn->function->name, .profile = fn->profile, .next = fn->first};
