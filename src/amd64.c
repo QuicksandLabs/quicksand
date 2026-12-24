@@ -5050,10 +5050,11 @@ static unsigned launch_profile(Program *p) {
     return size | p->cpu | (p->reads_input ? START_READER : 0);
 }
 
-static unsigned launch_helper(Encoder *e) {
-    if (e->reads_cpu & DETECT_TOPOLOGY) return rt_machine_launch;
-    if (e->reads_cpu & DETECT_PROCESSOR) return rt_processor_launch;
-    return e->reads_cpu & DETECT_DISPATCH ? rt_dispatch_launch : rt_launch;
+static unsigned launch_helper(Encoder *e, bool words) {
+    if (e->reads_cpu & DETECT_TOPOLOGY) return words ? rt_machine_word_launch : rt_machine_launch;
+    if (e->reads_cpu & DETECT_PROCESSOR) return words ? rt_processor_word_launch : rt_processor_launch;
+    return e->reads_cpu & DETECT_DISPATCH ? (words ? rt_dispatch_word_launch : rt_dispatch_launch) :
+                                           (words ? rt_word_launch : rt_launch);
 }
 
 static unsigned trial_helper(Encoder *e) {
@@ -5114,7 +5115,8 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         encode(e, 0x4c, 0x8d, 0x0d);
         patch(e)->label = e->resolve_cpu;
     } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);
-    helper(e, typed_root ? rt_typed_launch : controlled ? trial_helper(e) : launch_helper(e));
+    helper(e, typed_root ? rt_typed_launch : controlled ? trial_helper(e) :
+              launch_helper(e, i == p->main && i->typed_plain_packet));
     encode(e, 0x09, 0xc3);
     if (!controlled && cover_detailed(p)) {
         cover_record(e, p, i);
@@ -5370,7 +5372,7 @@ Buffer executable(Program *p) {
     const RuntimeImage *image = runtime_image(&e);
     if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
     unsigned entry_helper = p->main && typed_outcome_return(p->main) ? rt_typed_launch :
-                            p->trials ? trial_helper(&e) : launch_helper(&e);
+                            p->trials ? trial_helper(&e) : launch_helper(&e, p->main && p->main->typed_plain_packet);
     unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
     unsigned start_helper = slots ? rt_target_startup : rt_startup;
     if (e.cpu >= 3 && (image->avx2[start_helper] || image->avx2[entry_helper]))

@@ -578,38 +578,61 @@ void rt_report_header(unsigned status, unsigned line, unsigned problem, const Re
     report_impl(status, line, problem, payload, REPORT_HEADERS);
 }
 
+static void launch_message(int fd, const char *message, size_t length) {
+    rt_output_zf(fd, (const unsigned char *)message, length);
+}
+
+static int finish_launch(State *state, const char *test, int status, int code) {
+    launch_join(state);
+    if (status) {
+        rt_report_reason((unsigned)status, state->line, state->problem, &state->reason);
+        if (state->secondary.tag) {
+            launch_message(2, "secondary ", 10);
+            rt_report_reason(state->secondary.tag, state->secondary.line, state->secondary.problem, &state->secondary.reason);
+            if (state->secondary.more) launch_message(2, "additional cleanup failures\n", sizeof("additional cleanup failures\n") - 1);
+        }
+        code = 1;
+    }
+    if (test) {
+        launch_message(1, status ? "FAIL " : "PASS ", 5);
+        size_t length = 0;
+        while (test[length]) ++length;
+        launch_message(1, test, length);
+        launch_message(1, "\n", 1);
+    }
+    if (!launch_release(state)) {
+        launch_message(2, "qs: runtime storage imbalance\n", sizeof("qs: runtime storage imbalance\n") - 1);
+        return 125;
+    }
+    return code;
+}
+
 static int launch(Entry entry, const char *test, unsigned return_code, Launch layout, Machine *machine,
                   uintptr_t *targets, CpuResolver resolve) {
     State state;
     launch_state(&state, layout, machine, targets, resolve);
     Value result = {0};
     int status = entry(&state, return_code ? &result : NULL, NULL);
-    launch_join(&state);
-    int code = return_code ? (int)(result.bits & 255) : 0;
-    if (status) {
-        rt_report_reason(status, state.line, state.problem, &state.reason);
-        if (state.secondary.tag) {
-            write_all(2, literal("secondary "));
-            rt_report_reason(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
-            if (state.secondary.more) write_all(2, literal("additional cleanup failures\n"));
-        }
-        code = 1;
-    }
-    if (test) {
-        write_all(1, literal(status ? "FAIL " : "PASS "));
-        write_all(1, literal(test));
-        write_all(1, literal("\n"));
-    }
-    release(result);
-    if (!launch_release(&state)) {
-        write_all(2, literal("qs: runtime storage imbalance\n"));
-        return 125;
-    }
-    return code;
+    // The only nonvoid entry return is an exit code, never a managed
+    // value. No ownership operation is needed even in the legacy ABI.
+    return finish_launch(&state, test, status, return_code ? (int)(result.bits & 255) : 0);
+}
+
+static int launch_words(WordEntry entry, const char *test, unsigned return_code, Launch layout, Machine *machine,
+                        uintptr_t *targets, CpuResolver resolve) {
+    State state;
+    launch_state(&state, layout, machine, targets, resolve);
+    uint64_t result = 0;
+    int status = entry(&state, return_code ? &result : NULL, NULL);
+    return finish_launch(&state, test, status, return_code ? (int)(result & 255) : 0);
 }
 
 int rt_launch(Entry entry, const char *test, unsigned return_code, Launch layout, uintptr_t *targets) {
     return launch(entry, test, return_code, layout, NULL, targets, NULL);
+}
+
+int rt_word_launch(WordEntry entry, const char *test, unsigned return_code, Launch layout, uintptr_t *targets) {
+    return launch_words(entry, test, return_code, layout, NULL, targets, NULL);
 }
 
 static int detected_launch(Entry entry, const char *test, unsigned mode, Launch layout, Machine *machine,
@@ -642,6 +665,27 @@ int rt_machine_launch(Entry entry, const char *test, unsigned mode, Launch layou
     Machine machine;
     snapshot_machine(&machine);
     return detected_launch(entry, test, mode, layout, &machine, targets, resolve);
+}
+
+int rt_dispatch_word_launch(WordEntry entry, const char *test, unsigned mode, Launch layout,
+                            uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    machine.facilities = cpu_facilities();
+    return launch_words(entry, test, mode, layout, &machine, targets, resolve);
+}
+
+int rt_processor_word_launch(WordEntry entry, const char *test, unsigned mode, Launch layout,
+                             uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    snapshot_processor(&machine);
+    return launch_words(entry, test, mode, layout, &machine, targets, resolve);
+}
+
+int rt_machine_word_launch(WordEntry entry, const char *test, unsigned mode, Launch layout,
+                           uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    snapshot_machine(&machine);
+    return launch_words(entry, test, mode, layout, &machine, targets, resolve);
 }
 
 static uint64_t export_result(WordEntry entry, const int32_t *input, unsigned count,

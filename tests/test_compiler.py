@@ -373,6 +373,41 @@ match utf8("\xff") {
         self.fails('match err("EmptySeparator") { err(EmptySeparator _) => {} }', "EmptySeparator", "err")
         self.output('void err(WriteFailed) f() { print("typed") }\nf()', "typed\n")
 
+    def test_native_root_exit_word_and_legacy_tail_entry(self):
+        self.source("""
+int err panic main() {
+    n = read_int(stdin) ?? 0
+    print([n])
+    return n
+}
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_word_launch>", listing)
+        self.assertNotIn(b"<rt_launch>", listing)
+        for value, status in ((b"42\n", 42), (b"-1\n", 255), (b"", 0)):
+            with self.subTest(value=value):
+                response = self.command("run", stdin=value, status=status)
+                self.assertEqual(response.stdout, b"["+ (value.strip() or b"0") +b"]\n")
+        rejected = self.command("run", stdin=b"bad\n", status=1)
+        self.assertIn(b"InvalidInteger", rejected.stderr)
+        self.source("""
+int err panic main() target(v3,default) {
+    print([1])
+    return 7 if cpu.here.page.size == 4096 else 9
+}
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_processor_word_launch>", listing)
+        self.assertEqual(self.command("run", status=7 if os.sysconf("SC_PAGESIZE") == 4096 else 9).stdout, b"[1]\n")
+        self.source("""
+code(str s) { print(s); return 42 }
+int err panic main() { become code("x") }
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_launch>", listing)
+        self.assertNotIn(b"<rt_word_launch>", listing)
+        self.assertEqual(self.command("run", status=42).stdout, b"x\n")
+
     def test_stack_limits(self):
         self.output("""
 int panic(RecursionLimitExceeded | IntegerOverflow) down(int n) recursion(3) {

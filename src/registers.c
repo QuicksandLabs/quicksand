@@ -2245,6 +2245,7 @@ static void select_plain_call_components(Program *p) {
         }
     } while (changed);
     for (Instance *i = p->instances; i; i = i->next) {
+        if (i == p->main) continue;
         bool native = choices[i->ordinal].eligible;
         bool inspect = native || i->typed_plain_packet;
         if (native || i->typed_plain_packet)
@@ -2260,7 +2261,52 @@ static void select_plain_call_components(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) i->ordinal = choices[i->ordinal].ordinal;
 }
 
+/* An ordinary executable's entry has no language arguments and
+ * returns only an exit code or no value. Exclude internally called
+ * entries and sibling-tail chains until their entry ABI is unified. */
+static bool plain_root_signature(Instance *i) {
+    return !i->arguments && !i->tail_slots && !typed_outcome_body(i) &&
+           (i->result == VOID || i->result == NEVER || i->result == I32);
+}
+
+static bool root_target(Instance *root, Instance *candidate) {
+    if (root == candidate) return true;
+    if (root->entry_dispatch)
+        for (size_t j = 0; j < root->entry_dispatch->count; ++j)
+            if (root->entry_dispatch->targets[j] == candidate) return true;
+    return false;
+}
+
+static void select_plain_root(Program *p) {
+    Instance *root = p->main;
+    if (p->arch != ARCH_AMD64 || p->library || p->testing || p->coverage || p->trials ||
+        !root || root->typed_plain_packet || !plain_root_signature(root)) return;
+    if (root->entry_dispatch)
+        for (size_t j = 0; j < root->entry_dispatch->count; ++j)
+            if (!plain_root_signature(root->entry_dispatch->targets[j])) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup && root_target(root, r->cleanup)) return;
+        for (Instruction *op = i->first; op; op = op->next) {
+            // A local self-tail loop is a back edge, not an entry call.
+            if (op->tail == TAIL_LOOP && op->callee == i) continue;
+            if (op->callee && root_target(root, op->callee)) return;
+            for (size_t j = 0; j < target_count(op); ++j)
+                if (root_target(root, target_at(op, j))) return;
+        }
+    }
+    root->typed_plain_packet = true;
+    reset_argument_storage(root);
+    if (root->entry_dispatch)
+        for (size_t j = 0; j < root->entry_dispatch->count; ++j) {
+            Instance *target = root->entry_dispatch->targets[j];
+            target->typed_plain_packet = true;
+            reset_argument_storage(target);
+        }
+}
+
 void select_typed_arguments(Program *p) {
+    select_plain_root(p);
     // Typed C adapters send scalar words directly. Do not introduce a
     // generic Value argument packet to transport the new result ABI.
     if (p->arch == ARCH_AMD64 && p->library) {
