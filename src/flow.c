@@ -533,9 +533,11 @@ static void list_loan_indices(Graph *g, Instance *fn) {
         if (i->op == LABEL) ++generation;
         g->list_indices[pc] = -1;
         if (i->inactive) continue;
-        if ((list_owned_element_read(i) || i->op == SET) && i->b &&
-            !(i->imm & RELATIVE) && !path_indices(i) && epoch[i->b] == generation)
-            g->list_indices[pc] = known[i->b];
+        if ((list_owned_element_read(i) || i->op == SET || i->op == REMOVE || i->op == INSERT) &&
+            !(i->imm & RELATIVE) && !path_indices(i)) {
+            int slot = i->op == INSERT ? i->a : i->b;
+            if (slot && epoch[slot] == generation) g->list_indices[pc] = known[slot];
+        }
         bool constant = i->op == CONSTANT && i->imm <= MAX_LENGTH;
         bool copy = i->op == COPY && integer((Type)i->imm) && i->a && epoch[i->a] == generation;
         int value = constant ? (int)i->imm : copy ? known[i->a] : -1;
@@ -992,14 +994,42 @@ static bool dependent_element_projection(Instruction *i) {
     return false;
 }
 
+/* Count direct operand uses, not the artificial drop or binding marker.
+ * A truly unused removal result has no receiving owner. Reanchoring
+ * a used result requires additional ownership transfer analysis. */
+static bool list_actual_reads(Instruction *i, int *an, int *bn, int *cn) {
+    if (i->inactive || i->op >= KEEP_ALIVE || i->op == DROP || i->op == IF_TAG ||
+        i->op == IF_REASON || i->op == LABEL || i->op == JUMP) return 0;
+    *an = instruction_input_slots(i);
+    *bn = i->op == DB_WRITE ? (int)i->imm : i->op == VIEW ? 2 :
+          i->op == THREAD_START ? 3 : i->b && vector_op(i) ? vector_slots(i, 2) : 1;
+    *cn = path_indices(i) ? (int)path_indices(i) : i->c && vector_op(i) ? vector_slots(i, 3) : 1;
+    return 1;
+}
+
+static bool *list_read_slots(Graph *g, Instance *fn, int length) {
+    bool *reads = allocate((size_t)fn->slots * sizeof(bool));
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *i = g->code[pc];
+        int an, bn, cn;
+        if (!list_actual_reads(i, &an, &bn, &cn)) continue;
+        int starts[] = {i->a, i->b, i->c}, counts[] = {an,bn,cn};
+        for (unsigned j = 0; j < 3; ++j)
+            if (starts[j]) for (int k = 0; k < counts[j] && starts[j] + k < fn->slots; ++k)
+                reads[starts[j] + k] = true;
+    }
+    return reads;
+}
+
 /* Non-copying reads of managed list elements are directed loans.
  * Beginning with replacement and rebinding, track valid ownership on each
  * CFG path. Reordering/growing a list does not destroy an allocated
  * element, but can erase the proof of its old logical position. */
-static void list_element_loans(Graph *g, Work *w) {
+static void list_element_loans(Graph *g, Instance *fn, Work *w) {
     if (!w->queue) return;
     int length = g->blocks[g->count - 1].end;
     const int *indices = g->list_indices;
+    bool *reads = list_read_slots(g, fn, length);
     size_t steps = 0;
     while (w->queue) {
         Fact *f = w->queue;
@@ -1012,12 +1042,8 @@ static void list_element_loans(Graph *g, Work *w) {
             if (++steps > 50000000) error(i->token, "list element lifetime analysis limit reached");
             if (i->inactive) continue;
             int prior_origin = origin, prior_index = index;
-            bool instruction = i->op < KEEP_ALIVE && i->op != DROP && i->op != IF_TAG && i->op != IF_REASON &&
-                               i->op != LABEL && i->op != JUMP;
-            int an = instruction ? instruction_input_slots(i) : 0;
-            int bn = i->op == DB_WRITE ? (int)i->imm : i->op == VIEW ? 2 :
-                     i->op == THREAD_START ? 3 : i->b && vector_op(i) ? vector_slots(i, 2) : 1;
-            int cn = path_indices(i) ? (int)path_indices(i) : i->c && vector_op(i) ? vector_slots(i, 3) : 1;
+            int an = 0, bn = 0, cn = 0;
+            bool instruction = list_actual_reads(i, &an, &bn, &cn);
             bool loan_in_a = i->a && loan >= i->a && loan - i->a < an;
             bool read = (i->op == READ_BINDING && i->a == loan) ||
                 (instruction && (loan_in_a || (i->b && loan >= i->b && loan - i->b < bn) ||
@@ -1040,8 +1066,22 @@ static void list_element_loans(Graph *g, Work *w) {
                 if (alternate) break;
                 origin = -origin;
             }
-            if ((i->dst == owner && (i->op == REVERSE || i->op == SORT || i->op == INSERT)) ||
-                (i->a == owner && (i->op == POP || i->op == REMOVE))) index = -1;
+            if (origin > 0 && i->dst == owner && i->op == NEW_LIST && !path_indices(i))
+                origin = -origin;
+            if (origin > 0 && i->a == owner && (i->op == POP || i->op == REMOVE)) {
+                // An unused owning result is destroyed, not a new
+                // lifetime anchor. Only a proved other position survives.
+                int removed = indices[pc];
+                if (!path_indices(i) && list_loan_survives_store(index, removed))
+                    index = list_loan_after_distinct_remove(index, removed);
+                else {
+                    if (!path_indices(i) && i->dst && !reads[i->dst]) origin = -origin;
+                    index = -1;
+                }
+            }
+            if (i->dst == owner && i->op == INSERT)
+                index = list_loan_after_insert(index, indices[pc]);
+            if (i->dst == owner && (i->op == REVERSE || i->op == SORT)) index = -1;
             bool in_place = i->op == APPEND || i->op == EXTEND || i->op == SET || i->op == INSERT ||
                 i->op == SORT || i->op == REVERSE || i->op == TEXT_EXTEND ||
                 (i->op == TEXT_REPEAT && i->a == i->dst);
@@ -1791,7 +1831,7 @@ void check_flow(Instance *fn) {
     ownership(&g, fn, &key_loans, &value_loans, &list_loans);
     table_element_loans(&g, fn, &key_loans, true);
     table_element_loans(&g, fn, &value_loans, false);
-    list_element_loans(&g, &list_loans);
+    list_element_loans(&g, fn, &list_loans);
     if (g.addresses && fn->resources) atomic_lifetimes(&g, fn);
     if (fn->resources) {
         for (Instruction *op = fn->first; op; op = op->next)

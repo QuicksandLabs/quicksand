@@ -140,3 +140,31 @@ noinline independent() {
 independent()
 """)
         self.assertEqual(self.command("run",stdin=b"a\nb\nc\n").stdout,b"a\nc\n")
+
+    def test_clear_and_discarded_removal_invalidate_element_loan(self):
+        for change in ('xs.clear()', '_=xs.remove(0)', 'xs.remove(0)', '_=xs.pop()'):
+            self.source(f"""
+noinline conflict() {{
+    xs=[read_line(stdin)]
+    before=xs[0]
+    {change}
+    print(before)
+}}
+conflict()
+""")
+            self.assertIn(b"borrowed list element may outlive its source",
+                          self.command("check",status=1).stderr)
+
+    def test_proved_positions_shift_after_insertion_and_removal(self):
+        self.source("""
+noinline other() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[1]
+    xs.insert(0,read_line(stdin))
+    _=xs.remove(1)
+    xs[0]=read_line(stdin)
+    print(before,xs[1])
+}
+other()
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\nc\nd\n").stdout,b"b b\n")

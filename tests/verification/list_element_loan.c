@@ -24,5 +24,24 @@ int main(void) {
         assert(valid == (actual_borrow != actual_write));
     if (completes && (!known_borrow || !known_write)) assert(!valid);
     if (!completes) assert(valid);
+    uint32_t inserted_cells[5] = {10,11,12,13,14};
+    unsigned insertion = nondet_unsigned() % (length + 1);
+    int inserted = known_write ? (int)insertion : -1;
+    for (unsigned j = length; j > insertion; --j) inserted_cells[j] = inserted_cells[j-1];
+    inserted_cells[insertion] = 99;
+    int shifted = list_loan_after_insert(borrowed, inserted);
+    if (shifted >= 0) {
+        assert((unsigned)shifted <= length);
+        assert(inserted_cells[shifted] == initial);
+    }
+    if (known_borrow && known_write) assert(shifted >= 0);
+    uint32_t removed_cells[4] = {10,11,12,13};
+    for (unsigned j = actual_write; j + 1 < length; ++j) removed_cells[j] = removed_cells[j+1];
+    shifted = list_loan_after_distinct_remove(borrowed, written);
+    if (shifted >= 0) {
+        assert((unsigned)shifted < length - 1);
+        assert(removed_cells[shifted] == initial);
+    }
+    if (known_borrow && known_write) assert((shifted >= 0) == (actual_borrow != actual_write));
     return 0;
 }
