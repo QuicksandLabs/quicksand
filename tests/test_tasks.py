@@ -983,6 +983,52 @@ apply(sched=Scheduler(threads=WORKERS)) {
         failure = self.command("run", stdin=b"-3\n", status=1)
         self.assertEqual(failure.stderr, b"err at line 3: Bad {data=[-3, -2, -1], code=-3}\n")
 
+    def test_native_nested_list_failure_moves_and_drops_inner_cells(self):
+        source = """struct Bad {list(list(int)) numbers;int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([[n,n+1],[n+2,n+3]],n))}
+    return n
+}
+noinline forward(int n) {
+    match worker(n) {ok(v)=>return v err(Bad b)=>return err(b) err(_)=>return 0}
+}
+apply(sched=Scheduler(threads=WORKERS)) {
+    let a=spawn forward(-3)
+    match await a {
+        ok(v)=>print(v)
+        err(Bad b)=>{let code=b.code;mut xs=b.numbers;xs.append([7,8]);print(sum(xs[0]),sum(xs[2]),xs.len(),code)}
+        err(_)=>print("other")
+    }
+}
+"""
+        for workers in (1,3):
+            self.source(source.replace("WORKERS",str(workers)))
+            self.assertEqual(self.command("run").stdout,b"-5 15 3 -3\n")
+            listing=self.command("build","--asm","--no-cache").stdout
+            for helper in (b"<rt_new_nested_list>",b"<rt_push_nested_list>",b"<rt_native_outcome_take_nested_list>",b"<rt_move_nested_list>"):
+                self.assertIn(helper,listing)
+        self.source(source[:source.index("noinline forward")]+"print(worker(-3))\n")
+        result=self.command("run",status=1)
+        self.assertEqual(result.stderr,b"err at line 3: Bad {numbers=[[-3, -2], [-1, 0]], code=-3}\n")
+
+    def test_native_nested_list_primary_secondary_and_discard(self):
+        self.source("""struct Bad {list(list(int)) numbers;int code}
+struct Panic {list(list(int)) numbers;int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([[n,n+1],[n+2]],n))}
+    return panic(Panic([[n,n+1],[n+2]],42))
+}
+apply(sched=Scheduler(threads=3)) {
+    spawn worker(-3)
+    spawn worker(-4)
+    spawn worker(0)
+}
+""")
+        failure=self.command("run",status=1)
+        self.assertEqual(failure.stderr,b"panic at line 5: Panic {numbers=[[0, 1], [2]], code=42}\n"
+                         b"secondary err at line 4: Bad {numbers=[[-3, -2], [-1]], code=-3}\n"
+                         b"additional cleanup failures\n")
+
     def test_native_owned_list_outcome_copy_and_mutation(self):
         self.source("""struct Bad {list(int) data;int code}
 noinline worker(int n) {

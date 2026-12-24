@@ -540,6 +540,16 @@ static inline bool native_outcome_scalar_list(Type type) {
     return integer(item) || floating(item) || unqualified(item) == BOOL;
 }
 
+static inline bool nested_scalar_list_type(Type type) {
+    Type leaf = list_leaf(type);
+    return list_depth(type) == 2 && !pointer_type(type) && !table_type(type) &&
+           (integer(leaf) || floating(leaf) || unqualified(leaf) == BOOL);
+}
+
+static inline bool native_outcome_list_payload(Type type) {
+    return native_outcome_scalar_list(type) || nested_scalar_list_type(type);
+}
+
 static inline bool stream_type(Type type) {
     Type item = element(type);
     return (type & LIST) && (floating(item) || (integer(item) && width(item) >= 32));

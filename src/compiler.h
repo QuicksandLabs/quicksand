@@ -632,12 +632,6 @@ _Static_assert(MAX_STACK < (1u << 27), "native frame offsets fit compiler storag
 /* Tables and packed scalar sequences share the two-word statically unique
  * home, but their payload layouts and operations are distinct. The type
  * exists only in compiler storage metadata. */
-static inline bool nested_scalar_list_type(Type type) {
-    Type leaf = list_leaf(type);
-    return list_depth(type) == 2 && !pointer_type(type) && !table_type(type) &&
-           (integer(leaf) || floating(leaf) || unqualified(leaf) == BOOL);
-}
-
 static inline int nested_list_store_operand(Instruction *op) {
     if (!nested_scalar_list_type(instruction_type(op->imm)) || op->c || path_indices(op)) return 0;
     if (op->op == APPEND && !op->b) return op->a;
@@ -988,7 +982,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset;
     int module_count, instance_count, analysis_depth, record_depth;

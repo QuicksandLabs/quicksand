@@ -8386,14 +8386,26 @@ static bool nested_read_closed(Instance *fn, TextOrigin *groups, NestedItemUse *
     return true;
 }
 
-static void nested_list_homes(Instance *fn, Range *ranges) {
-    if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
-        fn->tail_slots || fn->tail_loop) return;
-    bool any = false;
+static bool typed_nested_payloads(Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->resource || op->tail || op->pins || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
+        Type type = typed_outcome_payload(op);
+        if (!type || (op->op != FAIL && (op->op != CATCH || !op->dst))) continue;
+        Record *r = record(type);
+        for (int j = 0; j < value_slots(type); ++j)
+            if (nested_scalar_list_type(r->flat[j])) return true;
+    }
+    return false;
+}
+
+static void nested_list_homes(Instance *fn, Range *ranges) {
+    bool outcome = typed_nested_payloads(fn);
+    if (!outcome && (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
+        fn->tail_slots || fn->tail_loop)) return;
+    bool any = outcome;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (!outcome && (op->resource || op->tail || op->pins || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
             op->op == EXIT_SCOPE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
-            op->op == UNWIND_DUTIES || op->op == OPEN_NODES) return;
+            op->op == UNWIND_DUTIES || op->op == OPEN_NODES)) return;
         any |= op->op == NEW_LIST && nested_scalar_list_type(instruction_type(op->imm));
     }
     if (!any) return;
@@ -8401,6 +8413,7 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
     TextOrigin *groups = allocate(n * sizeof(*groups));
     NestedItemUse *items = allocate(n * sizeof(*items));
     Type *types = allocate(n * sizeof(*types));
+    bool *required = outcome ? allocate(n) : NULL;
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next) {
         Type type = instruction_type(op->imm);
@@ -8451,6 +8464,24 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        Type payload = typed_outcome_payload(op);
+        if (outcome && payload && (op->op == FAIL || (op->op == CATCH && op->dst))) {
+            Record *r = record(payload);
+            int base = op->op == FAIL ? op->a : op->dst;
+            for (int j = 0; j < value_slots(payload); ++j) {
+                Type leaf = r->flat[j];
+                if (!nested_scalar_list_type(leaf)) {
+                    fixed_block_range(groups, fn->slots, base + j, 1);
+                    continue;
+                }
+                int root = text_origin_root(groups, base + j);
+                required[root] = true;
+                if (types[root] && types[root] != leaf) groups[root].blocked = true;
+                types[root] = leaf;
+                if (op->op == CATCH) groups[base + j].defined = groups[base + j].whole = true;
+            }
+            continue;
+        }
         Type type = instruction_type(op->imm);
         bool nested = nested_scalar_list_type(type);
         if (nested && op->op == COPY && op->a > fn->arguments && op->dst > fn->arguments &&
@@ -8485,12 +8516,24 @@ static void nested_list_homes(Instance *fn, Range *ranges) {
             fn->storage[j].text_home || compact_list_storage(&fn->storage[j]) || fn->storage[j].fixed_array)
             groups[j].blocked = true;
     text_origin_finish(groups, fn->slots);
-    for (int j = fn->arguments + 1; j < fn->slots; ++j) if (text_origin_whole(groups, j)) {
+    for (int j = fn->arguments + 1; j < fn->slots; ++j)
+        if (text_origin_whole(groups, j) && (!outcome || required[text_origin_root(groups, j)])) {
         fn->storage[j].list_home = fn->storage[j].unique_owner = fn->storage[j].packed = true;
         fn->storage[j].nested_list_home = true;
         fn->storage[j].table_kind = types[text_origin_root(groups, j)];
         ranges[j].pinned = true;
     }
+    if (outcome)
+        for (Instruction *op = fn->first; op; op = op->next) {
+            Type payload = typed_outcome_payload(op);
+            if (!payload || (op->op != FAIL && (op->op != CATCH || !op->dst))) continue;
+            int base = op->op == FAIL ? op->a : op->dst;
+            Record *r = record(payload);
+            for (int j = 0; j < value_slots(payload); ++j)
+                if (nested_scalar_list_type(r->flat[j]) &&
+                    native_nested_list_home(fn->storage[base + j]) != r->flat[j])
+                    unsupported(op->token, "typed nested list outcome field lacks a proven unique owner");
+        }
     for (Instruction *op = fn->first; op; op = op->next)
         if (native_text_transform(fn, op) && fn->storage[op->dst].text_home != TEXT_HOME_OWNED &&
             fn->storage[op->a].text_home)
@@ -11314,7 +11357,7 @@ bool native_outcome_has_owned_fields(Type nominal) {
     Record *r = record(nominal);
     if (!r || !r->outcome_text) fatal("missing native outcome lifetime layout");
     for (int j = 0; j < r->slots; ++j)
-        if (native_outcome_scalar_list(r->flat[j]) || r->outcome_text->modes[j] == OUTCOME_TEXT_OWNED)
+        if (native_outcome_list_payload(r->flat[j]) || r->outcome_text->modes[j] == OUTCOME_TEXT_OWNED)
             return true;
     return false;
 }
@@ -11376,8 +11419,10 @@ void select_native_outcome_text_modes(Program *program) {
         }
     for (struct OutcomeTextLayout *layout = layouts; layout; layout = layout->next)
         for (int j = 0; j < layout->record->slots; ++j)
-            if (native_outcome_scalar_list(layout->record->flat[j]))
+            if (native_outcome_list_payload(layout->record->flat[j])) {
                 program->has_owned_native_outcomes = program->has_native_list_outcomes = true;
+                program->has_native_nested_outcomes |= nested_scalar_list_type(layout->record->flat[j]);
+            }
     for (OutcomeTextProof *proof = proofs; proof; proof = proof->next) {
         Instance *i = proof->instance;
         TextOrigin *groups = proof->groups;
@@ -11556,7 +11601,7 @@ void assign_storage(Instance *fn, Program *program) {
                       view_list_homes(fn, ranges, fn->storage);
     bool header_lists = program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                         header_list_homes(fn, ranges);
-    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
+    if (program->arch == ARCH_AMD64 && ((!program->coverage && !program->testing) || typed_nested_payloads(fn)))
         nested_list_homes(fn, ranges);
     if (fn->row_plan) {
         for (int j = fn->arguments + 1; j < fn->slots; ++j)

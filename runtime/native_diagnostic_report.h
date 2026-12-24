@@ -7,6 +7,12 @@
 #ifndef QS_DIAGNOSTIC_LISTS
 #define QS_DIAGNOSTIC_LISTS 1
 #endif
+#ifndef QS_DIAGNOSTIC_NESTED_LISTS
+#define QS_DIAGNOSTIC_NESTED_LISTS QS_DIAGNOSTIC_LISTS
+#endif
+#if QS_DIAGNOSTIC_NESTED_LISTS
+#include "nested_list_cells.h"
+#endif
 
 typedef struct {
     unsigned char *data;
@@ -37,6 +43,16 @@ static inline void native_diagnostic_scalar(NativeDiagnosticText *out, const uns
     }
 }
 
+static inline void native_diagnostic_scalar_list(NativeDiagnosticText *out, PackedList list, Type type) {
+    unsigned width = element_bytes(type);
+    native_diagnostic_piece(out, "[", 1);
+    for (size_t j = 0; j < list.length; ++j) {
+        if (j) native_diagnostic_piece(out, ", ", 2);
+        native_diagnostic_scalar(out, list.allocation->data + j * width, type);
+    }
+    native_diagnostic_piece(out, "]", 1);
+}
+
 #endif
 
 static inline void native_diagnostic_text(NativeDiagnosticText *out, const NativeDiagnosticPacket *packet) {
@@ -55,19 +71,27 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         native_diagnostic_piece(out, base + f.name_offset, f.name_length);
         native_diagnostic_piece(out, "=", 1);
         #if QS_DIAGNOSTIC_LISTS
-        if (native_outcome_scalar_list(f.type)) {
+        if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST) {
             PackedList list;
             __builtin_memcpy(&list, payload + f.offset, sizeof(list));
-            Type type = element(f.type);
-            unsigned width = element_bytes(type);
+            native_diagnostic_scalar_list(out, list, element(f.type));
+            continue;
+        }
+        #if QS_DIAGNOSTIC_NESTED_LISTS
+        if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_NESTED_LIST) {
+            PackedList list;
+            __builtin_memcpy(&list, payload + f.offset, sizeof(list));
+            Type type = list_leaf(f.type);
             native_diagnostic_piece(out, "[", 1);
             for (size_t j = 0; j < list.length; ++j) {
                 if (j) native_diagnostic_piece(out, ", ", 2);
-                native_diagnostic_scalar(out, list.allocation->data + j * width, type);
+                NestedCell cell = nested_cells(list)[j];
+                native_diagnostic_scalar_list(out, (PackedList){cell.allocation, cell.length}, type);
             }
             native_diagnostic_piece(out, "]", 1);
             continue;
         }
+        #endif
         #endif
         if (string(f.type)) {
             const unsigned char *header;

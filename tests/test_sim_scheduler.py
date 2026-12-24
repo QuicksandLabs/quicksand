@@ -376,6 +376,27 @@ sim "owned list error" (runs=5,sched=Sim(threads=3)) {
         data, _ = self.report("--seed=1", "--no-cache")
         self.assertEqual(data["search"][0]["determinism"]["outcome"]["matches"], 5)
 
+    def test_native_nested_list_failure_in_simulation(self):
+        self.source("""struct Bad {list(list(int)) numbers;int code}
+noinline worker(int n) {
+    sleep(1ms)
+    if n<0 {return err(Bad([[n,n+1],[n+2,n+3]],n))}
+    return n
+}
+sim "nested list error" (runs=5,sched=Sim(threads=3)) {
+    for n in [-3,9] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>{assert v==9}
+            err(Bad b)=>{assert sum(b.numbers[0])==-5;assert sum(b.numbers[1])==-1;assert b.numbers.len()==2;assert b.code==-3}
+            err(_)=>{assert false}
+        }
+    }
+}
+""")
+        data, _ = self.report("--seed=1", "--no-cache")
+        self.assertEqual(data["search"][0]["determinism"]["outcome"]["matches"], 5)
+
     def test_native_static_and_owned_fields_in_simulated_outcome(self):
         self.source("""struct Bad {str label; str message; int code}
 noinline worker(int n) { sleep(1ms);return err(Bad("static",f"error {n}",n)) }

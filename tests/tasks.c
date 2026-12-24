@@ -2,6 +2,8 @@
 #include "task_layout.h"
 #include "task_reason.h"
 #include "outcome_entry.h"
+#include "nested_list_api.h"
+#include "nested_list_cells.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -682,6 +684,27 @@ static unsigned native_owned_list_worker(State *s, uint64_t *out, const uint64_t
     return OUTCOME_ERROR_TAG;
 }
 
+static unsigned native_owned_nested_list_worker(State *s, uint64_t *out, const uint64_t *args,
+                                               uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
+    (void)out;
+    (void)unused;
+    (void)secondary;
+    PackedList outer = {0}, child = {0};
+    if (rt_new_nested_list(s, &outer, 2)) return s->tag;
+    for (unsigned j = 0; j < 2; ++j)
+        if (rt_new_unique_packed(s, &child, LIST | I32) ||
+            rt_push_unique_packed(s, &child, args[0] + 2*j, LIST | I32) ||
+            rt_push_unique_packed(s, &child, args[0] + 2*j + 1, LIST | I32) ||
+            rt_push_nested_list(s, &outer, &child)) {
+            rt_drop_unique_packed(&child);
+            rt_drop_nested_list(&outer);
+            return s->tag;
+        }
+    __builtin_memcpy(payload, &outer, sizeof(outer));
+    __builtin_memcpy(payload + sizeof(outer), args, WHOLE_SLOT_SIZE);
+    return OUTCOME_ERROR_TAG;
+}
+
 static NativeOutcomePair native_nested_worker(State *s, uint64_t *out, const uint64_t *args,
                                                uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
@@ -826,6 +849,35 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
             rt_drop_unique_packed(&value);
         } else {
             rt_release_reason_owned_list_native(&s->reason);
+            s->reason = (ReasonPayload){0};
+        }
+        rt_catch_discard(s);
+    }
+    assert(s->tasks && s->frame->duties == node);
+    owned->alternatives[0].payload_type = 261;
+    fields[0].drop_kind = NATIVE_DIAGNOSTIC_DROP_NESTED_LIST;
+    for (unsigned j = 0; j < 64; ++j) {
+        uint64_t arg = j + 100;
+        assert(!rt_task_spawn_native_outcome_raw(s, pending + j, &arg, (uintptr_t)native_owned_nested_list_worker, layout, owned));
+    }
+    for (unsigned j = 0; j < 64; ++j) {
+        assert(rt_task_await_native_outcome_raw(s, &result, pending + j, &list_output, 1) == ERROR);
+        assert(!pending[j] && native_reason_word(s->reason, 2 * WHOLE_SLOT_SIZE, 261) == j + 100);
+        if (j & 1u) {
+            PackedList value = {0};
+            rt_native_outcome_take_nested_list(s, &value, 0);
+            assert(value.allocation && value.length == 2 && !native_reason_word(s->reason, 0, 261) &&
+                   !native_reason_word(s->reason, WHOLE_SLOT_SIZE, 261));
+            for (unsigned k = 0; k < 2; ++k) {
+                NestedCell cell = nested_cells(value)[k];
+                int32_t values[2];
+                assert(cell.allocation && cell.length == 2);
+                __builtin_memcpy(values, cell.allocation->data, sizeof(values));
+                assert(values[0] == (int32_t)(j + 100 + 2*k) && values[1] == values[0] + 1);
+            }
+            rt_drop_nested_list(&value);
+        } else {
+            rt_release_reason_owned_nested_native(&s->reason);
             s->reason = (ReasonPayload){0};
         }
         rt_catch_discard(s);
