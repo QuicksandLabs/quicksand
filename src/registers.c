@@ -3073,6 +3073,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 r->text_use = r->text_literal = true;
                 text_slot_width(fn, ranges, op->dst, (unsigned)text_width(element(instruction_type(op->imm))));
                 touch(&ranges[op->b], pc, block, weight, false);
+            } else if ((op->op == POP || op->op == REMOVE) && fn->storage[op->a].header_list_home) {
+                ranges[op->a].pinned = true;
+                Range *r = &ranges[op->dst];
+                r->text_use = true;
+                if (fn->storage[op->a].header_list_static) r->text_literal = true;
+                else r->text_owned = true;
+                text_slot_width(fn, ranges, op->dst, (unsigned)text_width(element(instruction_type(op->imm))));
+                if (op->b) touch(&ranges[op->b], pc, block, weight, false);
             } else if (whole_owner && (op->op == APPEND || op->op == SET) && fn->storage[op->dst].header_list_home) {
                 ranges[op->dst].pinned = true;
                 ranges[op->a].text_use = true;
@@ -5606,6 +5614,13 @@ static bool header_index_shape(Instance *fn, Instruction *op) {
         !op->c && !path_indices(op) && header_list_type(instruction_type(op->imm));
 }
 
+static bool header_take_shape(Instance *fn, Instruction *op) {
+    return (op->op == POP || op->op == REMOVE) && op->a > fn->arguments && op->a < fn->slots &&
+        op->dst > fn->arguments && op->dst < fn->slots && !op->c && !path_indices(op) &&
+        (op->op == POP ? !op->b : op->b > 0 && op->b < fn->slots) &&
+        header_list_type(instruction_type(op->imm));
+}
+
 static bool header_text_copy(Instance *fn, Instruction *op) {
     return op->op == COPY && text_alias_shape(op) && !text_view_type((Type)op->imm) &&
         op->dst > fn->arguments && op->dst < fn->slots &&
@@ -5620,7 +5635,7 @@ static void header_read_plans(Instance *fn, const HeaderUse *uses, TextOrigin *t
             continue;
         }
         Instruction *definition = uses[j].definition;
-        if (header_index_shape(fn, definition)) {
+        if (header_index_shape(fn, definition) || header_take_shape(fn, definition)) {
             if (loan->owner) loan->blocked = true;
             loan->owner = j;
             loan->write = uses[j].position;
@@ -5631,7 +5646,9 @@ static void header_read_plans(Instance *fn, const HeaderUse *uses, TextOrigin *t
         LocalTextLoan *loan = &loans[text_origin_root(texts, j)];
         if (loan->blocked || !loan->owner) continue;
         int parent = j == loan->owner ? 0 : uses[uses[j].definition->a].position;
-        if (!header_read_alias_order(loan->write, uses[j].position, parent, uses[j].first, uses[j].last))
+        if (!header_read_alias_order(loan->write, uses[j].position, parent, uses[j].first, uses[j].last) ||
+            (j != loan->owner && header_take_shape(fn, uses[loan->owner].definition) &&
+             !packed_owner_transfer(uses[j].definition)))
             loan->blocked = true;
     }
 }
@@ -5647,10 +5664,18 @@ static bool header_index_read(Instance *fn, TextOrigin *groups, TextOrigin *text
         ++pc;
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
+        int changed = packed_mutation_list(op);
+        if (changed && text_origin_root(groups, changed) == root) return false;
         for (int j = op->dst; j && j < fn->slots && j - op->dst < argument_outputs(op); ++j)
             if (text_origin_root(groups, j) == root) return false;
     }
     return true;
+}
+
+static bool header_take_result(Instance *fn, TextOrigin *texts, const LocalTextLoan *loans, Instruction *op) {
+    if (!texts || !header_take_shape(fn, op)) return false;
+    const LocalTextLoan *loan = &loans[text_origin_root(texts, op->dst)];
+    return !loan->blocked && loan->owner == op->dst;
 }
 
 static bool header_list_join(const HeaderUse *uses, Instruction *op) {
@@ -5678,7 +5703,8 @@ static bool header_read_alias(Instance *fn, const HeaderUse *uses, Instruction *
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
         int count = argument_outputs(op);
-        if (op->dst && copy->a >= op->dst && copy->a - op->dst < count) return false;
+        if (packed_mutation_list(op) == copy->a ||
+            (op->dst && copy->a >= op->dst && copy->a - op->dst < count)) return false;
     }
     return true;
 }
@@ -5697,7 +5723,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             op->op == EXIT_SCOPE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
             op->op == UNWIND_DUTIES || op->op == OPEN_NODES) return false;
         any |= op->op == NEW_LIST && op->owned_text_elements && op->dst > fn->arguments;
-        indexed |= header_index_shape(fn, op);
+        indexed |= header_index_shape(fn, op) || header_take_shape(fn, op);
     }
     if (!any) return false;
     HeaderUse local_uses[32], *uses = local_uses;
@@ -5775,6 +5801,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             continue;
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || header_list_join(uses, op) ||
                     header_index_read(fn, groups, texts, loans, op) ||
+                    header_take_result(fn, texts, loans, op) ||
                     (op->op == PRINT && header_list_type(instruction_type(op->imm)) && !(op->imm & END_PRINT));
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
@@ -5802,7 +5829,8 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         if (loan->blocked || !loan->owner) continue;
         Instruction *get = uses[loan->owner].definition;
         if (fn->storage[get->a].header_list_home)
-            fn->storage[j].text_home = TEXT_HOME_BORROWED_HEADER;
+            fn->storage[j].text_home = get->op == GET ? TEXT_HOME_BORROWED_HEADER :
+                fn->storage[get->a].header_list_static ? TEXT_HOME_STATIC : TEXT_HOME_OWNED;
     }
     return selected;
 }
@@ -6787,6 +6815,8 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
         bool producer = dst && (unique_text_producer(fn, op) ||
             (a && repeat_last_use_shape(op)) ||
             (op->op == TABLE_REMOVE && native_table_owned_items(fn->storage[op->a])) ||
+            ((op->op == POP || op->op == REMOVE) && fn->storage[op->a].header_list_home &&
+             !fn->storage[op->a].header_list_static) ||
             (op->op == STRING_OP && (op->imm & 255) == JOIN && fn->storage[op->a].header_list_home));
         if (producer) {
             groups[op->dst].defined = groups[op->dst].whole = true;
@@ -8056,6 +8086,12 @@ void assign_storage(Instance *fn, Program *program) {
         if (op->op == GET && fn->storage[op->a].header_list_home &&
             fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
             fatal("native header list read escaped its borrowed header");
+        if ((op->op == POP || op->op == REMOVE) && fn->storage[op->a].header_list_home) {
+            Storage destination = fn->storage[op->dst];
+            if (fn->storage[op->a].header_list_static ? destination.text_home != TEXT_HOME_STATIC :
+                destination.text_home != TEXT_HOME_OWNED || !destination.unique_owner)
+                fatal("native header list removal escaped its result owner");
+        }
         if ((op->op == APPEND || op->op == SET) && fn->storage[op->dst].header_list_home) {
             Storage source = fn->storage[op->a];
             if (fn->storage[op->dst].header_list_static ?

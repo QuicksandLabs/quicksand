@@ -1930,6 +1930,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         fatal("unsupported native owning header list operation");
     }
+    if ((op->op == POP || op->op == REMOVE) && e->function->storage[op->a].header_list_home) {
+        bool static_cells = e->function->storage[op->a].header_list_static;
+        location(e, op->token);
+        if (op->op == REMOVE) runtime_scalar_context(e, op, 0, op->b);
+        else runtime_context(e, op);
+        address(e, SI, op->a);
+        address(e, DX, op->dst);
+        if (op->op == REMOVE) {
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, static_cells ? rt_remove_static_header_list : rt_remove_header_list);
+        } else invoke_helper(e, op, static_cells ? rt_pop_static_header_list : rt_pop_header_list);
+        if (op->reasons) check(e, op->target);
+        return;
+    }
     if (op->op == GET && e->function->storage[op->a].header_list_home) {
         if (e->function->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
             fatal("invalid header list read destination");

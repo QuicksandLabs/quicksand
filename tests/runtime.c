@@ -2358,6 +2358,17 @@ static void unique_header_lists(State *s) {
     assert(!rt_set_header_list(s, &updated, &b, UINT64_MAX, RELATIVE) && !b);
     memcpy(&cell, updated.allocation->data, sizeof(cell));
     assert(cell == held && whole_text_owner(held)->references == 41);
+    assert(!rt_unique_clone_native_text(s, &a, (const unsigned char *)"second", 6));
+    unsigned char *second = a;
+    whole_text_owner(second)->references = 47;
+    assert(!rt_push_header_list(s, &updated, &a) && !a);
+    assert(!rt_remove_header_list(s, &updated, &b, 0, 0) && b == held && updated.length == 1);
+    assert(whole_text_owner(b)->references == 41);
+    assert(!rt_pop_header_list(s, &updated, &b) && b == second && !updated.length);
+    assert(whole_text_owner(b)->references == 47);
+    assert(rt_pop_header_list(s, &updated, &b) == PANIC && b == second && !updated.length);
+    rt_catch(s, NULL);
+    rt_drop_unique_whole_text(&b);
     rt_drop_header_list(&updated);
     assert(s->heap == baseline);
 }

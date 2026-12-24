@@ -1443,6 +1443,44 @@ broken(2)
 """)
         self.assertIn(b"OutOfBounds", self.command("run",stdin=b"a\nb\nc\n",status=1).stderr)
 
+    def test_native_text_header_list_remove_and_pop_transfer_cells(self):
+        self.source("""
+noinline static_take(int index) {
+    xs = ["first","second","last"]
+    print(xs.remove(index))
+    print(xs.pop())
+    print(xs)
+}
+static_take(1)
+noinline dynamic_take(int index) {
+    xs = [read_line(stdin),read_line(stdin),read_line(stdin)]
+    print(xs.remove(index))
+    item=xs.pop()
+    print(item)
+    print(xs)
+}
+dynamic_take(1)
+""")
+        for target in ("v1","v3"):
+            flags = ("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"a\nb\nc\n").stdout,
+                             b"second\nlast\n[first]\nb\nc\n[a]\n")
+            asm = self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_remove_static_header_list>",b"<rt_pop_static_header_list>",
+                           b"<rt_remove_header_list>",b"<rt_pop_header_list>"):
+                self.assertIn(helper,asm)
+            self.assertNotIn(b"<rt_remove>",asm)
+            self.assertNotIn(b"<rt_pop>",asm)
+        self.source("""
+noinline broken(int index) {
+    xs = ["a","b"]
+    print(xs.remove(index))
+    print(xs)
+}
+broken(3)
+""")
+        self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+
     def test_legacy_aggregate_replacement_reads_typed_spans(self):
         self.source(r"""
 struct Bytes { str text; str query; str replacement }

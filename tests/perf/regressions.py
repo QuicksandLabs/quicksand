@@ -1630,6 +1630,32 @@ noinline measure(int n) {{
 }}
 print(measure({loops}))
 """,f"{10*(loops//4)+sum((i&3)+1 for i in range(1,loops%4+1))+4}\n".encode()),
+        "native-static-header-take": Case(f"""
+noinline measure(int n) {{
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs=["a","bb","ccc"]
+        first=xs.remove(i & 1)
+        last=xs.pop()
+        total+=(tainted wrap int)(first.len()+last.len()+xs.len())
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{5*loops+(loops+1)//2}\n".encode()),
+        "native-owned-header-take": Case(f"""
+noinline measure(int n) {{
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs=[str(i & 7),str((i+1) & 7),str((i+2) & 7)]
+        first=xs.remove(i & 1)
+        last=xs.pop()
+        total+=(tainted wrap int)(first.len()+last.len()+xs.len())
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{3*loops}\n".encode()),
         "native-static-header-mutation": Case(f"""
 noinline measure(int n) {{
     xs = ["a","bb","ccc","dddd"]

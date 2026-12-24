@@ -5,19 +5,7 @@
  * header per element. The compiler transfers freshly owned elements here;
  * null denotes the normal empty owning string. The cell has no value
  * descriptor, length, width or ownership tag. No element is shared. */
-/* The allocator's payload is pointer-aligned raw storage. An alias-safe
- * cell type permits the native pointer load/store directly. */
-typedef unsigned char *HeaderCell __attribute__((may_alias));
-_Static_assert(sizeof(HeaderCell) == sizeof(uintptr_t) && offsetof(Allocation, data) % _Alignof(HeaderCell) == 0,
-               "native text header cell alignment");
-
-static HeaderCell *header_cells(PackedList list) {
-    return (HeaderCell *)(void *)list.allocation->data;
-}
-
-static unsigned char *header_cell(PackedList list, size_t index) {
-    return header_cells(list)[index];
-}
+#include "header_list_cells.h"
 
 static void release_headers(PackedList list) {
     for (size_t j = 0; j < list.length; ++j)
