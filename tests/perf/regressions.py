@@ -491,6 +491,26 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-whole-piece-copy": Case(f"""
+text=read_line(stdin)
+parts=text.split(",")
+tainted int total=0
+for i in 1..{loops} {{
+    saved=copy(parts[0])
+    total+=saved.len()
+}}
+print(total)
+""",f"{3*loops}\n".encode(),b"abc,def\n"),
+        "native-whole-wide-piece-transcode": Case(f"""
+text=utf16(read_line(stdin))
+parts=text.lines()
+tainted int total=0
+for i in 1..{loops} {{
+    owned=utf8(parts[0])
+    total+=owned.len()
+}}
+print(total)
+""",f"{2*loops}\n".encode(),"é\u0085β\n".encode()),
         "native-view-piece-copy": Case(f"""
 text=read_line(stdin)
 view=text[1:-1]

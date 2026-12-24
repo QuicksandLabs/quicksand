@@ -497,6 +497,59 @@ print(owned,parts[0])
         self.assertNotIn(b"<rt_set_whole_text16>",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
 
+    def test_whole_piece_sources_remain_live_without_runtime_sharing(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+owned=copy(parts[0])
+owned[0]=90
+print(owned,parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"abc,def\n").stdout,b"Zbc abc def\n")
+        self.assertIn(b"OutOfBounds",self.command("run",stdin=b",def\n",status=1).stderr)
+        asm=self.command("build","--no-cache","--asm").stdout
+        for symbol in (b"<rt_unique_input_whole>",b"<rt_split_unique_view_list_header",b"<rt_unique_clone_native_text>",b"<rt_set_unique_whole_text>"):
+            self.assertIn(symbol,asm)
+        for symbol in (b"<rt_get_view_list>",b"<rt_drop_whole_text>",b"<rt_split_view_list_header_owned>"):
+            self.assertNotIn(symbol,asm)
+        self.source("""
+text=utf16(read_line(stdin))
+parts=text.split(utf16(","))
+owned=copy(parts[0])
+owned[0]=90
+print(owned,parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin="abc,🙂\n".encode()).stdout,"Zbc abc 🙂\n".encode())
+        asm=self.command("build","--no-cache","--asm").stdout
+        for symbol in (b"<rt_split_unique_view_list_header16>",b"<rt_unique_clone_native_text16>",b"<rt_set_unique_whole_text16>"):
+            self.assertIn(symbol,asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.source("""
+n=read_int(stdin)
+text=read_line(stdin)
+parts=text.split(",")
+tainted int total=0
+for i in 1..n {
+    joined=parts.join("/")
+    total+=joined.len()
+}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"3\na,b,c\n").stdout,b"15\n")
+        self.assertEqual(self.command("run",stdin=b"0\na,b,c\n").stdout,b"0\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header>",asm)
+        self.assertNotIn(b"<rt_drop_whole_text>",asm)
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+last=parts[-1]
+text=read_line(stdin)
+print(last)
+""")
+        self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
+
     def test_text_transform_result_layout_does_not_require_a_native_source(self):
         self.source("""
 dataclass A { str text }
@@ -596,7 +649,7 @@ parts=text.lines()
 print(parts.len(),parts[0],parts[-1])
 """)
         self.assertEqual(self.command("run", stdin="abc\u2028def\n".encode()).stdout, b"2 abc def\n")
-        self.assertIn(b"<rt_lines_view_list_header8_owned>", self.command("build", "--no-cache", "--asm").stdout)
+        self.assertIn(b"<rt_lines_unique_view_list_header8>", self.command("build", "--no-cache", "--asm").stdout)
         self.source("""
 text=utf16(read_line(stdin))
 parts=text.lines()
@@ -633,7 +686,7 @@ print(total)
 """)
         self.assertEqual(self.command("run", stdin=b"12,34,56\n").stdout, b"102\n")
         asm=self.command("build", "--no-cache", "--asm").stdout
-        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertIn(b"<rt_split_unique_view_list_header", asm)
         self.assertNotIn(b"<rt_get_view_span>", asm)
         self.assertNotIn(b"<rt_get_view_list>", asm)
 
@@ -645,7 +698,7 @@ for part in parts.reverse_iter() { print(part) }
 """)
         self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"c\nb\na\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_split_view_list_header_owned",asm)
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
         self.assertNotIn(b"<rt_get_view_span>",asm)
 
