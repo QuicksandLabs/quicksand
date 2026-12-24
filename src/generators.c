@@ -1,5 +1,6 @@
 #include "check.h"
 #include "pointers.h"
+#include "links.h"
 #include "context.h"
 #include "usage.h"
 
@@ -1087,8 +1088,10 @@ static bool only_yields(Function *f, Node *n, unsigned depth) {
 
 static bool held_param(Function *f, int i) {
     Type type = f->params[i].type;
-    return (i || !f->receiver || !instance_method(f)) && type && !pointer_type(type) && !f->params[i].reference &&
-           (string(type) || (type & LIST));
+    if ((!i && f->receiver && instance_method(f)) || !type || f->params[i].reference) return false;
+    if (pointer_type(type))
+        return !(type & INDEX_POINTER) && !(type & OPTIONAL_POINTER) && !pool_pointer(type) && !linked_pointer(type);
+    return string(type) || (type & LIST);
 }
 
 void prepare_generator(Program *program, Function *f, int depth) {
@@ -1450,7 +1453,11 @@ static Ref pull_paused(Check *s, Token *site, Variable *variable) {
         variable->used = variable->changed = true;
         int at = 1;
         for (int i = 0; i < f->count; ++i)
-            if (held_param(f, i)) args[at++] = field_ref(variable->ref, *held_field(f, i));
+            if (held_param(f, i)) {
+                args[at] = field_ref(variable->ref, *held_field(f, i));
+                if (pointer_type(args[at].type)) args[at] = pointer_value(s, args[at]);
+                ++at;
+            }
     }
     Node callee = {.kind = IDENT, .token = step->name};
     Node call = {.kind = CALL, .token = site, .a = &callee};
