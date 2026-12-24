@@ -2,6 +2,7 @@
 #define QS_TASK_REASON_H
 
 #include "runtime.h"
+#include "native_outcome.h"
 
 static inline ReasonPayload reason_header_payload(const unsigned char *header, bool owned) {
     return (ReasonPayload){.address = header, .count_or_owned = header && owned};
@@ -16,22 +17,66 @@ static inline ReasonPayload move_reason_header(unsigned char **slot) {
 static inline bool reason_payload_from_value(Value value, ReasonPayload *out) {
     if (value.length < 0 || value.length > MAX_LENGTH ||
         (value.stride != 1 && (value.stride || value.length))) return false;
-    *out = (ReasonPayload){data(value), value.owner, (uint32_t)value.length, true};
+    *out = (ReasonPayload){.address = data(value), .view_owner = value.owner,
+                           .count_or_owned = (uint32_t)value.length, .form = REASON_SPAN};
     return true;
 }
 
+static inline ReasonPayload reason_native_payload(const NativeDiagnosticPlan *plan, unsigned tag,
+                                                  unsigned char *storage) {
+    NativeDiagnosticPacket *packet = (NativeDiagnosticPacket *)(void *)storage;
+    packet->alternative = native_outcome_alternative(plan, tag);
+    return (ReasonPayload){.address = storage, .form = REASON_NATIVE};
+}
+
+static inline const NativeDiagnosticPacket *native_reason_packet(ReasonPayload reason) {
+    return reason.form == REASON_NATIVE ? (const NativeDiagnosticPacket *)(const void *)reason.address : NULL;
+}
+
+static inline bool copy_native_reason(ReasonPayload *reason, unsigned char *dst, size_t capacity) {
+    if (reason->form != REASON_NATIVE) return true;
+    const NativeDiagnosticPacket *packet = native_reason_packet(*reason);
+    if (!packet || !packet->alternative) return false;
+    size_t bytes = native_diagnostic_bytes(packet->alternative->payload_bytes);
+    if (!dst || bytes > capacity) return false;
+    if (reason->address != dst) __builtin_memcpy(dst, reason->address, bytes);
+    reason->address = dst;
+    return true;
+}
+
+static inline NativeDiagnosticTarget native_diagnostic_target(unsigned char *storage, size_t stride,
+                                                             ReasonPayload primary, ReasonPayload secondary) {
+    NativeDiagnosticTarget result = {0};
+    if (!storage || !stride) return result;
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned char *slot = storage + j * stride;
+        if ((primary.form == REASON_NATIVE && primary.address == slot) ||
+            (secondary.form == REASON_NATIVE && secondary.address == slot)) continue;
+        if (!result.primary) {
+            result.primary = slot;
+            result.primary_bytes = stride;
+        } else {
+            result.secondary = slot;
+            result.secondary_bytes = stride;
+            break;
+        }
+    }
+    return result;
+}
+
 static inline Allocation *reason_payload_owner(const ReasonPayload *reason) {
-    if (reason->span) return reason->view_owner;
+    if (reason->form) return reason->view_owner;
     return reason->count_or_owned ? whole_text_owner(reason->address) : NULL;
 }
 
 static inline bool reason_payload_owns(const ReasonPayload *reason) {
-    return reason->view_owner || (!reason->span && reason->count_or_owned);
+    return reason->view_owner || (!reason->form && reason->count_or_owned);
 }
 
 /* Convert only at the remaining legacy catch/report ABI boundary. */
 static inline Value reason_payload_value(const ReasonPayload *reason) {
-    if (reason->span)
+    if (reason->form == REASON_NATIVE) __builtin_trap();
+    if (reason->form == REASON_SPAN)
         return (Value){.bits = (uintptr_t)reason->address, .owner = reason->view_owner,
                        .length = reason->count_or_owned, .stride = 1};
     const unsigned char *header = reason->address;
@@ -43,9 +88,9 @@ static inline Value reason_payload_value(const ReasonPayload *reason) {
 
 static inline bool capture_reason_header(unsigned problem, ReasonPayload reason, const unsigned char **header) {
     *header = NULL;
-    if (reason_payload_owns(&reason)) return false;
+    if (reason.form == REASON_NATIVE || reason_payload_owns(&reason)) return false;
     if (!custom_reason(problem)) return true;
-    if (!reason.span) {
+    if (reason.form == REASON_HEADER) {
         *header = reason.address;
         return true;
     }

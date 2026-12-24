@@ -2,6 +2,16 @@
 #include "native_machine.h"
 #include "task_layout.h"
 #include "task_reason.h"
+#ifdef QS_TASK_NATIVE_OUTCOMES
+#include "outcome_entry.h"
+#define TASK_TARGET_PARAM , const NativeDiagnosticTarget *target
+#define TASK_TARGET_ARG , target
+#define TASK_DEFAULT_TARGET , NULL
+#else
+#define TASK_TARGET_PARAM
+#define TASK_TARGET_ARG
+#define TASK_DEFAULT_TARGET
+#endif
 
 typedef struct Task Task;
 typedef struct Scheduler Scheduler;
@@ -11,6 +21,10 @@ typedef struct TaskScope {
     Scheduler *pool;
     Task *first, *last;
     unsigned lane;
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    unsigned char *diagnostics;
+    size_t diagnostic_stride;
+#endif
 } TaskScope;
 
 struct Scheduler {
@@ -34,11 +48,18 @@ typedef Diagnostic TaskDiagnostic;
 #endif
 
 #if defined(QS_TASK_WORD_ONLY)
+#ifdef QS_TASK_NATIVE_OUTCOMES
+typedef union { WordEntry word; uintptr_t address; } TaskEntry;
+#else
 typedef WordEntry TaskEntry;
+#endif
 #elif defined(QS_TASK_WORD_PACKETS)
 typedef union {
     Entry value;
     WordEntry word;
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    uintptr_t address;
+#endif
 } TaskEntry;
 #else
 typedef Entry TaskEntry;
@@ -48,6 +69,9 @@ struct Task {
     Task *previous, *next;
     TaskScope *scope;
     TaskEntry entry;
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    const NativeDiagnosticPlan *outcome;
+#endif
 #ifdef QS_TASK_TYPED_DROPS
     TaskResultTransfer result_transfer;
 #endif
@@ -136,6 +160,52 @@ static inline const unsigned char **task_reason_headers(Task *task) {
 #endif
 }
 
+#ifdef QS_TASK_NATIVE_OUTCOMES
+static inline size_t diagnostic_stride(size_t bytes) {
+    return ((size_t)bytes + WHOLE_SLOT_SIZE - 1u) & ~(size_t)(WHOLE_SLOT_SIZE - 1u);
+}
+
+static inline size_t task_native_bytes(const NativeDiagnosticPlan *plan) {
+    return plan ? diagnostic_stride(native_diagnostic_bytes(plan->payload_bytes)) + diagnostic_stride(plan->secondary_bytes) +
+                  4 * diagnostic_stride(plan->scope_bytes) : 0;
+}
+
+static inline unsigned char *task_native_payload(Task *task) {
+    unsigned char *payload = task_reason_payload(task);
+    if (task_reason_texts(task)) payload += task_reason_bytes(TASK_REASON_VALUES);
+    else if (task_reason_headers(task)) payload += task_reason_bytes(TASK_REASON_HEADERS);
+    return payload;
+}
+
+static void task_call_native(State *s, Task *task) {
+    const NativeDiagnosticPlan *plan = task->outcome;
+    unsigned char *packet = task_native_payload(task);
+    unsigned char *payload = packet + sizeof(NativeDiagnosticPacket);
+    unsigned char *secondary = packet + diagnostic_stride(native_diagnostic_bytes(plan->payload_bytes));
+    const uint64_t *args = (const uint64_t *)(const void *)task_payload(task);
+    uint64_t *out = task_result_word(task);
+    NativeOutcomePair result = {0};
+    if (plan->register_result) {
+        typedef NativeOutcomePair (*TypedEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *, unsigned char *);
+        result = ((TypedEntry)task->entry.address)(s, out, args, 0, payload, secondary);
+    } else {
+        typedef unsigned (*TypedEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *, unsigned char *);
+        result.tag = ((TypedEntry)task->entry.address)(s, out, args, 0, payload, secondary);
+    }
+    if (result.tag >= OUTCOME_ERROR_TAG) {
+        const NativeDiagnosticAlternative *item = native_outcome_alternative(plan, (unsigned)result.tag);
+        if (!item) { failure(s, E_DENIED); return; }
+        if (plan->register_result) __builtin_memcpy(payload, &result.payload, item->payload_bytes);
+        s->tag = outcome_tag_family(item->tag);
+        s->problem = s->tag == PANIC ? P_CUSTOM : E_CUSTOM;
+        replace_reason_payload(&s->reason, reason_native_payload(plan, item->tag, packet));
+    } else if (!result.tag && !s->tag && plan->register_result &&
+               plan->success_type != VOID && plan->success_type != NEVER) {
+        *out = scalar_cell_bits((const unsigned char *)&result.payload, plan->success_type);
+    }
+}
+#endif
+
 
 static void capture_task_diagnostic(Task *task, State *s) {
 #if !defined(QS_TASK_CODES_ONLY) && !defined(QS_TASK_NO_HEADERS)
@@ -173,19 +243,33 @@ static inline Value *task_values(Task *task) {
 }
 
 static bool task_entry_present(const Task *task) {
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    if (task->outcome) return task->entry.address != 0;
+#endif
 #if defined(QS_TASK_WORD_PACKETS) && !defined(QS_TASK_WORD_ONLY)
     return task_words(task) ? task->entry.word != NULL : task->entry.value != NULL;
 #else
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    return task->entry.word != NULL;
+#else
     return task->entry != NULL;
+#endif
 #endif
 }
 
 static void task_clear_entry(Task *task) {
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    if (task->outcome) { task->entry.address = 0; return; }
+#endif
 #if defined(QS_TASK_WORD_PACKETS) && !defined(QS_TASK_WORD_ONLY)
     if (task_words(task)) task->entry.word = NULL;
     else task->entry.value = NULL;
 #else
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    task->entry.word = NULL;
+#else
     task->entry = NULL;
+#endif
 #endif
 }
 
@@ -198,6 +282,9 @@ static WorkBudget **task_budget_slot(Task *task) {
     unsigned char *after = task_reason_payload(task);
     if (task_reason_texts(task)) after += task_reason_bytes(TASK_REASON_VALUES);
     else if (task_reason_headers(task)) after += task_reason_bytes(TASK_REASON_HEADERS);
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    after += task_native_bytes(task->outcome);
+#endif
     return (WorkBudget **)(void *)after;
 #else
     return (WorkBudget **)(void *)(task_values(task) + task->arguments + task->results);
@@ -209,18 +296,26 @@ static WorkBudget *task_budget(Task *task) {
 }
 #endif
 
-static int task_await_object(State *s, void *out, Task *task);
+static int task_await_object(State *s, void *out, Task *task TASK_TARGET_PARAM);
 
 static void task_drain(State *s, TaskScope *scope) {
     while (scope->first) {
         Task *task = scope->first;
+#ifdef QS_TASK_NATIVE_OUTCOMES
+        NativeDiagnosticTarget destination = native_diagnostic_target(scope->diagnostics, scope->diagnostic_stride,
+                                                                       s->reason, s->secondary.reason);
+#define TASK_DRAIN_TARGET , &destination
+#else
+#define TASK_DRAIN_TARGET
+#endif
         if (s->tag) {
             CleanupState saved;
             begin_cleanup(s, &saved);
-            int status = task_await_object(s, NULL, task);
+            int status = task_await_object(s, NULL, task TASK_DRAIN_TARGET);
             end_cleanup(s, &saved, status);
-        } else task_await_object(s, NULL, task);
+        } else task_await_object(s, NULL, task TASK_DRAIN_TARGET);
     }
+#undef TASK_DRAIN_TARGET
 }
 
 #ifdef QS_THREADS
@@ -230,6 +325,13 @@ static void finish_budget_tasks(State *s, WorkBudget *budget);
 static void task_call(State *s, Task *task, unsigned lane) {
     TaskScope *outer = s->tasks;
     TaskScope scope = {.pool = task->scope->pool, .lane = lane};
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    if (task->outcome) {
+        scope.diagnostics = task_native_payload(task) + diagnostic_stride(native_diagnostic_bytes(task->outcome->payload_bytes)) +
+                            diagnostic_stride(task->outcome->secondary_bytes);
+        scope.diagnostic_stride = diagnostic_stride(task->outcome->scope_bytes);
+    }
+#endif
     unsigned line = s->line;
     s->line = task->line;
     s->tasks = &scope;
@@ -253,8 +355,16 @@ static void task_call(State *s, Task *task, unsigned lane) {
 #endif
     if (!s->tag && !rt_stack_probe(s, TASK_RESERVE)) {
         s->stack += TASK_RESERVE;
+#ifdef QS_TASK_NATIVE_OUTCOMES
+        if (task->outcome) task_call_native(s, task);
+        else
+#endif
 #if defined(QS_TASK_WORD_ONLY)
+#ifdef QS_TASK_NATIVE_OUTCOMES
+        task->entry.word(s, task_result_word(task), (const uint64_t *)(const void *)task_payload(task));
+#else
         task->entry(s, task_result_word(task), (const uint64_t *)(const void *)task_payload(task));
+#endif
 #elif defined(QS_TASK_WORD_PACKETS)
         if (task_words(task))
             task->entry.word(s, task_result_word(task), (const uint64_t *)(const void *)task_payload(task));
@@ -528,7 +638,11 @@ static int task_finish_scheduler(State *s, void *out, void *opaque) {
     return finish_scheduler(s, (Scheduler *)(void *)opaque);
 }
 
-int rt_scheduler_open(State *s, Duty *node, uint64_t count, unsigned stack) {
+int rt_scheduler_open(State *s, Duty *node, uint64_t count, unsigned stack
+#ifdef QS_TASK_NATIVE_OUTCOMES
+                      , unsigned char *diagnostics, unsigned diagnostic_stride
+#endif
+                      ) {
     if (!count || count > THREAD_CORES || s->region || s->authority || s->request)
         return failure(s, E_DENIED);
     unsigned workers = (unsigned)count;
@@ -543,6 +657,10 @@ int rt_scheduler_open(State *s, Duty *node, uint64_t count, unsigned stack) {
     if (!storage) return failure(s, E_MEMORY);
     Scheduler *pool = (Scheduler *)(void *)storage->data;
     *pool = (Scheduler){.scope = {.pool = pool}, .outer = s->tasks, .workers = workers};
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    pool->scope.diagnostics = diagnostics;
+    pool->scope.diagnostic_stride = diagnostic_stride;
+#endif
 #ifdef QS_THREADS
     if (workers > 1 && task_start(s, pool, stack)) {
         reclaim_local(storage);
@@ -570,6 +688,9 @@ static inline __attribute__((always_inline)) int spawn_task(State *s, uint64_t *
 #ifdef QS_TASK_TYPED_DROPS
                                                             , TaskResultTransfer result_transfer
 #endif
+#ifdef QS_TASK_NATIVE_OUTCOMES
+                                                            , const NativeDiagnosticPlan *outcome
+#endif
                                                             ) {
     TaskScope *group = s->tasks;
     unsigned count = task_argument_count(layout);
@@ -588,8 +709,15 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #endif
 #if defined(QS_TASK_WORD_PACKETS) && !defined(QS_TASK_WORD_ONLY)
     bool present = words ? entry.word != NULL : entry.value != NULL;
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    if (outcome) present = entry.address != 0;
+#endif
+#else
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    bool present = outcome ? entry.address != 0 : entry.word != NULL;
 #else
     bool present = entry != NULL;
+#endif
 #endif
     if (!group || s->region || s->authority || s->request || !present ||
 #ifdef QS_TASK_WORD_PACKETS
@@ -603,6 +731,13 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
 #endif
         return failure(s, E_DENIED);
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    if (outcome && (!words || !(layout & TASK_STATE) || !(layout & TASK_LAYOUT_REASON_VALUES) ||
+                    (outcome->register_result && (outcome->payload_bytes > WHOLE_SLOT_SIZE || results != 1 ||
+                     (!integer(outcome->success_type) && !floating(outcome->success_type) &&
+                      unqualified(outcome->success_type) != BOOL && outcome->success_type != VOID && outcome->success_type != NEVER)))))
+        return failure(s, E_DENIED);
+#endif
 #ifdef QS_TASK_UNIQUE_TEXT
     if (!(layout & TASK_STATE)) return failure(s, E_DENIED);
 #endif
@@ -631,6 +766,10 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
     size_t payload = task_payload_bytes(count, results, words);
     size_t reason_bytes = task_reason_bytes(reasons);
     size_t bytes = sizeof(Task) + payload + reason_bytes;
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    size_t native_bytes = task_native_bytes(outcome);
+    bytes += native_bytes;
+#endif
 #else
     size_t bytes = sizeof(Task) + (count + results) * sizeof(Value);
 #endif
@@ -671,6 +810,10 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #endif
 #else
                    .line = s->line, .arguments = count, .results = results};
+#endif
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    task->outcome = outcome;
+    if (native_bytes) __builtin_memset(task_native_payload(task), 0, native_bytes);
 #endif
 #ifdef QS_TASK_TYPED_DROPS
     task->result_transfer = result_transfer;
@@ -718,6 +861,9 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #ifdef QS_THREADS
 #ifdef QS_TASK_WORD_PACKETS
     if (transfer) task->transfer = (State *)(void *)(task_payload(task) + payload + reason_bytes +
+#ifdef QS_TASK_NATIVE_OUTCOMES
+                                                    native_bytes +
+#endif
                                                     (task->budgeted ? sizeof(WorkBudget *) : 0));
 #else
     if (transfer) task->transfer = (State *)(void *)((unsigned char *)(task_values(task) + count + results) +
@@ -735,6 +881,9 @@ int rt_task_spawn_managed_raw(State *s, uint64_t *handle, Value *args, Entry ent
 #ifdef QS_TASK_TYPED_DROPS
                       , NULL
 #endif
+#ifdef QS_TASK_NATIVE_OUTCOMES
+                      , NULL
+#endif
                       );
 }
 #endif
@@ -745,9 +894,16 @@ int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, Wor
 #endif
                            ) {
 #ifdef QS_TASK_WORD_ONLY
+#ifdef QS_TASK_NATIVE_OUTCOMES
+    return spawn_task(s, handle, args, (TaskEntry){.word = entry}, layout, true
+#else
     return spawn_task(s, handle, args, entry, layout, true
+#endif
 #ifdef QS_TASK_TYPED_DROPS
                       , result_transfer
+#endif
+#ifdef QS_TASK_NATIVE_OUTCOMES
+                      , NULL
 #endif
                       );
 #else
@@ -755,11 +911,22 @@ int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, Wor
 #ifdef QS_TASK_TYPED_DROPS
                       , result_transfer
 #endif
+#ifdef QS_TASK_NATIVE_OUTCOMES
+                      , NULL
+#endif
                       );
 #endif
 }
 
-static int task_result(State *s, Task *task, void *out) {
+#ifdef QS_TASK_NATIVE_OUTCOMES
+int rt_task_spawn_native_outcome_raw(State *s, uint64_t *handle, const uint64_t *args, uintptr_t entry,
+                                     unsigned layout, const NativeDiagnosticPlan *outcome) {
+    if (!outcome) return failure(s, E_DENIED);
+    return spawn_task(s, handle, args, (TaskEntry){.address = entry}, layout, true, NULL, outcome);
+}
+#endif
+
+static int task_result(State *s, Task *task, void *out TASK_TARGET_PARAM) {
 #else
 int rt_task_spawn_managed_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout) {
     return spawn_value_task(s, handle, args, entry, layout);
@@ -795,6 +962,15 @@ static int task_result(State *s, Task *task, Value *out) {
 #ifdef QS_TASK_WORD_PACKETS
         ReasonPayload *reasons = task_reason_texts(task);
         const unsigned char **headers = task_reason_headers(task);
+#ifdef QS_TASK_NATIVE_OUTCOMES
+        if (reasons &&
+            (!copy_native_reason(reasons, target ? target->primary : NULL, target ? target->primary_bytes : 0) ||
+             !copy_native_reason(reasons + 1, target ? target->secondary : NULL, target ? target->secondary_bytes : 0))) {
+            release_reason_payload(reasons);
+            release_reason_payload(reasons + 1);
+            return failure(s, E_DENIED);
+        }
+#endif
         replace_reason_payload(&s->reason, reasons ? reasons[0] : headers ? reason_header_payload(headers[0], false) : (ReasonPayload){0});
         release_reason_payload(&s->secondary.reason);
         s->secondary = (Diagnostic){task->secondary.tag, task->secondary.line, task->secondary.problem,
@@ -837,7 +1013,7 @@ static int task_result(State *s, Task *task, Value *out) {
     return OK;
 }
 
-static int task_await_object(State *s, void *out, Task *task) {
+static int task_await_object(State *s, void *out, Task *task TASK_TARGET_PARAM) {
     TaskScope *group = s->tasks;
 #ifdef QS_THREADS
     if (task_claim(task)) task_call(s, task, group->lane);
@@ -851,10 +1027,10 @@ static int task_await_object(State *s, void *out, Task *task) {
 #ifdef QS_TASK_WORD_PACKETS
     if (!task_words(task))
         for (Value *value = task_values(task), *past = task_result_values(task); value < past; ++value) release(*value);
-    int status = task_result(s, task, out);
+    int status = task_result(s, task, out TASK_TARGET_ARG);
 #else
     for (unsigned i = 0; i < task->arguments; ++i) release(task_values(task)[i]);
-    int status = task_result(s, task, out);
+    int status = task_result(s, task, out TASK_TARGET_ARG);
 #endif
     reclaim_local(allocation_of_payload(task));
     return status;
@@ -865,11 +1041,22 @@ static inline bool task_admitted(State *s, const Task *task, bool word_out) {
     return s->tasks && task && task->scope == s->tasks && (word_out == task_words(task));
 }
 
+#ifdef QS_TASK_NATIVE_OUTCOMES
+int rt_task_await_native_outcome_raw(State *s, uint64_t *out, uint64_t *handle, const NativeDiagnosticTarget *target, unsigned results) {
+    Task *task = (Task *)(uintptr_t)*handle;
+    if (!task_admitted(s, task, true) || task->result_transfer || task_results(task) != results)
+        return failure(s, E_DENIED);
+    int status = task_await_object(s, out, task, target);
+    *handle = 0;
+    return status;
+}
+#endif
+
 #ifndef QS_TASK_WORD_ONLY
 int rt_task_await_managed_raw(State *s, Value *out, uint64_t *handle) {
     Task *task = (Task *)(uintptr_t)*handle;
     if (!task_admitted(s, task, false)) return failure(s, E_DENIED);
-    int status = task_await_object(s, out, task);
+    int status = task_await_object(s, out, task TASK_DEFAULT_TARGET);
     *handle = 0;
     return status;
 }
@@ -879,7 +1066,7 @@ int rt_task_await_managed_raw(State *s, Value *out, uint64_t *handle) {
 int rt_task_await_unique_text_raw(State *s, unsigned char **out, uint64_t *handle) {
     Task *task = (Task *)(uintptr_t)*handle;
     if (!task_admitted(s, task, true)) return failure(s, E_DENIED);
-    int status = task_await_object(s, out, task);
+    int status = task_await_object(s, out, task TASK_DEFAULT_TARGET);
     *handle = 0;
     return status;
 }
@@ -889,7 +1076,7 @@ int rt_task_await_typed_unique_text_raw(State *s, unsigned char **out, uint64_t 
     Task *task = (Task *)(uintptr_t)*handle;
     if (!task_admitted(s, task, true) || !task->result_transfer)
         return failure(s, E_DENIED);
-    int status = task_await_object(s, out, task);
+    int status = task_await_object(s, out, task TASK_DEFAULT_TARGET);
     *handle = 0;
     return status;
 }
@@ -905,7 +1092,7 @@ TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
         result.status = (unsigned)failure(s, E_DENIED);
         return result;
     }
-    result.status = (unsigned)task_await_object(s, &result.bits, task);
+    result.status = (unsigned)task_await_object(s, &result.bits, task TASK_DEFAULT_TARGET);
     *handle = 0;
     return result;
 }
@@ -919,7 +1106,7 @@ int rt_task_await_packet_raw(State *s, uint64_t *out, uint64_t *handle, unsigned
         || task->result_transfer
 #endif
         ) return failure(s, E_DENIED);
-    int status = task_await_object(s, out, task);
+    int status = task_await_object(s, out, task TASK_DEFAULT_TARGET);
     *handle = 0;
     return status;
 }
@@ -928,7 +1115,7 @@ int rt_task_await_packet_raw(State *s, uint64_t *out, uint64_t *handle, unsigned
 int rt_task_await_managed_raw(State *s, Value *out, uint64_t *handle) {
     Task *task = (Task *)(uintptr_t)*handle;
     if (!s->tasks || !task || task->scope != s->tasks) return failure(s, E_DENIED);
-    int status = task_await_object(s, out, task);
+    int status = task_await_object(s, out, task TASK_DEFAULT_TARGET);
     *handle = 0;
     return status;
 }

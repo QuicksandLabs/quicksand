@@ -9,7 +9,7 @@
 #include "relocation.h"
 #include "coverage.h"
 #include "foreign.h"
-#include "outcome_root.h"
+#include "native_outcome.h"
 #include "trial.h"
 #include "context.h"
 #include "listing.h"
@@ -5274,25 +5274,29 @@ static unsigned root_payload_bytes(Instance *i) {
 
 static unsigned root_stack_extra(Instance *i) {
     if (!typed_outcome_indirect(i)) return 0;
-    return (root_payload_bytes(i) + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
+    return (unsigned)((native_diagnostic_bytes(root_payload_bytes(i)) + STACK_GRANULE - 1u) & ~(size_t)(STACK_GRANULE - 1u));
 }
 
-static Buffer root_outcome_plan(Instance *i) {
+static Buffer native_outcome_plan(Instance *i) {
     OutcomeRow row = native_outcome_result(i);
     size_t count = 0;
     for (size_t j = 0; j < row.count; ++j) count += row.items[j].payload != 0;
-    NativeRootPlan plan = {.payload_bytes = root_payload_bytes(i), .stack_extra = root_stack_extra(i),
+    NativeDiagnosticPlan plan = {.payload_bytes = root_payload_bytes(i), .stack_extra = root_stack_extra(i),
+                           .success_type = unit_storage(i->result),
                            .count = (uint16_t)count, .register_result = i->outcome_register};
     Buffer blob = {0};
     append(&blob, &plan, sizeof(plan));
-    NativeRootAlternative *entries = allocate(count * sizeof(*entries));
+    NativeDiagnosticAlternative *entries = allocate(count * sizeof(*entries));
     append(&blob, entries, count * sizeof(*entries));
     size_t index = 0;
     for (size_t j = 0; j < row.count; ++j) {
         OutcomeAlternative item = row.items[j];
         if (!item.payload) continue;
-        NativeRootAlternative *entry = &entries[index++];
-        if (!outcome_row_tag(row, item, &entry->tag)) fatal("invalid root typed outcome tag");
+        NativeDiagnosticAlternative *entry = &entries[index];
+        entry->plan_offset = (uint32_t)(sizeof(plan) + index++ * sizeof(*entry));
+        if (!outcome_row_tag(row, item, &entry->tag)) fatal("invalid native typed outcome tag");
+        entry->payload_type = item.payload;
+        entry->payload_bytes = native_outcome_payload_layout(item.payload).bytes;
         const char *name = type_string(item.payload);
         entry->name_offset = (uint32_t)blob.size;
         entry->name_length = (uint32_t)strlen(name);
@@ -5302,16 +5306,16 @@ static Buffer root_outcome_plan(Instance *i) {
         size_t n = fields.size / sizeof(RootField);
         if (n > UINT16_MAX) error(i->function->name, "too many root diagnostic fields");
         entry->fields = (uint16_t)n;
-        NativeRootField *wire = allocate(n * sizeof(*wire));
+        NativeDiagnosticField *wire = allocate(n * sizeof(*wire));
         const RootField *source = (const RootField *)(const void *)fields.data;
         for (size_t k = 0; k < n; ++k) {
             size_t length = strlen(source[k].name);
             if (length > UINT16_MAX) error(i->function->name, "root diagnostic field name too long");
-            wire[k] = (NativeRootField){.offset = source[k].offset, .name_offset = (uint32_t)blob.size,
+            wire[k] = (NativeDiagnosticField){.offset = source[k].offset, .name_offset = (uint32_t)blob.size,
                 .name_length = (uint16_t)length, .type = (uint8_t)(unqualified(source[k].type) & ~WRAP)};
             append(&blob, source[k].name, length);
         }
-        padding(&blob, _Alignof(NativeRootField));
+        padding(&blob, _Alignof(NativeDiagnosticField));
         entry->fields_offset = (uint32_t)blob.size;
         if (n) append(&blob, wire, n * sizeof(*wire));
         if (blob.size > UINT32_MAX) error(i->function->name, "root outcome diagnostic table too large");
@@ -5390,7 +5394,7 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
     if (typed_root) {
         if (i != p->main || controlled || e->reads_cpu)
             unsupported(f->name, "typed outcome in this test or CPU-dispatched launcher");
-        Buffer plan = root_outcome_plan(i);
+        Buffer plan = native_outcome_plan(i);
         literal_address(e, SI, (const char *)plan.data, plan.size);
     } else if (controlled) {
         TrialHeader header = trial_header(p, i);

@@ -115,18 +115,22 @@ static inline int64_t row_step(Value v) {
     return (int32_t)v.stride;
 }
 
-/* Custom outcomes are byte text, not arbitrary values. A whole string stores
-   its native header address (span==false); its length is already in that header.
-   The remaining legacy span adapter needs its count and allocation provenance. For a
-   whole header, the length word is a one-bit owned-header discriminator. */
+typedef struct NativeDiagnosticPlan NativeDiagnosticPlan;
+enum { REASON_HEADER, REASON_SPAN, REASON_NATIVE };
+
+typedef struct {
+    unsigned char *primary, *secondary;
+    size_t primary_bytes, secondary_bytes;
+} NativeDiagnosticTarget;
+
 typedef struct {
     const unsigned char *address;
     Allocation *view_owner;
     uint32_t count_or_owned;
-    bool span;
+    uint8_t form;
 } ReasonPayload;
 
-_Static_assert(sizeof(ReasonPayload) == 3 * WHOLE_SLOT_SIZE, "native diagnostic text layout");
+_Static_assert(sizeof(ReasonPayload) == 3 * WHOLE_SLOT_SIZE, "native diagnostic layout");
 
 typedef struct {
     unsigned tag, line, problem;
@@ -540,6 +544,10 @@ int rt_task_await_unique_text_raw(State *, unsigned char **, uint64_t *);
 void rt_task_transfer_unique_text(void *, uint64_t *);
 int rt_scheduler_open_typed_drops(State *, Duty *, uint64_t, unsigned);
 int rt_scheduler_close_typed_drops(State *, Duty *);
+int rt_scheduler_open_native_outcomes(State *, Duty *, uint64_t, unsigned, unsigned char *, unsigned);
+int rt_scheduler_close_native_outcomes(State *, Duty *);
+int rt_task_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
+int rt_task_await_native_outcome_raw(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *, unsigned);
 int rt_task_spawn_typed_mixed_raw(State *, uint64_t *, Value *, Entry, unsigned);
 int rt_task_spawn_typed_word_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, TaskResultTransfer);
 int rt_task_await_typed_mixed_raw(State *, Value *, uint64_t *);

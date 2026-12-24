@@ -199,7 +199,8 @@ def commands(tool, large):
         yield [*checked, "tests/verification/borrow_pointer.c"]
         yield [*checked, "tests/verification/copy_snapshot.c"]
         yield [*checked, "tests/verification/task_layout.c"]
-        yield [*checked, "--multi-property", "tests/verification/task_reason.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(max(size + 2, 18)), "--quiet", "--multi-property", "tests/verification/task_reason.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "26",
                "--quiet", "--multi-property", "tests/verification/reason_names.c"]
         yield [*checked, "--multi-property", "tests/verification/utf8_validation.c"]

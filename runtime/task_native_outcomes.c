@@ -1,0 +1,13 @@
+#define QS_TASK_WORD_PACKETS
+#define QS_TASK_WORD_ONLY
+#define QS_TASK_MULTI_WORDS
+#define QS_TASK_TYPED_DROPS
+#define QS_TASK_NATIVE_OUTCOMES
+#include "runtime.h"
+#define rt_scheduler_open rt_scheduler_open_native_outcomes
+#define rt_scheduler_close rt_scheduler_close_native_outcomes
+#define rt_task_spawn_word_raw rt_task_spawn_native_word_raw
+#define rt_task_await_word_raw rt_task_await_native_word_raw
+#define rt_task_await_packet_raw rt_task_await_native_packet_raw
+#define rt_task_await_typed_unique_text_raw rt_task_await_native_unique_text_raw
+#include "tasks_impl.h"

@@ -35,7 +35,7 @@ void release(Value v) {
 
 __attribute__((noinline)) void rt_release_reason_payload(const ReasonPayload *reason) {
     if (reason->view_owner) release((Value){.owner = reason->view_owner});
-    else if (!reason->span && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
+    else if (!reason->form && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
 }
 
 // Linked only when the final image cannot produce a custom outcome.

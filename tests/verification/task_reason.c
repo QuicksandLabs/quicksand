@@ -25,7 +25,7 @@ int main(void) {
     assert(capture_reason_header(P_CUSTOM, payload, &header));
     assert(header == (const unsigned char *)&message);
     payload = reason_header_payload((const unsigned char *)&message, false);
-    assert(!payload.view_owner && !payload.count_or_owned && !payload.span && !reason_payload_owns(&payload));
+    assert(!payload.view_owner && !payload.count_or_owned && payload.form == REASON_HEADER && !reason_payload_owns(&payload));
     Value restored = reason_payload_value(&payload);
     assert(restored.bits == reason.bits && restored.length == reason.length &&
            restored.stride == 1 && !restored.owner);
@@ -49,7 +49,7 @@ int main(void) {
     unsigned char *slot = owned;
     payload = move_reason_header(&slot);
     assert(!slot && payload.address == owned);
-    assert(!payload.view_owner && payload.count_or_owned == 1 && !payload.span && reason_payload_owns(&payload));
+    assert(!payload.view_owner && payload.count_or_owned == 1 && payload.form == REASON_HEADER && reason_payload_owns(&payload));
     restored = reason_payload_value(&payload);
     assert(restored.owner == (Allocation *)(void *)block);
     assert(restored.bits == (uintptr_t)(owned + TEXT_PREFIX));
@@ -71,4 +71,42 @@ int main(void) {
         assert(reason_payload_owns(&payload) == (reason.owner != NULL));
         assert(restored.length == reason.length && restored.stride == 1);
     }
+    _Alignas(NativeDiagnosticPlan) unsigned char plan_bytes[sizeof(NativeDiagnosticPlan) +
+        2 * sizeof(NativeDiagnosticAlternative)] = {0};
+    NativeDiagnosticPlan *plan = (NativeDiagnosticPlan *)(void *)plan_bytes;
+    plan->count = 2;
+    plan->payload_bytes = 8;
+    plan->alternatives[0] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG, .payload_type = 256, .payload_bytes = 8, .plan_offset = sizeof(*plan)};
+    plan->alternatives[1] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG + 1, .payload_type = 257, .payload_bytes = 8, .plan_offset = sizeof(*plan) + sizeof(NativeDiagnosticAlternative)};
+    uint64_t bits = (uint64_t)nondet_int64_t();
+    _Alignas(NativeDiagnosticPacket) unsigned char packet_bytes[sizeof(NativeDiagnosticPacket) + 8];
+    NativeDiagnosticPacket *packet = (NativeDiagnosticPacket *)(void *)packet_bytes;
+    __builtin_memcpy(packet->data, &bits, sizeof(bits));
+    unsigned tag = nondet_unsigned();
+    __ESBMC_assume(tag >= OUTCOME_ERROR_TAG && tag <= OUTCOME_ERROR_TAG + 1);
+    payload = reason_native_payload(plan, tag, packet_bytes);
+    assert(payload.form == REASON_NATIVE && payload.address == packet_bytes && !payload.view_owner && !payload.count_or_owned);
+    assert(!reason_payload_owner(&payload) && !reason_payload_owns(&payload));
+    assert(!capture_reason_header(E_CUSTOM, payload, &header) && !header);
+    const NativeDiagnosticAlternative *native = native_reason_packet(payload)->alternative;
+    assert(native && native->payload_type == 256u + tag - OUTCOME_ERROR_TAG && native->payload_bytes == 8);
+    assert(native_diagnostic_plan(native) == plan);
+    _Alignas(NativeDiagnosticPacket) unsigned char dest[4 * (sizeof(NativeDiagnosticPacket) + 8)];
+    size_t stride = sizeof(NativeDiagnosticPacket) + 8;
+    NativeDiagnosticTarget target = native_diagnostic_target(dest, stride, (ReasonPayload){0}, (ReasonPayload){0});
+    assert(target.primary == dest && target.secondary == dest + stride);
+    assert(copy_native_reason(&payload, target.primary, target.primary_bytes));
+    assert(payload.address == dest && native_reason_packet(payload)->alternative == native);
+    uint64_t copied;
+    __builtin_memcpy(&copied, native_reason_packet(payload)->data, sizeof(copied));
+    assert(copied == bits && !reason_payload_owns(&payload));
+    ReasonPayload other = payload;
+    assert(copy_native_reason(&other, target.secondary, target.secondary_bytes));
+    target = native_diagnostic_target(dest, stride, payload, other);
+    assert(target.primary == dest + 2 * stride && target.secondary == dest + 3 * stride);
+    assert(!copy_native_reason(&payload, target.primary, stride - 1) && payload.address == dest);
+    assert(!native_outcome_alternative(plan, 0));
+    plan->alternatives[1].payload_bytes = 9;
+    assert(!native_outcome_alternative(plan, OUTCOME_ERROR_TAG + 1));
+
 }

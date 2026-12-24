@@ -1,6 +1,6 @@
 #include "launch.h"
 #include "outcome_entry.h"
-#include "outcome_root.h"
+#include "task_reason.h"
 
 void rt_report_reason(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload);
 
@@ -8,44 +8,47 @@ static void report_bytes(const void *p, size_t n) {
     if (n) rt_output_zf(2, p, n);
 }
 
-static void report_typed(const NativeRootPlan *plan, uint16_t tag, unsigned line, const unsigned char *payload) {
-    const unsigned char *base = (const unsigned char *)plan;
-    for (unsigned j = 0; j < plan->count; ++j) {
-        NativeRootAlternative a = plan->alternatives[j];
-        if (a.tag != tag) continue;
-        bool panic = outcome_tag_family(tag) == PANIC;
-        report_bytes(panic ? "panic" : "err", panic ? 5 : 3);
-        report_bytes(" at line ", 9);
-        char text[48];
-        report_bytes(text, decimal(text, line, false));
-        report_bytes(": ", 2);
-        report_bytes(base + a.name_offset, a.name_length);
-        const NativeRootField *fields = (const NativeRootField *)(const void *)(base + a.fields_offset);
-        if (a.fields) report_bytes(" {", 2);
-        for (unsigned k = 0; k < a.fields; ++k) {
-            NativeRootField f = fields[k];
-            if (k) report_bytes(", ", 2);
-            report_bytes(base + f.name_offset, f.name_length);
-            report_bytes("=", 1);
-            uint64_t bits = scalar_cell_bits(payload + f.offset, f.type);
-            if (f.type == BOOL) report_bytes(bits ? "true" : "false", bits ? 4 : 5);
-            else if (floating(f.type))
-                report_bytes(text, real_text(text, real_bits(bits), f.type == F32));
-            else {
-                bool sign = negative(f.type, bits);
-                report_bytes(text, decimal(text, sign ? -bits : bits, sign));
-            }
-        }
-        if (a.fields) report_bytes("}", 1);
-        report_bytes("\n", 1);
+static void report_native_reason(unsigned status, unsigned line, unsigned problem, const ReasonPayload *reason) {
+    if (reason->form != REASON_NATIVE) {
+        rt_report_reason(status, line, problem, reason);
         return;
     }
-    // The compiler verified the row; an unknown tag must not be interpreted
-    // as an arbitrary pointer or as a different payload type.
-    report_bytes("qs: invalid root outcome tag\n", sizeof("qs: invalid root outcome tag\n") - 1);
+    const NativeDiagnosticPacket *packet = native_reason_packet(*reason);
+    const NativeDiagnosticAlternative *item = packet ? packet->alternative : NULL;
+    if (!item || outcome_tag_family(item->tag) != status) {
+        report_bytes("qs: invalid native outcome tag\n", sizeof("qs: invalid native outcome tag\n") - 1);
+        return;
+    }
+    const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
+    const unsigned char *payload = packet->data;
+    bool panic = status == PANIC;
+    report_bytes(panic ? "panic" : "err", panic ? 5 : 3);
+    report_bytes(" at line ", 9);
+    char text[48];
+    report_bytes(text, decimal(text, line, false));
+    report_bytes(": ", 2);
+    report_bytes(base + item->name_offset, item->name_length);
+    const NativeDiagnosticField *fields = (const NativeDiagnosticField *)(const void *)(base + item->fields_offset);
+    if (item->fields) report_bytes(" {", 2);
+    for (unsigned k = 0; k < item->fields; ++k) {
+        NativeDiagnosticField f = fields[k];
+        if (k) report_bytes(", ", 2);
+        report_bytes(base + f.name_offset, f.name_length);
+        report_bytes("=", 1);
+        uint64_t bits = scalar_cell_bits(payload + f.offset, f.type);
+        if (f.type == BOOL) report_bytes(bits ? "true" : "false", bits ? 4 : 5);
+        else if (floating(f.type))
+            report_bytes(text, real_text(text, real_bits(bits), f.type == F32));
+        else {
+            bool sign = negative(f.type, bits);
+            report_bytes(text, decimal(text, sign ? -bits : bits, sign));
+        }
+    }
+    if (item->fields) report_bytes("}", 1);
+    report_bytes("\n", 1);
 }
 
-int rt_typed_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned return_code, Launch layout,
+int rt_typed_launch(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned return_code, Launch layout,
                     uintptr_t *targets) {
     State state;
     launch_state(&state, layout, NULL, targets, NULL);
@@ -53,29 +56,31 @@ int rt_typed_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned return
     // it is not additional stack credit available to generated functions.
     if (plan->stack_extra > state.stack_limit) return 125;
     state.stack_limit -= plan->stack_extra;
-    size_t size = plan->register_result ? 1 : plan->payload_bytes ? plan->payload_bytes : 1;
+    size_t size = native_diagnostic_bytes(plan->register_result ? WHOLE_SLOT_SIZE : plan->payload_bytes);
     _Alignas(16) unsigned char scratch[size];
+    unsigned char *payload = scratch + sizeof(NativeDiagnosticPacket);
     uint64_t success = 0;
     NativeOutcomePair result;
     if (plan->register_result)
-        result = ((NativeOutcomeRegisterEntry)entry)(&state, &success, NULL, 0, scratch);
+        result = ((NativeOutcomeRegisterEntry)entry)(&state, &success, NULL, 0, payload);
     else {
-        result.tag = ((NativeOutcomeIndirectEntry)entry)(&state, &success, NULL, 0, scratch);
+        result.tag = ((NativeOutcomeIndirectEntry)entry)(&state, &success, NULL, 0, payload);
         result.payload = success;
     }
     launch_join(&state);
     int code = return_code ? (int)(result.payload & 255u) : 0;
     if (result.tag >= OUTCOME_ERROR_TAG) {
-        const unsigned char *payload = plan->register_result ? (const unsigned char *)&result.payload : scratch;
-        report_typed(plan, (uint16_t)result.tag, state.line, payload);
+        if (plan->register_result) __builtin_memcpy(payload, &result.payload, WHOLE_SLOT_SIZE);
+        ReasonPayload reason = reason_native_payload(plan, (unsigned)result.tag, scratch);
+        report_native_reason(outcome_tag_family((uint16_t)result.tag), state.line, state.problem, &reason);
         code = 1;
     } else if (result.tag) {
-        rt_report_reason((unsigned)result.tag, state.line, state.problem, &state.reason);
+        report_native_reason((unsigned)result.tag, state.line, state.problem, &state.reason);
         code = 1;
     }
     if (state.secondary.tag) {
         report_bytes("secondary ", 10);
-        rt_report_reason(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
+        report_native_reason(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
         if (state.secondary.more) report_bytes("additional cleanup failures\n", sizeof("additional cleanup failures\n") - 1);
         code = 1;
     }

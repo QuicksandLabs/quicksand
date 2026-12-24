@@ -1,5 +1,7 @@
 #include "runtime.h"
 #include "task_layout.h"
+#include "task_reason.h"
+#include "outcome_entry.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -628,6 +630,112 @@ static void check_values(State *s) {
     }
 }
 
+static NativeOutcomePair native_register_worker(State *s, uint64_t *out, const uint64_t *args,
+                                                 uint64_t unused, unsigned char *payload, unsigned char *secondary) {
+    (void)out;
+    (void)unused;
+    (void)payload;
+    (void)secondary;
+    s->line = 100 + (unsigned)args[0];
+    if (args[0] < 2) return (NativeOutcomePair){OUTCOME_ERROR_TAG + args[0], UINT64_C(0x123456789abcdef0) + args[0]};
+    return (NativeOutcomePair){0, UINT32_C(0xfffffff9)};
+}
+
+static unsigned native_indirect_worker(State *s, uint64_t *out, const uint64_t *args,
+                                        uint64_t unused, unsigned char *payload, unsigned char *secondary) {
+    (void)out;
+    (void)unused;
+    (void)secondary;
+    s->line = 200 + (unsigned)args[0];
+    uint64_t fields[2] = {args[0], UINT64_C(0xfedcba9876543210)};
+    __builtin_memcpy(payload, fields, sizeof(fields));
+    return OUTCOME_PANIC_TAG;
+}
+
+static NativeOutcomePair native_nested_worker(State *s, uint64_t *out, const uint64_t *args,
+                                               uint64_t unused, unsigned char *payload, unsigned char *secondary) {
+    (void)out;
+    (void)unused;
+    (void)payload;
+    (void)secondary;
+    uint64_t child = 0, input = 1;
+    const NativeDiagnosticPlan *plan = (const NativeDiagnosticPlan *)(uintptr_t)args[0];
+    unsigned layout = VALUE_TASK | TASK_STATE | TASK_LAYOUT_REASON_VALUES;
+    if (rt_task_spawn_native_outcome_raw(s, &child, &input, (uintptr_t)native_register_worker, layout, plan))
+        return (NativeOutcomePair){s->tag, 0};
+    return (NativeOutcomePair){0, 7};
+}
+
+static uint64_t native_reason_word(ReasonPayload reason, unsigned offset, Type nominal) {
+    assert(reason.form == REASON_NATIVE);
+    const NativeDiagnosticPacket *packet = native_reason_packet(reason);
+    const NativeDiagnosticAlternative *item = packet->alternative;
+    assert(item && item->payload_type == nominal && offset + sizeof(uint64_t) <= item->payload_bytes);
+    uint64_t bits;
+    __builtin_memcpy(&bits, packet->data + offset, sizeof(bits));
+    return bits;
+}
+
+static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
+    _Alignas(NativeDiagnosticPlan) unsigned char register_bytes[sizeof(NativeDiagnosticPlan) +
+        2 * sizeof(NativeDiagnosticAlternative)] = {0};
+    NativeDiagnosticPlan *small = (NativeDiagnosticPlan *)(void *)register_bytes;
+    *small = (NativeDiagnosticPlan){.payload_bytes = 8, .success_type = I32, .count = 2, .register_result = true,
+                                   .scope_bytes = 24};
+    small->alternatives[0] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG, .payload_type = 256, .payload_bytes = 8, .plan_offset = sizeof(*small)};
+    small->alternatives[1] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG + 1, .payload_type = 257, .payload_bytes = 8, .plan_offset = sizeof(*small) + sizeof(NativeDiagnosticAlternative)};
+    _Alignas(NativeDiagnosticPlan) unsigned char indirect_bytes[sizeof(NativeDiagnosticPlan) +
+        sizeof(NativeDiagnosticAlternative)] = {0};
+    NativeDiagnosticPlan *wide = (NativeDiagnosticPlan *)(void *)indirect_bytes;
+    *wide = (NativeDiagnosticPlan){.payload_bytes = 16, .success_type = VOID, .count = 1};
+    wide->alternatives[0] = (NativeDiagnosticAlternative){.tag = OUTCOME_PANIC_TAG, .payload_type = 258, .payload_bytes = 16, .plan_offset = sizeof(*wide)};
+    _Alignas(8) unsigned char scope[96], primary[24], secondary[24];
+    NativeDiagnosticTarget output = {primary, secondary, sizeof(primary), sizeof(secondary)};
+    unsigned layout = VALUE_TASK | TASK_STATE | TASK_LAYOUT_REASON_VALUES;
+    uint64_t handle = 0, result = 42;
+    assert(!rt_scheduler_open_native_outcomes(s, node, workers, MAX_STACK, scope, 24));
+    for (uint64_t arg = 0; arg < 3; ++arg) {
+        assert(!rt_task_spawn_native_outcome_raw(s, &handle, &arg, (uintptr_t)native_register_worker, layout, small));
+        int status = rt_task_await_native_outcome_raw(s, &result, &handle, &output, 1);
+        assert(!handle);
+        if (arg < 2) {
+            assert(status == ERROR && s->line == 100 + arg && s->problem == E_CUSTOM && result == 42);
+            assert(s->reason.address == primary);
+            assert(native_reason_word(s->reason, 0, (Type)(256 + arg)) == UINT64_C(0x123456789abcdef0) + arg);
+            rt_catch_discard(s);
+        } else assert(status == OK && result == (uint64_t)(int64_t)-7);
+    }
+    uint64_t argument = 9;
+    assert(!rt_task_spawn_native_outcome_raw(s, &handle, &argument, (uintptr_t)native_indirect_worker, layout, wide));
+    assert(rt_task_await_native_outcome_raw(s, &result, &handle, &output, 1) == PANIC);
+    assert(!handle && s->line == 209 && s->reason.address == primary);
+    assert(native_reason_word(s->reason, 0, 258) == 9);
+    assert(native_reason_word(s->reason, 8, 258) == UINT64_C(0xfedcba9876543210));
+    rt_catch_discard(s);
+    argument = (uintptr_t)small;
+    assert(!rt_task_spawn_native_outcome_raw(s, &handle, &argument, (uintptr_t)native_nested_worker, layout, small));
+    assert(rt_task_await_native_outcome_raw(s, &result, &handle, &output, 1) == ERROR);
+    assert(!handle && s->line == 101 && s->reason.address == primary);
+    assert(native_reason_word(s->reason, 0, 257) == UINT64_C(0x123456789abcdef1));
+    rt_catch_discard(s);
+    argument = 0;
+    uint64_t orphan = 0;
+    assert(!rt_task_spawn_native_outcome_raw(s, &orphan, &argument, (uintptr_t)native_register_worker, layout, small));
+    argument = 17;
+    assert(!rt_task_spawn_native_outcome_raw(s, &orphan, &argument, (uintptr_t)native_indirect_worker, layout, wide));
+    argument = 1;
+    assert(!rt_task_spawn_native_outcome_raw(s, &orphan, &argument, (uintptr_t)native_register_worker, layout, small));
+    assert(rt_scheduler_close_native_outcomes(s, node) == PANIC);
+    assert(s->line == 217 && s->secondary.tag == ERROR && s->secondary.line == 100 && s->secondary.more);
+    assert(native_reason_word(s->reason, 0, 258) == 17);
+    assert(native_reason_word(s->reason, 8, 258) == UINT64_C(0xfedcba9876543210));
+    assert(native_reason_word(s->secondary.reason, 0, 256) == UINT64_C(0x123456789abcdef0));
+    assert(s->reason.address != s->secondary.reason.address);
+    rt_catch_discard(s);
+    drain_heap(s);
+    assert(!s->frame->duties && !s->tasks && !s->heap && !s->stack);
+}
+
 void task_tests(State *s, unsigned workers) {
     Frame frame = {.stack_limit = MAX_STACK};
     s->frame = &frame;
@@ -838,6 +946,7 @@ void task_tests(State *s, unsigned workers) {
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     check_unique_text_results(s, workers, &node);
     check_mixed_unique_text_results(s, workers, &node);
+    check_native_outcomes(s, workers, &node);
     assert(!frame.duties);
     s->frame = NULL;
 }
