@@ -241,7 +241,9 @@ struct Function {
     OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed;
+    Function *resumable, *step;
+    Type yield_type;
     bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;
     Token *example;

@@ -93,6 +93,8 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     if (declared) {
         instance->result = declared;
         if (program->explain_type_seed) instance->principal_gap = "explicitly declared result, not inferred";
+    } else if (f->resumable) {
+        instance->result = instance->seed_result = VOID;
     } else if (!f->implicit && !f->test &&
                (!program->skip_type_seed || program->explain_type_seed)) {
         bool recursive = false;
@@ -195,7 +197,13 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     check_preconditions(&state, f, NULL);
     if (is_constructor(f)) begin_constructor(&state, f);
     else if (outputs) bind_results(&state, outputs);
+    if (f->resumable) resumable_start(&state, f);
     bool complete = statement(&state, body);
+    if (f->resumable) {
+        resumable_finish(&state, f);
+        complete = true;
+        state.bare_return = true;
+    }
     if (!complete && updates_receiver(f)) finish_receiver(&state, f->name);
     else if (!complete && outputs) finish_results(&state, f->name, (Ref){0});
     else if (!complete) {

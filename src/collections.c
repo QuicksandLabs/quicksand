@@ -590,7 +590,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     s->clause_remaining = NULL;
     Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
                  .scope = s->vars, .path = path, .clause = s->clause_loop,
-                 .entry_clock = s->write_clock};
+                 .entry_clock = s->write_clock, .carried = {range ? index.slot : 0, range ? limit.slot : 0}};
     s->clause_loop = false;
     Label *source_step = consumer && consumer->invariants ? label() : loop.step;
     s->loop = &loop;
