@@ -1907,6 +1907,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->reasons) check(e, op->target);
             return;
         }
+        if (op->op == SORT) {
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            invoke_helper(e, op, wide_string(element(instruction_type(op->imm))) ?
+                             rt_sort_header_list16 : rt_sort_header_list);
+            if (op->reasons) check(e, op->target);
+            return;
+        }
         if (op->op == REVERSE) {
             runtime_context(e, op);
             address(e, SI, op->dst);

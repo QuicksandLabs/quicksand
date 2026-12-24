@@ -1530,6 +1530,49 @@ print(wide_find(utf16("𐐨")),wide_find(utf16("z")) ?? -1)
             for helper in (b"<rt_find>",b"<rt_count>",b"<rt_compare>"):
                 self.assertNotIn(helper,asm)
 
+    def test_native_header_list_sort_preserves_owners(self):
+        self.source("""
+noinline static_sort() {
+    xs=["b","ab","","a","b"]
+    xs.sort()
+    print(xs)
+    xs.sort(reverse=true)
+    print(xs)
+}
+noinline owned_sort() {
+    xs=[read_line(stdin),read_line(stdin),read_line(stdin)]
+    xs.sort()
+    print(xs)
+}
+noinline wide_sort() {
+    list(utf16) xs=["Ā","ÿ","A","","Ā"]
+    xs.sort()
+    print(xs)
+}
+static_sort()
+owned_sort()
+wide_sort()
+""")
+        for target in ("v1","v3"):
+            flags = ("--target="+target,)
+            output=self.command("run",*flags,stdin=b"z\naa\na\n").stdout.decode()
+            self.assertEqual(output,'[, a, ab, b, b]\n[b, b, ab, a, ]\n[a, aa, z]\n[, A, ÿ, Ā, Ā]\n')
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_sort_header_list>",asm)
+            self.assertIn(b"<rt_sort_header_list16>",asm)
+            self.assertNotIn(b"<rt_sort_text>",asm)
+            self.assertNotIn(b"<rt_sort_wide>",asm)
+        self.source("""
+noinline snapshot() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    xs.sort()
+    print(before,xs[0])
+}
+snapshot()
+""")
+        self.assertEqual(self.command("run",stdin=b"z\na\n").stdout,b"z a\n")
+
     def test_legacy_aggregate_replacement_reads_typed_spans(self):
         self.source(r"""
 struct Bytes { str text; str query; str replacement }

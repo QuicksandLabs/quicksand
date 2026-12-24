@@ -150,6 +150,8 @@ def commands(tool, large):
         for width in (1, 2):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
                    "--quiet", "-D", f"HEADER_SEARCH_WIDTH={width}", "tests/verification/header_list_search.c"]
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
+                   "--quiet", "-D", f"HEADER_SORT_WIDTH={width}", "tests/verification/header_list_sort.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
                "--quiet", "tests/verification/outcome_layout.c"]
         yield [*checked, "tests/verification/principal_spread.c"]

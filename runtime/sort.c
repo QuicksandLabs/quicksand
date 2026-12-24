@@ -4,9 +4,7 @@ typedef uint16_t Word __attribute__((may_alias));
 typedef uint32_t Dword __attribute__((may_alias));
 typedef uint64_t Qword __attribute__((may_alias));
 
-enum { INSERTION_LIMIT = 24 };
-
-#define SWAP(T, a, b) do { T tmp = (a); (a) = (b); (b) = tmp; } while (0)
+#include "order_cells.h"
 
 #define REVERSE(T) do { \
     T *p = (T *)(void *)data(v); \
@@ -28,71 +26,11 @@ void reverse_elements(Value v) {
 #define WIDE_LESS(a, b) (compare_value(UTF16, (a), (b)) < 0)
 #define TEXT_LESS(a, b) (compare_value(STR, (a), (b)) < 0)
 
-#define ORDER(name, T, less) \
-static void name##_sift(T *p, size_t root, size_t n) { \
-    T key = p[root]; \
-    while (2 * root + 1 < n) { \
-        size_t child = 2 * root + 1; \
-        if (child + 1 < n && less(p[child], p[child + 1])) ++child; \
-        if (!less(key, p[child])) break; \
-        p[root] = p[child]; \
-        root = child; \
-    } \
-    p[root] = key; \
-} \
-static void name##_sort(T *p, size_t n, unsigned depth) { \
-    while (n > INSERTION_LIMIT) { \
-        if (!depth--) { \
-            for (size_t i = n / 2; i; --i) name##_sift(p, i - 1, n); \
-            while (--n) { \
-                SWAP(T, p[0], p[n]); \
-                name##_sift(p, 0, n); \
-            } \
-            return; \
-        } \
-        T a = p[0], b = p[n / 2], c = p[n - 1]; \
-        if (less(b, a)) SWAP(T, a, b); \
-        if (less(c, b)) b = less(c, a) ? a : c; \
-        size_t left = 0, i = 0, right = n; \
-        while (i < right) { \
-            if (less(p[i], b)) { \
-                SWAP(T, p[i], p[left]); \
-                ++left; \
-                ++i; \
-            } else if (less(b, p[i])) { \
-                --right; \
-                SWAP(T, p[i], p[right]); \
-            } else ++i; \
-        } \
-        if (left < n - right) { \
-            name##_sort(p, left, depth); \
-            p += right; \
-            n -= right; \
-        } else { \
-            name##_sort(p + right, n - right, depth); \
-            n = left; \
-        } \
-    } \
-    for (size_t i = 1; i < n; ++i) { \
-        T x = p[i]; \
-        size_t j = i; \
-        while (j && less(x, p[j - 1])) { \
-            p[j] = p[j - 1]; \
-            --j; \
-        } \
-        p[j] = x; \
-    } \
-}
-
 ORDER(word, Word, LESS)
 ORDER(dword, Dword, LESS)
 ORDER(qword, Qword, LESS)
 ORDER(text, Value, TEXT_LESS)
 ORDER(wide, Value, WIDE_LESS)
-
-static unsigned depth_limit(size_t count) {
-    return 2 * (63u - (unsigned)__builtin_clzll(count));
-}
 
 static void sort_bytes(unsigned char *p, size_t n, unsigned sign) {
     if (n <= INSERTION_LIMIT) {

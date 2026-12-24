@@ -1630,6 +1630,32 @@ noinline measure(int n) {{
 }}
 print(measure({loops}))
 """,f"{10*(loops//4)+sum((i&3)+1 for i in range(1,loops%4+1))+4}\n".encode()),
+        "native-header-list-byte-sort": Case(f"""
+noinline measure(int n) {{
+    xs=["z","bb","a","eee","dd","ccc","ffffff"]
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs.sort()
+        total+=(tainted wrap int)(xs[0].len())
+        xs.reverse()
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{loops}\n".encode()),
+        "native-header-list-wide-sort": Case(f"""
+noinline measure(int n) {{
+    list(utf16) xs=["Ā","ÿ","é","𐐨","abc","b","ĉ"]
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs.sort()
+        total+=(tainted wrap int)(xs[0].len())
+        xs.reverse()
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{3*loops}\n".encode()),
         "native-header-list-byte-search": Case(f"""
 noinline measure(int n,str q) {{
     xs=["a","xx","bb","xx","z","c","d"]

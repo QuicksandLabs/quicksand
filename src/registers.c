@@ -5804,7 +5804,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             fixed_block_range(groups, fn->slots, op->a, 1);
             continue;
         }
-        if (op->op == REVERSE && !op->a && !op->b && !op->c && header_list_type(instruction_type(op->imm)))
+        if ((op->op == REVERSE || op->op == SORT) && !op->a && !op->b && !op->c && header_list_type(instruction_type(op->imm)))
             continue;
         int search = header_search_list(op);
         if (search) {

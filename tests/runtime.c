@@ -2380,6 +2380,53 @@ static void unique_header_lists(State *s) {
     assert(s->heap == baseline);
 }
 
+static void native_header_sort(State *s) {
+    enum { CELLS = 64 };
+    size_t baseline = s->heap;
+    PackedList list = {0};
+    unsigned char *owners[CELLS];
+    for (unsigned j = 0; j < CELLS; ++j) {
+        unsigned char key = (unsigned char)((j * 37) % 19);
+        unsigned char *value = NULL;
+        assert(!rt_unique_clone_native_text(s, &value, &key, 1));
+        owners[j] = value;
+        whole_text_owner(value)->references = j + 1;
+        assert(!rt_push_header_list(s, &list, &value) && !value);
+    }
+    size_t used = s->heap;
+    Allocation *allocation = list.allocation;
+    assert(!rt_sort_header_list(s, &list));
+    assert(s->heap == used && list.allocation == allocation && list.length == CELLS);
+    bool seen[CELLS] = {0};
+    unsigned char previous = 0;
+    for (unsigned j = 0; j < CELLS; ++j) {
+        unsigned char *cell;
+        memcpy(&cell, list.allocation->data + j * sizeof(cell), sizeof(cell));
+        unsigned k = 0;
+        while (k < CELLS && owners[k] != cell) ++k;
+        assert(k < CELLS && !seen[k] && whole_text_owner(cell)->references == k+1);
+        seen[k] = true;
+        unsigned char current = whole_text_chars(cell)[0];
+        assert(current >= previous);
+        previous = current;
+    }
+    rt_drop_header_list(&list);
+    assert(s->heap == baseline);
+    assert(!rt_sort_header_list(s, &list) && !rt_sort_header_list16(s, &list));
+    struct { size_t length; uint16_t units[2]; } texts[] = {{1,{0x100}}, {1,{0xff}}, {0,{0}}, {2,{0xff,0}}};
+    for (unsigned j = 0; j < 4; ++j)
+        assert(!rt_push_static_header_list(s, &list, (unsigned char *)&texts[j]));
+    assert(!rt_sort_header_list16(s, &list));
+    unsigned order[] = {2,1,3,0};
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned char *cell;
+        memcpy(&cell, list.allocation->data + j*sizeof(cell), sizeof(cell));
+        assert(cell == (unsigned char *)&texts[order[j]]);
+    }
+    rt_drop_unique_packed(&list);
+    assert(s->heap == baseline);
+}
+
 static void unique_scalar_lists(State *s) {
     size_t baseline = s->heap, prior = *heap_limit(s);
     Type type = LIST | I32;
@@ -4553,6 +4600,7 @@ int main(void) {
     unique_whole_strings(&s);
     unique_scalar_lists(&s);
     unique_header_lists(&s);
+    native_header_sort(&s);
     unique_plain_rows(&s, 1);
     unique_plain_rows(&s, 0);
     unique_plain_rows(&s, 4);
