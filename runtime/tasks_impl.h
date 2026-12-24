@@ -48,6 +48,9 @@ struct Task {
     Task *previous, *next;
     TaskScope *scope;
     TaskEntry entry;
+#ifdef QS_TASK_TYPED_DROPS
+    TaskResultTransfer result_transfer;
+#endif
     TaskDiagnostic error, secondary;
     unsigned line, arguments;
 #if !defined(QS_TASK_WORD_ONLY) || defined(QS_TASK_MULTI_WORDS)
@@ -294,6 +297,10 @@ static void task_discard(Task *task) {
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_UNIQUE_TEXT
     task_drop_unique_result(task);
+#elif defined(QS_TASK_TYPED_DROPS)
+    if (task->result_transfer) task->result_transfer(NULL, task_result_word(task));
+    else if (!task_words(task))
+        for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
 #else
     if (!task_words(task))
         for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
@@ -559,7 +566,11 @@ int rt_scheduler_close(State *s, Duty *node) {
 
 #ifdef QS_TASK_WORD_PACKETS
 static inline __attribute__((always_inline)) int spawn_task(State *s, uint64_t *handle, const void *input,
-                                                            TaskEntry entry, unsigned layout, bool words) {
+                                                            TaskEntry entry, unsigned layout, bool words
+#ifdef QS_TASK_TYPED_DROPS
+                                                            , TaskResultTransfer result_transfer
+#endif
+                                                            ) {
     TaskScope *group = s->tasks;
     unsigned count = task_argument_count(layout);
 #if defined(QS_TASK_NO_HEADERS) || defined(QS_TASK_CODES_ONLY)
@@ -594,6 +605,9 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
         return failure(s, E_DENIED);
 #ifdef QS_TASK_UNIQUE_TEXT
     if (!(layout & TASK_STATE)) return failure(s, E_DENIED);
+#endif
+#ifdef QS_TASK_TYPED_DROPS
+    if (result_transfer && (!words || !(layout & TASK_STATE) || results != 1)) return failure(s, E_DENIED);
 #endif
     bool frame_bounded = false;
     for (Frame *frame = s->frame; frame && !frame_bounded; frame = frame->parent)
@@ -658,6 +672,9 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #else
                    .line = s->line, .arguments = count, .results = results};
 #endif
+#ifdef QS_TASK_TYPED_DROPS
+    task->result_transfer = result_transfer;
+#endif
 #ifdef QS_NUMA
     task->policy = current_cache(s)->policy;
 #endif
@@ -714,15 +731,31 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #ifdef QS_TASK_WORD_PACKETS
 #ifndef QS_TASK_WORD_ONLY
 int rt_task_spawn_managed_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout) {
-    return spawn_task(s, handle, args, (TaskEntry){.value = entry}, layout, false);
+    return spawn_task(s, handle, args, (TaskEntry){.value = entry}, layout, false
+#ifdef QS_TASK_TYPED_DROPS
+                      , NULL
+#endif
+                      );
 }
 #endif
 
-int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, WordEntry entry, unsigned layout) {
+int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, WordEntry entry, unsigned layout
+#ifdef QS_TASK_TYPED_DROPS
+                           , TaskResultTransfer result_transfer
+#endif
+                           ) {
 #ifdef QS_TASK_WORD_ONLY
-    return spawn_task(s, handle, args, entry, layout, true);
+    return spawn_task(s, handle, args, entry, layout, true
+#ifdef QS_TASK_TYPED_DROPS
+                      , result_transfer
+#endif
+                      );
 #else
-    return spawn_task(s, handle, args, (TaskEntry){.word = entry}, layout, true);
+    return spawn_task(s, handle, args, (TaskEntry){.word = entry}, layout, true
+#ifdef QS_TASK_TYPED_DROPS
+                      , result_transfer
+#endif
+                      );
 #endif
 }
 
@@ -745,6 +778,10 @@ static int task_result(State *s, Task *task, Value *out) {
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_UNIQUE_TEXT
         task_drop_unique_result(task);
+#elif defined(QS_TASK_TYPED_DROPS)
+        if (task->result_transfer) task->result_transfer(NULL, task_result_word(task));
+        else if (!task_words(task))
+            for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
 #else
         if (!task_words(task))
             for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
@@ -777,9 +814,17 @@ static int task_result(State *s, Task *task, Value *out) {
         rt_move_unique_whole_text(out, &header);
         *word = 0;
 #elif defined(QS_TASK_WORD_ONLY)
+#ifdef QS_TASK_TYPED_DROPS
+        if (task->result_transfer) task->result_transfer(out, task_result_word(task));
+        else
+#endif
         for (unsigned i = 0; i < task_results(task); ++i) ((uint64_t *)out)[i] = task_result_word(task)[i];
 #elif defined(QS_TASK_WORD_PACKETS)
         if (task_words(task)) {
+#ifdef QS_TASK_TYPED_DROPS
+            if (task->result_transfer) task->result_transfer(out, task_result_word(task));
+            else
+#endif
             for (unsigned i = 0; i < task_results(task); ++i) ((uint64_t *)out)[i] = task_result_word(task)[i];
         } else {
             Value *dest = out;
@@ -839,10 +884,24 @@ int rt_task_await_unique_text_raw(State *s, unsigned char **out, uint64_t *handl
     return status;
 }
 #else
+#ifdef QS_TASK_TYPED_DROPS
+int rt_task_await_typed_unique_text_raw(State *s, unsigned char **out, uint64_t *handle) {
+    Task *task = (Task *)(uintptr_t)*handle;
+    if (!task_admitted(s, task, true) || !task->result_transfer)
+        return failure(s, E_DENIED);
+    int status = task_await_object(s, out, task);
+    *handle = 0;
+    return status;
+}
+#endif
 TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
     TaskWord result = {0};
     Task *task = (Task *)(uintptr_t)*handle;
-    if (!task_admitted(s, task, true) || task_results(task) != 1) {
+    if (!task_admitted(s, task, true) || task_results(task) != 1
+#ifdef QS_TASK_TYPED_DROPS
+        || task->result_transfer
+#endif
+        ) {
         result.status = (unsigned)failure(s, E_DENIED);
         return result;
     }
@@ -855,7 +914,11 @@ TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
 #if !defined(QS_TASK_WORD_ONLY) || defined(QS_TASK_MULTI_WORDS)
 int rt_task_await_packet_raw(State *s, uint64_t *out, uint64_t *handle, unsigned results) {
     Task *task = (Task *)(uintptr_t)*handle;
-    if (!task_admitted(s, task, true) || task_results(task) != results) return failure(s, E_DENIED);
+    if (!task_admitted(s, task, true) || task_results(task) != results
+#ifdef QS_TASK_TYPED_DROPS
+        || task->result_transfer
+#endif
+        ) return failure(s, E_DENIED);
     int status = task_await_object(s, out, task);
     *handle = 0;
     return status;

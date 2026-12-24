@@ -491,7 +491,9 @@ int rt_task_await_mixed_raw(State *, Value *, uint64_t *);
 int rt_task_await_values_mixed_raw(State *, Value *, uint64_t *);
 typedef struct { uint64_t bits; unsigned status; } TaskWord;
 _Static_assert(sizeof(TaskWord) == 16 && offsetof(TaskWord, status) == 8, "scalar task result registers");
+#ifndef QS_TASK_TYPED_DROPS
 int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, WordEntry entry, unsigned layout);
+#endif
 TaskWord rt_task_await_word_raw(State *s, uint64_t *handle);
 int rt_scheduler_open_words_only(State *s, Duty *node, uint64_t count, unsigned stack);
 int rt_scheduler_close_words_only(State *s, Duty *node);
@@ -534,6 +536,22 @@ int rt_scheduler_open_owned_text(State *, Duty *, uint64_t, unsigned);
 int rt_scheduler_close_owned_text(State *, Duty *);
 int rt_task_spawn_owned_text_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
 int rt_task_await_unique_text_raw(State *, unsigned char **, uint64_t *);
+typedef void (*TaskResultTransfer)(void *, uint64_t *);
+void rt_task_transfer_unique_text(void *, uint64_t *);
+int rt_scheduler_open_typed_drops(State *, Duty *, uint64_t, unsigned);
+int rt_scheduler_close_typed_drops(State *, Duty *);
+int rt_task_spawn_typed_mixed_raw(State *, uint64_t *, Value *, Entry, unsigned);
+int rt_task_spawn_typed_word_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, TaskResultTransfer);
+int rt_task_await_typed_mixed_raw(State *, Value *, uint64_t *);
+TaskWord rt_task_await_typed_word_raw(State *, uint64_t *);
+int rt_task_await_typed_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_task_await_typed_unique_text_raw(State *, unsigned char **, uint64_t *);
+int rt_scheduler_open_word_typed_drops(State *, Duty *, uint64_t, unsigned);
+int rt_scheduler_close_word_typed_drops(State *, Duty *);
+int rt_task_spawn_word_typed_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, TaskResultTransfer);
+TaskWord rt_task_await_word_typed_raw(State *, uint64_t *);
+int rt_task_await_word_typed_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_task_await_word_typed_unique_text_raw(State *, unsigned char **, uint64_t *);
 
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);

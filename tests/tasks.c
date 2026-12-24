@@ -285,6 +285,36 @@ static void check_unique_text_results(State *s, unsigned workers, Duty *node) {
     assert(!out && !s->tasks && !s->heap && !s->stack);
 }
 
+static void check_mixed_unique_text_results(State *s, unsigned workers, Duty *node) {
+    assert(!rt_scheduler_open_typed_drops(s, node, workers, MAX_STACK));
+    uint64_t a = 0, b = 0, c = 0, args[] = {7, 9};
+    Value input = number(12), boxed = {0};
+    unsigned char *text = NULL;
+    assert(rt_task_spawn_typed_word_raw(s, &a, args, word_unique_text, VALUE_TASK,
+                                        rt_task_transfer_unique_text) == ERROR);
+    assert(s->problem == E_DENIED && !a);
+    rt_catch(s, NULL);
+    assert(!rt_task_spawn_typed_word_raw(s, &a, args, word_unique_text, VALUE_TASK | TASK_STATE,
+                                        rt_task_transfer_unique_text));
+    assert(!rt_task_spawn_typed_word_raw(s, &b, args, word_pair, (1u << 16) | 2, NULL));
+    assert(!rt_task_spawn_typed_mixed_raw(s, &c, &input, product, VALUE_TASK));
+    TaskWord wrong = rt_task_await_typed_word_raw(s, &a);
+    assert(wrong.status == ERROR && s->problem == E_DENIED && a);
+    rt_catch(s, NULL);
+    assert(!rt_task_await_typed_unique_text_raw(s, &text, &a));
+    assert(text && whole_text_length(text) == 7 && !a);
+    TaskWord scalar = rt_task_await_typed_word_raw(s, &b);
+    assert(!scalar.status && scalar.bits == 16 && !b);
+    assert(!rt_task_await_typed_mixed_raw(s, &boxed, &c));
+    assert(!c && boxed.bits == 144);
+    rt_drop_unique_whole_text(&text);
+    assert(!rt_task_spawn_typed_word_raw(s, &a, args, word_unique_text, VALUE_TASK | TASK_STATE,
+                                        rt_task_transfer_unique_text));
+    assert(!rt_scheduler_close_typed_drops(s, node));
+    drain_heap(s);
+    assert(!text && !s->tasks && !s->heap && !s->stack);
+}
+
 static int word_owned_header_custom(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
@@ -803,6 +833,7 @@ void task_tests(State *s, unsigned workers) {
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     check_unique_text_results(s, workers, &node);
+    check_mixed_unique_text_results(s, workers, &node);
     assert(!frame.duties);
     s->frame = NULL;
 }

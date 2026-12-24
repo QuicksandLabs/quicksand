@@ -45,6 +45,13 @@ void rt_move_unique_whole_text(unsigned char **dst, unsigned char **src) {
     *src = NULL;
 }
 
+void rt_task_transfer_unique_text(void *out, uint64_t *packet) {
+    unsigned char *header = (unsigned char *)(uintptr_t)*packet;
+    if (out) rt_move_unique_whole_text(out, &header);
+    else release_unique_whole_text(header);
+    *packet = 0;
+}
+
 void rt_release_unique_whole_frame(const void *slots, size_t count) {
     const unsigned char *p = slots;
     for (size_t i = 0; i < count; ++i, p += sizeof(unsigned char *)) {

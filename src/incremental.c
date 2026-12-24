@@ -1246,7 +1246,9 @@ static void instance_key(Program *p, Instance *i) {
             hash_string(&h, "native-thread-runtime-handle");
         if (p->task_word_packets && (op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||
                                     op->op == TASK_SPAWN || op->op == TASK_AWAIT))
-            hash_string(&h, p->task_word_packets == TASK_RUNTIME_OWNED_TEXT ? "native-unique-text-task-runtime" :
+            hash_string(&h, p->task_word_packets == TASK_RUNTIME_WORD_TYPED_DROPS ? "native-only-typed-result-drop-task-runtime" :
+                            p->task_word_packets == TASK_RUNTIME_TYPED_DROPS ? "typed-result-drop-task-runtime" :
+                            p->task_word_packets == TASK_RUNTIME_OWNED_TEXT ? "native-unique-text-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_PRODUCT_CODES ? "native-product-code-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_PRODUCT_HEADERS ? "native-product-header-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_PRODUCT ? "native-product-task-runtime" :

@@ -1,0 +1,10 @@
+#define QS_TASK_WORD_PACKETS
+#define QS_TASK_TYPED_DROPS
+#define rt_scheduler_open rt_scheduler_open_typed_drops
+#define rt_scheduler_close rt_scheduler_close_typed_drops
+#define rt_task_spawn_managed_raw rt_task_spawn_typed_mixed_raw
+#define rt_task_spawn_word_raw rt_task_spawn_typed_word_raw
+#define rt_task_await_managed_raw rt_task_await_typed_mixed_raw
+#define rt_task_await_word_raw rt_task_await_typed_word_raw
+#define rt_task_await_packet_raw rt_task_await_typed_packet_raw
+#include "tasks_impl.h"

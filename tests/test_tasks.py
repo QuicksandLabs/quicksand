@@ -511,6 +511,41 @@ apply (sched=Scheduler(threads=3)) {
         self.assertEqual(result.stdout,b"value1\n")
         self.assertIn(b"bad",result.stderr)
 
+    def test_mixed_native_unique_text_and_scalar_task_results(self):
+        source = """
+noinline owned(int n) {return "value"+str(n)}
+noinline scalar(int n) {return n*n}
+noinline legacy(str s) {return s+"!"}
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn owned(7)
+    b=spawn scalar(9)
+    c=spawn legacy("x")
+    x=await a
+    print(x,await b,await c)
+    spawn owned(13)
+}
+"""
+        for workers in (1,3):
+            self.source(source.replace("WORKERS",str(workers)))
+            expected=b"value7 81 x!\n"
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+            self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+            report=self.command("lower","--no-cache").stdout
+            self.assertIn(b"spawn task, native unique text result",report)
+            self.assertIn(b"spawn task, scalar word packet",report)
+            asm=self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_task_spawn_typed_word_raw>",asm)
+            self.assertIn(b"<rt_task_await_typed_unique_text_raw>",asm)
+            self.assertIn(b"<rt_task_spawn_typed_mixed_raw>",asm)
+            self.assertIn(b"<rt_task_await_typed_word_raw>",asm)
+        native = source.replace("WORKERS","3").replace('    c=spawn legacy("x")\n','').replace('print(x,await b,await c)','print(x,await b)')
+        self.source(native)
+        self.assertEqual(self.command("run","--no-cache").stdout,b"value7 81\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_task_spawn_word_typed_raw>",asm)
+        self.assertIn(b"<rt_task_await_word_typed_unique_text_raw>",asm)
+        self.assertNotIn(b"<rt_task_spawn_typed_mixed_raw>",asm)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

@@ -10575,17 +10575,18 @@ void select_native_unique_text_results(Program *p) {
     }
 }
 
+static bool owned_worker_candidate(Instance *i, Instruction *op) {
+    return op->op == TASK_SPAWN && !sim_threads(i) && !op->callee->task_word_packet &&
+           whole_text_return(op->callee) && !worker_text_mask(op->callee);
+}
+
 bool native_owned_worker_candidates(Program *p) {
     if (p->arch != ARCH_AMD64 || !p->has_tasks || p->coverage || p->testing || p->library ||
-        p->cpu_regions || p->task_word_packets) return false;
-    bool seen = false;
+        p->cpu_regions) return false;
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == TASK_SPAWN) {
-                if (sim_threads(i) || !whole_text_return(op->callee) || worker_text_mask(op->callee)) return false;
-                seen = true;
-            }
-    return seen;
+            if (owned_worker_candidate(i, op)) return true;
+    return false;
 }
 
 static bool owned_task_result_edge(Instruction *op) {
@@ -10644,29 +10645,40 @@ static bool owned_task_result_homes(Instance *i) {
 void select_native_owned_worker_packets(Program *p) {
     if (!native_owned_worker_candidates(p)) return;
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
-    bool valid = true;
-    for (Instance *i = p->instances; i && valid; i = i->next)
+    enum { OWNED_WORKER = 1, REJECTED_WORKER = 2 };
+    for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next) {
-            if (op->op != TASK_SPAWN) continue;
+            if (!owned_worker_candidate(i, op)) continue;
             Instance *worker = op->callee;
-            if (worker->compact_visit) continue;
-            if (op->pins || op->resource || op->dispatch || worker->typed_arguments ||
-                worker->typed_text_result || worker->typed_text_unique_result ||
-                !scalar_task_worker(worker, false, true)) {
-                valid = false;
-                break;
+            if (op->pins || op->resource || op->dispatch) {
+                worker->compact_visit = REJECTED_WORKER;
+                continue;
             }
-            worker->compact_visit = 1;
+            if (worker->compact_visit) continue;
+            worker->compact_visit = !worker->typed_arguments && !worker->typed_text_result &&
+                !worker->typed_text_unique_result && scalar_task_worker(worker, false, true) ?
+                OWNED_WORKER : REJECTED_WORKER;
         }
-    for (Instance *i = p->instances; i && valid; i = i->next) {
+    for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
-            if (r->cleanup && r->cleanup->compact_visit) valid = false;
-        for (Instruction *op = i->first; op && valid; op = op->next)
-            for (size_t j = 0; j < target_count(op); ++j)
-                if (target_at(op, j)->compact_visit &&
+            if (r->cleanup && r->cleanup->compact_visit == OWNED_WORKER) r->cleanup->compact_visit = REJECTED_WORKER;
+        for (Instruction *op = i->first; op; op = op->next)
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *target = target_at(op, j);
+                if (target->compact_visit != OWNED_WORKER) continue;
+                if (op->op != SCHED_CLOSE &&
                     (op->pins || op->resource || op->dispatch ||
-                     (op->op != TASK_SPAWN && op->op != TASK_AWAIT && op->op != SCHED_CLOSE))) valid = false;
+                     (op->op != TASK_SPAWN && op->op != TASK_AWAIT) || sim_threads(i)))
+                    target->compact_visit = REJECTED_WORKER;
+            }
     }
+    bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i->compact_visit == REJECTED_WORKER) i->compact_visit = 0;
+        any |= i->compact_visit == OWNED_WORKER;
+    }
+    if (!any) return;
+    bool valid = true;
     if (valid) {
         for (Instance *i = p->instances; i; i = i->next)
             if (i->compact_visit) {
@@ -10714,7 +10726,15 @@ void select_native_owned_worker_packets(Program *p) {
             i->task_reason_owned = storage == TASK_REASON_OWNED;
         }
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
-    p->task_word_packets = TASK_RUNTIME_OWNED_TEXT;
+    bool pure = true, words = true;
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == TASK_SPAWN && !sim_threads(i)) {
+                words &= op->callee->task_word_packet;
+                pure &= op->callee->task_word_packet && op->callee->typed_text_unique_result;
+            }
+    p->task_word_packets = pure ? TASK_RUNTIME_OWNED_TEXT :
+                           words ? TASK_RUNTIME_WORD_TYPED_DROPS : TASK_RUNTIME_TYPED_DROPS;
 }
 
 /* Keep the existing two-word typed list ABI, but choose its destruction

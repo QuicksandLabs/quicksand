@@ -56,7 +56,13 @@ static const TaskRuntimeHelpers task_helpers[TASK_RUNTIME_COUNT] = {
     [TASK_RUNTIME_PRODUCT_HEADERS] = {rt_scheduler_open_product_headers, rt_scheduler_close_product_headers,
         0, rt_task_spawn_product_headers_raw, 0, rt_task_await_product_headers_word_raw, rt_task_await_product_headers_packet_raw},
     [TASK_RUNTIME_OWNED_TEXT] = {rt_scheduler_open_owned_text, rt_scheduler_close_owned_text,
-        0, rt_task_spawn_owned_text_raw, rt_task_await_unique_text_raw, 0, 0}
+        0, rt_task_spawn_owned_text_raw, rt_task_await_unique_text_raw, 0, 0},
+    [TASK_RUNTIME_TYPED_DROPS] = {rt_scheduler_open_typed_drops, rt_scheduler_close_typed_drops,
+        rt_task_spawn_typed_mixed_raw, rt_task_spawn_typed_word_raw,
+        rt_task_await_typed_mixed_raw, rt_task_await_typed_word_raw, rt_task_await_typed_packet_raw},
+    [TASK_RUNTIME_WORD_TYPED_DROPS] = {rt_scheduler_open_word_typed_drops, rt_scheduler_close_word_typed_drops,
+        0, rt_task_spawn_word_typed_raw, rt_task_await_word_typed_unique_text_raw,
+        rt_task_await_word_typed_raw, rt_task_await_word_typed_packet_raw}
 };
 
 typedef struct Table {
@@ -3810,7 +3816,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         bool simulated = sim_threads(e->function) != 0;
         if (op->callee->typed_text_unique_result) {
-            if (simulated || e->word_tasks != TASK_RUNTIME_OWNED_TEXT ||
+            if (simulated || (e->word_tasks != TASK_RUNTIME_OWNED_TEXT && e->word_tasks != TASK_RUNTIME_TYPED_DROPS &&
+                              e->word_tasks != TASK_RUNTIME_WORD_TYPED_DROPS) ||
                 (op->dst && (e->function->storage[op->dst].text_home != TEXT_HOME_OWNED ||
                              !e->function->storage[op->dst].unique_owner)))
                 fatal("invalid unique text task result");
@@ -3819,7 +3826,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->dst) address(e, SI, op->dst);
             else load_constant(e, SI, 0);
             address(e, DX, op->a);
-            invoke_helper(e, op, task->await);
+            invoke_helper(e, op, e->word_tasks == TASK_RUNTIME_TYPED_DROPS ? rt_task_await_typed_unique_text_raw : task->await);
             check(e, op->target);
             return;
         }
@@ -3913,6 +3920,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             size_t reserve = task_stack_reserve(false);
             size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
             load_constant(e, 9, stack);
+        }
+        if (!simulated && (e->word_tasks == TASK_RUNTIME_TYPED_DROPS ||
+                           e->word_tasks == TASK_RUNTIME_WORD_TYPED_DROPS) && worker->task_word_packet) {
+            if (worker->typed_text_unique_result) {
+                encode(e, 0x4c, 0x8d, 0x0d);
+                runtime_reference(e, rt_task_transfer_unique_text);
+            } else encode(e, 0x45, 0x31, 0xc9);
         }
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         if (!e->function->storage[op->dst].raw_handle) fatal("boxed task handle reached native spawn");
