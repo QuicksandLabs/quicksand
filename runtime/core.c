@@ -276,17 +276,12 @@ void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots) {
     for (size_t i = count + 1; i < slots; ++i) frame[i] = (Value){0};
 }
 
-void rt_track(State *s, void *node, void *payload, CleanupEntry cleanup) {
-    Duty duty = {.next = s->frame->duties, .payload = payload, .cleanup = cleanup};
-    __builtin_memcpy(node, &duty, sizeof(duty));
-    s->frame->duties = (uintptr_t)node;
+void rt_track(State *s, Duty *node, void *payload, CleanupEntry cleanup) {
+    duty_track(&s->frame->duties, node, payload, cleanup);
 }
 
-void rt_consume(State *s, void *node) {
-    uint64_t *link = &s->frame->duties;
-    while (*link && *link != (uintptr_t)node) link = (uint64_t *)(uintptr_t)*link;
-    if (*link) *link = *(uint64_t *)node;
-    __builtin_memset(node, 0, sizeof(Duty));
+void rt_consume(State *s, Duty *node) {
+    duty_consume(&s->frame->duties, node);
 }
 
 void begin_cleanup(State *s, CleanupState *saved) {
@@ -330,16 +325,14 @@ void cleanup_entry(State *s, CleanupEntry run, void *payload) {
     end_cleanup(s, &saved, status);
 }
 
-static void cleanup(State *s, uint64_t stop) {
+static void cleanup(State *s, Duty *stop) {
     while (s->frame->duties != stop) {
-        Duty item;
-        __builtin_memcpy(&item, (void *)(uintptr_t)s->frame->duties, sizeof(item));
-        s->frame->duties = item.next;
+        Duty item = duty_pop(&s->frame->duties);
         cleanup_entry(s, item.cleanup, item.payload);
     }
 }
 
-void rt_unwind(State *s, uint64_t checkpoint) {
+void rt_unwind(State *s, Duty *checkpoint) {
     cleanup(s, checkpoint);
 }
 

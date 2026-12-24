@@ -120,10 +120,10 @@ static void validate(Instance *fn, Instruction *i) {
         if (i->dst) results = 2;
     } else if (i->op == OPEN_NODES || i->op == CLOSE_NODES) {
         if (!i->dst || i->a || i->b) fatal("invalid linked node owner");
-        results = 2;
+        results = 1;
     } else if (i->op == NODE_NEW || i->op == POOL_NEW) {
         if (!i->dst || !i->a || !i->imm || i->imm > MAX_HEAP) fatal("invalid linked node allocation");
-        args = i->op == POOL_NEW ? 1 : 2;
+        args = 1;
     } else if (i->op == ARENA_RESET) {
         if (i->dst || !i->a || i->b) fatal("invalid arena reset");
     } else if (i->op == NODE_READ_VALUE || i->op == NODE_WRITE_VALUE) {

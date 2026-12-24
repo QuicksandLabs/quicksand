@@ -14,11 +14,11 @@ int node_anchor(Check *s, Token *site) {
         for (LinkRegion *r = graph->regions; r; r = r->next)
             if (!r->named && r->guard == guard) return r->anchor;
         LinkRegion *region = allocate(sizeof(*region));
-        *region = (LinkRegion){graph->regions, guard, slots(s, site, 2), false};
+        *region = (LinkRegion){graph->regions, guard, slots(s, site, 1), false};
         graph->regions = region;
         return region->anchor;
     }
-    if (!graph->anchor) graph->anchor = slots(s, site, 2);
+    if (!graph->anchor) graph->anchor = slots(s, site, 1);
     return graph->anchor;
 }
 

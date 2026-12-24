@@ -142,7 +142,7 @@ bool bind_pool(Check *s, Node *n, Type declared) {
     Variable *owner = declare(s, name, base, n->mode == 1);
     Pool *pool = register_pool(s, layout, owner, 0);
     LinkGraph *graph = link_graph(s);
-    int anchor = slots(s, name, 2);
+    int anchor = slots(s, name, 1);
     LinkRegion *region = allocate(sizeof(*region));
     *region = (LinkRegion){graph->regions, region_owner(s), anchor, true};
     graph->regions = region;

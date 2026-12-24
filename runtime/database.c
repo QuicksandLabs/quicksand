@@ -44,7 +44,7 @@ static int restore_authority(State *s, void *unused, void *payload) {
     return OK;
 }
 
-int rt_authority(State *s, Value *node, Value *handle, Value *meta) {
+int rt_authority(State *s, Duty *node, Value *handle, Value *meta) {
     if (!handle->owner || rights(handle) == DB_TX) return failure(s, E_DENIED);
     *meta = retain(*handle);
     meta->bits = (uintptr_t)s->authority;

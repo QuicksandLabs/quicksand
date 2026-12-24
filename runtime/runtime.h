@@ -11,6 +11,7 @@
 #include "scalar_input.h"
 #include "scalar_cell.h"
 #include "task_layout.h"
+#include "duty_layout.h"
 
 typedef struct Allocation Allocation;
 typedef struct Segment Segment;
@@ -25,7 +26,7 @@ struct Frame {
     Frame *parent;
     const Limits *limits;
     size_t stack_limit, previous_heap;
-    uint64_t duties;
+    Duty *duties;
     uint32_t entry_stack, depth_left;
 };
 
@@ -147,13 +148,6 @@ typedef struct {
 } Request;
 
 typedef int (*Entry)(State *, Value *, Value *);
-typedef int (*CleanupEntry)(State *, void *, void *);
-typedef struct {
-    uint64_t next, reserved;
-    void *payload;
-    CleanupEntry cleanup;
-} Duty;
-_Static_assert(sizeof(Duty) == SLOT_SIZE && offsetof(Duty, reserved) == 8, "duty slot layout");
 typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
 typedef void (*TaskResultTransfer)(void *, uint64_t *);
 typedef struct { WordEntry entry; TaskResultTransfer transfer; } ThreadResultEntry;
@@ -629,14 +623,14 @@ int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *
 void begin_cleanup(State *s, CleanupState *saved);
 void end_cleanup(State *s, CleanupState *saved, int status);
 void cleanup_entry(State *s, CleanupEntry run, void *payload);
-void rt_track(State *s, void *node, void *payload, CleanupEntry cleanup);
-void rt_unwind(State *s, uint64_t checkpoint);
-void rt_consume(State *s, void *node);
-int rt_enter_region(State *s, void *node, uint64_t capacity, unsigned kind);
-int rt_enter_fuel(State *s, void *node, uint64_t *credit, WorkBudget *scope);
-void rt_exit_scope(State *s, void *node);
+void rt_track(State *s, Duty *node, void *payload, CleanupEntry cleanup);
+void rt_unwind(State *s, Duty *checkpoint);
+void rt_consume(State *s, Duty *node);
+int rt_enter_region(State *s, Duty *node, uint64_t capacity, unsigned kind);
+int rt_enter_fuel(State *s, Duty *node, uint64_t *credit, WorkBudget *scope);
+void rt_exit_scope(State *s, Duty *node);
 int rt_charge_work(State *s);
-int rt_authority(State *s, Value *node, Value *handle, Value *meta);
+int rt_authority(State *s, Duty *node, Value *handle, Value *meta);
 int rt_db_new(State *s, Value *dst);
 int rt_db_begin(State *s, Value *dst, Value *source);
 int rt_db_commit(State *s, Value *unused, Value *tx);
@@ -1095,11 +1089,11 @@ int rt_rows_set(State *s, Value *base, Value *src, Value *index, unsigned flags)
 int rt_rows_set_bits(State *s, Value *base, uint64_t bits, uint64_t index, unsigned flags);
 int row_projection(State *s, Value *base, Value *value, int64_t index, unsigned slot, bool write);
 int rt_project_address(State *s, Value *dst, Value *base, Value *index, unsigned flags);
-void rt_nodes_open(State *s, Value *anchor);
-void rt_nodes_close(State *s, Value *anchor);
-int rt_node_new(State *s, Value *dst, Value *anchor, Value *unused, unsigned bytes);
+void rt_nodes_open(State *s, NodeAnchor *anchor);
+void rt_nodes_close(State *s, NodeAnchor *anchor);
+int rt_node_new(State *s, Value *dst, NodeAnchor *anchor, Value *unused, unsigned bytes);
 int rt_pool_new(State *s, Value *dst, Value *owner, Value *unused, unsigned bytes);
-int rt_node_new_owned(State *s, Value *dst, Value *anchor, const NodeLayout *layout, unsigned bytes);
+int rt_node_new_owned(State *s, Value *dst, NodeAnchor *anchor, const NodeLayout *layout, unsigned bytes);
 int rt_pool_new_owned(State *s, Value *dst, Value *owner, const NodeLayout *layout, unsigned bytes);
 void rt_node_free_owned(State *s, Value *unused, Value *address);
 void rt_node_read(State *s, Value *dst, Value *address, Value *unused, unsigned offset);

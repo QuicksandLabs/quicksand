@@ -12,7 +12,7 @@ static inline int instruction_output_slots(Instruction *op) {
     if (vector_op(op)) return vector_slots(op, 0);
     if (op->op == DB_READ || op->op == DB_OPEN) return (int)op->imm;
     if (op->op == POINTER_VIEW) return op->native_cell ? 1 : projected_slots(op->imm);
-    if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == TRIAL) return 2;
+    if (op->op == TRIAL) return 2;
     return 1;
 }
 
@@ -27,7 +27,6 @@ static inline int instruction_input_slots(Instruction *op) {
     if (op->op == VIEW_LIST || op->op == COV_SAMPLE) return (int)op->imm;
     if (op->op == TEXT_JOIN || op->op == TEXT_FORMAT) return (int)(op->imm & TEXT_PARTS);
     if (op->op == ARRAY_STORAGE && array_mode(op->imm) == ARRAY_VALUES) return (int)(op->imm >> 32);
-    if (op->op == NODE_NEW) return 2;
     return 1;
 }
 

@@ -636,7 +636,7 @@ void task_tests(State *s, unsigned workers) {
     assert(s->problem == E_DENIED && !s->tasks);
     rt_catch(s, NULL);
     assert(!rt_scheduler_open(s, &node, workers, MAX_STACK));
-    assert(frame.duties == (uintptr_t)&node && s->tasks && node.payload && node.cleanup && !node.reserved);
+    assert(frame.duties == &node && s->tasks && node.payload && node.cleanup);
     uint64_t managed_guard[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
     Value managed_arg = number(7), managed_out = {0};
     assert(!rt_task_spawn_managed_raw(s, managed_guard + 1, &managed_arg, product, VALUE_TASK));

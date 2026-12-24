@@ -88,7 +88,7 @@ static inline Allocation *allocation_of_payload(void *payload) {
 
 
 #ifdef QS_NUMA
-int rt_numa_enter(State *s, void *node, uint64_t arg, unsigned kind);
+int rt_numa_enter(State *s, Duty *node, uint64_t arg, unsigned kind);
 PageCache *node_cache(State *s, unsigned policy, Reason *error);
 PageCache *placement_cache(State *s, unsigned policy, Reason *error);
 unsigned local_policy(void);

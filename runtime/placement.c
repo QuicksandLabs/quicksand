@@ -83,7 +83,7 @@ PageCache *placement_cache(State *s, unsigned policy, Reason *error) {
     return cache;
 }
 
-int rt_numa_enter(State *s, void *node, uint64_t arg, unsigned kind) {
+int rt_numa_enter(State *s, Duty *node, uint64_t arg, unsigned kind) {
     if (s->region || s->request || s->authority || (kind == SCOPE_NODE && arg >= NUMA_NODES))
         return failure(s, E_DENIED);
     unsigned policy = kind == SCOPE_NODE ? NUMA_BIND + (unsigned)arg : NUMA_INTERLEAVE;

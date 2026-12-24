@@ -564,7 +564,8 @@ static void protected_source(State *s) {
     assert(!rt_db_open(s, data, &one, NULL, 4) && data[3].bits == 222);
     assert(!rt_db_open(s, data, &two, NULL, 4) && data[3].bits == 333);
     denied(s, &missing, E_DENIED);
-    Value guard = {0}, meta = {0}, nested = {0}, info = {0};
+    Duty guard = {0}, nested = {0};
+    Value meta = {0}, info = {0};
     Value reader = {0};
     rt_db_only(s, &reader, &shop);
     assert(!rt_db_restrict(s, &reader, &reader, positive_key, 128));
@@ -4021,7 +4022,7 @@ static void scoped_unwind(void) {
     Value last = {.bits = P_OVERFLOW, .length = 44};
     Duty outer, inner, latest;
     rt_track(&s, &outer, &root, obligation);
-    uint64_t start = frame.duties;
+    Duty *start = frame.duties;
     rt_track(&s, &inner, &first, obligation);
     rt_track(&s, &latest, &last, obligation);
     assert(failure(&s, E_MEMORY) == ERROR);
@@ -4059,7 +4060,7 @@ static void owned_diagnostic_unwind(void) {
     State s = {.limit = MAX_HEAP, .frame = &frame, .line = 22};
     Value builtin = {.bits = P_INDEX, .length = 33}, owned = number(44);
     Duty first = {0}, last = {0};
-    uint64_t start = 0;
+    Duty *start = NULL;
     rt_track(&s, &first, &builtin, obligation);
     rt_track(&s, &last, &owned, owned_cleanup_failure);
     static const char message[] = "primary owned";
@@ -4095,44 +4096,45 @@ static void linked_nodes(void) {
     for (int region = 0; region < 3; ++region) {
         for (int fail = 0; fail < 2; ++fail) {
             Frame frame;
-            Value anchor[2], child[2], nodes[1024];
+            NodeAnchor anchor, child;
+            Value nodes[1024];
             Duty guard;
             assert(!rt_reserve_default(&s, 128, &frame));
             if (region) {
                 unsigned kind = region == 1 ? SCOPE_ARENA : SCOPE_POOL;
                 assert(!rt_enter_region(&s, &guard, 256 * 1024, kind));
             }
-            uint64_t start = frame.duties;
-            rt_nodes_open(&s, anchor);
+            Duty *start = frame.duties;
+            rt_nodes_open(&s, &anchor);
             for (unsigned j = 0; j < 1024; ++j) {
-                assert(!rt_node_new(&s, nodes + j, anchor, NULL, 24));
+                assert(!rt_node_new(&s, nodes + j, &anchor, NULL, 24));
                 assert(!(nodes[j].bits & 7));
                 uint64_t *payload = (uint64_t *)(uintptr_t)nodes[j].bits;
                 assert(!payload[0] && !payload[1] && !payload[2]);
                 payload[0] = j;
             }
-            rt_nodes_open(&s, child);
+            rt_nodes_open(&s, &child);
             for (unsigned j = 0; j < 768; ++j) {
                 unsigned index = j * 67 % 1024;
                 Value replacement;
                 assert(*(uint64_t *)(uintptr_t)nodes[index].bits == index);
                 rt_node_free(&s, NULL, nodes + index);
-                assert(!rt_node_new(&s, &replacement, child, NULL, 16));
+                assert(!rt_node_new(&s, &replacement, &child, NULL, 16));
                 assert(!*(uint64_t *)(uintptr_t)replacement.bits);
             }
             if (fail) {
                 Value missing;
                 size_t prior = *heap_limit(&s);
                 *heap_limit(&s) = 0;
-                assert(rt_node_new(&s, &missing, child, NULL, 64) == ERROR);
+                assert(rt_node_new(&s, &missing, &child, NULL, 64) == ERROR);
                 *heap_limit(&s) = prior;
                 assert(s.problem == E_MEMORY);
                 assert(rt_leave(&s, NULL, 0) == ERROR && s.problem == E_MEMORY);
                 rt_catch(&s, NULL);
             } else {
-                rt_nodes_close(&s, anchor);
-                assert(frame.duties == (uintptr_t)child);
-                rt_nodes_close(&s, child);
+                rt_nodes_close(&s, &anchor);
+                assert(frame.duties == &child.duty);
+                rt_nodes_close(&s, &child);
                 assert(frame.duties == start);
                 if (region) rt_exit_scope(&s, &guard);
                 assert(!frame.duties && !rt_leave(&s, NULL, 0));
@@ -4153,15 +4155,16 @@ static void linked_contents(void) {
     layout->fields[1] = 56;
     for (int fail = 0; fail < 2; ++fail) {
         Frame frame;
-        Value anchor[2], text = {0}, saved = {0}, first, second;
+        NodeAnchor anchor;
+        Value text = {0}, saved = {0}, first, second;
         assert(!rt_reserve_default(&s, 128, &frame));
-        rt_nodes_open(&s, anchor);
-        Value pool = number((uintptr_t)anchor);
+        rt_nodes_open(&s, &anchor);
+        Value pool = number((uintptr_t)&anchor);
         assert(!allocate_value(&s, &text, 64, STR));
         text.length = 64;
         memset(data(text), 97, 64);
         assert(!rt_pool_new_owned(&s, &first, &pool, layout, 96));
-        assert(!rt_node_new_owned(&s, &second, anchor, layout, 96));
+        assert(!rt_node_new_owned(&s, &second, &anchor, layout, 96));
         rt_node_write(&s, NULL, &first, &text, 8);
         rt_node_write(&s, NULL, &second, &text, 56);
         rt_node_write(&s, NULL, &first, &text, 8);
@@ -4172,7 +4175,7 @@ static void linked_contents(void) {
         for (unsigned i = 0; i < 512; ++i) {
             Value plain, stored;
             assert(!rt_pool_new(&s, &plain, &pool, NULL, 32));
-            assert(!rt_node_new_owned(&s, &stored, anchor, layout, 96));
+            assert(!rt_node_new_owned(&s, &stored, &anchor, layout, 96));
             rt_node_write(&s, NULL, &stored, &saved, 8);
             if (i & 1) rt_node_write(&s, NULL, &stored, &saved, 56);
             if (i % 3 == 0) rt_node_free_owned(&s, NULL, &stored);
@@ -4184,8 +4187,8 @@ static void linked_contents(void) {
             rt_catch(&s, NULL);
         } else {
             rt_arena_reset(&s, NULL, &pool);
-            assert(!anchor[1].length && !anchor[1].bits);
-            rt_nodes_close(&s, anchor);
+            assert(!anchor.owned && !anchor.plain);
+            rt_nodes_close(&s, &anchor);
             assert(!rt_leave(&s, NULL, 0));
         }
         assert(exclusive_owner(saved.owner) && data(saved)[19] == 97);

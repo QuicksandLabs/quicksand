@@ -31,6 +31,7 @@
 #include "generic.h"
 #include "context.h"
 #include "task_layout.h"
+#include "duty_layout.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,8 +42,8 @@ typedef struct {
     int origin;
     union { int available, text_group; };
     int group;
-    uint8_t second, third, vector, list_width, text_width;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, text_view : 1, text_slice : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, length_mutated : 1, snapshot_length : 1, packet_home : 1, list_borrowed : 1, list_projection : 1, text_projection : 1, literal_span : 1, piece_span : 1, thread_group : 1;
+    uint8_t second, third, vector, list_width, text_width, native_words;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, text_view : 1, text_slice : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, length_mutated : 1, snapshot_length : 1, packet_home : 1, list_borrowed : 1, list_projection : 1, text_projection : 1, literal_span : 1, piece_span : 1;
 } Range;
 
 typedef struct {
@@ -3242,8 +3243,6 @@ static void fixed(Range *ranges, Instruction *op, bool layout) {
     else if (op->op == OPEN_VIEW) dst = value_slots(op->imm);
     else if (op->op == TRIAL && op->dst) dst = 2;
     else if (op->op == POINTER_VIEW) dst = op->native_cell ? 1 : projected_slots(op->imm);
-    else if (op->op == OPEN_NODES || op->op == CLOSE_NODES) dst = 2;
-    else if (op->op == NODE_NEW) src = 2;
     else if (op->op == VIEW_LIST || op->op == COV_SAMPLE) src = (int)op->imm;
     else if (op->op == STACK_ARGS) src = stack_slots(op);
     else if (op->op == ARRAY_STORAGE && array_mode(op->imm) == ARRAY_VALUES) src = (int)(op->imm >> 32);
@@ -4529,6 +4528,12 @@ static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
     return pieces;
 }
 
+static void native_words(Range *range, unsigned words) {
+    if (range->native_words && range->native_words != words) fatal("inconsistent native frame storage");
+    range->pinned = range->compact_word = true;
+    range->native_words = (uint8_t)words;
+}
+
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text, bool eliminate_duties) {
     TextOrigin *worker_literals = whole_text ? selected_worker_literal_groups(fn) : NULL;
     bool vectors = false, text_views = false, text_pieces = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE || fn->typed_text_result == TEXT_HOME_SPAN;
@@ -4612,6 +4617,32 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             if (op != empty_consume) empty_consume = op->next;
             else empty_consume = NULL;
             continue;
+        }
+        switch (op->op) {
+        case ACQUIRE: case CONSUME: case EXIT_SCOPE: case SCHED_OPEN: case SCHED_CLOSE:
+            native_words(&ranges[op->dst], DUTY_WORDS);
+            break;
+        case ENTER_SCOPE:
+            native_words(&ranges[op->dst], DUTY_WORDS);
+            if (op->imm == SCOPE_FUEL) {
+                native_words(&ranges[op->a], 1);
+                native_words(&ranges[op->b], WORK_SCOPE_WORDS);
+            }
+            break;
+        case GROUP_ENTER: case GROUP_EXIT:
+            native_words(&ranges[op->a], DUTY_WORDS);
+            native_words(&ranges[op->dst], THREAD_GROUP_BYTES / sizeof(uint64_t));
+            break;
+        case GROUP_ADD:
+            native_words(&ranges[op->dst], THREAD_GROUP_BYTES / sizeof(uint64_t));
+            break;
+        case OPEN_NODES: case CLOSE_NODES:
+            native_words(&ranges[op->dst], NODE_ANCHOR_WORDS);
+            break;
+        case NODE_NEW:
+            native_words(&ranges[op->a], NODE_ANCHOR_WORDS);
+            break;
+        default: break;
         }
         uint64_t weight = UINT64_C(1) << (level < 5 ? level * 3 : 15);
         op->native = direct(op);
@@ -4787,7 +4818,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     } else touch(&ranges[op->a], pc, block, weight, false);
                 }
             } else if (op->op == GROUP_ENTER || op->op == GROUP_ADD || op->op == GROUP_EXIT) {
-                ranges[op->dst].pinned = ranges[op->dst].compact_word = ranges[op->dst].thread_group = true;
+                ranges[op->dst].pinned = ranges[op->dst].compact_word = true;
                 ranges[op->a].pinned = true;
             } else if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) {
                 ranges[op->dst].pinned = true;
@@ -11441,7 +11472,7 @@ void assign_storage(Instance *fn, Program *program) {
             if (fn->storage[j].reg) fatal("register allocated for packed slice bounds");
             fn->storage[j].offset = size_bytes;
             fn->storage[j].zero_offset = !size_bytes;
-            size_bytes += ranges[j].thread_group ? THREAD_GROUP_BYTES : sizeof(uint64_t);
+            size_bytes += (ranges[j].native_words ? ranges[j].native_words : 1) * sizeof(uint64_t);
         } else if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
             fn->storage[j].offset = size_bytes;
             fn->storage[j].zero_offset = !size_bytes;

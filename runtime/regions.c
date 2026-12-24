@@ -186,7 +186,7 @@ static int finish_region(State *s, void *unused, void *payload) {
     return OK;
 }
 
-int rt_enter_region(State *s, void *node, uint64_t capacity, unsigned kind) {
+int rt_enter_region(State *s, Duty *node, uint64_t capacity, unsigned kind) {
     if (kind != SCOPE_ARENA && kind != SCOPE_POOL) return failure(s, E_DENIED);
     unsigned depth = s->region ? ((Storage *)s->region)->depth + 1 : 1;
     if (depth > REGION_DEPTH || capacity > MAX_HEAP) return failure(s, E_MEMORY);
