@@ -145,6 +145,17 @@ apply (outer = Outer()) {
 }
 """, "21 111\n")
 
+    def test_effect_bounds_count_unhandled_operations(self):
+        self.reject(STUB + "pure ask(int n) { return perform Ask(n) }\napply (stub = Stub()) { print(ask(4)) }",
+                    "operation 'Ask' is not handled inside 'ask' and exceeds its declared bound")
+        self.reject(STUB + "ask(int n) { return perform Ask(n) }\npure twice(int n) { return ask(n) + ask(n) }\n"
+                    "apply (stub = Stub()) { print(twice(4)) }",
+                    "operation 'Ask' via 'ask' is not handled inside 'twice' and exceeds its declared bound")
+        self.reject(STUB + "effects(fs.read) ask(int n) { return perform Ask(n) }\napply (stub = Stub()) { print(ask(4)) }",
+                    "exceeds its declared bound")
+        self.output(STUB + "ask(int n) { return perform Ask(n) }\n"
+                    "pure local(int n) {\n    apply (stub = Stub()) { return ask(n) }\n}\nprint(local(1))", "2\n")
+
     def test_handler_fields_keep_state_for_the_apply_block(self):
         self.output("""
 class FakeClock {
