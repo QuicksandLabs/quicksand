@@ -44,7 +44,7 @@ typedef struct Risc {
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
-    size_t startup_end, helper_start, globals_at, payload_at;
+    size_t startup_end, helper_start, globals_at, payload_at, depth_at, depth_end;
     bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
     bool searches[2], prints_wide, reports, reports_real;
 } Risc;

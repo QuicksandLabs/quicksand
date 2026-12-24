@@ -279,7 +279,17 @@ Buffer risc_executable(Program *p) {
     Output *head = NULL;
     unsigned status;
     bool constant = static_output(p, &head, &status);
-    if (!constant) r_reserve_payload(&e);
+    if (!constant) {
+        r_reserve_payload(&e);
+        unsigned limited = 0;
+        for (Instance *i = p->instances; i; i = i->next) limited += i->retained && i->function->recursion;
+        if (limited) {
+            if (p->global_bytes > INT32_MAX - 16 - 8 * limited) fatal("too many recursion limits");
+            e.depth_at = (p->global_bytes + 7) & ~7u;
+            p->global_bytes = (unsigned)(e.depth_at + 8 * limited);
+            e.depth_end = p->global_bytes;
+        }
+    }
     unsigned char elf[sizeof(Elf64_Ehdr) + 3 * sizeof(Elf64_Phdr)] = {0};
     append(&e.code, elf, sizeof(elf) - (p->global_bytes ? 0 : sizeof(Elf64_Phdr)));
     char *mark = format("qs unverified %s", arch_name(p->arch));
