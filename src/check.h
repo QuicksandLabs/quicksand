@@ -114,6 +114,16 @@ typedef struct Loop {
     TextViewRead *text_reads;
 } Loop;
 
+typedef struct YieldLoop {
+    struct Check *caller;
+    Node *loop;
+    Function *function;
+    Label *end;
+    Type item;
+    bool typed;
+    struct YieldLoop *outer;
+} YieldLoop;
+
 typedef struct RowEdit RowEdit;
 
 typedef struct ReceiverWrite {
@@ -173,6 +183,7 @@ struct Check {
     bool lifting;
     unsigned jump_steps;
     unsigned handled;
+    YieldLoop *yielding;
     OutcomeRow typed_handled;
     int depth, call_depth;
     unsigned statement_depth;
@@ -509,6 +520,9 @@ void bind_reverse_iterator(Check *s, Node *assignment);
 void bind_range_generator(Check *s, Node *assignment);
 Ref next_range_generator(Check *s, Node *n, Variable *variable);
 bool iterate_stored_generator(Check *s, Node *loop);
+bool iterate_yielding_call(Check *s, Node *loop);
+Ref yield_to_loop(Check *s, Node *perform);
+bool generator_return(Check *s, Node *n);
 Ref perform_call(Check *s, Node *n);
 Ref index_value(Check *s, Node *n, bool *relative);
 Ref loop_limit(Check *s, Node *bound, bool *bounded);

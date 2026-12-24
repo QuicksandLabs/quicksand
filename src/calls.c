@@ -542,6 +542,7 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
 
 Ref perform_call(Check *s, Node *n) {
     if (pure_clause(s)) error(n->name, "a contract cannot perform an operation");
+    if (s->yielding && is(n->name, "Yield")) return yield_to_loop(s, n);
     Ref args[MAX_ARGS];
     int count = 0;
     for (Node *arg = n->b; arg; arg = arg->next) {

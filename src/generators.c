@@ -1,5 +1,6 @@
 #include "check.h"
 #include "context.h"
+#include "usage.h"
 
 typedef struct GeneratorCapture {
     Token *name;
@@ -640,5 +641,144 @@ bool iterate_stored_generator(Check *s, Node *n) {
     finish_text_view_loop(&loop);
     s->loop = loop.outer;
     variable->borrowed = false;
+    return true;
+}
+
+static void yielding_body(Node *n, unsigned depth) {
+    for (; n; n = n->next) {
+        if (depth > MAX_DEPTH) error(n->token, "generator function too deeply nested");
+        switch (n->kind) {
+        case APPLY: case THREAD_SCOPE: case TRANSACTION_BODY: case PARALLEL_LOOP: case SPAWN: case AWAIT:
+        case GOTO: case GOTO_LABEL: case BECOME: case ATOMIC_DECL:
+            unsupported(n->token, "this statement inside a generator function driven by a for loop");
+        case LAMBDA: continue;
+        default: break;
+        }
+        yielding_body(n->a, depth + 1);
+        yielding_body(n->b, depth + 1);
+        yielding_body(n->c, depth + 1);
+        yielding_body(n->d, depth + 1);
+    }
+}
+
+static Function *yielding_callee(Check *s, Node *n) {
+    Node *call = n->b;
+    if (call->kind != CALL || call->a->kind != IDENT) return NULL;
+    if (lookup(s, call->a->token, false)) return NULL;
+    Function *f = resolve(s->module, call->a->token);
+    for (Import *i = s->module->imports; !f && i; i = i->next) {
+        if (i->qualified || !i->module || !is(call->a->token, i->alias->text)) continue;
+        f = resolve_public(i->module, call->a->token);
+        if (f && f->yields) use_import(s, i);
+    }
+    if (!f || !f->yields || f->receiver || f->member || f->test || f->implicit) return NULL;
+    return f;
+}
+
+bool iterate_yielding_call(Check *s, Node *n) {
+    Function *f = yielding_callee(s, n);
+    if (!f) return false;
+    Token *site = n->token;
+    Node *call = n->b;
+    if (n->alignment || n->unroll || n->peel || n->interleave || n->bound || n->invariants ||
+        (s->switching && s->switching->b == n))
+        unsupported(site, "loop directives or bounds on a loop over a generator function");
+    if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion)
+        unsupported(f->name, "a generic, constrained or limited generator function driven by a for loop");
+    for (YieldLoop *y = s->yielding; y; y = y->outer)
+        if (y->function == f) unsupported(site, "a generator function that drives itself recursively");
+    yielding_body(f->body, 0);
+    f->driven = true;
+    Ref args[MAX_ARGS];
+    int count = 0;
+    for (Node *arg = call->b; arg; arg = arg->next) {
+        if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to a generator function");
+        if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
+        Param *param = &f->params[count];
+        if (!param->type || param->reference || param->atomic || param->value)
+            unsupported(param->name, "a generator function parameter without a plain declared type");
+        Ref v = value(s, arg->a, param->type);
+        if (linear(v.type) || pointer_type(v.type)) unsupported(arg->token, "passing a linear value or pointer to a generator function");
+        args[count++] = convert(s, arg->token, v, param->type, false);
+    }
+    if (count != f->count) error(call->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
+    Check g = *s;
+    g.module = f->module;
+    g.vars = g.parameters = g.receiver = NULL;
+    g.loop = NULL;
+    g.handler = NULL;
+    g.jumps = NULL;
+    g.jump_region = NULL;
+    g.switching = NULL;
+    g.virtual_self = 0;
+    g.bindings = (TypeBindings){0};
+    for (int i = 0; i < count; ++i) {
+        Ref binding = local_slot(&g, f->params[i].name, args[i]);
+        Variable *var = declare(&g, f->params[i].name, binding, true);
+        var->parameter = true;
+    }
+    g.parameters = g.vars;
+    YieldLoop y = {.caller = s, .loop = n, .function = f, .end = label(), .outer = s->yielding};
+    g.yielding = &y;
+    statement(&g, f->body);
+    leave(&g, NULL);
+    s->write_clock = g.write_clock;
+    bind_label(s, y.end);
+    return true;
+}
+
+Ref yield_to_loop(Check *g, Node *n) {
+    YieldLoop *y = g->yielding;
+    Token *site = n->name;
+    if (!n->b || n->b->next) error(site, "a generator yields exactly one value");
+    if (n->b->name || n->b->a->kind == SPREAD) unsupported(n->b->token, "a named or spread yield");
+    for (Variable *v = g->vars; v; v = v->next)
+        if (linear(v->ref.type)) unsupported(site, "a generator that holds a linear value across a yield");
+    Ref item = value(g, n->b->a, y->typed ? y->item : UNKNOWN);
+    if (linear(item.type)) unsupported(site, "yielding a linear value");
+    if (y->typed) item = convert(g, site, item, y->item, false);
+    else {
+        y->item = item.type;
+        y->typed = true;
+    }
+    Check *s = y->caller;
+    Node *each = y->loop;
+    if (g->write_clock > s->write_clock) s->write_clock = g->write_clock;
+    Loop loop = {.step = label(), .end = y->end, .node = each, .outer = s->loop,
+                 .scope = s->vars, .entry_clock = s->write_clock};
+    s->loop = &loop;
+    Record *row = each->a ? record(item.type) : NULL;
+    if (each->a && (!row || !row->tuple)) error(each->token, "multiple loop variables require a generator of tuples");
+    if (row) {
+        int count = 1;
+        for (Node *extra = each->a; extra; extra = extra->next) ++count;
+        if (count != row->count) error(each->a->token, "expected %d loop variables for this tuple", row->count);
+        Node *extra = each->a;
+        for (int j = 0; j < count; ++j) {
+            Token *name = j ? extra->token : each->name;
+            if (j) extra = extra->next;
+            if (is(name, "_")) continue;
+            Ref field = field_ref(item, row->fields[j]);
+            declare(s, name, local_slot(s, name, field), false)->parameter = true;
+        }
+    } else if (!is(each->name, "_")) {
+        declare(s, each->name, local_slot(s, each->name, item), false)->parameter = true;
+    }
+    statement(s, each->d);
+    leave(s, loop.scope);
+    bind_label(s, loop.step);
+    if (loop.motion) unsupported(each->token, "hoisting out of a loop over a generator function");
+    finish_text_view_loop(&loop);
+    s->loop = loop.outer;
+    g->write_clock = s->write_clock;
+    return reference(0, VOID);
+}
+
+bool generator_return(Check *s, Node *n) {
+    if (n->kind == BECOME || n->a) error(n->token, "a generator function driven by a for loop returns no value");
+    for (Variable *v = s->vars; v; v = v->next)
+        if (linear(v->ref.type)) emit(s, n->token, END_BINDING, v->ref.slot, 0, 0, 0);
+    if (s->guards) leave_context(s, n->token, true);
+    jump(s, n->token, JUMP, 0, s->yielding->end);
     return true;
 }
