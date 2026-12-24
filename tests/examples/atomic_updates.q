@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: update: effects(thread.atomic), no alloc
 atomic bool ready
 

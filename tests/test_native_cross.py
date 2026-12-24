@@ -190,6 +190,38 @@ let t = label(Tag("box", 3, 0.5), "x")
 show(t)
 """, "box 4 1.0\n")
 
+    def test_local_atomics_and_atomic_pointers(self):
+        self.output("""
+atomic int g = 40
+bump(atomic int *cell, int by) {
+    let before = cell->fetch_add(by)
+    return before, cell->load()
+}
+swap_in(atomic int *cell, int next) { return cell->swap(next), cell->cas(next, next + 1), cell->load() }
+flags(atomic bool *flag) {
+    let was = flag->load()
+    flag->store(true)
+    return was, flag->load()
+}
+demo() {
+    atomic int count = 5
+    atomic int8 small = 1
+    atomic bool flag
+    atomic uint16 wide = 300
+    atomic int32 mid = -7
+    print(count.add(3), count.fetch_add(2), count.sub(1), count.fetch_sub(4), count.load())
+    print(count.cas(5, 9), count.cas(5, 10), count.swap(15), count.load())
+    print(small.add(2), flag.swap(true), wide.fetch_sub(1), mid.sub(3), small.cas(3, 9), small.load(), wide.load(), mid.load())
+    print(bump(&count, 4), bump(&g, 2))
+    print(swap_in(&count, 1), swap_in(&g, 7))
+    atomic bool other
+    print(flags(&other), other.load())
+    match small.add(120) { panic(reason) => print(reason) }
+    print(small.load())
+}
+demo()
+""", "8 8 9 9 5\ntrue false 9 15\n3 false 300 -10 true 9 299 -10\n(15, 19) (40, 42)\n(19, true, 2) (42, true, 8)\n(false, true) true\nIntegerOverflow\n9\n")
+
     def test_handler_state_lives_in_global_cells(self):
         self.output("""
 class Clock {

@@ -423,9 +423,9 @@ static void store_exclusive(Risc *e, Exclusive x, RRegister value, Label *retry)
     r_branch(e, RC_NE, RR_T3, RR_ZERO, retry);
 }
 
-static void atomic_update(Risc *e, RFunction *f, Instruction *op, Type type, unsigned bytes, AtomicAction action) {
-    Exclusive x = {.type = type, .bytes = bytes, .masked = !e->arm && bytes < 4,
-                   .shift = (op->cell->offset & 3) * 8};
+static void atomic_update(Risc *e, RFunction *f, Instruction *op, Type type, unsigned bytes, AtomicAction action,
+                          unsigned low) {
+    Exclusive x = {.type = type, .bytes = bytes, .masked = !e->arm && bytes < 4, .shift = low * 8};
     if (x.masked) {
         r_load(e, RR_T3, ~UINT64_C(3));
         r_binary(e, BIT_AND, RR_T0, RR_T0, RR_T3);
@@ -470,10 +470,19 @@ static void global_atomic(Risc *e, RFunction *f, Instruction *op) {
     AtomicAction action = (op->imm >> 8) & 255;
     AtomicOrder order = (op->imm >> 16) & 255;
     unsigned bytes = type == BOOL ? 1 : width(type) / 8, scale = (unsigned)__builtin_ctz(bytes);
-    r_global(e, RR_T0, op->cell->offset);
+    unsigned low = 0;
+    if (op->cell) {
+        r_global(e, RR_T0, op->cell->offset);
+        low = op->cell->offset & 3;
+    } else if (op->imm & ATOMIC_INDIRECT) r_move(e, RR_T0, r_read(e, f, op->c, 0, RR_T0));
+    else {
+        RSlot slot = f->slots[op->c];
+        if (!slot.addressed || slot.reg) fatal("invalid local atomic home");
+        r_step(e, RR_T0, RR_SP, (int)slot.offset);
+    }
     unsigned base = r_physical(e, RR_T0);
     if (action != ATOM_LOAD && action != ATOM_STORE) {
-        atomic_update(e, f, op, type, bytes, action);
+        atomic_update(e, f, op, type, bytes, action, low);
         return;
     }
     if (action == ATOM_STORE) {
@@ -594,6 +603,17 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case PROPAGATE: r_jump(e, e->landing); break;
     case DROP: break;
     case ATOMIC_OP: global_atomic(e, f, op); break;
+    case ATOMIC_ADDRESS: {
+        RRegister dst = r_destination(f, op->dst, RR_T2);
+        if (op->cell) r_global(e, dst, op->cell->offset);
+        else {
+            RSlot slot = f->slots[op->c];
+            if (!slot.addressed || slot.reg) fatal("invalid local atomic home");
+            r_step(e, dst, RR_SP, (int)slot.offset);
+        }
+        r_write(e, f, op->dst, 0, dst);
+        break;
+    }
     default: fatal("invalid native instruction");
     }
 }
