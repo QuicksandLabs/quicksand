@@ -91,7 +91,19 @@ static void direct(Risc *e, Output *head, unsigned status) {
 
 static void decimal_output(Risc *e, bool diagnostic) {
     Label *entry = diagnostic ? &e->report_decimal : &e->decimal;
+    bool both = e->prints && e->reports;
+    Label *shared = both ? r_label() : NULL;
+    if (both) {
+        r_bind(e, &e->report_decimal);
+        r_load(e, RR_A7, 2);
+        r_jump(e, shared);
+        list_region(e->program, e->report_decimal.position, e->code.size, "rt_report_decimal");
+    }
     r_bind(e, entry);
+    if (both) {
+        r_load(e, RR_A7, 1);
+        r_bind(e, shared);
+    }
     Label *next = r_label(), *write = r_label(), *positive = r_label();
     r_step(e, RR_SP, RR_SP, -32);
     r_memory(e, false, 8, RR_LR, RR_SP, 24);
@@ -114,7 +126,8 @@ static void decimal_output(Risc *e, bool diagnostic) {
     r_step(e, RR_T3, RR_T3, -1);
     r_memory(e, false, 1, RR_T1, RR_T3, 0);
     r_bind(e, write);
-    r_load(e, RR_A0, diagnostic ? 2 : 1);
+    if (both) r_move(e, RR_A0, RR_A7);
+    else r_load(e, RR_A0, diagnostic ? 2 : 1);
     r_move(e, RR_A1, RR_T3);
     r_step(e, RR_A2, RR_SP, 24);
     r_binary(e, SUB, RR_A2, RR_A2, RR_T3);
@@ -240,10 +253,8 @@ static void failures(Risc *e) {
 void r_runtime(Risc *e) {
     e->helper_start = e->code.size;
     if (e->failures || e->recover) failures(e);
-    if (e->prints) decimal_output(e, false);
-    if (e->reports) decimal_output(e, true);
-    if (e->prints_real) r_real_output(e, false);
-    if (e->reports_real) r_real_output(e, true);
+    if (e->prints || e->reports) decimal_output(e, !e->prints);
+    if (e->prints_real || e->reports_real) r_real_output(e, !e->prints_real);
     if (e->prints_wide) r_wide_output(e);
     for (unsigned j = 0; j < 2; ++j)
         if (e->searches[j]) r_search_helper(e, j + 1);

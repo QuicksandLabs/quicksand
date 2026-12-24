@@ -365,9 +365,21 @@ static void saved(Risc *e, bool restore) {
 
 void r_real_output(Risc *e, bool diagnostic) {
     Label *entry = diagnostic ? &e->report_real : &e->real;
+    bool both = e->prints_real && e->reports_real;
+    Label *shared = both ? r_label() : NULL;
+    if (both) {
+        r_bind(e, &e->report_real);
+        r_load(e, RR_A7, 2);
+        r_jump(e, shared);
+        list_region(e->program, e->report_real.position, e->code.size, "rt_report_real");
+    }
     Label *write = r_label(), *wide = r_label(), *convert = r_label();
     Label *expand = r_label(), *sci = r_label();
     r_bind(e, entry);
+    if (both) {
+        r_load(e, RR_A7, 1);
+        r_bind(e, shared);
+    }
     r_step(e, RR_SP, RR_SP, -R_REAL_FRAME);
     saved(e, false);
     r_step(e, RR_S9, RR_SP, END_DIGITS);
@@ -389,7 +401,8 @@ void r_real_output(Risc *e, bool diagnostic) {
     r_bind(e, sci);
     scientific(e);
     r_bind(e, write);
-    r_load(e, RR_A0, diagnostic ? 2 : 1);
+    if (both) r_move(e, RR_A0, RR_A7);
+    else r_load(e, RR_A0, diagnostic ? 2 : 1);
     r_step(e, RR_A1, RR_SP, END_DIGITS);
     r_binary(e, SUB, RR_A2, RR_S9, RR_A1);
     r_call(e, &e->writer);
