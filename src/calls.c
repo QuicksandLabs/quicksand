@@ -1536,6 +1536,10 @@ static Ref integer_parser(Check *s, Node *n, Type type) {
 
 Ref method(Check *s, Node *n, Type expected) {
     Token *t = n->name;
+    if (!s->yielding && !s->resumable && !is(t, "next") && !operation_handled(s, hidden_token(t, "Yield"))) {
+        Function *paused = yielding_function(s, n);
+        if (paused) return generator_value(s, n, paused);
+    }
     bool named = n->a->kind == IDENT;
     if (named && quantity(n->a->type)) return integer_parser(s, n, n->a->type);
     Variable *list = n->a->kind == INDEX ? named_view_list(s, n->a->a) : NULL;

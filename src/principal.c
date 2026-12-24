@@ -2444,8 +2444,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Record *aggregate = aggregate_target(scope, n, &variant);
         if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
         Function *named = plain_call(scope->function, scope->locals, n);
-        if (named && !spawn && n->kind == CALL && named->yields && !named->receiver && !named->member && !named->test &&
-            !named->implicit) {
+        if (named && !spawn && named->yields && !named->member && !named->test && !named->implicit &&
+            (n->kind == CALL ? !named->receiver : named->receiver != NULL)) {
+            if (n->kind == METHOD) expression_type(s, scope, n->a, depth + 1);
             for (Node *arg = n->b; arg; arg = arg->next) expression_type(s, scope, arg->a, depth + 1);
             prepare_generator(s->program, named, depth + 1);
             return type_atom(s->solver, generator_type(named), n->token);
