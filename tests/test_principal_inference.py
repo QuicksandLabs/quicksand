@@ -5405,10 +5405,11 @@ pairs(0,7)
         for source, diagnostic in (
             ("bad() { return [y for x in [1] if x for y in [x]] }", b"incompatible types"),
             ("bad() { return sum(y for x in [1] if y > 0 for y in [x]) }", b"unknown parameter"),
-            ("bad() { return list(y for x in [1] for y in [x]) }", b"more than one for clause"),
+            ("bad() { return list(y for y in [x] for x in [1]) }", b"unknown parameter"),
         ):
             with self.subTest(source=source):
                 self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+        self.assertIn(b"list(", self.report("good() { return list(y for x in [1] for y in [x]) }", "good").stdout)
 
     def test_text_methods_preserve_encoding_and_allocation_outcomes(self):
         source = """
