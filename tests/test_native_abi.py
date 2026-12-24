@@ -89,6 +89,60 @@ print(match broken(n) { ok(v) => v; panic(BadOffset e) => e.offset })
         self.reject(source.replace("err(RetryLater | BadOffset) relay", "err(RetryLater) relay"),
                     "undeclared error type BadOffset")
 
+    def test_typed_outcomes_preserve_payloads_across_explicit_limits(self):
+        self.source("""struct Bad { int code }
+struct Wide { int64 code; int64 extra }
+noinline int err(Bad) bounded(int n) heap(0) stack(64KiB) {
+    if n<0 {return err(Bad(n))}
+    return n
+}
+noinline int err(Wide) wide(int n) stack(64KiB) heap(0) {
+    if n<0 {return err(Wide((int64)n,123456789))}
+    return n
+}
+noinline int err(Bad) panic(RecursionLimitExceeded | IntegerOverflow) recursive(int n) recursion(4) {
+    if n<0 {return err(Bad(n))}
+    if n==0 {return 7}
+    if n==1 {return err(Bad(99))}
+    r=recursive(n-1)
+    return r
+}
+noinline int err(Bad) panic(StackOverflow) tiny(int n) stack(1) {
+    if n<0 {return err(Bad(n))}
+    return n
+}
+n=read_int(stdin)
+print(match bounded(n) {ok(v)=>v;err(Bad e)=>e.code})
+match wide(n) {ok(v)=>print(v);err(Wide e)=>print(e.code,e.extra)}
+match recursive(n) {ok(v)=>print(v);err(Bad e)=>print(e.code);panic(RecursionLimitExceeded _)=>print("depth")}
+match tiny(n) {ok(v)=>print(v);err(Bad e)=>print(e.code);panic(StackOverflow _)=>print("stack")}
+noinline int err(Bad | OutOfMemory) limited(int n) heap(0) {
+    if n<0 {return err(Bad(n))}
+    return str(n).len()
+}
+match limited(n) {ok(v)=>print(v);err(Bad e)=>print(e.code);err(OutOfMemory _)=>print("heap")}
+""")
+        for target in ("v1", "v3"):
+            for value, expected in (
+                (b"-3\n", b"-3\n-3 123456789\n-3\nstack\n-3\n"),
+                (b"0\n", b"0\n0\n7\nstack\nheap\n"),
+                (b"3\n", b"3\n3\n99\nstack\nheap\n"),
+                (b"12\n", b"12\n12\ndepth\nstack\nheap\n"),
+            ):
+                result = self.command("run", "--target="+target, stdin=value)
+                self.assertEqual(result.stdout, expected)
+                self.assertEqual(result.stderr, b"")
+        self.source("""struct Wide { int64 code; int64 extra }
+noinline int err(Wide) panic(RecursionLimitExceeded | IntegerOverflow) recurse(int n) recursion(5) {
+    if n==0 {return err(Wide(17,123456789))}
+    return recurse(n-1)
+}
+print(recurse(read_int(stdin)))
+""")
+        failure = self.command("run", stdin=b"2\n", status=1)
+        self.assertEqual(failure.stderr, b"err at line 3: Wide {code=17, extra=123456789}\n")
+        self.assertEqual(failure.stdout, b"")
+
     def test_unhandled_typed_outcomes_report_native_payload_fields(self):
         self.source("""struct BadOffset { int offset; uint8 code }
 int err(BadOffset) fail(int n) {

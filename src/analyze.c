@@ -482,8 +482,7 @@ static void check_outcomes(Program *program) {
 static void prepare_instance(Program *program, Instance *i) {
     if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 || program->coverage ||
         i->resources || i->needs_cleanup || i->pin_slots || i->thread_entry || i->external_variant ||
-        i->function->inlining == INLINE_CALL || i->function->stack || i->function->heap ||
-        i->function->recursion))
+        i->function->inlining == INLINE_CALL))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (typed_outcome_return(i) && i == program->main && program->testing)
         unsupported(i->function->name, "typed root outcomes inside a test launcher");
