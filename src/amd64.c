@@ -1058,8 +1058,40 @@ static Instruction *forwarded_register_finish(Encoder *e, Instruction *op) {
     return next;
 }
 
+/* An exact product forwarding call can write directly into this
+ * function's caller-owned packet. Only an immediate, unlabeled return
+ * of the same flattened leaves qualifies; no local owner is transferred
+ * into the forwarding frame, and a null result address propagates. */
+static Instruction *forwarded_product_finish(Encoder *e, Instruction *op) {
+    Instance *i = e->function;
+    if (e->coverage || e->reporting || i->preserve_ymm || op->op != INVOKE ||
+        !typed_product_result_mask(i) || !op->dst || op->dispatch || op->tail ||
+        op->pins || op->resource || op->inactive || op->profile || op->writes_receiver ||
+        !op->callee->typed_arguments || i->result != op->callee->result ||
+        !same_product_packet(i->typed_product_text, i->typed_product_owned, i->typed_product_lists, (unsigned)i->results,
+                             op->callee->typed_product_text, op->callee->typed_product_owned, op->callee->typed_product_lists,
+                             (unsigned)op->callee->results)) return NULL;
+    Instruction *next = op->next;
+    while (next && next->op == DROP && !next->pins && !next->profile && !next->target &&
+           !next->resource && !next->reasons && !next->inactive) {
+        // A forwarded result may not bypass a local owner's destruction.
+        // Immutable header/borrowed argument drops have no runtime action.
+        Storage storage = i->storage[next->dst];
+        unsigned home = storage.text_home;
+        if (next->dst > i->arguments && home != TEXT_HOME_LITERAL && home != TEXT_HOME_STATIC &&
+            home != TEXT_HOME_BORROWED_HEADER && home != TEXT_HOME_SPAN && !storage.borrowed_list) return NULL;
+        next = next->next;
+    }
+    return next && next->op == FINISH && next->a == op->dst && next->imm == i->result &&
+           !next->split_result && !next->inactive && !next->profile && !next->pins && !next->resource &&
+           !next->target && !next->reasons && !next->b && !next->c ? next : NULL;
+}
+
 static void finish_typed_call(Encoder *e, Instruction *op) {
-    if (forwarded_register_finish(e, op)) {
+    if (forwarded_product_finish(e, op)) {
+        if (op->target) check(e, op->target);
+        branch(e, 0, e->leave);
+    } else if (forwarded_register_finish(e, op)) {
         // The callee returned both the scalar word and the exact status.
         // A local handler still observes failure before forwarding; an
         // uncaught outcome can go directly to the caller's balanced epilogue.
@@ -3817,7 +3849,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             bool direct = typed_argument_direct(e->function, op);
             unsigned argument_bytes = direct ? 0 : (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
                                                                                          (size_t)op->callee->arguments);
-            bool product = typed_product_result_mask(op->callee) && op->dst;
+            bool forward_product = forwarded_product_finish(e, op) != NULL;
+            if (op->native_product_forward && !forward_product)
+                fatal("proved product forwarding escaped its native return");
+            bool product = typed_product_result_mask(op->callee) && op->dst && !forward_product;
             unsigned reserve = argument_bytes + (product ? (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results) : 0);
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
                 fatal("invalid typed argument frame");
@@ -3854,7 +3889,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             runtime_context(e, op);
             if (!op->callee->typed_register_result) {
-                if (product) {
+                if (forward_product) result_address(e);
+                else if (product) {
                     encode(e, 0x48, 0x8d);
                     address_bytes(e, SP, SI, argument_bytes);
                 } else if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result ||
@@ -4147,7 +4183,8 @@ static bool last_validation(Encoder *e, Instruction *op) {
 
 static Instruction *operation(Encoder *e, Instruction *op) {
     if (!e->coverage) {
-        Instruction *forward = forwarded_register_finish(e, op);
+        Instruction *forward = forwarded_product_finish(e, op);
+        if (!forward) forward = forwarded_register_finish(e, op);
         bool transfer = last_copy(e, op) || last_slice(e, op) || last_repeat(e, op) || last_validation(e, op);
         emit_operation(e, op, transfer);
         return forward ? forward : transfer ? op->next : op;

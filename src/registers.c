@@ -330,7 +330,7 @@ static uint64_t product_list_mask(Instance *i) {
 }
 
 static bool product_result_call(Instruction *op) {
-    return direct_argument_edge(op) && typed_product_result_mask(op->callee) && op->dst &&
+    return direct_argument_edge(op) && typed_product_result_mask(op->callee) && op->dst && !op->native_product_forward &&
            !op->pins && !op->resource && !inline_call(op);
 }
 
@@ -1041,7 +1041,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             for (uint64_t bits = op->callee->typed_product_text; bits; bits &= bits - 1)
                 text_origin_mark(groups, op->dst + (int)__builtin_ctzll(bits));
         }
-        if (i->typed_product_text && op->op == FINISH && op->a) {
+        if (i->typed_product_text && op->op == FINISH && op->a && !op->native_product_forward) {
             if (!whole_owner || op->imm != i->result || op->split_result || op->a >= i->slots ||
                 i->results > i->slots - op->a) return false;
             for (uint64_t bits = i->typed_product_text; bits; bits &= bits - 1) {
@@ -1139,7 +1139,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         }
         if (!a && b && !c && op->op == TABLE_GET && i->typed_table_arguments && i->storage &&
             native_text_key_table_type(native_table_operation(i->storage, op))) continue;
-        if (i->typed_product_text && op->op == FINISH && a && !b && instruction_input_slots(op) == i->results) {
+        if (i->typed_product_text && op->op == FINISH && a && !b && !op->native_product_forward && instruction_input_slots(op) == i->results) {
             for (int j = 0; j < i->results; ++j)
                 if (text_argument_member(groups, op->a + j) != ((i->typed_product_text & (UINT64_C(1) << j)) != 0))
                     return false;
@@ -1197,6 +1197,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         bool returned = false;
         for (Instruction *op = i->first; op; op = op->next) {
             if (op->op != FINISH || !op->a) continue;
+            if (op->native_product_forward) { returned = true; continue; }
             for (uint64_t bits = i->typed_product_text; bits; bits &= bits - 1) {
                 int root = text_origin_root(aliases, op->a + (int)__builtin_ctzll(bits));
                 unsigned char kind = i->typed_product_owned & (UINT64_C(1) << __builtin_ctzll(bits)) ? 2 : 1;
@@ -2155,6 +2156,8 @@ void select_typed_arguments(Program *p) {
  * header word only when every definition and every use admits that home.
  * No generic descriptor or owner state travels in this packet. */
 void prepare_native_product_results(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next) op->native_product_forward = false;
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions) return;
     for (Instance *i = p->instances; i; i = i->next) {
@@ -2977,6 +2980,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             } else pin_layout(ranges, op->dst, call_outputs(op), true);
             continue;
         }
+        if (op->op == FINISH && op->native_product_forward) continue;
         if (op->op == FINISH && fn->typed_product_lists && op->a) {
             Record *result = record(fn->result);
             for (int j = 0; j < fn->results; ++j) {
@@ -3918,6 +3922,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                                           op->op == ROW_SET || (op->target && op->reasons)))
             *leaf = false;
         fn->reads_cpu |= operation_cpu(op);
+        if (op->op == FINISH && op->native_product_forward) {
+            ++block;
+            continue;
+        }
         if (op->native && op->op == FINISH && !op->split_result && record(op->imm)) {
             if (fn->compact_call && scalar_aggregate_result(fn)) {
                 for (int j = 0; j < fn->results; ++j) touch(&ranges[op->a + j], pc, block, weight, false);
@@ -4030,7 +4038,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     else if (typed_list_argument(op->callee, j) || typed_table_argument(op->callee, j)) ranges[op->a + j].pinned = true;
                     else touch(&ranges[op->a + j], pc, block, weight, false);
                 }
-                if (product_result_call(op)) {
+                if (op->native_product_forward) {
+                    // The callee writes directly into our caller's packet.
+                    // There is no result range in this frame.
+                } else if (product_result_call(op)) {
                     Record *record_type = record(op->callee->result);
                     outgoing += (unsigned)typed_argument_packet_bytes(op->callee->typed_product_lists, (unsigned)op->callee->results);
                     if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
@@ -9756,7 +9767,58 @@ void select_native_piece_results(Program *p) {
     select_typed_arguments(p);
 }
 
+/* This exact edge has no local result payload at all. Establish it before
+ * frame assignment, after the product graph's ownership proof, so neither
+ * result scratch nor intermediate owning homes need be reserved. Restrict
+ * to unrelocated code and proved nonowning drops; every other return keeps
+ * its ordinary checked frame layout. */
+/* Follow a single immutable COPY chain to a borrowed parameter or a
+ * static literal. Such a call-packet alias has no destructor of its own.
+ * Unknown/multiple definitions are conservatively retained. */
+static bool forward_nonowner_drop(Instance *fn, int slot) {
+    for (unsigned depth = 0; depth < MAX_DEPTH; ++depth) {
+        if (slot <= 0 || slot >= fn->slots) return false;
+        if (slot <= fn->arguments) return true;
+        Instruction *writer = NULL;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON ||
+                op->op >= KEEP_ALIVE || !packet_writes_slot(op->dst, instruction_output_slots(op), slot)) continue;
+            if (writer || op->dst != slot || instruction_output_slots(op) != 1) return false;
+            writer = op;
+        }
+        if (!writer || writer->target || writer->reasons || writer->pins || writer->resource || writer->inactive)
+            return false;
+        if (writer->op == TEXT || writer->op == TEXT16) return true;
+        if (writer->op != COPY || !writer->a || writer->b || writer->c ||
+            (!string((Type)writer->imm) && !scalar_list_type((Type)writer->imm))) return false;
+        slot = writer->a;
+    }
+    return false;
+}
+
+static void mark_product_forwarding(Instance *fn) {
+    if (!typed_product_result_mask(fn)) return;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->profile || vector_op(op) || (op->op == LABEL && op->target->detached)) return;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (!product_result_call(op) || op->inactive || op->writes_receiver ||
+            !op->callee->typed_arguments || fn->result != op->callee->result ||
+            !same_product_packet(fn->typed_product_text, fn->typed_product_owned, fn->typed_product_lists, (unsigned)fn->results,
+                                 op->callee->typed_product_text, op->callee->typed_product_owned, op->callee->typed_product_lists,
+                                 (unsigned)op->callee->results)) continue;
+        Instruction *next = op->next;
+        while (next && next->op == DROP && !next->pins && !next->target && !next->resource &&
+               !next->reasons && !next->inactive && forward_nonowner_drop(fn, next->dst))
+            next = next->next;
+        if (next && next->op == FINISH && next->a == op->dst && next->imm == fn->result &&
+            !next->split_result && !next->inactive && !next->pins && !next->resource && !next->target &&
+            !next->reasons && !next->b && !next->c)
+            op->native_product_forward = next->native_product_forward = true;
+    }
+}
+
 void assign_storage(Instance *fn, Program *program) {
+    mark_product_forwarding(fn);
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
     size_t size = (size_t)fn->slots;
@@ -9872,6 +9934,7 @@ void assign_storage(Instance *fn, Program *program) {
              fn->storage[j].slice_width != typed_list_width(fn, j - 1)))
             fatal("packed list argument escaped its borrowed layout");
     for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->native_product_forward) continue;
         uint64_t product = op->op == FINISH && op->a ? fn->typed_product_text :
                            product_result_call(op) ? op->callee->typed_product_text : 0;
         uint64_t owned = op->op == FINISH ? fn->typed_product_owned :

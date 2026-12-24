@@ -1186,6 +1186,10 @@ static void instance_key(Program *p, Instance *i) {
             hash_string(&h, "native-row-slice");
             hash_bytes(&h, slice, sizeof(slice));
         }
+        if (op->native_product_forward) {
+            hash_string(&h, "forward-caller-product-packet");
+            hash_bytes(&h, &index, sizeof(index));
+        }
         if (op->native_owner_move) {
             unsigned move[] = {index, op->dst, op->a};
             hash_string(&h, "native-unique-order-move");

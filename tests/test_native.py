@@ -3674,6 +3674,58 @@ print(p.a,p.b)
         self.assertEqual(self.command("run").stdout,b"[7, 8] [7, 8]\n")
         self.assertNotIn(b"flat native unique packed-list product result",self.command("lower").stdout)
 
+    def test_direct_product_forwarding_has_no_intermediate_owner_frame(self):
+        self.source("""
+dataclass Mixed { int n; list(int) a; tainted str b; str static_text }
+noinline make(int n,tainted str text) {a=[n,n+1];k=10%n;return Mixed(k,a,copy(text),"ok")}
+noinline first(int n,tainted str text){return make(n,text)}
+noinline second(int n,tainted str text){return first(n,text)}
+noinline run(int n,tainted str text){p=second(n,text);print(p.a,p.b,p.static_text);return p.n}
+text=read_line(stdin)
+second(2,text)
+match run(3,text) {ok(v)=>print(v) panic(e)=>print(e)}
+match run(0,text) {ok(v)=>print(v) panic(e)=>print(e)}
+print(text)
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"abc\n").stdout,b"[3, 4] abc ok\n1\nDivisionByZero\nabc\n")
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for name,callee in ((b"second",b"first"),(b"first",b"make")):
+                body=listing.split(name+b":\n",1)[1].split(callee+b":\n",1)[0]
+                self.assertIn(b"mov rsi, r13",body)
+                self.assertIn(b"<"+callee+b">",body)
+                for helper in (b"rt_result",b"rt_move_unique_whole_text",b"rt_move_unique_packed",
+                               b"rt_release_unique_whole_frame",b"rt_release_unique_packed_frame"):
+                    self.assertNotIn(b"<"+helper+b">",body)
+        self.command("build","--no-cache")
+        cold=(self.work/"main").read_bytes()
+        self.command("build")
+        self.command("build")
+        self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+dataclass Pair { int n; list(int) values }
+noinline make(list(int) xs) {return Pair(xs.sum(),[xs[0],xs[-1]])}
+noinline relay(list(int) xs) {return make(xs)}
+p=relay([2,3,4])
+print(p.n,p.values)
+""")
+        self.assertEqual(self.command("run").stdout,b"9 [2, 4]\n")
+        body=self.command("build","--asm","--no-cache").stdout.split(b"relay:\n",1)[1].split(b"make:\n",1)[0]
+        self.assertNotIn(b"<rt_move_unique_packed>",body)
+        self.assertNotIn(b"<rt_release_unique_packed_frame>",body)
+        self.source("""
+dataclass Pair { int n; tainted str text }
+noinline make(int n,tainted str text){return Pair(n,copy(text))}
+noinline relay(int n,tainted str text){local=copy(text);return make(n,local)}
+run(){s=read_line(stdin);p=relay(7,s);print(p.n,p.text,s)}
+run()
+""")
+        self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"7 abc abc\n")
+        body=self.command("build","--asm","--no-cache").stdout.split(b"relay:\n",1)[1].split(b"make:\n",1)[0]
+        self.assertIn(b"<rt_drop_unique_whole_text>",body)
+        self.assertIn(b"<rt_move_unique_whole_text>",body)
+
     def test_unique_multi_origin_borrowed_piece_results(self):
         self.source("""
 noinline choose(tainted str a,tainted str b,bool left) {

@@ -19,6 +19,18 @@ static inline bool packet_add_leaf(uint64_t *text, uint64_t *lists, unsigned slo
     return true;
 }
 
+/* Native product forwarding is valid only for exactly the same leaf
+ * count, word widths and statically chosen transfer modes. Neither the
+ * shape nor the ownership mask is carried in the result packet. */
+static inline bool same_product_packet(uint64_t text, uint64_t owned, uint64_t lists, unsigned count,
+                                       uint64_t other_text, uint64_t other_owned, uint64_t other_lists,
+                                       unsigned other_count) {
+    if (count != other_count || !count || count > 64 || text != other_text ||
+        owned != other_owned || lists != other_lists || (text & lists) || (owned & ~text)) return false;
+    uint64_t valid = count == 64 ? UINT64_MAX : (UINT64_C(1) << count) - 1;
+    return !((text | lists) & ~valid);
+}
+
 static inline bool packet_mask_has_range(uint64_t mask, unsigned first, unsigned count) {
     if (!first || first > 64 || !count) return false;
     unsigned available = 65u - first;

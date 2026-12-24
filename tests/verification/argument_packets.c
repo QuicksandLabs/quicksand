@@ -83,6 +83,28 @@ int main(void) {
         assert(offset % sizeof(uint64_t) == 0);
         assert(offset + width == argument_bytes + typed_argument_packet_offset(result_pairs, result_slot + 1));
     }
+    uint64_t product_text = nondet_uint64_t(), product_owned = nondet_uint64_t(), product_lists = nondet_uint64_t();
+    unsigned product_count = (unsigned)(nondet_uint64_t() % 66);
+    uint64_t other_text = (nondet_uint64_t() & 1) ? product_text : nondet_uint64_t();
+    uint64_t other_owned = (nondet_uint64_t() & 1) ? product_owned : nondet_uint64_t();
+    uint64_t other_lists = (nondet_uint64_t() & 1) ? product_lists : nondet_uint64_t();
+    unsigned other_count = (nondet_uint64_t() & 1) ? product_count : (unsigned)(nondet_uint64_t() % 66);
+    if (same_product_packet(product_text, product_owned, product_lists, product_count,
+                            other_text, other_owned, other_lists, other_count)) {
+        assert(product_count == other_count && product_count <= 64 && product_count != 0);
+        assert(!(product_text & product_lists) && !(product_owned & ~product_text));
+        assert(typed_argument_packet_bytes(product_lists, product_count) ==
+               typed_argument_packet_bytes(other_lists, other_count));
+        unsigned field = (unsigned)(nondet_uint64_t() % 64);
+        if (field < product_count) {
+            uint64_t bit = UINT64_C(1) << field;
+            assert((product_owned & bit) == (other_owned & bit));
+            assert((product_text & bit) == (other_text & bit));
+            assert((product_lists & bit) == (other_lists & bit));
+            assert(typed_argument_packet_offset(product_lists, field) ==
+                   typed_argument_packet_offset(other_lists, field));
+        }
+    }
     uint64_t high = UINT64_C(1) << 63;
     assert(typed_argument_packet_word(high, 63) == 63);
     assert(typed_argument_packet_word(high, 64) == 65);
