@@ -263,6 +263,9 @@ static TypeTermId callable_shape_formals(Inference *s, const TypeRule *view, Mod
                                          unsigned depth, const TypeTermId *formals);
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
                                unsigned depth, const TypeTermId *captures, const bool *capture_writable);
+static unsigned infer_function_bound(Inference *s, Function *f, const PrincipalScope *parent,
+                                     unsigned depth, const TypeTermId *captures, const bool *capture_writable,
+                                     const TypeTermId *explicit_formals, unsigned explicit_count);
 
 static PrincipalCallable *known_callable(const Inference *s, TypeTermId arrow) {
     for (PrincipalCallable *entry = s->callables; entry; entry = entry->next)
@@ -522,6 +525,7 @@ typedef struct {
     PrincipalExtras *positional, *keywords;
     bool filled[MAX_ARGS], from_spread[MAX_ARGS];
     Token *sites[MAX_ARGS];
+    unsigned explicit_formals;
     Type rest_hint;
     EffectRowId effects;
     int position;
@@ -795,6 +799,14 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
                 type_term(s->solver, actual->values[j])->kind == LITERAL_SHAPE) {
                 rest_literal_hint(s, actual, actual->values[j], formal, actual->sites[j]);
                 actual->values[j] = formal;
+            } else if (actual->explicit_formals && f->scheme && f->scheme->parameters[j].variable &&
+                       !pointer_type(f->scheme->parameters[j].variable) && !list_depth(f->scheme->parameters[j].variable) &&
+                       variable_index(f->scheme->parameters[j].variable) < actual->explicit_formals &&
+                       type_term(s->solver, actual->values[j])->kind == LITERAL_SHAPE) {
+                // The explicit receiver application fixes this variable.
+                // A literal must fit that storage, not infer a new default.
+                type_require_storage(s->solver, actual->values[j], formal, actual->sites[j], STORE_CONVERTIBLE);
+                actual->values[j] = formal;
             } else if (omitted && anchored_default_literal(s, f, actual, j, visible)) {
                 type_require_storage(s->solver, actual->values[j], formal, actual->sites[j], STORE_CONVERTIBLE);
                 actual->values[j] = formal;
@@ -852,6 +864,11 @@ static bool put_spread_requirement(Inference *s, Function *f, TypeTermId callee,
 static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                                 Node *call, TypeTermId *args, unsigned depth, const PrincipalCallable *closure) {
     PrincipalArguments actual = {.effects = scope->effects};
+    if (is_constructor(f) && generic_record(f->receiver)) {
+        Record *explicit_type = record(call->a->type);
+        if (explicit_type && explicit_type != f->receiver && record_model(explicit_type) == f->receiver)
+            actual.explicit_formals = model_scheme(f->receiver)->count;
+    }
     for (Node *arg = call->b; arg; arg = arg->next) {
         if (arg->mode) unsupported(arg->token, "these argument qualifiers in principal inference");
         Node *value = arg->a;
@@ -2590,8 +2607,27 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         int variant;
         Record *aggregate = aggregate_target(scope, n, &variant);
         Function *named = NULL;
-        if (aggregate && aggregate->constructor && variant < 0 && !generic_record(aggregate) && !aggregate->application) {
-            named = aggregate->constructor;
+        TypeTermId constructed_target = 0, constructor_formals[MAX_ARGS];
+        unsigned constructor_count = 0;
+        Record *model = aggregate ? record_model(aggregate) : NULL;
+        if (model && model->constructor && variant < 0) {
+            named = model->constructor;
+            if (aggregate != model) {
+                const RecordApplication *app = aggregate->application;
+                constructor_count = app->count;
+                if (constructor_count > MAX_ARGS) error(n->token, "too many constructor type arguments");
+                for (unsigned j = 0; j < constructor_count; ++j) {
+                    Type argument = app->arguments[j];
+                    constructor_formals[j] = argument & SIZE_ARGUMENT ?
+                        type_size(s->solver, argument & ~SIZE_ARGUMENT, n->token) :
+                        generic_component(s, argument, scope->function->module, n->token, depth + 1, scope->formals);
+                }
+                if (aggregate->application->open) {
+                    if (!scope->formals) unsupported(n->token, "this open constructor application in principal inference");
+                    constructed_target = generic_application(s, aggregate->type, scope->formals,
+                                                             scope->function->module, n->token, depth + 1);
+                } else constructed_target = concrete_shape(s, aggregate->type, scope->function->module, n->token, depth + 1);
+            }
             if (scope->contract) error(n->token, "contract requires a pure expression");
             if (private_name(named->name) && scope->function->module != named->module)
                 error(n->token, "private constructor for %s", aggregate->name->text);
@@ -2600,8 +2636,21 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (!named && n->kind == CALL && n->a->kind == IDENT &&
             scope_parameter(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
             unsupported(n->token, "this named application in principal inference");
-        unsigned callee = named ? named_type(s, scope, named, n->token, depth) :
-                                  expression_type(s, scope, n->a, depth + 1);
+        unsigned callee;
+        if (constructor_count) {
+            const PrincipalScope *recursive = scope;
+            while (recursive && recursive->function != named) recursive = recursive->parent;
+            if (recursive) {
+                if (!recursive->formals) fatal("missing recursive constructor formals");
+                for (unsigned j = 0; j < constructor_count; ++j)
+                    type_require_same(s->solver, recursive->formals[j], constructor_formals[j], n->token);
+                callee = named_type(s, scope, named, n->token, depth);
+            } else callee = infer_function_bound(s, named, scope, depth + 1, NULL, NULL,
+                                                   constructor_formals, constructor_count);
+        } else callee = named ? named_type(s, scope, named, n->token, depth) :
+                                expression_type(s, scope, n->a, depth + 1);
+        if (constructed_target)
+            type_require_subtype(s->solver, type_term(s->solver, callee)->result, constructed_target, n->token);
         PrincipalCallable *closure = !named && n->kind == CALL ? known_callable(s, callee) : NULL;
         if (closure) {
             named = closure->function;
@@ -2714,6 +2763,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return task;
         }
         type_effect_include(s->solver, effects, scope->effects, n->token);
+        if (constructed_target) {
+            type_require_subtype(s->solver, result, constructed_target, n->token);
+            return constructed_target;
+        }
         return result;
     }
     case MATCH: {
@@ -3917,6 +3970,21 @@ static bool symbolic_parameter_storage(void *state, Token *site, FlowBinding *bi
     return true;
 }
 
+// A newly constructed collection may use the fixed destination's
+// representation as its literal context. This does not change the
+// representation of a previously inferred mutable binding.
+static void contextual_collection_store(TypeSolver *solver, TypeTermId src, TypeTermId storage,
+                                        Token *site, TypeStoreKind kind) {
+    const TypeTerm *value = type_term(solver, src), *target = type_term(solver, storage);
+    if (value->fresh &&
+        ((value->kind == LIST_SHAPE && (target->kind == LIST_SHAPE ||
+                                        (target->kind == ATOM_SHAPE && type_plain_list(target->atom)))) ||
+         (value->kind == TABLE_SHAPE && (target->kind == TABLE_SHAPE ||
+                                         (target->kind == ATOM_SHAPE && table_type(target->atom))))))
+        type_require_subtype(solver, src, storage, site);
+    else type_require_storage(solver, src, storage, site, kind);
+}
+
 static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     SymbolicDriver *s = state;
     if (storage->table_value || storage->iteration_source)
@@ -3932,7 +4000,7 @@ static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage
     } else if (type->kind == FUNCTION_SHAPE || (type->kind == LIST_SHAPE &&
                type_term(solver, type->result)->kind == FUNCTION_SHAPE))
         type_require_subtype(solver, src, storage->type, site);
-    else type_require_storage(solver, src, storage->type, site, STORE_ASSIGN);
+    else contextual_collection_store(solver, src, storage->type, site, STORE_ASSIGN);
     return true;
 }
 
@@ -4062,7 +4130,7 @@ static bool symbolic_write_place_mode(void *state, const FlowBinding *locals, No
                                                 expression_type(s->inference, &scope, n->b, depth + 1)) : storage;
     if (n->kind == UPDATE)
         value = symbolic_operation(s->inference, &scope, n->mode, storage, value, true, n->token);
-    type_require_storage(solver, value, storage, n->token, STORE_ELEMENT);
+    contextual_collection_store(solver, value, storage, n->token, STORE_ELEMENT);
     type_effect_add(solver, scope.effects, 0, true);
     return true;
 }
@@ -4705,16 +4773,22 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions) 
         if (!principal_application(app, scheme->count, typed, sized, &budget)) return false;
         application = true;
     }
+    bool constructor = f->member && f->member->code == CONSTRUCTOR && generic_record(f->receiver);
+    if (constructor) {
+        if (!principal_application(receiver_pattern(f->receiver), scheme->count, typed, sized, &budget))
+            return false;
+        application = true;
+    }
     if (scheme->dependent && !application) return false;
     if (scheme->result && !generic_variable(scheme->result, scheme->count) &&
         !principal_application(scheme->result, scheme->count, typed, sized, &budget)) return false;
     for (unsigned j = 0; j < scheme->count; ++j) {
         const Formal *formal = &scheme->formals[j];
         if (sized[j]) {
-            if (typed[j] || formal->by_type || formal->bound || formal->callable || formal->anchor < 0) return false;
+            if (typed[j] || formal->by_type || formal->bound || formal->callable || (!constructor && formal->anchor < 0)) return false;
             *dimensions |= UINT64_C(1) << j;
         } else if ((!formal->by_type && !typed[j]) || !supported_principal_rule(formal->bound) ||
-                   formal->dimension || (formal->anchor < 0 && !formal->callable)) return false;
+                   formal->dimension || (!constructor && formal->anchor < 0 && !formal->callable)) return false;
     }
     for (int j = 0; j < f->count; ++j) {
         const TypePattern *p = &scheme->parameters[j];
@@ -4838,10 +4912,16 @@ static unsigned declared_reasons(const Function *f) {
 
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
                                unsigned depth, const TypeTermId *captures, const bool *capture_writable) {
+    return infer_function_bound(s, f, parent, depth, captures, capture_writable, NULL, 0);
+}
+
+static unsigned infer_function_bound(Inference *s, Function *f, const PrincipalScope *parent,
+                                     unsigned depth, const TypeTermId *captures, const bool *capture_writable,
+                                     const TypeTermId *explicit_formals, unsigned explicit_count) {
     if (depth >= PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
     Record *constructed = is_constructor(f) ? f->receiver : NULL;
-    if (constructed && (generic_record(constructed) || constructed->application || constructed->base ||
+    if (constructed && ((constructed->application && !generic_record(constructed)) || constructed->base ||
         constructed->invariants || constructed->capability || constructed->view_of || constructed->pool ||
         constructed->links || constructed->count > MAX_ARGS))
         unsupported(f->name, "this constructor receiver in principal inference");
@@ -4875,11 +4955,13 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
 
     int visible = f->count - f->captures;
     TypeTermId formals[MAX_ARGS];
+    if (explicit_count && (!f->scheme || explicit_count > f->scheme->count))
+        fatal("invalid explicit constructor formals");
     if (f->scheme) {
         scope.formals = formals;
         for (unsigned j = 0; j < f->scheme->count; ++j) {
             Formal *formal = &f->scheme->formals[j];
-            formals[j] = type_variable(s->solver, formal->name);
+            formals[j] = j < explicit_count ? explicit_formals[j] : type_variable(s->solver, formal->name);
             if (!(dimensions & (UINT64_C(1) << j)))
                 principal_bound(s, formals[j], formal->bound, formal->name, depth);
         }
@@ -4940,7 +5022,9 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         }
     }
     if (constructed) {
-        scope.constructor_result = concrete_shape(s, constructed->type, f->module, f->name, depth + 1);
+        scope.constructor_result = generic_record(constructed) ?
+            generic_application_rights(s, receiver_pattern(constructed), formals, f->module, f->name, depth + 1, true) :
+            concrete_shape(s, constructed->type, f->module, f->name, depth + 1);
         Token *self_name = constructed->self;
         if (!self_name) {
             // Standalone principal reporting precedes concrete record
@@ -4958,9 +5042,15 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             Field *field = &constructed->fields[j];
             if (scope_parameter(f, field->name) >= 0 ||
                 (private_name(field->name) && field->scope != f->module)) continue;
-            if (field->merged || field->shape || !principal_atom(field->type))
+            if (field->merged || (!principal_atom(field->type) && !open_type(field->type)))
                 unsupported(field->name, "this constructor field in principal inference");
-            TypeTermId storage = concrete_shape(s, field->type, f->module, field->name, depth + 1);
+            TypeTermId storage = generic_component(s, field->type, f->module, field->name, depth + 1, scope.formals);
+            if (field->shape) {
+                TypeTermId dimension = field->shape & SHAPE_VARIABLE ? formals[field->shape & ~SHAPE_VARIABLE] :
+                    type_size(s->solver, field->shape, field->name);
+                storage = string(field->type) ? type_fixed_text(s->solver, field->type, dimension, field->name) :
+                    type_fixed_record_list(s->solver, storage, dimension, field->name);
+            }
             FlowBinding *binding = allocate(sizeof(*binding));
             *binding = (FlowBinding){.name = field->name, .type = storage, .previous = receiver_fields,
                                      .writable = true};

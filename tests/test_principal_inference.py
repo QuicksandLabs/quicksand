@@ -175,6 +175,48 @@ print(identify(Item(1,"a")),identify(Item(2,3)))
         self.assertIn(b"only be implemented in its declaring file",
                       self.command("check","--require-algebraic-result",status=1).stderr)
 
+    def test_generic_constructor_result_binds_explicit_types_and_sizes(self):
+        source = """
+generic T
+class Item {
+    T value
+    Item(T x) { value=x }
+    T item() { return value }
+}
+make(int n) { return Item(n) }
+tiny() { return Item(int8)(5) }
+generic T
+explicit_item(T x) { return Item(T)(x) }
+generic T
+class Items {
+    list(T) values
+    int capacity
+    Items(int capacity=0) { values=[]; this.capacity=capacity }
+}
+make_many(int n) { return Items(int8)(n) }
+generic N
+class Packet {
+    int xs[N]
+    Packet(int a[N]) { this.xs=a }
+}
+pack(int a[3]) { return Packet(3)(a) }
+reset(list(int) values) { values=[]; return values.len() }
+print(make(3).item(),tiny().item(),make_many(12).capacity)
+print(explicit_item("hi").item(), pack([1,2,3]).xs[1], reset([1,2]))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout,
+                         b"3 5 12\nhi 2 0\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for name, shape in (("tiny", b"Item(int8)"), ("make_many", b"Items(int8)"), ("pack", b"Packet(3)")):
+            self.assertIn(shape, self.report(source, name).stdout)
+        invalid = source.split("make(int n)")[0] + "bad() { return Item(int8)(130) }"
+        error = self.report(invalid, "bad", 1).stderr
+        self.assertIn(b"literal does not fit int8", error)
+
     def test_custom_constructor_calls_constrain_fields_defaults_and_outcomes(self):
         source = """
 class Pair {
