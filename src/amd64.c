@@ -1261,6 +1261,18 @@ static void release_outcome(Encoder *e) {
     helper(e, rt_outcome_release);
 }
 
+/* A pure leaf returns only ordinary outcome registers, so its caller marks
+ * the failure for handlers. A pinned state register makes that use AX. */
+static void mark_leaf_failure(Encoder *e, unsigned family, bool reason) {
+    state_operand(e, 0xc7, 0, 0);
+    word(e, family);
+    if (reason) {
+        state_operand(e, 0xc7, 0, 8);
+        word(e, family == PANIC ? P_CUSTOM : E_CUSTOM);
+    }
+    if (uses_pin(e->function, PIN_STATE)) load_constant(e, AX, family);
+}
+
 static void outcome_destination(Encoder *e, Instruction *op, unsigned reg) {
     if (!e->function->outcome_active.count) fatal("typed call lacks caller-owned native payload storage");
     store_outcome_tag(e, 0);
@@ -1295,14 +1307,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
         frame_access(e, 0x89, DX, offset);
         encode(e, wide ? 0x48 : 0x66, 0x89);
         frame_bytes(e, AX, e->function->outcome_tag_offset);
-        if (leaf) {
-            state_operand(e, 0xc7, 0, 0);
-            word(e, family);
-            if (!e->plain_typed_catches) {
-                state_operand(e, 0xc7, 0, 8);
-                word(e, family == PANIC ? P_CUSTOM : E_CUSTOM);
-            }
-        }
+        if (leaf) mark_leaf_failure(e, family, !e->plain_typed_catches);
         mark(e, done);
         return;
     }
@@ -1328,15 +1333,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
             load_constant(e, AX, tag);
         }
         replace_outcome_tag(e, active);
-        if (leaf) {
-            // The pure leaf returned ordinary outcome registers. Only a
-            // failing call into the remaining legacy handler bridge needs
-            // the family marker; success writes no runtime state.
-            state_operand(e, 0xc7, 0, 0);
-            word(e, item.family);
-            state_operand(e, 0xc7, 0, 8);
-            word(e, item.family == PANIC ? P_CUSTOM : E_CUSTOM);
-        }
+        if (leaf) mark_leaf_failure(e, item.family, true);
         branch(e, 0, done);
         mark(e, next);
     }
@@ -3529,6 +3526,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case CATCH:
         if (typed_outcome_payload(op)) {
             const OutcomeFields *fields = outcome_fields(typed_outcome_payload(op));
+            unsigned pins = fields->managed || !e->plain_typed_catches ? op->pins : 0;
+            preserve_pins(e, pins, false);
             if (!fields->managed) store_outcome_tag(e, 0);
             else if (!op->dst) release_outcome(e);
             if (e->plain_typed_catches) {
@@ -3540,26 +3539,26 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 state_operand(e, 0xc7, 0, 8);
                 word(e, R_OK);
             } else {
-                runtime_context(e, op);
-                invoke_helper(e, op, rt_catch_discard);
+                context(e);
+                helper(e, rt_catch_discard);
             }
             if (op->dst && fields->managed) {
                 give_outcome_owners(e, op, fields);
                 store_outcome_tag(e, 0);
             }
+            preserve_pins(e, pins, true);
             // Publish scalar register homes after any helper's clobbers.
             if (op->dst) move_outcome_fields(e, typed_outcome_payload(op), op->dst, PAYLOAD_TO_SLOTS);
             return;
         }
-        if (typed_outcome_frame(e->function)) {
-            if (op->dst) store_outcome_tag(e, 0);
-            else release_outcome(e);
-        }
         if (!op->dst) {
-            runtime_context(e, op);
+            if (op->pins) preserve_pins(e, op->pins, false);
+            if (typed_outcome_frame(e->function)) release_outcome(e);
+            context(e);
             invoke_helper(e, op, rt_catch_discard);
             return;
         }
+        if (typed_outcome_frame(e->function)) store_outcome_tag(e, 0);
         status = false;
         break;
     case IF_CPU:
@@ -3683,19 +3682,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case UNWIND_DUTIES:
         runtime_context(e, op);
         address(e, 6, op->dst);
-        invoke_helper(e, op, rt_unwind);
+        helper(e, rt_unwind);
         if (typed_outcome_frame(e->function)) {
             state_operand(e, 0x8b, AX, 0);
             superseded_outcome(e, e->function);
         }
         if (typed_outcome_call(op)) {
-            runtime_context(e, op);
+            context(e);
             address(e, SI, op->a);
             load_constant(e, DX, joined_payload_bytes(e, op));
             frame_access(e, 0x8d, CX, e->function->outcome_payload_offset);
-            invoke_helper(e, op, rt_scheduler_failure);
-            typed_call_tag(e, op);
+            helper(e, rt_scheduler_failure);
         }
+        if (op->pins) preserve_pins(e, op->pins, true);
+        typed_call_tag(e, op);
         return;
     case ACQUIRE:
         runtime_context(e, op);

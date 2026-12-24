@@ -466,8 +466,6 @@ static void check_outcomes(Program *program) {
 }
 
 static void prepare_instance(Program *program, Instance *i) {
-    if (typed_outcome_body(i) && (i->pin_slots || i->external_variant))
-        unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
         bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
