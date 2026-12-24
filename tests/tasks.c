@@ -558,8 +558,15 @@ void task_tests(State *s, unsigned workers) {
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     assert(!rt_scheduler_open_codes_only(s, &handle, &count, &node, MAX_STACK));
+    // A scheduler and the packet it owns must never use the legacy
+    // reference word. These internal objects are uniquely destroyed even
+    // when a worker reads their payload from another lane.
+    Allocation *scheduler_storage = (Allocation *)((unsigned char *)(uintptr_t)handle.bits - offsetof(Allocation, data));
+    scheduler_storage->references = 0;
     uint64_t code_handle = 0;
     assert(!rt_task_spawn_codes_raw(s, &code_handle, pair, word_pair, (1u << 16) | 2));
+    Allocation *task_storage = (Allocation *)((unsigned char *)(uintptr_t)code_handle - offsetof(Allocation, data));
+    task_storage->references = 0;
     TaskWord code_result = rt_task_await_codes_raw(s, &code_handle);
     assert(!code_result.status && code_result.bits == 16 && !code_handle);
     assert(rt_task_spawn_codes_raw(s, &code_handle, pair, word_custom,

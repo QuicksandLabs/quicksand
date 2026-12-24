@@ -82,6 +82,14 @@ Page *pop_page(State *root, PageCache *cache);
 void link_page(PageCache *cache, Page *page);
 void reclaim_local(Allocation *p);
 
+/* An object placed at the start of an allocator payload needs no
+ * separate owner/back-pointer. Used only by unique internal objects that
+ * have a known allocation, not borrowed or interior pointers. */
+static inline Allocation *allocation_of_payload(void *payload) {
+    return (Allocation *)((unsigned char *)payload - offsetof(Allocation, data));
+}
+
+
 #ifdef QS_NUMA
 int rt_numa_enter(State *s, Value *node, Value *arg, Value *meta, unsigned kind);
 PageCache *node_cache(State *s, unsigned policy, Reason *error);

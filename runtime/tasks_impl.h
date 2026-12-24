@@ -14,7 +14,6 @@ typedef struct TaskScope {
 } TaskScope;
 
 struct Scheduler {
-    Allocation *storage;
     TaskScope scope, *outer;
     unsigned workers;
 #ifdef QS_THREADS
@@ -35,7 +34,6 @@ typedef Diagnostic TaskDiagnostic;
 #endif
 
 struct Task {
-    Allocation *storage;
     Task *previous, *next;
     TaskScope *scope;
     Entry entry;
@@ -448,7 +446,9 @@ static int task_finish_scheduler(State *s, Value *out, Value *handle) {
     s->finish_budget_tasks = pool->outer_budget_tasks;
 #endif
     s->tasks = pool->outer;
-    release((Value){.owner = pool->storage});
+    // The scheduler owns its allocation throughout its lexical scope.
+    // Workers have stopped before this destruction; no reference state is needed.
+    reclaim_local(allocation_of_payload(pool));
     *handle = (Value){0};
     return (int)s->tag;
 }
@@ -464,13 +464,13 @@ int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsign
     (void)stack;
     if (workers > 1) return failure(s, E_DENIED);
 #endif
-    Allocation *storage = acquire(s, bytes);
+    Allocation *storage = acquire_unique(s, bytes);
     if (!storage) return failure(s, E_MEMORY);
     Scheduler *pool = (Scheduler *)(void *)storage->data;
-    *pool = (Scheduler){.storage = storage, .scope = {.pool = pool}, .outer = s->tasks, .workers = workers};
+    *pool = (Scheduler){.scope = {.pool = pool}, .outer = s->tasks, .workers = workers};
 #ifdef QS_THREADS
     if (workers > 1 && task_start(s, pool, stack)) {
-        release((Value){.owner = storage});
+        reclaim_local(storage);
         return (int)s->tag;
     }
 #endif
@@ -553,10 +553,10 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
             if (!publish_value(args[i])) return failure(s, E_DENIED);
     }
 #endif
-    Allocation *storage = acquire(s, bytes);
+    Allocation *storage = acquire_unique(s, bytes);
     if (!storage) return failure(s, E_MEMORY);
     Task *task = (Task *)(void *)storage->data;
-    *task = (Task){.storage = storage, .scope = group, .entry = entry, .previous = group->last,
+    *task = (Task){.scope = group, .entry = entry, .previous = group->last,
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_CODES_ONLY
                    .line = s->line, .arguments = (unsigned)task_payload_bytes(count, 0, true)};
@@ -725,7 +725,9 @@ int rt_task_await(State *s, Value *out, Value *handle) {
     for (unsigned i = 0; i < task->arguments; ++i) release(task->values[i]);
     int status = task_result(s, task, out);
 #endif
-    release((Value){.owner = task->storage});
+    // Only the spawning scope consumes the task. A remote lane must finish
+    // before claim/await permits the parent to reclaim this unique packet.
+    reclaim_local(allocation_of_payload(task));
 #ifndef QS_TASK_WORD_PACKETS
     *handle = (Value){0};
 #endif

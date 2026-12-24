@@ -1,4 +1,5 @@
 #include "sim.h"
+#include "pages.h"
 #ifdef QS_ASAN
 #include <sanitizer/common_interface_defs.h>
 #endif
@@ -24,7 +25,6 @@ typedef struct {
 struct SimTask {
     uint64_t wake;
     unsigned id, phase, arguments, results, index, mapped;
-    Allocation *storage;
     void *mapping, *sp;
     Entry entry;
     SimTask *parent, *waiting;
@@ -42,7 +42,7 @@ struct Simulation {
     SimTask root;
     SimTask *current, *retired;
     SimTask *local[2 * SIM_LOCAL], **ready, **timers;
-    Allocation *storage, *queues;
+    Allocation *queues;
     State *state;
     Trial *trial;
     uint64_t *clock;
@@ -91,12 +91,12 @@ static bool sim_reserve(Simulation *pool) {
     if (pool->active < pool->capacity) return true;
     if (pool->capacity >= THREAD_CORES) return false;
     unsigned capacity = pool->capacity * 2;
-    Allocation *queues = acquire(pool->state, 2 * capacity * sizeof(SimTask *));
+    Allocation *queues = acquire_unique(pool->state, 2 * capacity * sizeof(SimTask *));
     if (!queues) return false;
     SimTask **ready = (SimTask **)(void *)queues->data;
     move_bytes(ready, pool->ready, pool->running * sizeof(SimTask *));
     move_bytes(ready + capacity, pool->timers, pool->sleeping * sizeof(SimTask *));
-    release((Value){.owner = pool->queues});
+    if (pool->queues) reclaim_local(pool->queues);
     pool->queues = queues;
     pool->ready = ready;
     pool->timers = ready + capacity;
@@ -268,8 +268,8 @@ static int sim_close(State *s, Value *out, Value *handle) {
     sim_drain(s, &pool->root);
     s->finish_budget_tasks = pool->outer_budget_tasks;
     s->simulation = NULL;
-    release((Value){.owner = pool->queues});
-    release((Value){.owner = pool->storage});
+    if (pool->queues) reclaim_local(pool->queues);
+    reclaim_local(allocation_of_payload(pool));
     *handle = (Value){0};
     return (int)s->tag;
 }
@@ -277,12 +277,12 @@ static int sim_close(State *s, Value *out, Value *handle) {
 int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t schema, unsigned slot) {
     if (s->simulation || !count->bits || count->bits > THREAD_CORES || s->region || s->authority || s->request)
         return failure(s, E_DENIED);
-    Allocation *storage = acquire(s, sizeof(Simulation));
+    Allocation *storage = acquire_unique(s, sizeof(Simulation));
     if (!storage) return failure(s, E_MEMORY);
     Simulation *pool = (Simulation *)(void *)storage->data;
     Trial *trial = (Trial *)s->targets[slot];
     *pool = (Simulation){.state = s, .trial = trial, .clock = trial_clock(trial), .site = (unsigned)schema,
-                         .lanes = (unsigned)count->bits, .storage = storage, .current = &pool->root, .active = 1,
+                         .lanes = (unsigned)count->bits, .current = &pool->root, .active = 1,
                          .ready = pool->local, .timers = pool->local + SIM_LOCAL, .capacity = SIM_LOCAL,
                          .outer_budget_tasks = s->finish_budget_tasks};
     sim_ready(pool, &pool->root);
@@ -305,16 +305,16 @@ int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned lay
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
         return failure(s, E_DENIED);
     if (!sim_reserve(pool)) return failure(s, E_MEMORY);
-    Allocation *storage = acquire(s, sizeof(SimTask) + (count + results) * sizeof(Value));
+    Allocation *storage = acquire_unique(s, sizeof(SimTask) + (count + results) * sizeof(Value));
     if (!storage) return failure(s, E_MEMORY);
     SimTask *task = (SimTask *)(void *)storage->data;
     SimTask *parent = pool->current;
     *task = (SimTask){.parent = parent, .entry = entry, .arguments = count, .results = results,
-                      .storage = storage, .before = parent->last, .lent = s->budget};
+                      .before = parent->last, .lent = s->budget};
     task->context = (Activation){.limit = s->limit, .budget = s->budget, .placement = s->placement,
                                  .error.line = s->line};
     if (!sim_stack(s, task, stack)) {
-        release((Value){.owner = storage});
+        reclaim_local(storage);
         return failure(s, E_MEMORY);
     }
     task->id = ++pool->created;
@@ -366,7 +366,7 @@ int rt_sim_await(State *s, Value *out, Value *handle) {
         release_reason_payload(&error.reason);
         release_reason_payload(&task->context.secondary.reason);
     }
-    release((Value){.owner = task->storage});
+    reclaim_local(allocation_of_payload(task));
     *handle = (Value){0};
     return (int)s->tag;
 }

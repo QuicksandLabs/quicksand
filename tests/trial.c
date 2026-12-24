@@ -167,10 +167,14 @@ static int sim_case(State *s, Value *out, Value *args) {
     Value node = {0}, count = number(16), scheduler = {0};
     assert(!rt_sim_open(s, &scheduler, &count, &node, 0, SLOT));
     assert(s->simulation && frame.duties);
+    Allocation *scheduler_storage = (Allocation *)((unsigned char *)(uintptr_t)scheduler.bits - offsetof(Allocation, data));
+    scheduler_storage->references = 0;
     Value handles[SIM_WORKERS] = {0};
     for (unsigned j = 0; j < SIM_WORKERS; ++j) {
         Value input = number(j);
         assert(!rt_sim_spawn(s, handles + j, &input, sim_outer, SIM_ARGUMENT, 65536));
+        Allocation *task_storage = (Allocation *)((unsigned char *)(uintptr_t)handles[j].bits - offsetof(Allocation, data));
+        task_storage->references = 0;
         assert(s->line == 51 && s->frame == &frame);
     }
     for (unsigned j = SIM_WORKERS; j; --j) {
