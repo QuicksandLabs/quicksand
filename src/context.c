@@ -1044,6 +1044,13 @@ static void install_handler_state(Check *s, Scope *scope) {
 
 bool apply_context(Check *s, Node *n) {
     Scope *scope = context_scope(s->program, n);
+    if (s->yielding || s->resumable) {
+        for (Binding *b = scope->bindings; b; b = b->next) {
+            bool resumes = b->kind == HANDLER_SLOT && !b->handler->handler_state;
+            for (HandlerArm *arm = resumes ? b->handler->arms : NULL; arm; arm = arm->next) resumes &= !arm->function->abortive;
+            if (!resumes) unsupported(b->slot, "an apply inside a generator other than of handlers without state whose arms resume");
+        }
+    }
     Context *saved = s->context;
     Guard *outer = s->guards;
     install_handler_state(s, scope);
