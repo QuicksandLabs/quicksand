@@ -1256,7 +1256,7 @@ void resumable_start(Check *s, Function *step) {
     }
 }
 
-enum { FRAME_ABORTED = UINT64_MAX - 1 };
+static const uint64_t FRAME_ABORTED = UINT64_MAX - 1;
 
 bool resumable_abort(Check *s, Token *site, Binding *b, Token *operation) {
     Function *f = s->instance->function->resumable;
