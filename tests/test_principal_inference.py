@@ -976,6 +976,42 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_implicit_receiver_borrow_matches_explicit_address(self):
+        source="""
+struct Box {
+    int x
+    update() {
+        p=&this.x
+        q=&x
+        *p+=3
+        *q*=2
+        assert p==q
+    }
+}
+a=Box(1)
+a.update()
+print(a)
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"update: algebraic result void",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"Box(x=8)\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        self.source("""
+struct Box { int X; write() { p=&X; *p=2 } }
+a=Box(1)
+a.write()
+""")
+        self.command("check","--require-algebraic-result",status=1)
+        self.source("""
+class Box { int x; operator ==(Box other) { p=&this.x; *p=4; return x==other.x } }
+print(Box(1)==Box(1))
+""")
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_nominal_union_equality_checks_payloads_and_overloads(self):
         source="""
 union Flag { Off(); On() }

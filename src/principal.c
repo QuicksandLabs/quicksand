@@ -1794,10 +1794,24 @@ static TypeTermId principal_address(Inference *s, const PrincipalScope *scope, N
                 unsupported(site, "this parameter borrow in principal inference");
             if (param->atomic) error(site, "an atomic address requires an atomic pointer parameter");
             if (param->shape && !indexed) error(site, "cannot take a stable address of '%s'", owner->token->text);
-            read_only = constant_name(param->name) || (!at && instance_method(scope->function) &&
-                         !updates_receiver(scope->function));
+            Function *f = scope->function;
+            bool ordinary_receiver = instance_method(f) && !f->member &&
+                                     !linear(f->receiver->type) && !f->receiver->view_of;
+            read_only = constant_name(param->name) || (!at && instance_method(f) &&
+                         !updates_receiver(f) && !ordinary_receiver);
             value = scope->parameters[at];
-        } else unsupported(site, "this nonlocal borrow in principal inference");
+        } else {
+            // An unqualified field in an ordinary method denotes the
+            // same stable receiver place as this.field. It is not a
+            // global or dynamically resolved storage location.
+            Field *field = ordinary_receiver_field(scope->function,owner->token);
+            if (!field || scope->in_default) unsupported(site,"this nonlocal borrow in principal inference");
+            if (field->shape && !indexed) error(site,"cannot take a stable address of '%s'",owner->token->text);
+            read_only = constant_name(field->name);
+            value = type_variable(solver,site);
+            TypeTermId access = type_field(solver,field->name,module,value,false);
+            type_require_subtype(solver,scope->parameters[0],access,site);
+        }
         while (owner_count) {
             Token *name = owner_fields[--owner_count];
             TypeTermId result = type_variable(solver, name);
