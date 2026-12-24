@@ -1237,7 +1237,7 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
         f = find_method(base, op->method);
         if (f && f->receiver) *offset = 1;
     }
-    if (!f || operator_function(f) || (f->scheme && (!applied_method_scheme(f, receiver) || op->requirement)) ||
+    if (!f || operator_function(f) || (f->scheme && !applied_method_scheme(f, receiver)) ||
         f->result_names || (updates_receiver(f) && (op->requirement || op->read_only || outer->view_of)) ||
         ((outer->view_of || f->module != op->module) && private_name(f->name)) ||
         (unsigned)f->count < *offset + op->count) return NULL;

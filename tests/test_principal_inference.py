@@ -976,6 +976,28 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_dependent_method_satisfies_structural_bound(self):
+        source="""
+generic T
+class Box { T value; T get() { return value } }
+generic T = { int get() }
+read(T x) { return x.get() }
+print(read(Box(4)))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"read: algebraic result int",report)
+        self.assertNotIn(b"inference gap:",report.split(b"get: checked result",1)[0])
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"4\n")
+        self.command("build","--no-type-seed")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+        for invalid in (source.replace("Box(4)",'Box("wrong")'),
+                        source.replace("T get()","T get(int n)")):
+            self.source(invalid)
+            self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_invariant_field_projection_is_nominal(self):
         source="""
 struct Span { int start; int end; invariant start<=end }
