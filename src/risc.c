@@ -173,7 +173,7 @@ static void failure_result(Risc *e, RFailure *failure) {
     } else {
         const char *name = reason_name(reason);
         r_address(e, RR_A5, e->data.size);
-        bytes = strlen(name);
+        bytes = reason_name_length(reason);
         append(&e->data, name, bytes + 1);
         r_load(e, RR_A4, bytes);
     }

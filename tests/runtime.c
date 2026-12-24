@@ -710,6 +710,7 @@ static void diagnostic_payload(State *s) {
     // allocate a diagnostic payload. Whole-program linking admits them only
     // when no custom reason producer is reachable.
     for (Reason code = P_OVERFLOW; code < R_COUNT; ++code) {
+        assert(reason_name_length(code)==strlen(reason_name(code)));
         if (code == P_CUSTOM || code == E_CUSTOM) continue;
         int status = rt_fail_code(s, code);
         Value original = reason_view(code, &s->reason);

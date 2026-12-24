@@ -82,10 +82,7 @@ typedef struct {
 } ReasonText;
 
 static __attribute__((noinline)) ReasonText reason_text(unsigned problem) {
-    const char *text = reason_name(problem);
-    size_t length = 0;
-    while (text[length]) ++length;
-    return (ReasonText){text, length};
+    return (ReasonText){reason_name(problem), reason_name_length(problem)};
 }
 
 __attribute__((noinline)) Value rt_reason_view(unsigned problem, const ReasonPayload *payload) {

@@ -160,39 +160,82 @@ static inline unsigned family_mask(unsigned tag) {
     return tag == PANIC ? PANIC_MASK : tag == ERROR ? ERROR_MASK : tag == NONE ? ABSENT_MASK : 0;
 }
 
-static inline const char *reason_name(Reason p) {
-    switch (p) {
-    case P_OVERFLOW: return "IntegerOverflow";
-    case P_ZERO: return "DivisionByZero";
-    case P_SHIFT: return "InvalidShift";
-    case P_CAST: return "CastOutOfRange";
-    case P_ASSERT: return "AssertionFailed";
-    case P_LOOP: return "LoopBoundExceeded";
-    case P_STACK: return "StackOverflow";
-    case P_INDEX: return "OutOfBounds";
-    case P_DEPTH: return "RecursionLimitExceeded";
-    case P_PRE: return "PreconditionFailed";
-    case P_POST: return "PostconditionFailed";
-    case P_INVARIANT: return "InvariantFailed";
-    case P_PRECHECK: return "PrecheckFailed";
-    case E_MEMORY: return "OutOfMemory";
-    case E_ENCODING: return "InvalidEncoding";
-    case E_SEPARATOR: return "EmptySeparator";
-    case E_WRITE: return "WriteFailed";
-    case E_READ: return "ReadFailed";
-    case E_DEEP: return "TooDeep";
-    case E_LONG: return "TooLong";
-    case E_INTEGER: return "InvalidInteger";
-    case E_RANDOM: return "RandomFailed";
-    case E_BUDGET: return "OverBudget";
-    case E_DENIED: return "Denied";
-    case E_REVOKED: return "Revoked";
-    case E_PANICKED: return "Panicked";
-    case E_BAD_VALUE: return "BadValue";
-    case R_ABSENT: return "";
-    default: return "str";
-    }
+#define QS_REASON_NAMES(X) \
+    X(P_OVERFLOW, "IntegerOverflow") \
+    X(P_ZERO, "DivisionByZero") \
+    X(P_SHIFT, "InvalidShift") \
+    X(P_CAST, "CastOutOfRange") \
+    X(P_ASSERT, "AssertionFailed") \
+    X(P_LOOP, "LoopBoundExceeded") \
+    X(P_STACK, "StackOverflow") \
+    X(P_INDEX, "OutOfBounds") \
+    X(P_DEPTH, "RecursionLimitExceeded") \
+    X(P_PRE, "PreconditionFailed") \
+    X(P_POST, "PostconditionFailed") \
+    X(P_INVARIANT, "InvariantFailed") \
+    X(P_PRECHECK, "PrecheckFailed") \
+    X(E_MEMORY, "OutOfMemory") \
+    X(E_ENCODING, "InvalidEncoding") \
+    X(E_SEPARATOR, "EmptySeparator") \
+    X(E_WRITE, "WriteFailed") \
+    X(E_READ, "ReadFailed") \
+    X(E_DEEP, "TooDeep") \
+    X(E_LONG, "TooLong") \
+    X(E_INTEGER, "InvalidInteger") \
+    X(E_RANDOM, "RandomFailed") \
+    X(E_BUDGET, "OverBudget") \
+    X(E_DENIED, "Denied") \
+    X(E_REVOKED, "Revoked") \
+    X(E_PANICKED, "Panicked") \
+    X(E_BAD_VALUE, "BadValue") \
+    X(R_ABSENT, "")
+
+/* The fixed diagnostic vocabulary has one immutable packed data
+ * table. A reason code indexes a byte offset and a five-bit length;
+ * no string scan or runtime-owned descriptor is required. */
+typedef struct {
+    char fallback[sizeof("str")];
+#define QS_REASON_FIELD(code, text) char name_##code[sizeof(text)];
+    QS_REASON_NAMES(QS_REASON_FIELD)
+#undef QS_REASON_FIELD
+} ReasonNames;
+
+static const ReasonNames reason_names = {
+    .fallback = "str",
+#define QS_REASON_DATA(code, text) .name_##code = text,
+    QS_REASON_NAMES(QS_REASON_DATA)
+#undef QS_REASON_DATA
+};
+
+enum { REASON_LENGTH_BITS = 5, REASON_LENGTH_MASK = (1u << REASON_LENGTH_BITS) - 1 };
+_Static_assert(sizeof(ReasonNames) <= (UINT16_MAX >> REASON_LENGTH_BITS) + 1, "reason name offsets fit");
+#define QS_REASON_WIDTH(code, text) _Static_assert(sizeof(text)-1 <= REASON_LENGTH_MASK, "reason name length fits");
+QS_REASON_NAMES(QS_REASON_WIDTH)
+#undef QS_REASON_WIDTH
+
+static const uint16_t reason_name_info[R_COUNT] = {
+    [R_OK] = sizeof("str") - 1,
+    [P_CUSTOM] = sizeof("str") - 1,
+    [E_CUSTOM] = sizeof("str") - 1,
+#define QS_REASON_INFO(code, text) [code] = (offsetof(ReasonNames,name_##code) << REASON_LENGTH_BITS) | (sizeof(text)-1),
+    QS_REASON_NAMES(QS_REASON_INFO)
+#undef QS_REASON_INFO
+};
+
+static inline uint16_t reason_info(Reason p) {
+    unsigned index=(unsigned)p;
+    return index < R_COUNT ? reason_name_info[index] : (uint16_t)(sizeof("str")-1);
 }
+
+static inline const char *reason_name(Reason p) {
+    return (const char *)&reason_names + (reason_info(p) >> REASON_LENGTH_BITS);
+}
+
+static inline size_t reason_name_length(Reason p) {
+    return reason_info(p) & REASON_LENGTH_MASK;
+}
+
+#undef QS_REASON_NAMES
 
 typedef enum {
     ADD, SUB, MUL, DIV, FLOOR_DIV, MOD, LEFT, RIGHT, BIT_AND, BIT_OR, BIT_XOR,
