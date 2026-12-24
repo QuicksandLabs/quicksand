@@ -37,6 +37,22 @@ def workloads(size):
     header_values = ",".join(str(j) for j in range(1, loops + 1))
     typed_total = sum(j * (2 if j & 3 == 0 else 3 if j & 3 == 1 else 1)
                       for j in range(1, loops + 1))
+    branch_view_peak_source = """
+noinline join(str a,str b) {return a+b}
+noinline choose(str a,str b,bool flag) {
+    left=join(a,b)
+    right=join(b,a)
+    view=left[1:]
+    if flag {view=right[2:]}
+    return copy(view)
+}
+n=read_int(stdin)
+flag=read_int(stdin)==1
+a="a"*n
+b="b"*n
+result=choose(a,b,flag)
+print(result.len())
+"""
     return {
         "native-allocation-scope": Case("""
 noinline region(int n) {
@@ -2124,6 +2140,8 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)visit(str(i),"abcdefgh",(i & 1)==1).len()}
 print(total)
 """,f"{sum(len(str(i))+8-1-(i & 1) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-branch-view-peak-left": Case(branch_view_peak_source, f"{2*size-1}\n".encode(), f"{size}\n0\n".encode()),
+        "native-branch-view-peak-right": Case(branch_view_peak_source, f"{2*size-2}\n".encode(), f"{size}\n1\n".encode()),
         "native-trim-frames": Case(f"""
 noinline clean(tainted str line) {{ return copy(utf16(line).strip()) }}
 noinline measure(tainted utf16 text) {{ return text.strip(utf16("xy")).len() }}

@@ -1094,14 +1094,21 @@ static void borrowed_text_spans(State *s) {
     rt_drop_whole_text(&out);
     assert(!s->heap);
     size_t length = DIRECT_THRESHOLD + 200;
-    assert(reserve_whole_text(s, &out, length, length));
+    assert(reserve_unique_whole_text(s, &out, length, length));
     memcpy(out, &length, TEXT_PREFIX);
     memset(whole_text_chars(out), 42, length);
     TextBytes same = {(uintptr_t)(whole_text_chars(out) + 1), length - 1};
-    assert(rt_extend_text_spans(s, &out, &same, 1) == OK);
+    used = s->heap;
+    held = out;
+    *heap_limit(s) = used;
+    assert(rt_unique_extend_text_spans(s, &out, &same, 1) == ERROR && s->problem == E_MEMORY);
+    assert(out == held && s->heap == used && whole_text_length(out) == length);
+    rt_catch(s, NULL);
+    *heap_limit(s) = limit;
+    assert(rt_unique_extend_text_spans(s, &out, &same, 1) == OK);
     assert(whole_text_length(out) == 2 * length - 1);
     for (size_t j = 0; j < 2 * length - 1; ++j) assert(whole_text_chars(out)[j] == 42);
-    rt_drop_whole_text(&out);
+    rt_drop_unique_whole_text(&out);
     assert(!s->heap);
 }
 
@@ -1638,13 +1645,13 @@ static void native_wide_views(State *s) {
     assert(read_unit16(whole_text_chars(copy)+2) == 0xdc28);
     rt_drop_unique_whole_text(&copy);
     assert(!s->heap);
-    assert(rt_transcode_native(s, &header, input, sizeof(input), UTF16) == OK);
+    assert(rt_unique_transcode_native(s, &header, input, sizeof(input), UTF16) == OK);
     assert(rt_view_text_span16(s, &span, whole_text_chars(header), 4, good, UTF16) == OK);
-    assert(rt_extend_wide_spans(s, &header, &span, 1) == OK && whole_text_length(header) == 6);
+    assert(rt_unique_extend_wide_spans(s, &header, &span, 1) == OK && whole_text_length(header) == 6);
     assert(read_unit16(whole_text_chars(header) + 8) == 0xd801);
     assert(read_unit16(whole_text_chars(header) + 10) == 0xdc28);
     assert(!read_unit16(whole_text_chars(header) + 12));
-    rt_drop_whole_text(&header);
+    rt_drop_unique_whole_text(&header);
     assert(!s->heap);
 }
 

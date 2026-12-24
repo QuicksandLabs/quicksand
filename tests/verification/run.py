@@ -117,7 +117,7 @@ def commands(tool, large):
                str(16 if large else 12), "--quiet", "--multi-property", "-D",
                f"LOAN_OPS={7 if large else 5}", "tests/verification/text_loans.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
-               str(14 if large else 10), "--quiet", "--multi-property", "-D",
+               str(16 if large else 12), "--quiet", "--multi-property", "-D",
                f"LOAN_DAG={7 if large else 5}", "tests/verification/text_loan_forward.c"]
         yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_owner_flow.c"]
         yield [*checked, "--multi-property", "-D", f"FORMAT_PART_LIMIT={16 if large else 8}", "tests/verification/formats.c"]

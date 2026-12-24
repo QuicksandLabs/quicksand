@@ -669,6 +669,10 @@ run()
 """)
         self.assertIn(b"noinline length, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6 3\n")
+        listing = self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span>",listing)
+        self.assertNotIn(b"<rt_copy_whole_text>",listing)
+        self.assertNotIn(b"<rt_drop_slice>",listing)
 
     def test_borrowed_text_span_predicates_and_whole_argument_parity(self):
         self.source("""
@@ -2120,6 +2124,25 @@ print(measure("abc","defg",false),measure("abc","defg",true))
         self.assertIn(b"<rt_view_text_span>",listing)
         self.assertNotIn(b"<rt_drop_slice>",listing)
         self.assertNotIn(b"<rt_move_view_text_owned_whole>",listing)
+
+    def test_branch_selected_borrow_releases_unselected_owner_before_copy(self):
+        self.source("""noinline join(str a,str b) {return a+b}
+noinline choose(str a,str b,bool flag) heap(2KiB) {
+    left=join(a,b)
+    right=join(b,a)
+    view=left[1:]
+    if flag {view=right[2:]}
+    return copy(view)
+}
+a="a"*400
+b="b"*400
+print(choose(a,b,false).len(),choose(a,b,true).len())
+""")
+        self.assertEqual(self.command("run").stdout,b"799 798\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span>",listing)
+        self.assertIn(b"<rt_unique_clone_native_text>",listing)
+        self.assertNotIn(b"<rt_drop_slice>",listing)
 
     def test_native_trim_borrowed_and_explicit_sets(self):
         self.source("""
