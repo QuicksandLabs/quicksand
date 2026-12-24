@@ -179,25 +179,23 @@ quick-fuzz: qs
 quick-proof:
 	$(LEAN) -DwarningAsError=true tests/verification/Arithmetic.lean
 
-TEST_ARTIFACTS = qs build/heap-layout-test build/sample-layout-test build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
+C_TEST_PROGRAMS = quartz-test heap-layout-test sample-layout-test runtime-test team-test placement-test placement-team-test numeric ranges branches compiler-memory x86-test risc-test
+TEST_ARTIFACTS = qs $(addprefix build/,$(C_TEST_PROGRAMS)) build/artifacts build/digest-test
+C_TEST_RUN = $(addprefix test-c-run-,$(C_TEST_PROGRAMS))
 
+.PHONY: test-c-ready print-test-c $(C_TEST_RUN)
 test: test-c
 	QS_IMAGE_TEST=build/artifacts python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
 
-test-c: $(TEST_ARTIFACTS)
-	./build/quartz-test
-	./build/heap-layout-test
-	./build/sample-layout-test
-	./build/runtime-test
-	./build/team-test
-	./build/placement-test
-	./build/placement-team-test
-	./build/numeric
-	./build/ranges
-	./build/branches
-	./build/compiler-memory
-	./build/x86-test
-	./build/risc-test
+test-c-ready: $(TEST_ARTIFACTS)
+
+test-c: $(C_TEST_RUN)
+
+$(C_TEST_RUN): test-c-run-%: test-c-ready
+	./build/$*
+
+print-test-c:
+	@printf '%s\n' $(C_TEST_PROGRAMS)
 
 SAN = -DQS_AUDIT_NATIVE -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=address,undefined,float-cast-overflow
 FUZZ_CASES ?= 10000
@@ -245,24 +243,23 @@ build/quartz-sanitize: $(QUARTZ_TEST) src/quartz_linear.h | build
 build/digest-sanitize: tests/digest.c build/san-digest.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-SANITIZE_ARTIFACTS = build/heap-layout-sanitize build/sample-layout-sanitize build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
+SANITIZE_TEST_PROGRAMS = quartz-sanitize heap-layout-sanitize sample-layout-sanitize runtime-sanitize team-sanitize placement-sanitize numeric-sanitize ranges-sanitize branches-sanitize compiler-memory-sanitize x86-sanitize risc-sanitize
+SANITIZE_ARTIFACTS = $(addprefix build/,$(SANITIZE_TEST_PROGRAMS)) build/qs-sanitize build/artifacts-sanitize build/digest-test build/digest-sanitize
+SANITIZE_TEST_RUN = $(addprefix sanitize-c-run-,$(SANITIZE_TEST_PROGRAMS))
 
+.PHONY: sanitize-c-ready print-sanitize-c $(SANITIZE_TEST_RUN)
 sanitize: sanitize-c
 	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
 
-sanitize-c: $(SANITIZE_ARTIFACTS)
-	./build/quartz-sanitize
-	./build/heap-layout-sanitize
-	./build/sample-layout-sanitize
-	./build/runtime-sanitize
-	./build/team-sanitize
-	./build/placement-sanitize
-	./build/numeric-sanitize
-	./build/ranges-sanitize
-	./build/branches-sanitize
-	./build/compiler-memory-sanitize
-	./build/x86-sanitize
-	./build/risc-sanitize
+sanitize-c-ready: $(SANITIZE_ARTIFACTS)
+
+sanitize-c: $(SANITIZE_TEST_RUN)
+
+$(SANITIZE_TEST_RUN): sanitize-c-run-%: sanitize-c-ready
+	./build/$*
+
+print-sanitize-c:
+	@printf '%s\n' $(SANITIZE_TEST_PROGRAMS)
 
 release-build: $(TEST_ARTIFACTS) $(SANITIZE_ARTIFACTS) $(FUZZ_DRIVER)
 

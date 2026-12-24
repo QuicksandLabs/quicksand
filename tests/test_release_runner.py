@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from fuzz import run_cases
-from release import balanced_phases, MARKER, collect_fuzz_windows, collect_shards, compiler_command, make_command, mutation_windows, record_build_receipt, reusable_build_receipt, run_stage, snapshot, worker_counts
+from release import balanced_phases, MARKER, collect_direct_logs, collect_fuzz_windows, collect_shards, discover_direct_tests, direct_test_stages, compiler_command, make_command, mutation_windows, record_build_receipt, reusable_build_receipt, run_stage, snapshot, worker_counts
 
 
 class ReleaseRunnerTests(unittest.TestCase):
@@ -75,6 +75,34 @@ class ReleaseRunnerTests(unittest.TestCase):
             (logs/"fuzz-3-status.bin").write_bytes(b"\1\xff")
             with self.assertRaisesRegex(ValueError,"invalid fuzz window"):
                 collect_fuzz_windows(logs,windows,1)
+
+    def test_direct_c_jobs_are_discovered_and_collected_independently(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as path:
+            root=Path(path)
+            (root/"build").mkdir()
+            for name in ("runtime-test","numeric"):
+                binary=root/"build"/name
+                binary.touch()
+                binary.chmod(0o755)
+            with patch("release.subprocess.check_output", return_value="runtime-test\nnumeric\n"):
+                names=discover_direct_tests(root,["make"],"test-c",{})
+            self.assertEqual(names,["runtime-test","numeric"])
+            jobs=direct_test_stages("gcc-test",root,names,{},2)
+            self.assertEqual([job[1][2] for job in jobs],[["./build/runtime-test"],["./build/numeric"]])
+            self.assertGreater(jobs[0][0],jobs[1][0])
+            for invalid in ("numeric\nnumeric\n","../numeric\n","missing\n"):
+                with patch("release.subprocess.check_output",return_value=invalid):
+                    with self.assertRaises(ValueError):
+                        discover_direct_tests(root,["make"],"test-c",{})
+            (root/"gcc-test-c-runtime-test.log").write_text("runtime passed\n")
+            with self.assertRaisesRegex(ValueError,"missing direct C test report"):
+                collect_direct_logs(root,"gcc-test",names)
+            (root/"gcc-test-c-numeric.log").write_text("numeric passed\n")
+            self.assertEqual(collect_direct_logs(root,"gcc-test",names),2)
+            aggregate=(root/"gcc-test-c.log").read_text()
+            self.assertIn("runtime passed",aggregate)
+            self.assertIn("numeric passed",aggregate)
 
     def test_python_shards_verify_assigned_manifest_and_counts(self):
         import json

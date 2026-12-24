@@ -185,6 +185,38 @@ def discover_shards(cwd, jobs, env):
     return plan
 
 
+def discover_direct_tests(cwd, make, target, env):
+    names = subprocess.check_output(
+        [*make, "-s", "print-" + target], cwd=cwd, env=env, text=True).splitlines()
+    if not names or len(names) != len(set(names)):
+        raise ValueError("invalid direct C test manifest")
+    for name in names:
+        if not name or not name.isascii() or not all(c.isalnum() or c == "-" for c in name):
+            raise ValueError("invalid direct C test program")
+        binary = cwd / "build" / name
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError("missing direct C test executable: " + name)
+    return names
+
+
+def direct_test_stages(lane, cwd, names, overrides, weight):
+    heavy = ("runtime-", "team-", "x86-", "risc-", "quartz-")
+    return [(weight * (80 if name.startswith(heavy) else 15),
+             (f"{lane}-c-{name}", cwd, [f"./build/{name}"], overrides)) for name in names]
+
+
+def collect_direct_logs(logs, lane, names):
+    with (logs / (lane + "-c.log")).open("w", encoding="utf-8") as aggregate:
+        for name in names:
+            log = logs / f"{lane}-c-{name}.log"
+            if not log.is_file():
+                raise ValueError(f"missing direct C test report: {name}")
+            aggregate.write(f"=== {name} ===\n")
+            aggregate.write(log.read_text(encoding="utf-8"))
+            aggregate.write("\n")
+    return len(names)
+
+
 def collect_shards(logs, lane, plan):
     ran = skipped = 0
     with (logs / (lane + ".log")).open("w", encoding="utf-8") as aggregate:
@@ -238,6 +270,7 @@ def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
         raise ValueError("invalid fuzz corpus plan")
     weighted = []
     manifests = {}
+    direct_manifests = {}
     for lane, target, overrides, weight in (
         ("sanitize", "sanitize-c", {"QS": "build/qs-sanitize", "QS_IMAGE_TEST": "build/artifacts-sanitize",
                                      "QS_DIGEST_TEST": "build/digest-sanitize"}, 5),
@@ -245,7 +278,9 @@ def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
     ):
         manifest = discover_shards(gcc, args.jobs, dict(env, **overrides))
         manifests[lane] = manifest
-        weighted.append((weight * 100, (lane + "-c", gcc, [*make, "-j1", gcc_cc, target])))
+        direct = discover_direct_tests(gcc, make, target, dict(env, **overrides))
+        direct_manifests[lane] = direct
+        weighted.extend(direct_test_stages(lane, gcc, direct, overrides, weight))
         for n, shard in enumerate(manifest):
             name = f"{lane}-python-{n}"
             command = [sys.executable, "-B", "tests/run_tests.py", "--worker", shard["selection"],
@@ -269,8 +304,9 @@ def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
     if not balanced_phases(stages, proof, args.jobs, logs, env):
         return False
     for lane, manifest in manifests.items():
+        direct = collect_direct_logs(logs, lane, direct_manifests[lane])
         ran, skipped = collect_shards(logs, lane, manifest)
-        print(f"{lane}: {ran} tests, {skipped} skipped, exact assigned manifest", flush=True)
+        print(f"{lane}: {ran} tests, {skipped} skipped, exact assigned manifest; {direct} direct C tests", flush=True)
     fuzzed = collect_fuzz_windows(logs, windows, plan["depth"])
     if args.fuzz_cache:
         import re
