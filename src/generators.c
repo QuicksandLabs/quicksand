@@ -715,11 +715,11 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to a generator function");
         if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
         Param *param = &f->params[count];
-        if (!param->type || param->reference || param->atomic || param->value)
-            unsupported(param->name, "a generator function parameter without a plain declared type");
+        if (param->reference || param->atomic || param->value || param->shape || param->rest)
+            unsupported(param->name, "this generator function parameter");
         Ref v = value(s, arg->a, param->type);
         if (linear(v.type) || pointer_type(v.type)) unsupported(arg->token, "passing a linear value or pointer to a generator function");
-        args[count++] = convert(s, arg->token, v, param->type, false);
+        args[count++] = param->type ? convert(s, arg->token, v, param->type, false) : v;
     }
     if (count != f->count) error(call->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
     Check g = *s;

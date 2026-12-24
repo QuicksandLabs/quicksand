@@ -130,6 +130,15 @@ print(sum(x for x in bag.scaled(10)), [x for x in Bag([5, 10], 100).evens()])
         self.reject("class C {\n    int n\n    bump() {\n        n += 1\n        perform Yield(n)\n    }\n}\n"
                     "let c = C(1)\nfor x in c.bump() { print(x) }\n", "cannot change immutable binding")
 
+    def test_untyped_generator_parameters_take_the_argument_type(self):
+        self.output("""
+pairs(a, b) {
+    for x in a { for y in b { perform Yield((x, y)) } }
+}
+for x, y in pairs([1, 2], ["a", "b"]) { print(x, y) }
+print(sum(x for x, _ in pairs([1, 2], [3.5])))
+""", "1 a\n1 b\n2 a\n2 b\n3\n")
+
     def test_generator_function_errors(self):
         self.reject("gen() {\n    perform Yield(1)\n    perform Yield(\"two\")\n}\nfor x in gen() { print(x) }\n",
                     "cannot convert str to int")
