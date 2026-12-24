@@ -374,6 +374,7 @@ Type stored_type(Check *s, Node *n);
 Ref measure_value(Check *s, Node *n);
 Ref machine_field(Check *s, Node *n);
 Type machine_field_type(Node *n);
+bool target_numeric_field(Program *p, unsigned profile, Node *n, uint64_t *result);
 Ref system_comparison(Check *s, Node *n);
 void comptime_step(Check *s, Node *n);
 Ref comptime_value(Check *s, Node *n, Type expected);

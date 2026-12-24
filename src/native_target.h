@@ -34,6 +34,12 @@ static inline unsigned table_group(unsigned level, unsigned profile, bool narrow
     if ((features & CPU_HAS_AVX512BW) && !capped) return 64;
     return features & CPU_HAS_AVX2 ? 32 : 16;
 }
+typedef struct {
+    unsigned count;
+    uint8_t modes[PROFILE_COUNT];
+} CpuChoices;
+
+CpuChoices cpu_choices(Check *s, Node *list);
 unsigned target_profile(Check *s);
 unsigned lowering_profile(Check *s);
 void narrow_cpu(Check *s);

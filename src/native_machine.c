@@ -98,6 +98,20 @@ Type machine_field_type(Node *n) {
     return machine_path_type(&path, &field);
 }
 
+static uint64_t target_numeric_value(Program *p, unsigned profile, MachineField field) {
+    if (field != VECTOR_BYTES) return target_field(p, field);
+    if (p->arch != ARCH_AMD64) return target_width(p);
+    return profile_features(profile) & CPU_HAS_AVX512F ? 64 : target_bytes(profile_level(profile));
+}
+
+bool target_numeric_field(Program *p, unsigned profile, Node *n, uint64_t *result) {
+    MachinePath path = {0};
+    MachineField field;
+    if (!parse_machine_path(n,&path) || !path.target || machine_path_type(&path,&field) != U64) return false;
+    *result = target_numeric_value(p,profile,field);
+    return true;
+}
+
 Ref machine_field(Check *s, Node *n) {
     MachinePath decoded = {0};
     if (!parse_machine_path(n, &decoded) || lookup(s, decoded.root, false)) return (Ref){0};
@@ -111,13 +125,7 @@ Ref machine_field(Check *s, Node *n) {
         return text_value(s, path[0], STR, slice(name, length), length);
     }
     if (target) {
-        if (field == VECTOR_BYTES && s->program->arch != ARCH_AMD64)
-            return constant(s, path[0], U64, target_width(s->program));
-        unsigned profile = target_profile(s);
-        uint64_t result = field == VECTOR_BYTES ?
-            (profile_features(profile) & CPU_HAS_AVX512F ? 64 : target_bytes(profile_level(profile))) :
-            target_field(s->program, field);
-        return constant(s, path[0], U64, result);
+        return constant(s,path[0],U64,target_numeric_value(s->program,target_profile(s),field));
     }
     if (s->comptime_budget && !s->unevaluated)
         error(decoded.root, "comptime cannot read the running CPU, use target instead");

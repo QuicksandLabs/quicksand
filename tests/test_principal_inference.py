@@ -976,6 +976,33 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_dispatch_checks_only_selected_compile_time_profile_branches(self):
+        source="""
+work(float4 a) {
+    dispatch(avx512vl,default) {
+        comptime if target.vector.bytes > 16 {
+            encoding(evex) { return (a*3).sum() }
+        } else { return a.sum() }
+    }
+}
+print(work(float4(1,2,3,4)))
+"""
+        self.source(source)
+        for target,expected in (("v1",b"10.0\n"),("v3",b"10.0\n"),("v4",None)):
+            report=self.command("lower","--inference-all","--require-algebraic-result","--target="+target).stdout
+            self.assertIn(b"work: algebraic result float",report)
+            if expected is not None:
+                self.assertEqual(self.command("run","--require-algebraic-result","--target="+target).stdout,expected)
+            self.command("build","--target="+target,"--no-type-seed")
+            binary=(self.work/"main").read_bytes()
+            self.command("build","--target="+target,"--no-cache")
+            self.assertEqual(binary,(self.work/"main").read_bytes())
+        self.source(source.replace("(a*3).sum()","missing_name"))
+        self.assertEqual(self.command("run","--require-algebraic-result","--target=v1").stdout,b"10.0\n")
+        self.command("check","--require-algebraic-result","--target=v4",status=1)
+        self.source(source.replace("avx512vl","avx512f"))
+        self.command("build","--target=v4",status=1)
+
     def test_principal_move_closure_call_borrows_stored_mutable_capture(self):
         source="""
 apply_twice(f,x) { return f(f(x)) }

@@ -95,15 +95,10 @@ void narrow_cpu(Check *s) {
     }
 }
 
-typedef struct {
-    unsigned count;
-    uint8_t modes[PROFILE_COUNT];
-} Choices;
-
-static Choices choices(Check *s, Node *list) {
+CpuChoices cpu_choices(Check *s, Node *list) {
     if (s->program->arch != ARCH_AMD64)
         error(list->token, "x86 CPU profile is unavailable on %s", arch_name(s->program->arch));
-    Choices out = {0};
+    CpuChoices out = {0};
     bool fixed = s->program->explicit_target || (s->profile & PROFILE_GUARDED);
     unsigned available = fixed ? profile_features(target_profile(s)) :
                          s->ceiling ? profile_features(s->ceiling) : UINT32_MAX;
@@ -123,7 +118,7 @@ static Choices choices(Check *s, Node *list) {
 Ref cpu_region(Check *s, Node *n, Type expected, bool *complete) {
     if (pure_clause(s))
         error(n->token, "contract cannot depend on runtime CPU detection");
-    Choices cases = choices(s, n->a);
+    CpuChoices cases = cpu_choices(s, n->a);
     uint8_t previous = s->profile;
     Label *done = cases.count > 1 ? label() : NULL;
     Ref output = {0};
@@ -178,7 +173,7 @@ Instance *cpu_callee(Check *s, Function *f, Type *types, Dispatch **table, const
     Program *p = s->program;
     int depth = s->call_depth + 1;
     if (!f->targets) return specialize_layout(p, f, types, depth, s->context, s->profile, bindings, layout);
-    Choices cases = choices(s, f->targets);
+    CpuChoices cases = cpu_choices(s, f->targets);
     Instance *targets[PROFILE_COUNT];
     for (unsigned j = 0; j < cases.count; ++j) {
         targets[j] = specialize_layout(p, f, types, depth, s->context, cases.modes[j], bindings, layout);

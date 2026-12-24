@@ -11,6 +11,8 @@
 #include "parallel_loop.h"
 #include "native_pins.h"
 #include "native_ops.h"
+#include "native_target.h"
+#include "numeric.h"
 #include "sim_actions.h"
 #include "rows.h"
 #include <string.h>
@@ -134,6 +136,7 @@ typedef struct PrincipalScope {
     TypeTermId post_result, output_result, constructor_result;
     uint64_t dimensions, all_outputs, assigned_outputs;
     Reason contract;
+    unsigned profile;
     int default_before;
     bool in_default, in_loop, contextual;
     TypeTermId parameters[MAX_ARGS];
@@ -3225,6 +3228,8 @@ typedef struct {
     void (*objective)(void *, const FlowBinding *, Node *, unsigned);
     bool (*excluded_condition)(void *, const FlowBinding *, Node *);
     unsigned (*view_initializer)(void *, const FlowBinding *, Node *, unsigned);
+    ResultFlow (*cpu_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    ResultFlow (*comptime_branch)(void *, const FlowBinding *, Node *, unsigned, unsigned);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -3520,6 +3525,14 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             if (type == flow_unknown) return (ResultFlow){0};
             merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
+        } else if ((n->kind == CPU_DISPATCH && n->b->kind == BLOCK && driver->cpu_scope) ||
+                   (n->kind == IF && n->mode && driver->comptime_branch)) {
+            ResultFlow selected = n->kind == CPU_DISPATCH ? driver->cpu_scope(driver_state,bindings,n,depth,loops) :
+                driver->comptime_branch(driver_state,bindings,n,depth,loops);
+            if (!selected.valid) return (ResultFlow){0};
+            if (selected.returned) merge_result(driver,driver_state,&flow,selected.result,n->token);
+            flow.complete = selected.complete;
+            flow.assigned = selected.assigned;
         } else if (principal_block(n) || n->kind == SELECTION_BLOCK || n->kind == ENCODING_BLOCK ||
                    (n->kind == CPU_DISPATCH && n->b->kind == BLOCK)) {
             Node *nested = n->kind == BLOCK ? n->a : n->kind == CPU_DISPATCH ? n->b->a : n->a->a;
@@ -4599,6 +4612,9 @@ static unsigned symbolic_view_initializer(void *state, const FlowBinding *locals
     return type_atom(s->solver,n->type,n->a->token);
 }
 
+static ResultFlow symbolic_cpu_scope(void *state, const FlowBinding *bindings, Node *n,unsigned depth,unsigned loops);
+static ResultFlow symbolic_comptime_branch(void *state,const FlowBinding *bindings,Node *n,unsigned depth,unsigned loops);
+
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
@@ -4606,8 +4622,82 @@ static const FlowDriver symbolic_driver = {
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
     symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope,
     symbolic_fuel_binding, symbolic_discard, symbolic_row_layout, symbolic_observation, symbolic_excluded_condition,
-    symbolic_view_initializer
+    symbolic_view_initializer, symbolic_cpu_scope, symbolic_comptime_branch
 };
+
+/* Reuse concrete profile selection. The selected branch has no runtime
+ * condition and only its reachable body contributes type/effect bounds.
+ * A contextual CPU ceiling or outer specialized target is deliberately
+ * left to the existing concrete checker until its context is modelled. */
+static ResultFlow symbolic_cpu_scope(void *state,const FlowBinding *bindings,Node *n,unsigned depth,unsigned loops) {
+    SymbolicDriver *source = state;
+    PrincipalScope *scope = &source->scope;
+    Program *program = source->inference->program;
+    if (scope->contextual || scope->function->targets) {
+        SymbolicDriver nested = *source;
+        nested.scope.profile = 0;
+        return collect_flow(&symbolic_driver,&nested,scope->function,bindings,n->b->a,depth+1,loops);
+    }
+    Check selection = {.program=program,.profile=(uint8_t)scope->profile};
+    CpuChoices cases = cpu_choices(&selection,n->a);
+    ResultFlow combined = {.valid=true,.complete=true};
+    for (unsigned j=0;j<cases.count;++j) {
+        SymbolicDriver nested = *source;
+        nested.scope.profile = cases.modes[j];
+        ResultFlow branch = collect_flow(&symbolic_driver,&nested,scope->function,bindings,n->b->a,depth+1,loops);
+        if (!branch.valid) return (ResultFlow){0};
+        if (branch.returned) merge_result(&symbolic_driver,source,&combined,branch.result,n->token);
+        combined.assigned = j ? named_output_join(combined.assigned,branch.assigned,combined.complete,branch.complete) : branch.assigned;
+        combined.complete &= branch.complete;
+    }
+    return combined;
+}
+
+static bool symbolic_target_field(SymbolicDriver *driver,const FlowBinding *bindings,Node *n,uint64_t *value) {
+    Node *root=n;
+    while (root->kind == FIELD) root=root->a;
+    if (root->kind != IDENT || !is(root->token,"target") || local_binding(bindings,root->token) ||
+        scope_parameter(driver->scope.function,root->token) >= 0 || ordinary_receiver_field(driver->scope.function,root->token)) return false;
+    return target_numeric_field(driver->inference->program,driver->scope.profile,n,value);
+}
+
+static bool symbolic_target_relation(SymbolicDriver *driver,const FlowBinding *bindings,Node *left_node,Node *right_node,
+                                     Operator op,Token *site) {
+    if (op < EQ || op > GE) unsupported(site,"this compile-time profile comparison in principal inference");
+    uint64_t left,right;
+    bool a=symbolic_target_field(driver,bindings,left_node,&left);
+    bool b=symbolic_target_field(driver,bindings,right_node,&right);
+    if (!a && b && literal(left_node)) {
+        Literal number=parse_literal(left_node,U64,UNKNOWN);
+        if (number.type == U64) { left=number.bits; a=true; }
+    }
+    if (!b && a && literal(right_node)) {
+        Literal number=parse_literal(right_node,U64,UNKNOWN);
+        if (number.type == U64) { right=number.bits; b=true; }
+    }
+    if (!a || !b) unsupported(site,"this compile-time profile condition in principal inference");
+    return relation(op,compare_numbers(U64,left,right));
+}
+
+static ResultFlow symbolic_comptime_branch(void *state,const FlowBinding *bindings,Node *n,unsigned depth,unsigned loops) {
+    SymbolicDriver *driver=state;
+    Node *condition=n->a;
+    bool choice;
+    if (condition->kind == LITERAL && (is(condition->token,"true") || is(condition->token,"false")))
+        choice=is(condition->token,"true");
+    else if (driver->scope.profile && condition->kind == CHAIN) {
+        choice=true;
+        Node *left=condition->a;
+        for (Node *part=condition->b;part && choice;part=part->next) {
+            choice=symbolic_target_relation(driver,bindings,left,part->a,part->mode,part->token);
+            left=part->a;
+        }
+    } else unsupported(condition->token,"this compile-time condition in principal inference");
+    Node *selected=choice ? n->b : n->c;
+    if (!selected) return (ResultFlow){.valid=true,.assigned=driver->scope.assigned_outputs};
+    return collect_flow(&symbolic_driver,driver,driver->scope.function,bindings,
+                         selected->kind == BLOCK ? selected->a : selected,depth+1,loops);
+}
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
                                       unsigned depth, unsigned loops) {
