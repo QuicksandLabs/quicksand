@@ -55,10 +55,6 @@ static bool native_packet_leaf(Type type) {
     return scalar_word(type) || string(type);
 }
 
-/* Empty tuples have a real, zero-payload scalar slot. A tagged union
- * whose variants are all scalar is already normalized by layout into a
- * tag and ordinary word payloads. Unlike mixed/managed unions these can
- * travel through the same native packet without a generic descriptor. */
 static Record *frame_packet_record(Type type) {
     Record *r = product_packet_record(type, native_packet_leaf);
     if (r) return r;

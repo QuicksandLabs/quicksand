@@ -2,10 +2,8 @@
 #define QS_TASK_WORD_ONLY
 #define rt_scheduler_open rt_scheduler_open_words_only
 #define rt_scheduler_close rt_scheduler_close_words_only
-#define rt_task_spawn rt_task_spawn_words_unused
 #define rt_task_spawn_word rt_task_spawn_words_only
 #define rt_task_spawn_word_raw rt_task_spawn_words_raw
-#define rt_task_await rt_task_await_words_discard
 #define rt_task_await_word rt_task_await_words_only
 #define rt_task_await_word_raw rt_task_await_words_raw
 #include "tasks_impl.h"

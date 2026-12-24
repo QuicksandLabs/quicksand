@@ -3,10 +3,8 @@
 #define QS_TASK_CODES_ONLY
 #define rt_scheduler_open rt_scheduler_open_codes_only
 #define rt_scheduler_close rt_scheduler_close_codes_only
-#define rt_task_spawn rt_task_spawn_codes_unused
 #define rt_task_spawn_word rt_task_spawn_codes_only
 #define rt_task_spawn_word_raw rt_task_spawn_codes_raw
-#define rt_task_await rt_task_await_codes_discard
 #define rt_task_await_word rt_task_await_codes_only
 #define rt_task_await_word_raw rt_task_await_codes_raw
 #include "tasks_impl.h"

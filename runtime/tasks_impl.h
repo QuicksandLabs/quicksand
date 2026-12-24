@@ -166,11 +166,17 @@ static WorkBudget *task_budget(Task *task) {
 }
 #endif
 
+static int task_await_object(State *s, void *out, Task *task, bool word_out);
+
 static void task_drain(State *s, TaskScope *scope) {
     while (scope->first) {
-        Value task = number((uintptr_t)scope->first);
-        if (s->tag) cleanup_entry(s, rt_task_await, &task);
-        else rt_task_await(s, NULL, &task);
+        Task *task = scope->first;
+        if (s->tag) {
+            CleanupState saved;
+            begin_cleanup(s, &saved);
+            int status = task_await_object(s, NULL, task, false);
+            end_cleanup(s, &saved, status);
+        } else task_await_object(s, NULL, task, false);
     }
 }
 
@@ -446,8 +452,6 @@ static int task_finish_scheduler(State *s, Value *out, Value *handle) {
     s->finish_budget_tasks = pool->outer_budget_tasks;
 #endif
     s->tasks = pool->outer;
-    // The scheduler owns its allocation throughout its lexical scope.
-    // Workers have stopped before this destruction; no reference state is needed.
     reclaim_local(allocation_of_payload(pool));
     *handle = (Value){0};
     return (int)s->tag;
@@ -699,14 +703,10 @@ static int task_result(State *s, Task *task, Value *out) {
     return OK;
 }
 
-#ifdef QS_TASK_WORD_PACKETS
 static int task_await_object(State *s, void *out, Task *task, bool word_out) {
     TaskScope *group = s->tasks;
-#else
-int rt_task_await(State *s, Value *out, Value *handle) {
-    Task *task = (Task *)(uintptr_t)handle->bits;
-    TaskScope *group = s->tasks;
-    if (!group || !task || task->scope != group) return failure(s, E_DENIED);
+#ifndef QS_TASK_WORD_PACKETS
+    (void)word_out;
 #endif
 #ifdef QS_THREADS
     if (task_claim(task)) task_call(s, task, group->lane);
@@ -725,12 +725,7 @@ int rt_task_await(State *s, Value *out, Value *handle) {
     for (unsigned i = 0; i < task->arguments; ++i) release(task->values[i]);
     int status = task_result(s, task, out);
 #endif
-    // Only the spawning scope consumes the task. A remote lane must finish
-    // before claim/await permits the parent to reclaim this unique packet.
     reclaim_local(allocation_of_payload(task));
-#ifndef QS_TASK_WORD_PACKETS
-    *handle = (Value){0};
-#endif
     return status;
 }
 
@@ -747,14 +742,11 @@ static int task_await_value(State *s, void *out, Value *handle, bool word_out) {
     return status;
 }
 
+#ifndef QS_TASK_WORD_ONLY
 int rt_task_await(State *s, Value *out, Value *handle) {
-#ifdef QS_TASK_WORD_ONLY
-    (void)out;
-    return task_await_value(s, NULL, handle, true);
-#else
     return task_await_value(s, out, handle, false);
-#endif
 }
+#endif
 
 TaskWord rt_task_await_word(State *s, Value *handle) {
     TaskWord result = {0};
@@ -772,5 +764,13 @@ TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
     result.status = (unsigned)task_await_object(s, &result.bits, task, true);
     *handle = 0;
     return result;
+}
+#else
+int rt_task_await(State *s, Value *out, Value *handle) {
+    Task *task = (Task *)(uintptr_t)handle->bits;
+    if (!s->tasks || !task || task->scope != s->tasks) return failure(s, E_DENIED);
+    int status = task_await_object(s, out, task, false);
+    *handle = (Value){0};
+    return status;
 }
 #endif

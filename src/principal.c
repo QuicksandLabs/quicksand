@@ -2440,8 +2440,6 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (arm && !arm->abortive) {
             if ((unsigned)arm->count != count)
                 error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
-            // The synthetic context transition is not an active invocation.
-            // Keep the real caller in the recursion chain under its original context.
             PrincipalScope outside = {.parent = scope, .context = outer,
                                       .handler_context_known = true, .contextual = scope->contextual};
             TypeTermId callee = named_type(s, &outside, arm, n->name, depth + 1);

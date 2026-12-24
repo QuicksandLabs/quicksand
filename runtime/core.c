@@ -289,35 +289,45 @@ void rt_consume(State *s, Value *node) {
     *node = (Value){0};
 }
 
-void cleanup_entry(State *s, Entry run, Value *value) {
-    Diagnostic primary = {s->tag, s->line, s->problem, false, s->reason};
-    Diagnostic secondary = s->secondary;
+void begin_cleanup(State *s, CleanupState *saved) {
+    saved->primary = (Diagnostic){s->tag, s->line, s->problem, false, s->reason};
+    saved->secondary = s->secondary;
     s->tag = OK;
     s->problem = R_OK;
     s->reason = (ReasonPayload){0};
     s->secondary = (Diagnostic){0};
     s->stack += CLEANUP_RESERVE;
-    int status = run(s, NULL, value);
+}
+
+void end_cleanup(State *s, CleanupState *saved, int status) {
+    Diagnostic *primary = &saved->primary, *secondary = &saved->secondary;
     s->stack -= CLEANUP_RESERVE;
     if (status) {
         Diagnostic failure = {s->tag, s->line, s->problem, s->secondary.tag != 0, s->reason};
         release_reason_payload(&s->secondary.reason);
-        if (primary.tag != PANIC && status == PANIC) {
-            Diagnostic cause = primary;
-            primary = failure;
+        if (primary->tag != PANIC && status == PANIC) {
+            Diagnostic cause = *primary;
+            *primary = failure;
             failure = cause;
-            failure.more = primary.more;
+            failure.more = primary->more;
         }
-        if (secondary.tag) {
-            secondary.more = true;
+        if (secondary->tag) {
+            secondary->more = true;
             release_reason_payload(&failure.reason);
-        } else secondary = failure;
+        } else *secondary = failure;
     }
-    s->tag = primary.tag;
-    s->line = primary.line;
-    s->problem = primary.problem;
-    s->reason = primary.reason;
-    s->secondary = secondary;
+    s->tag = primary->tag;
+    s->line = primary->line;
+    s->problem = primary->problem;
+    s->reason = primary->reason;
+    s->secondary = *secondary;
+}
+
+void cleanup_entry(State *s, Entry run, Value *value) {
+    CleanupState saved;
+    begin_cleanup(s, &saved);
+    int status = run(s, NULL, value);
+    end_cleanup(s, &saved, status);
 }
 
 static void cleanup(State *s, uint64_t stop) {

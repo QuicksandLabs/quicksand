@@ -133,6 +133,10 @@ typedef struct {
 } Diagnostic;
 
 typedef struct {
+    Diagnostic primary, secondary;
+} CleanupState;
+
+typedef struct {
     const Allocation *source;
     const Value *principal;
     unsigned count;
@@ -480,21 +484,18 @@ int rt_task_spawn_words_only(State *s, Value *handle, const uint64_t *args, Entr
 TaskWord rt_task_await_words_only(State *s, Value *handle);
 int rt_task_spawn_words_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_words_raw(State *s, uint64_t *handle);
-int rt_task_await_words_discard(State *s, Value *out, Value *handle);
 int rt_scheduler_open_codes_only(State *s, Value *handle, Value *count, Value *node, unsigned stack);
 int rt_scheduler_close_codes_only(State *s, Value *handle, Value *node);
 int rt_task_spawn_codes_only(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_codes_only(State *s, Value *handle);
 int rt_task_spawn_codes_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_codes_raw(State *s, uint64_t *handle);
-int rt_task_await_codes_discard(State *s, Value *out, Value *handle);
 int rt_scheduler_open_headers_only(State *s, Value *handle, Value *count, Value *node, unsigned stack);
 int rt_scheduler_close_headers_only(State *s, Value *handle, Value *node);
 int rt_task_spawn_headers_only(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_headers_only(State *s, Value *handle);
 int rt_task_spawn_headers_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_headers_raw(State *s, uint64_t *handle);
-int rt_task_await_headers_discard(State *s, Value *out, Value *handle);
 int rt_scheduler_open_values_mixed(State *s, Value *handle, Value *count, Value *node, unsigned stack);
 int rt_scheduler_close_values_mixed(State *s, Value *handle, Value *node);
 int rt_task_spawn_values_mixed(State *s, Value *handle, Value *args, Entry entry, unsigned layout);
@@ -509,7 +510,6 @@ int rt_task_spawn_values_only(State *s, Value *handle, const uint64_t *args, Ent
 TaskWord rt_task_await_values_only(State *s, Value *handle);
 int rt_task_spawn_values_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_values_raw(State *s, uint64_t *handle);
-int rt_task_await_values_discard(State *s, Value *out, Value *handle);
 int rt_task_await(State *s, Value *out, Value *handle);
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);
@@ -577,6 +577,8 @@ int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slot
 int rt_word_tail_begin(State *s, uint64_t *dst, const uint64_t *args, WordTailEntry fn, unsigned slots);
 int rt_word_tail_leave(State *s, Value *frame, size_t slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
+void begin_cleanup(State *s, CleanupState *saved);
+void end_cleanup(State *s, CleanupState *saved, int status);
 void cleanup_entry(State *s, Entry run, Value *value);
 void rt_track(State *s, Value *node, Value *value, Entry cleanup);
 void rt_unwind(State *s, Value *checkpoint);

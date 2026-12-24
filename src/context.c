@@ -566,10 +566,6 @@ Context *context_principal_scope(Program *p, Context *context, Scope *scope) {
     return bind_scope(p, context, scope);
 }
 
-/* Inference may inspect the exact selected handler, without recording
- * a concrete operation use or changing a live checker path. The arm's
- * lexical context excludes the chosen handler and every nearer one,
- * just as the concrete handler exit transition does. */
 Function *context_principal_arm(Program *p, Context *context, Token *operation, Context **outer) {
     if (!p->contexts || !context) return NULL;
     Binding *binding = NULL;

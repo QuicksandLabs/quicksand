@@ -79,11 +79,17 @@ static void sim_load(State *s, Activation *context) {
     s->secondary = context->secondary;
 }
 
+static int sim_await_object(State *s, Value *out, SimTask *task);
+
 static void sim_drain(State *s, SimTask *task) {
     while (task->first) {
-        Value handle = number((uintptr_t)task->first);
-        if (s->tag) cleanup_entry(s, rt_sim_await, &handle);
-        else rt_sim_await(s, NULL, &handle);
+        SimTask *child = task->first;
+        if (s->tag) {
+            CleanupState saved;
+            begin_cleanup(s, &saved);
+            int status = sim_await_object(s, NULL, child);
+            end_cleanup(s, &saved, status);
+        } else sim_await_object(s, NULL, child);
     }
 }
 
@@ -332,10 +338,8 @@ int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned lay
     return OK;
 }
 
-int rt_sim_await(State *s, Value *out, Value *handle) {
+static int sim_await_object(State *s, Value *out, SimTask *task) {
     Simulation *pool = s->simulation;
-    SimTask *task = (SimTask *)(uintptr_t)handle->bits;
-    if (!pool || !task || task->parent != pool->current) return failure(s, E_DENIED);
     SimTask *parent = pool->current;
     if (task->phase != SIM_DONE) {
         sim_pause(pool, parent, SIM_WAITING);
@@ -367,8 +371,16 @@ int rt_sim_await(State *s, Value *out, Value *handle) {
         release_reason_payload(&task->context.secondary.reason);
     }
     reclaim_local(allocation_of_payload(task));
-    *handle = (Value){0};
     return (int)s->tag;
+}
+
+int rt_sim_await(State *s, Value *out, Value *handle) {
+    Simulation *pool = s->simulation;
+    SimTask *task = (SimTask *)(uintptr_t)handle->bits;
+    if (!pool || !task || task->parent != pool->current) return failure(s, E_DENIED);
+    int status = sim_await_object(s, out, task);
+    *handle = (Value){0};
+    return status;
 }
 
 int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
