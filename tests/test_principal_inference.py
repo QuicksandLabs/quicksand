@@ -94,6 +94,42 @@ main() { print(tile(), dynamic()) }
         self.source("bad(int n) { return comptime n+1 }\nprint(bad(1))")
         self.assertIn(b"deterministic constant", self.command("check", status=1).stderr)
 
+    def test_work_allowance_lexical_linear_constraints(self):
+        source = """
+noinline work(int n) {
+    b=Budget(fuel=Fuel(n))
+    consumed=0
+    apply (budget=b) { for i in 1..2 { consumed+=i } }
+    apply (budget=b) { consumed++ }
+    return consumed
+}
+for n in [1,2,3] {
+    match work(n) { ok(v)=>print(v) err(e)=>print(e) }
+}
+"""
+        self.source(source)
+        expected = b"OverBudget\n4\n4\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        report = self.report(source, "work").stdout
+        self.assertIn(b"store int into int64", report)
+        self.assertIn(b"OverBudget", report)
+        for body, diagnostic in (
+            ("b=Fuel(n); return b", b"only be used with apply"),
+            ("b=Fuel(n); apply (budget=b) { apply (budget=b) { return 1 } }", b"already active"),
+            ("b=n; apply (budget=b) { return 1 }", b"budget needs a Fuel or Budget binding"),
+            ("b=Fuel(true); apply (budget=b) { return 1 }", b"incompatible types"),
+            ("mut b=Fuel(n); return 1", b"new immutable binding"),
+            ("b=Fuel(n); c=Budget(fuel=b); return 1", b"cannot copy a work allowance"),
+        ):
+            with self.subTest(body=body):
+                self.assertIn(diagnostic, self.report("bad(int n) { "+body+" }", "bad", 1).stderr)
+        self.source("Fuel(int n) { return n+1 }\nwork(int n) { x=Fuel(n); return x }\nprint(work(3))")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"4\n")
+
     def test_linked_node_pool_allocators_and_nullable_head_constraints(self):
         source = """
 struct Node { int val; Node *? next; Node *? prev; links next <-> prev }

@@ -26,7 +26,7 @@ typedef struct FlowBinding {
     unsigned type;
     const struct FlowBinding *previous;
     Node *constant;
-    bool writable, table_value, fixed;
+    bool writable, table_value, fixed, fuel;
     uint8_t output;
     Type atomic;
 } FlowBinding;
@@ -1649,6 +1649,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (local->output && !(scope->assigned_outputs & (named_output_bit(local->output - 1))))
                 error(n->token, "named result '%s' may be uninitialized", n->token->text);
             if (local->atomic) error(n->token, "use an atomic operation to access this binding");
+            if (local->fuel) error(n->token, "a work allowance can only be used with apply (budget = ...)");
             return local->type;
         }
         int at = scope_parameter(scope->function, n->token);
@@ -2700,6 +2701,7 @@ typedef struct {
     bool (*parameter_storage)(void *, Token *, FlowBinding *);
     bool (*goto_statement)(void *, const FlowBinding *, Node *, unsigned);
     const FlowLabelScope *(*set_label_scope)(void *, const FlowLabelScope *);
+    bool (*fuel_binding)(void *, const FlowBinding *, Node *, unsigned, FlowBinding *);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -2862,6 +2864,11 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
             *entry = (FlowBinding){.name = name, .type = type, .previous = bindings,
                                    .writable = n->mode != 1, .fixed = true};
+            bindings = entry;
+        } else if (n->kind == ASSIGN && !n->name && driver->fuel_binding &&
+                   work_allowance_constructor(function->module, n->b)) {
+            FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
+            if (!driver->fuel_binding(driver_state, bindings, n, depth, entry)) return (ResultFlow){0};
             bindings = entry;
         } else if (plain_binding(n)) {
             Token *name = n->a->token;
@@ -3066,10 +3073,16 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
     return flow;
 }
 
+typedef struct PrincipalFuelUse {
+    const FlowBinding *binding;
+    const struct PrincipalFuelUse *outer;
+} PrincipalFuelUse;
+
 typedef struct {
     Inference *inference;
     PrincipalScope scope;
     const FlowLabelScope *labels;
+    const PrincipalFuelUse *fuel_uses;
 } SymbolicDriver;
 
 static unsigned symbolic_expression(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool binding) {
@@ -3733,12 +3746,45 @@ static bool symbolic_goto(void *state, const FlowBinding *bindings, Node *n, uns
     return true;
 }
 
+/* A work allowance is a lexical linear capability, not a first-class
+ * numeric value. Only its credit expression participates in the ordinary
+ * algebraic subtype/storage constraints. */
+static void symbolic_fuel_credit(SymbolicDriver *driver, const FlowBinding *bindings,
+                                 Node *fuel, unsigned depth) {
+    PrincipalScope scope = driver->scope;
+    scope.locals = bindings;
+    TypeSolver *solver = driver->inference->solver;
+    TypeTermId units = expression_type(driver->inference, &scope, fuel->b->a, depth + 1);
+    TypeTermId credit = type_atom(solver, I64, fuel->token);
+    type_require_subtype(solver, units, credit, fuel->token);
+    type_require_storage(solver, units, credit, fuel->token, STORE_CONVERTIBLE);
+}
+
+static bool symbolic_fuel_binding(void *state, const FlowBinding *bindings, Node *n,
+                                  unsigned depth, FlowBinding *entry) {
+    SymbolicDriver *driver = state;
+    Function *function = driver->scope.function;
+    Token *name = n->a->token;
+    if (n->a->kind != IDENT || is(name, "_") || n->type || n->mode == 2 ||
+        local_binding(bindings, name) || scope_parameter(function, name) >= 0)
+        error(name, "fuel needs a new immutable binding");
+    if (!n->mode && function->explicit_locals)
+        error(name, "implicit declaration of '%s', use let", name->text);
+    Node *fuel = work_allowance_input(n->b);
+    if (fuel->kind == IDENT) error(fuel->token, "cannot copy a work allowance");
+    symbolic_fuel_credit(driver, bindings, fuel, depth);
+    *entry = (FlowBinding){.name = name, .type = type_atom(driver->inference->solver, VOID, name),
+                           .previous = bindings, .fuel = true};
+    return true;
+}
+
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
-    symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope
+    symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope,
+    symbolic_fuel_binding
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -3754,12 +3800,32 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
     Inference *s = driver->inference;
     if (!n->a || n->a->kind != BLOCK || n->a->mode)
         unsupported(n->token, "this apply body in principal inference");
-    // Result constraints are still the ordinary lexical body constraints.
-    // The concrete context checker resolves the installed handlers and
-    // resource behavior; keep that effect row explicitly open.
+    // The installed handlers still have open effect rows, but the work
+    // allowance's credit and lexical linear capability are constrained
+    // here, before the concrete checker accounts for consumption.
+    const PrincipalFuelUse *outer = driver->fuel_uses;
+    Scope *scope = context_scope(s->program, n);
+    for (Binding *b = scope->bindings; b; b = b->next) {
+        if (b->kind != BUDGET_SLOT) continue;
+        Node *fuel = work_allowance_input(b->expression);
+        if (fuel->kind == IDENT) {
+            const FlowBinding *binding = local_binding(bindings, fuel->token);
+            if (!binding || !binding->fuel)
+                error(fuel->token, "budget needs a Fuel or Budget binding");
+            for (const PrincipalFuelUse *use = driver->fuel_uses; use; use = use->outer)
+                if (use->binding == binding)
+                    error(fuel->token, "work allowance '%s' is already active", fuel->token->text);
+            PrincipalFuelUse *use = allocate(sizeof(*use));
+            *use = (PrincipalFuelUse){.binding = binding, .outer = driver->fuel_uses};
+            driver->fuel_uses = use;
+        } else symbolic_fuel_credit(driver, bindings, fuel, depth);
+        type_reason_defer(s->solver, driver->scope.effects, 1u << E_BUDGET);
+    }
     type_effect_add(s->solver, driver->scope.effects, 0, true);
-    return collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
-                        n->a->a, depth + 1, loops);
+    ResultFlow flow = collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
+                                   n->a->a, depth + 1, loops);
+    driver->fuel_uses = outer;
+    return flow;
 }
 
 static ResultFlow symbolic_parallel_scope(void *state, const FlowBinding *bindings, Node *n,

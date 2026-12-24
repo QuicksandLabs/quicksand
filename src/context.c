@@ -147,7 +147,7 @@ static bool constructor(Node *expr, const char *name) {
     return expr && expr->kind == CALL && expr->a->kind == IDENT && is(expr->a->token, name);
 }
 
-static Node *fuel_input(Node *expr) {
+Node *work_allowance_input(Node *expr) {
     if (constructor(expr, "Budget")) {
         Node *arg = expr->b;
         if (!arg || arg->next || !arg->name || !is(arg->name, "fuel"))
@@ -221,7 +221,7 @@ static void validate_provider(Scope *scope, Binding *b) {
             if (i->qualified && i->standard && is(i->alias, "stdio")) i->used = true;
         break;
     case BUDGET_SLOT: {
-        Node *fuel = fuel_input(value);
+        Node *fuel = work_allowance_input(value);
         if (scope->module->defaults == scope && (fuel->kind == IDENT || !literal(fuel->b->a)))
             error(value->token, "a file-level budget needs a literal work allowance");
         break;
@@ -587,18 +587,21 @@ static Ref fresh_credit(Check *s, Node *fuel) {
     return reference(dst, I64);
 }
 
+bool work_allowance_constructor(Module *module, Node *expr) {
+    if (!constructor(expr, "Fuel") && !constructor(expr, "Budget")) return false;
+    Token *name = expr->a->token;
+    return !find_record(module, name) && !lookup_provider(module, name);
+}
+
 bool bind_fuel(Check *s, Node *n) {
     Node *expr = n->b;
-    if (!constructor(expr, "Fuel") && !constructor(expr, "Budget")) return false;
+    if (!work_allowance_constructor(s->module, expr)) return false;
     Token *name = n->a->token;
-    Token *constructor_name = expr->a->token;
-    if (find_record(s->module, constructor_name) || lookup_provider(s->module, constructor_name))
-        return false;
     if (n->a->kind != IDENT || is(name, "_") || n->type || n->mode == 2 || lookup(s, name, false))
         error(name, "fuel needs a new immutable binding");
     if (!n->mode && s->instance->function->explicit_locals)
         error(name, "implicit declaration of '%s', use let", name->text);
-    Node *fuel = fuel_input(expr);
+    Node *fuel = work_allowance_input(expr);
     if (fuel->kind == IDENT) error(fuel->token, "cannot copy a work allowance");
     Ref credit = fresh_credit(s, fuel);
     declare(s, name, credit, true)->fuel = true;
@@ -625,7 +628,7 @@ static void enter_restrictions(Check *s, Scope *scope) {
             continue;
         }
         if (b->kind != BUDGET_SLOT) continue;
-        Node *fuel = fuel_input(b->expression);
+        Node *fuel = work_allowance_input(b->expression);
         if (fuel->kind == IDENT) {
             Token *name = fuel->token;
             Variable *v = lookup(s, name, false);
@@ -878,8 +881,12 @@ void leave_context(Check *s, Token *t, bool loop) {
         exit_guard(s, t, g);
 }
 
+Scope *context_scope(Program *p, Node *n) {
+    return p->contexts->scopes[n->mode];
+}
+
 bool apply_context(Check *s, Node *n) {
-    Scope *scope = s->program->contexts->scopes[n->mode];
+    Scope *scope = context_scope(s->program, n);
     Context *saved = s->context;
     Guard *outer = s->guards;
     Ref count = scheduler_count(s, scope);
