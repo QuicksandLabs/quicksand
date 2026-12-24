@@ -2129,8 +2129,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == STRING_OP && (op->imm & 255) == REPLACE &&
         e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
-        static const size_t whole[] = {rt_replace_whole, rt_replace_whole_target, rt_replace_whole_auto};
-        static const size_t spans[] = {rt_replace_spans, rt_replace_spans_target, rt_replace_spans_auto};
+        static const size_t whole[2][4] = {
+            {rt_replace_whole, rt_replace_whole_target, rt_replace_whole_auto, rt_replace_whole16},
+            {rt_unique_replace_whole, rt_unique_replace_whole_target, rt_unique_replace_whole_auto, rt_unique_replace_whole16}
+        };
+        static const size_t spans[2][4] = {
+            {rt_replace_spans, rt_replace_spans_target, rt_replace_spans_auto, rt_replace_spans16},
+            {rt_unique_replace_spans, rt_unique_replace_spans_target, rt_unique_replace_spans_auto, rt_unique_replace_spans16}
+        };
         int sources[] = {op->a, op->b, op->c};
         bool span = false;
         for (unsigned j = 0; j < 3; ++j) {
@@ -2157,7 +2163,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             runtime_context(e, op);
             address(e, SI, op->dst);
             encode(e, 0x48, 0x89, 0xe2);
-            invoke_helper(e, op, wide ? rt_replace_spans16 : spans[variant]);
+            invoke_helper(e, op, spans[unique_text][wide ? 3 : variant]);
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         } else {
@@ -2166,7 +2172,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             whole_text_pointer(e, DX, op->a);
             whole_text_pointer(e, CX, op->b);
             whole_text_pointer(e, 8, op->c);
-            invoke_helper(e, op, wide ? rt_replace_whole16 : whole[variant]);
+            invoke_helper(e, op, whole[unique_text][wide ? 3 : variant]);
         }
         check(e, op->target);
         return;

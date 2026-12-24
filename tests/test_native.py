@@ -1335,7 +1335,7 @@ consume()
         report = self.command("lower").stdout
         self.assertIn(b"noinline replace3, typed argument frame ABI, whole-text result", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_replace_whole", listing)
+        self.assertTextHelper(b"<rt_replace_whole", listing)
         self.assertNotIn(b"<rt_replace>", listing)
         self.assertEqual(self.command("run", stdin=b"aaaaa\n").stdout, b"xxa a\n")
         self.source("""
@@ -1353,9 +1353,26 @@ consume()
 noinline change(str text) heap(0) { return text.replace("a","aa") }
 match change("a") { err(e) => print(e) ok(v) => print(v) }
 """)
-        self.assertIn(b"<rt_replace_whole", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertTextHelper(b"<rt_replace_whole", self.command("build", "--asm", "--no-cache").stdout)
         self.assertEqual(self.command("run").stdout,b"OutOfMemory\n")
 
+
+    def test_unique_replacement_result_transfer(self):
+        self.source("""
+noinline change(str text, str query, str replacement) {
+    return text.replace(query,replacement)
+}
+noinline relay(str text) { return change(text,"aa","x") }
+print(relay("aaaaa"))
+""")
+        for target in ("--target=v1", "--target=v3"):
+            self.assertEqual(self.command("run",target).stdout,b"xxa\n")
+            report = self.command("lower",target).stdout
+            self.assertGreaterEqual(report.count(b"statically unique result owner"),2)
+            listing = self.command("build","--asm","--no-cache",target).stdout
+            self.assertIn(b"<rt_unique_replace_whole",listing)
+            for helper in (b"<rt_replace_whole", b"<rt_copy_whole_text>", b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,listing)
 
     def test_native_replacement_utf16_span_arguments_and_alias(self):
         self.source("""
@@ -1373,7 +1390,7 @@ consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_replace_spans16>", listing)
+        self.assertTextHelper(b"<rt_replace_spans16>", listing)
         self.assertNotIn(b"<rt_replace16>", listing)
         self.assertEqual(self.command("run", stdin="a𐐨b𐐨\n".encode()).stdout,
                          "abbb|a𐐨b𐐨\n".encode())

@@ -1126,6 +1126,39 @@ static void native_replacements(State *s) {
     rt_drop_whole_text(&replacement);
     assert(!s->heap);
 
+    unsigned char *unique = NULL;
+    assert(rt_unique_clone_native_text(s, &unique, (const unsigned char *)"aaaaa", 5) == OK);
+    whole_text_owner(unique)->references = 23;
+    TextBytes unique_parts[] = {{(uintptr_t)whole_text_chars(unique), 5},
+                                {(uintptr_t)whole_text_chars(unique), 2},
+                                {(uintptr_t)"x", 1}};
+    saved = unique;
+    used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_unique_replace_spans(s, &unique, unique_parts) == ERROR && s->problem == E_MEMORY);
+    assert(unique == saved && s->heap == used && whole_text_owner(unique)->references == 23);
+    rt_catch(s, NULL);
+    *heap_limit(s) = limit;
+    assert(rt_unique_replace_spans(s, &unique, unique_parts) == OK);
+    assert(whole_text_length(unique) == 3 && !memcmp(whole_text_chars(unique), "xxa", 4));
+    whole_text_owner(unique)->references = 23;
+    rt_drop_unique_whole_text(&unique);
+    assert(!s->heap);
+
+    uint16_t wide_parts[] = {0x61, 0xd801, 0xdc28, 0x62, 0xd801, 0xdc28};
+    assert(rt_unique_clone_native_text16(s, &unique, (const unsigned char *)wide_parts, 6) == OK);
+    whole_text_owner(unique)->references = 23;
+    TextBytes unique_wide[] = {{(uintptr_t)whole_text_chars(unique), 6},
+                               {(uintptr_t)whole_text_chars(unique) + 2, 2},
+                               {(uintptr_t)whole_text_chars(unique) + 6, 1}};
+    assert(rt_unique_replace_spans16(s, &unique, unique_wide) == OK);
+    assert(whole_text_length(unique) == 4);
+    for (unsigned j = 0; j < 4; ++j)
+        assert(read_unit16(whole_text_chars(unique) + j * 2) == (j ? 'b' : 'a'));
+    whole_text_owner(unique)->references = 23;
+    rt_drop_unique_whole_text(&unique);
+    assert(!s->heap);
+
     uint32_t random = 17;
     for (unsigned trial = 0; trial < 160; ++trial) {
         unsigned char hay[80], find[24], put[12];

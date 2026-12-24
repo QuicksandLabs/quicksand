@@ -938,14 +938,18 @@ NATIVE_TRIM_PROTO(16)
 #undef NATIVE_TRIM_PROTO
 void rt_keep_trimmed_whole(PackedSlice *dst, unsigned char *header, uintptr_t address, size_t length);
 void rt_keep_trimmed_slice(PackedSlice *dst, const PackedSlice *source, uintptr_t address, size_t length);
-#define NATIVE_REPLACE_PROTO(suffix) \
-int rt_replace_whole##suffix(State *s, unsigned char **dst, unsigned char *text, \
+#define NATIVE_REPLACE_PROTO(prefix, suffix) \
+int rt_##prefix##replace_whole##suffix(State *s, unsigned char **dst, unsigned char *text, \
                              unsigned char *query, unsigned char *replacement); \
-int rt_replace_spans##suffix(State *s, unsigned char **dst, const TextBytes *parts);
-NATIVE_REPLACE_PROTO()
-NATIVE_REPLACE_PROTO(_target)
-NATIVE_REPLACE_PROTO(_auto)
-NATIVE_REPLACE_PROTO(16)
+int rt_##prefix##replace_spans##suffix(State *s, unsigned char **dst, const TextBytes *parts);
+NATIVE_REPLACE_PROTO(, )
+NATIVE_REPLACE_PROTO(, _target)
+NATIVE_REPLACE_PROTO(, _auto)
+NATIVE_REPLACE_PROTO(, 16)
+NATIVE_REPLACE_PROTO(unique_, )
+NATIVE_REPLACE_PROTO(unique_, _target)
+NATIVE_REPLACE_PROTO(unique_, _auto)
+NATIVE_REPLACE_PROTO(unique_, 16)
 #undef NATIVE_REPLACE_PROTO
 int rt_validate_span(State *s, const unsigned char *data, size_t length, Type type);
 int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type);
