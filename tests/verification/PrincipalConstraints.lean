@@ -312,7 +312,7 @@ theorem assignedOutputParallelStore (before : Nat → Prop) (destinations : List
   induction destinations with
   | nil => simp [assignedOutputsAfter]
   | cons destination rest ih =>
-      simp [assignedOutputsAfter, ih, or_assoc, or_left_comm, or_comm, eq_comm]
+      simp [assignedOutputsAfter, ih, or_left_comm, eq_comm]
 
 def assignedOutputOutcome (before target : Nat → Prop) (ok panic : Bool) (output : Nat) : Prop :=
   if panic then before output ∧ ¬ target output else if ok then before output ∨ target output else before output
