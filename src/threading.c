@@ -113,6 +113,8 @@ static void worker_inputs(Instruction *op, Instance *worker, Ref *values) {
 }
 
 Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *options, Ref *values, StackUse *rest) {
+    /* Real and simulated thread entry points have different native ABIs. */
+    context_binding(s, SCHED_SLOT);
     if (worker->active) error(site, "cannot start a worker with an unresolved result");
     check_transfer(site, worker);
     Type type = handle_type(site, worker, stack_borrow(worker, values));
@@ -128,6 +130,7 @@ Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *option
 }
 
 static Ref join_thread(Check *s, Node *n, Token *site) {
+    context_binding(s, SCHED_SLOT);
     if (!n->b || n->b->name || n->b->next) error(site, "join expects one thread handle");
     Ref handle = value(s, n->b->a, UNKNOWN);
     Record *r = record(handle.type);

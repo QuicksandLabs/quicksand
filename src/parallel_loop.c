@@ -282,6 +282,7 @@ void check_parallel(Check *s, Node *n) {
     Token *site = n->token;
     if (s->contract || s->unevaluated || s->comptime_budget)
         error(site, "parallel loop requires a runtime context");
+    context_binding(s, SCHED_SLOT);
     if (restricted_thread(s)) error(site, "a parallel loop cannot cross a scoped allocator, authority or work budget");
     if (stateful_handler(s)) unsupported(site, "a parallel loop under a stateful handler");
     if (s->program->library) unsupported(site, "parallel loops in C exports");

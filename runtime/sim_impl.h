@@ -438,7 +438,11 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
     size_t native_bytes = task_native_bytes(outcome);
 #endif
     if (typed) {
-        if (!words || results != 1 || !entry.typed || !entry.typed->entry || !entry.typed->transfer)
+        if (!words || (results != 1
+#ifdef QS_SIM_NATIVE_OUTCOMES
+            && !(outcome && outcome->success_drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST && results == 2)
+#endif
+            ) || !entry.typed || !entry.typed->entry || !entry.typed->transfer)
             return failure(s, E_DENIED);
         transfer = entry.typed->transfer;
         entry.word = entry.typed->entry;
@@ -532,6 +536,14 @@ int rt_sim_spawn_native_owned_text_outcome_raw(State *s, uint64_t *handle, const
     if (!entry || !entry->entry || !entry->plan || entry->plan->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT)
         return failure(s, E_DENIED);
     ThreadResultEntry result = {(WordEntry)entry->entry, rt_task_transfer_unique_text};
+    return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, layout, stack, true, true, false, entry->plan);
+}
+
+int rt_sim_spawn_native_owned_list_outcome_raw(State *s, uint64_t *handle, const uint64_t *args,
+                                               const NativeDiagnosticEntry *entry, unsigned layout, unsigned stack) {
+    if (!entry || !entry->entry || !entry->plan || entry->plan->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_LIST)
+        return failure(s, E_DENIED);
+    ThreadResultEntry result = {(WordEntry)entry->entry, rt_thread_transfer_unique_list};
     return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, layout, stack, true, true, false, entry->plan);
 }
 #endif
@@ -701,6 +713,18 @@ int rt_sim_thread_start_native_owned_text_outcome_words(State *s, uint64_t *hand
     if (!entry || !entry->entry || !entry->plan || entry->plan->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT)
         return failure(s, E_DENIED);
     ThreadResultEntry result = {(WordEntry)entry->entry, rt_task_transfer_unique_text};
+    return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, (unsigned)layout & ~TASK_WORDS,
+                     (unsigned)limit, true, true, true, entry->plan);
+}
+
+int rt_sim_thread_start_native_owned_list_outcome_words(State *s, uint64_t *handle, const uint64_t *args,
+                                                       const NativeDiagnosticEntry *entry, uint64_t layout,
+                                                       const ThreadOptions *options) {
+    uint64_t limit = sim_thread_limit(s, layout, options);
+    if (!limit) return (int)s->tag;
+    if (!entry || !entry->entry || !entry->plan || entry->plan->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_LIST)
+        return failure(s, E_DENIED);
+    ThreadResultEntry result = {(WordEntry)entry->entry, rt_thread_transfer_unique_list};
     return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, (unsigned)layout & ~TASK_WORDS,
                      (unsigned)limit, true, true, true, entry->plan);
 }

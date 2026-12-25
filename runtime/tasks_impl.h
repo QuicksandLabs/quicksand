@@ -714,7 +714,11 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
     if (!(layout & TASK_STATE)) return failure(s, E_DENIED);
 #endif
 #ifdef QS_TASK_TYPED_DROPS
-    if (result_transfer && (!words || !(layout & TASK_STATE) || results != 1)) return failure(s, E_DENIED);
+    if (result_transfer && (!words || !(layout & TASK_STATE) || (results != 1
+#ifdef QS_TASK_NATIVE_OUTCOMES
+        && !(outcome && outcome->success_drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST && results == 2)
+#endif
+        ))) return failure(s, E_DENIED);
 #endif
     bool frame_bounded = false;
     for (Frame *frame = s->frame; frame && !frame_bounded; frame = frame->parent)
@@ -902,6 +906,13 @@ int rt_task_spawn_native_owned_text_outcome_raw(State *s, uint64_t *handle, cons
     if (!outcome || outcome->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT || outcome->register_result ||
         task_result_count(layout, true) != 1) return failure(s, E_DENIED);
     return spawn_task(s, handle, args, (TaskEntry){.address = entry}, layout, true, rt_task_transfer_unique_text, outcome);
+}
+
+int rt_task_spawn_native_owned_list_outcome_raw(State *s, uint64_t *handle, const uint64_t *args, uintptr_t entry,
+                                               unsigned layout, const NativeDiagnosticPlan *outcome) {
+    if (!outcome || outcome->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_LIST || outcome->register_result ||
+        task_result_count(layout, true) != 2) return failure(s, E_DENIED);
+    return spawn_task(s, handle, args, (TaskEntry){.address = entry}, layout, true, rt_thread_transfer_unique_list, outcome);
 }
 #endif
 

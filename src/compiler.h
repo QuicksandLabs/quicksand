@@ -846,6 +846,7 @@ struct Instance {
     uint64_t outcome_text_borrow_arguments; /* caller owners proved live through local catches */
     bool *outcome_call_owned_text_slots;
     uint64_t outcome_list_take_arguments; /* statically taken scalar-list failure fields */
+    bool outcome_list_result; /* closed native owning scalar-list success with typed failures */
     uint8_t *outcome_call_owned_list_slots;
     bool *outcome_list_borrow_slots;
     int *outcome_local_list_anchors, *outcome_list_borrow_anchors;
@@ -888,12 +889,17 @@ static inline bool native_thread_list_result(const Instance *i) {
     return i->thread_word_packet && i->typed_list_result && i->typed_list_unique_result;
 }
 
+static inline bool native_worker_list_result(const Instance *i) {
+    return (i->task_word_packet || i->thread_word_packet) &&
+           (i->outcome_list_result || (i->typed_list_result && i->typed_list_unique_result));
+}
+
 static inline bool native_thread_owned_result(const Instance *i) {
     return i->typed_text_unique_result || native_thread_list_result(i);
 }
 
 static inline unsigned worker_packet_results(const Instance *i) {
-    if (native_thread_list_result(i)) return 2;
+    if (native_worker_list_result(i)) return 2;
     return (i->task_word_packet || i->thread_word_packet) && (i->result == VOID || i->result == NEVER) ? 0 : (unsigned)i->results;
 }
 

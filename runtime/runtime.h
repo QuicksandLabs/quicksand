@@ -573,6 +573,7 @@ void rt_native_outcome_take_list(State *, PackedList *, unsigned);
 void rt_native_outcome_take_nested_list(State *, PackedList *, unsigned);
 void rt_native_outcome_take_header_list(State *, PackedList *, unsigned);
 int rt_task_spawn_native_owned_text_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
+int rt_task_spawn_native_owned_list_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_await_native_outcome_raw(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *, unsigned);
 int rt_task_spawn_typed_mixed_raw(State *, uint64_t *, Value *, Entry, unsigned);

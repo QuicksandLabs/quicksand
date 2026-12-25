@@ -1115,6 +1115,7 @@ void add_worker(ThreadGroup *group, Instance *worker) {
 }
 
 bool thread_scope(Check *s, Node *n) {
+    context_binding(s, SCHED_SLOT);
     if (restricted_thread(s)) error(n->token, "thread.scope requires unrestricted thread creation");
     ThreadGroup *group = allocate(sizeof(ThreadGroup));
     int slot = slots(s, n->token, 2);

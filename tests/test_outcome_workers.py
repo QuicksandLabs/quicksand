@@ -36,6 +36,65 @@ match thread.join(t) {
 
 
 
+    def test_payload_outlives_its_worker_and_the_joining_frame(self):
+        self.source("""#import <thread>
+struct Bad { str text; list(int) seen; long at }
+noinline list(int) err(Bad | OutOfMemory) panic work(int n) {
+    list(int) xs = [n, n + 1]
+    if n % 2 == 1 { return err(Bad(f"odd {n}", xs, (long) n)) }
+    xs.append(9)
+    return xs
+}
+list(int) err panic both(int a, int b) {
+    x = thread.start(work, a)
+    y = thread.start(work, b)
+    p = thread.join(x)
+    q = thread.join(y)
+    p.append(q[0])
+    return p
+}
+show(int a, int b) {
+    match both(a, b) {
+        ok(v) => print("ok", v)
+        err(Bad e) => print(e.text, e.seen, e.at)
+        err(e) => print("other", e)
+    }
+}
+n = read_int(stdin)
+show(n, 4)
+show(n, 5)
+""")
+        self.outputs({2: "ok [2, 3, 9, 4]\nodd 5 [5, 6] 5\n", 1: "odd 1 [1, 2] 1\nodd 1 [1, 2] 1\n"})
+        self.identical_builds()
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_thread_start_native_outcome_words:", listing)
+        self.assertIn(b"\nrt_thread_transfer_unique_list:", listing)
+
+
+    def test_native_list_success_real_and_simulated(self):
+        self.source("""#import <thread>
+struct Bad { str text; list(int) seen; long at }
+noinline list(int) err(Bad | OutOfMemory) panic work(int n) {
+    list(int) xs = [n, n + 1]
+    if n % 2 == 1 { return err(Bad(f"odd {n}", xs, (long) n)) }
+    xs.append(9)
+    return xs
+}
+void err panic check(int n) {
+    t=thread.start(work,n)
+    match thread.join(t) {
+        ok(v)=> { assert n%2==0; assert v == [n,n+1,9] }
+        err(Bad e)=> { assert n%2==1; assert e.seen == [n,n+1]; assert e.text == f"odd {n}" }
+        err(_)=>assert false
+    }
+}
+test "simulated" (sched=Sim(threads=2)) { check(2); check(1) }
+test "real" { check(2); check(1) }
+""")
+        result = self.command("test")
+        self.assertIn(b"PASS simulated", result.stdout)
+        self.assertIn(b"PASS real", result.stdout)
+
     def test_uncaught_failure_reaches_main_and_the_report(self):
         self.source(self.worker + """int err main() {
     t = thread.start(work, 0)
@@ -497,6 +556,69 @@ show(n, 3)
         self.identical_builds()
 
 
+
+    def test_payload_outlives_its_task_and_scheduler(self):
+        self.source("""#from <sched> import Scheduler
+struct Bad { str text; list(int) seen; long at }
+noinline list(int) err(Bad | OutOfMemory) panic work(int n) {
+    list(int) xs = [n, n + 1]
+    if n % 2 == 1 { return err(Bad(f"odd {n}", xs, (long) n)) }
+    xs.append(9)
+    return xs
+}
+list(int) err panic both(int a, int b) {
+    apply (sched=Scheduler(threads=2)) {
+        x = spawn work(a)
+        y = spawn work(b)
+        q = await y
+        p = await x
+        p.append(q[0])
+        return p
+    }
+}
+show(int a, int b) {
+    match both(a, b) {
+        ok(v) => print("ok", v)
+        err(Bad e) => print(e.text, e.seen, e.at)
+        err(e) => print("other", e)
+        panic(p) => print("panic", p)
+    }
+}
+n = read_int(stdin)
+show(n, 4)
+show(n, 5)
+""")
+        self.outputs({2: "ok [2, 3, 9, 4]\nodd 5 [5, 6] 5\n", 1: "odd 1 [1, 2] 1\nodd 5 [5, 6] 5\n"})
+        self.identical_builds()
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_task_spawn_native_owned_list_outcome_raw:", listing)
+        self.assertIn(b"\nrt_thread_transfer_unique_list:", listing)
+
+
+    def test_native_list_success_real_and_simulated(self):
+        self.source("""#from <sched> import Scheduler
+struct Bad { str text; list(int) seen; long at }
+noinline list(int) err(Bad | OutOfMemory) panic work(int n) {
+    list(int) xs = [n, n + 1]
+    if n % 2 == 1 { return err(Bad(f"odd {n}", xs, (long) n)) }
+    xs.append(9)
+    return xs
+}
+void err panic check(int n) {
+    t=spawn work(n)
+    match await t {
+        ok(v)=> { assert n%2==0; assert v == [n,n+1,9] }
+        err(Bad e)=> { assert n%2==1; assert e.seen == [n,n+1]; assert e.text == f"odd {n}" }
+        err(_)=>assert false
+        panic(_)=>assert false
+    }
+}
+test "simulated" (sched=Sim(threads=2)) { check(2); check(1) }
+test "real" (sched=Scheduler(threads=2)) { check(2); check(1) }
+""")
+        result = self.command("test")
+        self.assertIn(b"PASS simulated", result.stdout)
+        self.assertIn(b"PASS real", result.stdout)
 
     def test_uncaught_failure_reaches_main_and_the_report(self):
         self.source(self.worker + """int err panic main() {

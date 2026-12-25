@@ -2444,6 +2444,7 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
             (!r->record->destroyers || r->record->worker || r->record->callable || r->destroyer_input))
             native_duties = false;
     bool text_result = allow_text && whole_text_return(i);
+    bool list_result = i->outcome_list_result;
     bool self_loop = i->tail_loop && typed_outcome_body(i) && !worker_text_mask(i) &&
                      !text_result && !i->tail_slots;
     bool siblings = i->tail_outcomes && !worker_text_mask(i) && !text_result;
@@ -2456,7 +2457,7 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
         i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || ((i->recursive || i->tail_loop) && !self_loop && !siblings && !recursive_words) ||
         (i->tail_slots && !siblings) || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
-        (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result) ||
+        (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result && !list_result) ||
         value_slots(i->result) != i->results || (i->results > 1 && typed_outcome_body(i)))
         return false;
     int slots = 0;
@@ -2483,7 +2484,7 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
         if (op->op == FINISH && op->a) {
             if (op->split_result || value_slots(op->imm) != i->results ||
                 (text_result ? !string(op->imm) || text_view_type(op->imm) :
-                 !task_word_type(op->imm) || (i->results == 1 && !direct(op)))) return false;
+                 list_result ? !native_outcome_scalar_list((Type)op->imm) : !task_word_type(op->imm) || (i->results == 1 && !direct(op)))) return false;
             result = true;
         }
     }
@@ -2727,7 +2728,13 @@ static TextOrigin *selected_worker_literal_groups(Instance *i) {
 static void select_worker_word_packets(Program *p) {
     if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
     bool pending_test = p->coverage || p->testing;
-    bool simulation_only = pending_test && !p->has_native_task_outcomes;
+    bool native_list_worker = false;
+    for (Instance *i = p->instances; i && !native_list_worker; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if ((op->op == TASK_SPAWN || op->op == THREAD_START) && op->callee->outcome_list_result) {
+                native_list_worker = true; break;
+            }
+    bool simulation_only = pending_test && !p->has_native_task_outcomes && !native_list_worker;
     bool any = false;
     for (Instance *i = p->instances; i && !any; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
@@ -2735,7 +2742,7 @@ static void select_worker_word_packets(Program *p) {
     if (!any) return;
     for (Instance *i = p->instances; i; i = i->next)
         i->compact_visit = (!simulation_only || sim_threads(i)) && !i->typed_register_result &&
-                           (!typed_outcome_return(i) || p->has_native_task_outcomes) &&
+                           (!typed_outcome_return(i) || p->has_native_task_outcomes || native_list_worker) &&
                            scalar_task_worker(i, pending_test, false, !p->coverage || sim_threads(i) || p->has_native_task_outcomes) ? PACKET_CANDIDATE : 0;
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
@@ -2766,7 +2773,7 @@ static void select_worker_word_packets(Program *p) {
             i->typed_arguments = true;
             i->typed_text_arguments = i->immortal_text_arguments = worker_text_mask(i);
             if (whole_text_return(i)) i->typed_text_result = TEXT_HOME_STATIC;
-            else if (i->results > 1 || (i->compact_visit & PACKET_DIRECT)) i->typed_plain_packet = true;
+            else if (!i->outcome_list_result && (i->results > 1 || (i->compact_visit & PACKET_DIRECT))) i->typed_plain_packet = true;
             reset_argument_storage(i);
         }
         i->compact_visit = 0;
@@ -3246,8 +3253,18 @@ static void select_parallel_word_packets(Program *p) {
         }
 }
 
+static void select_outcome_list_success_entries(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next) if (i->outcome_list_result) {
+        i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = true;
+        i->typed_list_borrowed_result = i->typed_plain_packet = i->typed_register_result = i->typed_register_span_result = false;
+        i->typed_register_arguments = 0;
+        reset_argument_storage(i);
+    }
+}
+
 void select_typed_arguments(Program *p) {
     select_typed_arguments_inner(p);
+    select_outcome_list_success_entries(p);
     select_worker_word_packets(p);
     select_parallel_word_packets(p);
     for (Instance *i = p->instances; i; i = i->next) if (i->outcome_text_slots) {
@@ -4345,7 +4362,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             pin_layout(ranges, op->b, 1, true);
             continue;
         }
-        if (op->op == THREAD_JOIN && native_thread_list_result(op->callee)) {
+        if ((op->op == THREAD_JOIN || op->op == TASK_AWAIT) && native_worker_list_result(op->callee)) {
             if (op->dst) {
                 Range *r = &ranges[op->dst];
                 r->list_create = true;
@@ -6078,7 +6095,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                        (op->op == THREAD_JOIN && op->callee->thread_word_packet)) {
                 ranges[op->a].pinned = true;
                 if (op->dst && worker_packet_results(op->callee)) {
-                    if (op->op == THREAD_JOIN && native_thread_list_result(op->callee)) {
+                    if (native_worker_list_result(op->callee)) {
                         ranges[op->dst].pinned = true;
                     } else if (op->callee->typed_text_result) {
                         Range *r = &ranges[op->dst];
@@ -15215,9 +15232,9 @@ void select_native_thread_list_results(Program *p) {
         }
     for (unsigned pass = 0; pass < 8; ++pass) {
         for (Instance *i = p->instances; i; i = i->next)
-            if (native_thread_list_result(i)) i->compact_visit = 0;
+            if (native_thread_list_result(i) && !i->outcome_list_result) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
-            if (native_thread_list_result(i)) {
+            if (native_thread_list_result(i) && !i->outcome_list_result) {
                 Storage *layout = native_list_result_layout(i, p);
                 bool returned = false, valid = layout != NULL;
                 for (Instruction *op = i->first; op; op = op->next)
@@ -15231,11 +15248,11 @@ void select_native_thread_list_results(Program *p) {
             Storage *layout = NULL;
             bool inspected = false;
             for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && native_thread_list_result(r->cleanup)) r->cleanup->compact_visit |= THREAD_LIST_BLOCKED;
+                if (r->cleanup && native_thread_list_result(r->cleanup) && !r->cleanup->outcome_list_result) r->cleanup->compact_visit |= THREAD_LIST_BLOCKED;
             for (Instruction *op = i->first; op; op = op->next)
                 for (size_t j = 0; j < target_count(op); ++j) {
                     Instance *target = target_at(op, j);
-                    if (!native_thread_list_result(target)) continue;
+                    if (!native_thread_list_result(target) || target->outcome_list_result) continue;
                     if (op->op == GROUP_EXIT) continue;
                     if ((op->op != THREAD_START && op->op != THREAD_JOIN) ||
                         op->pins || op->resource || op->dispatch || sim_threads(i)) {
@@ -15257,7 +15274,7 @@ void select_native_thread_list_results(Program *p) {
         }
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
-            if (!native_thread_list_result(i) || (i->compact_visit == THREAD_LIST_SEEN && pass < 7)) continue;
+            if (!native_thread_list_result(i) || i->outcome_list_result || (i->compact_visit == THREAD_LIST_SEEN && pass < 7)) continue;
             i->thread_word_packet = i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = false;
             changed = true;
         }
@@ -17695,9 +17712,26 @@ static void select_outcome_list_takes(Program *p) {
     }
 }
 
+static bool outcome_list_success_edge(Instruction *op) {
+    return (direct_argument_edge(op) || op->op == TASK_AWAIT || op->op == THREAD_JOIN) &&
+        op->callee && op->callee->outcome_list_result && op->dst;
+}
+
+static bool outcome_list_success_signature(Instance *i) {
+    Function *f = i->function;
+    if (!typed_outcome_return(i) || !native_outcome_scalar_list(i->result) || i->results != 1 ||
+        i->receiver_result || i->pointers || i->recursive || i->tail_loop || i->tail_slots || i->directives ||
+        i->pin_slots || i->exported || i->external_variant || i->entry_dispatch || i->external_imports ||
+        i->arguments != f->count || f->receiver || f->rest || f->captures || f->inlining == INLINE_CALL) return false;
+    for (int j = 0; j < i->arguments; ++j)
+        if (!abi_scalar(i->args[j]) || parameter_shape(i,j) || f->params[j].reference) return false;
+    return true;
+}
+
 static void outcome_list_homes(Instance *i) {
-    bool any = i->outcome_call_owned_list_slots != NULL;
+    bool any = i->outcome_call_owned_list_slots != NULL || i->outcome_list_result;
     for (Instruction *op = i->first; op && !any; op = op->next) {
+        if (outcome_list_success_edge(op)) { any = true; break; }
         Type type = typed_outcome_payload(op);
         if ((op->op != FAIL && (op->op != CATCH || !op->dst)) || !type) continue;
         Record *r = record(type);
@@ -17721,6 +17755,19 @@ static void outcome_list_homes(Instance *i) {
         if (op->op == COPY && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c)
             text_origin_link(groups, op->a, op->dst);
     bool marked = mark_outcome_list_groups(i, groups, widths);
+    for (Instruction *op = i->first; op; op = op->next) {
+        int slot = 0;
+        Type type = UNKNOWN;
+        if (i->outcome_list_result && op->op == FINISH && op->a) { slot = op->a; type = i->result; }
+        else if (outcome_list_success_edge(op)) { slot = op->dst; type = op->callee->result; }
+        if (!slot) continue;
+        unsigned width = element_bytes(element(type));
+        int root = text_origin_root(groups, slot);
+        if (widths[root] && widths[root] != width) groups[root].blocked = true;
+        widths[root] = (uint8_t)width;
+        text_origin_mark(groups, slot);
+        marked = true;
+    }
     if (i->outcome_call_owned_list_slots)
         for (int j = i->arguments + 1; j < i->slots; ++j) {
             unsigned width = i->outcome_call_owned_list_slots[j];
@@ -17773,15 +17820,17 @@ static void outcome_list_homes(Instance *i) {
     }
     TextOrigin *dependencies = NULL;
     for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == CLONE && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c &&
-            !(borrowed && text_origin_marked(borrowed, op->a))) {
+        if ((op->op == CLONE && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c &&
+             !(borrowed && text_origin_marked(borrowed, op->a))) || packed_comparison(op)) {
             if (!dependencies) {
                 dependencies = allocate((size_t)i->slots * sizeof(*dependencies));
                 for (int j = 0; j < i->slots; ++j) dependencies[j].parent = j;
                 for (int j = 1; j < i->slots; ++j)
                     text_origin_link(dependencies, j, text_origin_root(groups, j));
             }
-            text_origin_link(dependencies, op->a, op->dst);
+            // A comparison needs the same native scalar span width on
+            // both sides, but does not join their ownership identities.
+            text_origin_link(dependencies, op->a, packed_comparison(op) ? op->b : op->dst);
         }
     if (dependencies) {
         uint8_t *component_width = allocate((size_t)i->slots);
@@ -17827,6 +17876,12 @@ static void outcome_list_homes(Instance *i) {
                 } else if (text_origin_marked(groups, base + j)) groups[base + j].blocked = true;
             continue;
         }
+        if (i->outcome_list_result && op->op == FINISH && a && !dst && !b && !c && input == 1 &&
+            !op->split_result && (!loans || !loans[op->a])) continue;
+        if (outcome_list_success_edge(op) && dst && !a && !b && !c && output == 1) {
+            groups[op->dst].defined = true;
+            continue;
+        }
         if (direct_argument_edge(op) && op->callee->outcome_list_take_arguments &&
             !dst && a && !b && !c) {
             bool valid = true;
@@ -17840,6 +17895,8 @@ static void outcome_list_homes(Instance *i) {
         unsigned width = native_outcome_scalar_list(collection) ? element_bytes(element(collection)) : 0;
         bool dst_width = dst && width && widths[text_origin_root(groups, op->dst)] == width;
         bool source_width = a && width && widths[text_origin_root(groups, op->a)] == width;
+        if (!dst && a && b && !c && source_width && packed_comparison(op) &&
+            widths[text_origin_root(groups, op->b)] == width) continue;
         if (op->op == CLONE && dst_width && !a && !b && !c && borrowed &&
             text_origin_marked(borrowed, op->a)) {
             groups[op->dst].defined = true;
@@ -17902,11 +17959,23 @@ static void outcome_list_homes(Instance *i) {
 
 void select_native_outcome_list_homes(Program *program) {
     if (!program->has_native_managed_outcomes) return;
+    for (Instance *i = program->instances; i; i = i->next)
+        i->outcome_list_result = outcome_list_success_signature(i);
+    for (Instance *i = program->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            for (size_t k = 0; k < target_count(op); ++k) {
+                Instance *target = target_at(op, k);
+                if (!target->outcome_list_result) continue;
+                if (!(direct_argument_edge(op) || op->op == TASK_AWAIT || op->op == THREAD_JOIN ||
+                      op->op == TASK_SPAWN || op->op == THREAD_START || op->op == SCHED_CLOSE || op->op == GROUP_EXIT))
+                    unsupported(op->token, "typed scalar-list result needs a closed native call edge");
+            }
     select_outcome_list_takes(program);
     for (Instance *i = program->instances; i; i = i->next) outcome_list_homes(i);
 }
 
 void select_native_outcome_list_entries(Program *p) {
+    select_outcome_list_success_entries(p);
     for (Instance *i = p->instances; i; i = i->next)
         if (i->outcome_list_take_arguments) {
             i->typed_arguments = true;

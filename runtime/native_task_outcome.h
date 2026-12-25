@@ -30,6 +30,8 @@ static inline TaskResultTransfer native_worker_transfer(const NativeDiagnosticPl
 
 static inline __attribute__((always_inline)) bool native_task_plan_valid(const NativeDiagnosticPlan *plan, unsigned results) {
     if (!plan) return false;
+    if (plan->success_drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST)
+        return !plan->register_result && results == 2 && (plan->success_type & LIST);
     if (!plan->register_result) return true;
     Type type = plan->success_type;
     return plan->payload_bytes <= WHOLE_SLOT_SIZE &&

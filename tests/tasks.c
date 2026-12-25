@@ -686,6 +686,26 @@ static unsigned native_owned_list_worker(State *s, uint64_t *out, const uint64_t
     return OUTCOME_ERROR_TAG;
 }
 
+static unsigned native_list_success_worker(State *s, uint64_t *out, const uint64_t *args,
+                                          uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
+    (void)unused;
+    (void)secondary;
+    PackedList list = {0};
+    if (rt_new_unique_packed(s, &list, LIST | I32)) return s->tag;
+    if (rt_push_unique_packed(s, &list, args[0], LIST | I32) ||
+        rt_push_unique_packed(s, &list, args[0] + 1, LIST | I32)) {
+        rt_drop_unique_packed(&list);
+        return s->tag;
+    }
+    if (args[0] & 1) {
+        __builtin_memcpy(payload, &list, sizeof(list));
+        __builtin_memcpy(payload + sizeof(list), args, WHOLE_SLOT_SIZE);
+        return OUTCOME_ERROR_TAG;
+    }
+    __builtin_memcpy(out, &list, sizeof(list));
+    return OUTCOME_OK_TAG;
+}
+
 static unsigned native_owned_nested_list_worker(State *s, uint64_t *out, const uint64_t *args,
                                                uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
@@ -926,6 +946,41 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
         rt_catch_discard(s);
     }
     assert(s->tasks && s->frame->duties == node);
+    owned->success_type = LIST | I32;
+    owned->success_drop_kind = NATIVE_DIAGNOSTIC_DROP_LIST;
+    unsigned list_layout = (2u << 16) | 1u | TASK_STATE | TASK_LAYOUT_REASON_VALUES;
+    for (unsigned j = 0; j < 32; ++j) {
+        uint64_t arg = j + 100;
+        assert(!rt_task_spawn_native_owned_list_outcome_raw(s, &handle, &arg, (uintptr_t)native_list_success_worker, list_layout, owned));
+        PackedList destination = {0};
+        assert(!rt_new_unique_packed(s, &destination, LIST | I32));
+        assert(!rt_push_unique_packed(s, &destination, UINT64_MAX, LIST | I32));
+        Allocation *original = destination.allocation;
+        int status = rt_task_await_native_outcome_raw(s, (uint64_t *)(void *)&destination, &handle, &list_output, 2);
+        assert(!handle);
+        if (j & 1u) {
+            assert(status == ERROR && destination.allocation == original && destination.length == 1);
+            PackedList failure = {0};
+            rt_native_outcome_take_list(s, &failure, 0);
+            assert(failure.allocation && failure.length == 2);
+            int32_t values[2];
+            __builtin_memcpy(values, failure.allocation->data, sizeof(values));
+            assert(values[0] == (int32_t)arg && values[1] == (int32_t)(arg + 1));
+            rt_drop_unique_packed(&failure);
+            rt_catch_discard(s);
+        } else {
+            assert(status == OK && destination.allocation && destination.allocation != original && destination.length == 2);
+            int32_t values[2];
+            __builtin_memcpy(values, destination.allocation->data, sizeof(values));
+            assert(values[0] == (int32_t)arg && values[1] == (int32_t)(arg + 1));
+        }
+        rt_drop_unique_packed(&destination);
+    }
+    uint64_t discard_arg = 200;
+    assert(!rt_task_spawn_native_owned_list_outcome_raw(s, &handle, &discard_arg, (uintptr_t)native_list_success_worker, list_layout, owned));
+    assert(rt_task_await_native_outcome_raw(s, NULL, &handle, &list_output, 2) == OK && !handle);
+    owned->success_type = VOID;
+    owned->success_drop_kind = NATIVE_DIAGNOSTIC_DROP_NONE;
     owned->alternatives[0].payload_type = 261;
     fields[0].drop_kind = NATIVE_DIAGNOSTIC_DROP_NESTED_LIST;
     for (unsigned j = 0; j < 64; ++j) {
