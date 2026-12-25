@@ -468,7 +468,7 @@ struct Instruction {
     uint64_t outcome_local_loans; // compile-time borrowed fields of a locally caught FAIL
     bool native_static_reason; /* closed immortal diagnostic header */
     bool native_text_last_use; /* nonadjacent native ownership move after sole-use proof */
-    bool native_outcome_list_owner;
+    bool native_outcome_list_owner, native_outcome_row_slice;
     uint8_t native_header_slice_source, native_header_slice_result;
     bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed, native_thread_whole_span;
     union {
@@ -849,15 +849,15 @@ struct Instance {
     uint64_t tail_text_cells; /* component-wide typed exchange owner cells */
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
-    uint64_t typed_header_arguments;
+    uint64_t typed_header_arguments, typed_row_arguments;
     uint64_t typed_list_take_arguments; /* static transfer of a private native list home */
     uint64_t typed_text_take_arguments; /* private header owners moved after frame entry */
     uint64_t outcome_text_borrow_arguments; /* caller owners proved live through local catches */
     bool *outcome_call_owned_text_slots;
-    uint64_t outcome_list_take_arguments; /* statically taken scalar-list failure fields */
+    uint64_t outcome_list_take_arguments, outcome_scalar_range_arguments; /* statically taken scalar-list failure fields */
     bool outcome_list_result; /* closed native owning scalar-list success with typed failures */
     uint8_t outcome_header_result; /* static, owning or fixed-literal native header success */
-    uint8_t *outcome_call_owned_list_slots;
+    uint8_t *outcome_call_list_slots;
     bool *outcome_list_borrow_slots;
     int *outcome_local_list_anchors, *outcome_list_borrow_anchors;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
@@ -868,6 +868,7 @@ struct Instance {
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage, *row_plan;
+    const char **outcome_row_sources; /* compiler-only source packet row layouts */
     int *whole_text_borrows;
     struct WholeTextLoanPlan *whole_text_plan;
     bool *worker_owned_text_slots, *worker_borrowed_text_slots;
@@ -981,7 +982,7 @@ static inline bool typed_result_packet(const Instance *i) {
 }
 
 static inline uint64_t typed_pair_arguments(Instance *i) {
-    return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments | i->typed_list_take_arguments, i->typed_text_spans) | i->typed_header_arguments;
+    return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments | i->typed_list_take_arguments, i->typed_text_spans) | i->typed_header_arguments | i->typed_row_arguments;
 }
 
 static inline bool native_thread_span_packet(const Instance *i) {
@@ -998,6 +999,14 @@ static inline size_t thread_packet_words(Instance *i) {
 
 static inline bool typed_header_argument(Instance *i,int index) {
     return i->typed_arguments && (unsigned)index<64 && (i->typed_header_arguments & (UINT64_C(1)<<index));
+}
+
+static inline bool typed_row_argument(Instance *i,int index) {
+    return i->typed_arguments && (unsigned)index<64 && (i->typed_row_arguments & (UINT64_C(1)<<index));
+}
+
+static inline bool typed_owner_pair_argument(Instance *i,int index) {
+    return typed_header_argument(i,index) || typed_row_argument(i,index);
 }
 
 static inline bool typed_list_argument(Instance *i, int index) {

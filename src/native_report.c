@@ -571,7 +571,9 @@ void native_report(Program *p, Instance *i) {
             else if (op->op == ROW_EXTEND) name = "extend native unique rows";
         }
 
-        if (op->row_slice_plan == SLICE_COPY) name = "16-byte independent native row snapshot, source layout preserved";
+        if (op->native_header_slice_source) name = "16-byte independent native header-list range snapshot";
+        if (op->native_outcome_row_slice) name = "16-byte independent native row snapshot, typed header layout";
+        else if (op->row_slice_plan == SLICE_COPY) name = "16-byte independent native row snapshot, source layout preserved";
         else if (op->row_slice_plan == SLICE_BORROW) name = row_anchor_home(i->storage[op->dst]) ?
             "16-byte source-anchored split-row slice, logical first and count" : "native AoS row slice pointer and length";
         if (op->native_owner_move && op->op!=VIEW) name = "move private row sort buffer without retain";
@@ -606,6 +608,10 @@ void native_report(Program *p, Instance *i) {
             name = op->nested_extension_plan == NESTED_EXTENSION_CELL ? "borrow native nested child-cell address" :
                    i->storage[op->dst].unique_owner ? "take last-use native nested scalar-list owner" :
                    "borrow native nested scalar-list span";
+        if (op->op==NEW_LIST && i->storage && i->storage[op->dst].header_list_home)
+            name="16-byte native whole-header list, static destruction layout";
+        if (op->op==APPEND && i->storage && i->storage[op->dst].header_list_home)
+            name="append native whole-header pointer, statically selected transfer";
         if (op->op == INSERT && i->storage && i->storage[op->dst].header_list_home)
             name = "insert native string-header cell without retaining";
         if (op->op == SORT && i->storage && i->storage[op->dst].header_list_home)

@@ -816,6 +816,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_fixed_arguments = instance->typed_fixed_arguments;
     body->typed_table_arguments = instance->typed_table_arguments;
     body->typed_header_arguments = instance->typed_header_arguments;
+    body->typed_row_arguments = instance->typed_row_arguments;
     body->outcome_header_result = instance->outcome_header_result;
     body->sizes = instance->sizes;
     body->typed_list_result = instance->typed_list_result;

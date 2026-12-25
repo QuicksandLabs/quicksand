@@ -2257,6 +2257,36 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (op->op==VIEW && op->native_outcome_row_slice && op->row_slice_plan==SLICE_COPY) {
+        Storage source=e->function->storage[op->a], destination=e->function->storage[op->dst];
+        if (!native_row_home(source) || row_span_home(source) || !unique_row_home(destination) ||
+            e->temporary_stack || e->function->call_stack_bytes<32)
+            fatal("native typed row range escaped its static packet");
+        adjust_frame(e,32,true);
+        e->temporary_stack=32;
+        for (int j=0;j<2;++j) {
+            load_scalar(e,AX,op->b+j);
+            encode(e,0x48,0x89);
+            address_bytes(e,SP,AX,(unsigned)j*8);
+        }
+        if (op->reasons) location(e,op->token);
+        runtime_context(e,op);
+        row_literal_data(e,(const char *)native_row_layout(source));
+        encode(e,0x48,0x89);
+        address_bytes(e,SP,DX,16);
+        row_literal_data(e,(const char *)native_row_layout(destination));
+        encode(e,0x48,0x89);
+        address_bytes(e,SP,DX,24);
+        address(e,SI,op->dst);
+        address(e,DX,op->a);
+        encode(e,0x48,0x89,0xe1);
+        load_constant(e,8,(unsigned)op->imm);
+        invoke_helper(e,op,rt_snapshot_native_header_rows);
+        adjust_frame(e,32,false);
+        e->temporary_stack=0;
+        if (op->reasons) check(e,op->target);
+        return;
+    }
     if (op->op == VIEW && op->row_slice_plan) {
         Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
         bool copy = op->row_slice_plan == SLICE_COPY, parent_span = row_span_home(source);
@@ -2895,9 +2925,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == COPY && e->function->storage[op->dst].borrowed_list &&
         native_row_home(e->function->storage[op->dst])) {
-        if (!unique_row_home(e->function->storage[op->a]) &&
-            !(row_span_home(e->function->storage[op->a]) && row_span_home(e->function->storage[op->dst])))
-            fatal("row loan requires proven local owner or stable span");
+        Storage source=e->function->storage[op->a], destination=e->function->storage[op->dst];
+        if (!native_row_home(source) ||
+            (!unique_row_home(source) && row_span_home(source)!=row_span_home(destination)))
+            fatal("row loan requires proven native owner or stable packet");
         unsigned src = displacement(e, op->a), dst = displacement(e, op->dst);
         frame_access(e, 0x8b, AX, src);
         frame_access(e, 0x8b, DX, src + 8);
@@ -5285,8 +5316,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 for (int j = 0; j < op->callee->arguments; ++j) {
                     int slot = op->a + j;
                     unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(op->callee), (size_t)j);
-                    if (typed_header_argument(op->callee,j)) {
-                        if (!e->function->storage[slot].header_list_home) fatal("native header list argument lacks a proven packet");
+                    if (typed_owner_pair_argument(op->callee,j)) {
+                        Storage source_home=e->function->storage[slot];
+                        if (typed_header_argument(op->callee,j) ? !source_home.header_list_home : !native_row_home(source_home))
+                            fatal("native collection argument lacks a proven packet");
                         unsigned source=displacement(e,slot);
                         frame_access(e,0x8b,AX,source);
                         frame_access(e,0x8b,DX,source+WHOLE_SLOT_SIZE);
@@ -5747,7 +5780,7 @@ static void typed_register_homes(Encoder *e, Instance *i) {
         size_t word = typed_argument_packet_word(pairs, (size_t)j - 1);
         if (word >= i->typed_register_arguments) fatal("invalid typed register home");
         unsigned src = incoming[word];
-        if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1) || typed_header_argument(i,j-1)) {
+        if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1) || typed_owner_pair_argument(i,j-1)) {
             frame_access(e, 0x89, src, displacement(e, j));
             if (!typed_fixed_argument(i, j - 1)) {
                 if (word + 1 >= i->typed_register_arguments) fatal("invalid typed register span");
@@ -5984,7 +6017,7 @@ static void function(Encoder *e, Instance *i) {
                 if (slot.length_reg) move_scalar(e, slot.length_reg, CX, false);
                 continue;
             }
-            if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1) || typed_header_argument(i,j-1)) {
+            if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1) || typed_owner_pair_argument(i,j-1)) {
                 encode(e, 0x48, 0x8b);
                 address_bytes(e, base, AX, offset);
                 frame_access(e, 0x89, AX, displacement(e, j));

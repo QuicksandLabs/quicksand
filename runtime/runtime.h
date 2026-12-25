@@ -952,6 +952,7 @@ void rt_drop_native_header_rows(PackedList *, const RowLayout *);
 void rt_move_native_header_rows(PackedList *, PackedList *, const RowLayout *);
 int rt_new_native_header_rows(State *, PackedList *, const RowLayout *, size_t);
 int rt_clone_native_header_rows(State *, PackedList *, const PackedList *, const RowLayout *);
+int rt_snapshot_native_header_rows(State *, PackedList *, const PackedList *, const uint64_t *, unsigned);
 
 int rt_extend_unique_rows(State *, PackedList *, const PackedList *, const RowLayout *, const RowLayout *);
 int rt_new_unique_order(State *, PackedList *, const PackedList *, unsigned);

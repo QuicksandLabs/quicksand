@@ -1185,6 +1185,34 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->typed_text_spans, sizeof(i->typed_text_spans));
     hash_bytes(&h, &i->typed_list_arguments, sizeof(i->typed_list_arguments));
     hash_bytes(&h, &i->typed_list_take_arguments, sizeof(i->typed_list_take_arguments));
+    if (i->typed_header_arguments || i->typed_row_arguments || i->outcome_header_result) {
+        hash_string(&h,"native-collection-owner-packet");
+        hash_bytes(&h,&i->typed_header_arguments,sizeof(i->typed_header_arguments));
+        hash_bytes(&h,&i->typed_row_arguments,sizeof(i->typed_row_arguments));
+        hash_bytes(&h,&i->outcome_header_result,sizeof(i->outcome_header_result));
+    }
+    if (p->has_native_managed_outcomes) {
+        OutcomeRow row=i->outcome_result.count ? i->outcome_result : f->outcome_row;
+        for (size_t k=0;k<row.count;++k) {
+            Record *r=record(row.items[k].payload);
+            if (!r || !r->outcome_text) continue;
+            for (int j=0;j<r->slots;++j) {
+                if (native_outcome_row_list(r->flat[j])) {
+                    Record *item=record(element(r->flat[j]));
+                    const RowLayout *layout=(const RowLayout *)item->outcome_row_layout;
+                    if (layout) {
+                        hash_string(&h,"native-outcome-row-layout");
+                        hash_bytes(&h,&j,sizeof(j));
+                        hash_field(&h,layout,row_layout_size(layout->count,layout->slots));
+                    }
+                } else if (native_header_list_type(r->flat[j])) {
+                    unsigned modes[]={(unsigned)j,native_outcome_text_mode(r->type,j),native_outcome_header_literal(r->type,j)};
+                    hash_string(&h,"native-outcome-header-layout");
+                    hash_bytes(&h,modes,sizeof(modes));
+                }
+            }
+        }
+    }
     if (i->typed_table_arguments) {
         hash_string(&h, "borrowed-native-table-arguments");
         hash_bytes(&h, &i->typed_table_arguments, sizeof(i->typed_table_arguments));
@@ -1274,10 +1302,18 @@ static void instance_key(Program *p, Instance *i) {
     hash_bytes(&h, &p->library, sizeof(p->library));
     hash_bytes(&h, &p->proof_budget, sizeof(p->proof_budget));
     hash_bytes(&h, &p->written_budget, sizeof(p->written_budget));
+    if (i->row_plan)
+        for (int j=1;j<i->slots;++j) if (native_row_home(i->row_plan[j])) {
+            const RowLayout *layout=native_row_layout(i->row_plan[j]);
+            unsigned slot[]={(unsigned)j,i->row_plan[j].borrowed_list,i->row_plan[j].slice_home};
+            hash_string(&h,"native-row-packet-layout");
+            hash_bytes(&h,slot,sizeof(slot));
+            hash_field(&h,layout,row_layout_size(layout->count,layout->slots));
+        }
     if (i->outcome_header_slots)
-        for (int j=1;j<i->slots;++j) if (i->outcome_header_slots[j]>=HEADER_PATTERN_BASE) {
+        for (int j=1;j<i->slots;++j) if (i->outcome_header_slots[j]) {
             unsigned pattern[]={ (unsigned)j,i->outcome_header_slots[j] };
-            hash_string(&h,"static-literal-header-list-position");
+            hash_string(&h,"native-header-list-slot-mode");
             hash_bytes(&h,pattern,sizeof(pattern));
         }
     bool unlocated = i->function->syntax->independent && !i->lowered && !i->reason_mask &&
@@ -1285,8 +1321,13 @@ static void instance_key(Program *p, Instance *i) {
     unsigned index = 0;
     for (Instruction *op = i->first; op; op = op->next, ++index) {
         if (!op->native || op->reasons || op->inactive || op->target || op->callee) unlocated = false;
+        if (op->native_header_slice_source) {
+            unsigned range[]={index,op->native_header_slice_source,op->native_header_slice_result};
+            hash_string(&h,"native-header-snapshot-mode");
+            hash_bytes(&h,range,sizeof(range));
+        }
         if (op->row_slice_plan) {
-            unsigned slice[] = {index, op->row_slice_plan, op->dst, op->a};
+            unsigned slice[] = {index, op->row_slice_plan, op->dst, op->a,op->native_outcome_row_slice};
             hash_string(&h, "native-row-slice");
             hash_bytes(&h, slice, sizeof(slice));
         }

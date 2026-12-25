@@ -5263,6 +5263,38 @@ static void unique_owned_header_rows(State *s,unsigned block) {
     assert(rt_clone_native_header_rows(s,&clone,&rows,layout)==ERROR && clone.allocation==before && s->heap==used);
     rt_catch_discard(s);
     s->limit=MAX_HEAP;
+    // The independent tail uses exactly the same packed columns, but its
+    // static literal has moved from row one to row zero.
+    _Alignas(RowLayout) unsigned char snapshot_metadata[sizeof(metadata)];
+    memcpy(snapshot_metadata,metadata,sizeof(metadata));
+    RowLayout *snapshot_layout=(RowLayout *)(void *)snapshot_metadata;
+    RowLeaf *snapshot_leaves=(RowLeaf *)(void *)(snapshot_layout->columns+3);
+    snapshot_leaves[1].shape=NATIVE_ROW_HEADER_OWNER|1u;
+    PackedList tail={0};
+    uint64_t packet[]={1,0,(uintptr_t)layout,(uintptr_t)snapshot_layout};
+    assert(!rt_snapshot_native_header_rows(s,&tail,&rows,packet,LIST|OMIT_END));
+    assert(tail.length==2);
+    uint64_t first[3], second[3], source_first[3], source_second[3];
+    assert(!rt_read_unique_row(s,first,&tail,0,snapshot_layout,0));
+    assert(!rt_read_unique_row(s,second,&tail,1,snapshot_layout,0));
+    assert(!rt_read_unique_row(s,source_first,&rows,1,layout,0));
+    assert(!rt_read_unique_row(s,source_second,&rows,2,layout,0));
+    assert(first[0]==1 && second[0]==2 && first[1]==source_first[1] &&
+           second[1]!=source_second[1] && first[2]!=source_first[2] && second[2]!=source_second[2]);
+    assert(!memcmp((void *)(uintptr_t)second[1],(void *)(uintptr_t)source_second[1],TEXT_PREFIX+1));
+    assert(!memcmp((void *)(uintptr_t)first[2],(void *)(uintptr_t)source_first[2],TEXT_PREFIX+2));
+    used=s->heap;
+    Allocation *held_tail=tail.allocation;
+    for (unsigned stage=0;stage<3;++stage) {
+        size_t extra=stage ? allocated_bytes(tail.allocation) : 0;
+        if (stage==2) extra+=allocated_bytes(whole_text_owner((unsigned char *)(uintptr_t)second[1]));
+        s->limit=used+extra;
+        assert(rt_snapshot_native_header_rows(s,&tail,&rows,packet,LIST|OMIT_END)==ERROR &&
+               tail.allocation==held_tail && tail.length==2 && rows.length==3 && s->heap==used);
+        rt_catch_discard(s);
+    }
+    s->limit=MAX_HEAP;
+    rt_drop_native_header_rows(&tail,snapshot_layout);
     rt_move_native_header_rows(&clone,&rows,layout);
     assert(!rows.allocation && !rows.length && clone.length==3);
     rt_drop_native_header_rows(&clone,layout);

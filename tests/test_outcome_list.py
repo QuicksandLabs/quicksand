@@ -146,6 +146,91 @@ test "header range snapshot" {
         self.assertIn(b"PASS header range snapshot", self.command("test").stdout)
         self.assertIn(b"err.Bad 1 exercised", self.command("cover").stdout)
 
+    def test_slices_and_arrays_become_independent_lists(self):
+        self.source("""struct Part { int id; str name }
+struct Bad { list(int) a; list(str) b; list(Part) c; list(int) d }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(int) xs, list(str) ts, list(Part) ps, int n) {
+    int four[4] = [n, 20, 30, 40]
+    if n > 3 { err(Bad(xs[1:], ts[:1], ps[1:], four)) }
+    return n
+}
+n = read_int(stdin)
+xs = [1, 2, n]
+ps = [Part(1, "p" + str(n)), Part(2, "q"), Part(n, "r" + str(n))]
+match check(xs, ["x" + str(n), "y"], ps, n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => {
+        xs[1] = 50
+        ps[1].name = "changed"
+        print(b.a, b.b, b.d, xs)
+        for p in b.c { print(p.id, p.name) }
+    }
+    err(e) => print(e)
+}
+print(ps[1].name)
+""")
+        self.outputs({3: "ok 3\nq\n", 7: "[2, 7] [x7] [7, 20, 30, 40] [1, 50, 7]\n2 q\n7 r7\nchanged\n"})
+
+    def test_row_range_native_physical_layout_and_caller_cache(self):
+        source = """struct Part { int id; str name }
+struct Bad { list(int) a; list(str) b; list(Part) c; list(int) d }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(int) xs, list(str) ts, list(Part) ps, int n) {
+    int four[4] = [n, 20, 30, 40]
+    if n > 3 { err(Bad(xs[1:], ts[:1], ps[1:], four)) }
+    return n
+}
+n = read_int(stdin)
+xs = [1, 2, n]
+ps = [Part(1, "p" + str(n)), Part(2, "q"), Part(n, "r" + str(n))]
+match check(xs, ["x" + str(n), "y"], ps, n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => {
+        xs[1] = 50
+        ps[1].name = "changed"
+        print(b.a, b.b, b.d, xs)
+        for p in b.c { print(p.id, p.name) }
+    }
+    err(e) => print(e)
+}
+print(ps[1].name)
+"""
+        for policy in ("aos","soa","aosoa(8)"):
+            with self.subTest(policy=policy):
+                self.source(source.replace("ps = [", policy+" list(Part) ps = ["))
+                self.outputs({7: "[2, 7] [x7] [7, 20, 30, 40] [1, 50, 7]\n2 q\n7 r7\nchanged\n"})
+                listing=self.command("build","--asm","--no-cache").stdout
+                for helper in (b"rt_snapshot_native_header_rows",b"rt_snapshot_owned_headers",b"rt_snapshot_unique_span"):
+                    self.assertIn(b"\n"+helper+b":",listing)
+                for helper in (b"rt_copy",b"rt_clone",b"rt_view_words",b"rt_copy_packed",
+                               b"rt_drop_packed",b"rt_new_packed",b"rt_push_packed",b"rt_set_packed"):
+                    self.assertNotIn(b"\n"+helper+b":",listing)
+                self.identical_builds()
+        # Only the caller changes. Its fixed literal is now before the
+        # escaping range, so both the native source and the nominal
+        # result descriptor must be re-proved and cache-invalidated.
+        changed=source.replace('Part(1, "p" + str(n)), Part(2, "q")',
+                               'Part(1, "q"), Part(2, "p" + str(n))')
+        changed=changed.replace('ps[1].name = "changed"', 'ps[0].name = "changed"').replace('print(ps[1].name)','print(ps[0].name)')
+        self.source(changed)
+        self.outputs({7:"[2, 7] [x7] [7, 20, 30, 40] [1, 50, 7]\n2 p7\n7 r7\nchanged\n"})
+        self.identical_builds()
+
+    def test_header_snapshot_static_heap_proof_cannot_ignore_child_allocations(self):
+        self.reject("""struct Bad { list(str) items }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(str) ts, int n) heap(0, static) {
+    if n > 3 { err(Bad(ts[1:])) }
+    return n
+}
+n=read_int(stdin)
+ts=["x"+str(n),"literal","y"+str(n)]
+match check(ts,n) {
+    ok(v)=>print("ok",v)
+    err(Bad b)=>print(b.items)
+    err(e)=>print(e)
+}
+print(ts)
+""", "cannot prove heap(0, static)")
+
     def test_empty_lists_stay_usable(self):
         self.source("""struct Part { int id; str name }
 struct Bad { list(Part) parts; list(int) xs; list(str) ts; int n }

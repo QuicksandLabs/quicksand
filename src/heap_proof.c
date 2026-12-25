@@ -3,6 +3,7 @@
 #include "heap_layout.h"
 #include "table_layout.h"
 #include "slice_bound.h"
+#include "outcome_text_origin.h"
 #include <string.h>
 
 enum { GLOBAL = 1, POOL = 2, ARENA = 4, PROOF_BYTES = 32 << 20 };
@@ -819,8 +820,17 @@ static bool transfer(Proof *p, Instruction *op) {
         // A compiler-selected owning snapshot allocates at formation.
         // The old generic retained view did not; do not undercount the
         // live source and independent payload in static heap ceilings.
-        if (op->row_slice_plan == SLICE_COPY)
+        if (op->native_header_slice_source) {
+            // Dynamic whole headers have independent child allocations.
+            // A bound on the outer list length alone does not bound them.
+            if (op->native_header_slice_source!=OUTCOME_TEXT_STATIC || !a->extent) return false;
+            return make_list(p,dst,a->extent-1,sizeof(uintptr_t),true);
+        }
+        if (op->row_slice_plan == SLICE_COPY) {
+            if (op->native_outcome_row_slice && p->instance->storage &&
+                native_row_owns_headers(native_row_layout(p->instance->storage[op->a]))) return false;
             return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true, plain_row_slot(p, op->dst));
+        }
         if (op->slice_plan == SLICE_COPY) {
             if (!a->extent || op->b<=0 || (unsigned)op->b>=p->count-1) return false;
             Slot lo=p->slots[op->b],hi=p->slots[op->b+1];

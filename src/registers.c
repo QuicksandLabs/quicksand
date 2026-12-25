@@ -2075,8 +2075,9 @@ static bool frame_argument_types(Instance *i) {
     uint64_t whole = 0, lists = 0;
     for (int j = 0; j < i->function->count; ++j) {
         Type type = i->args[j];
-        if (abi_scalar(type) || (slots<64 && native_header_list_type(type) &&
-            (i->typed_header_arguments & (UINT64_C(1)<<slots)))) {
+        if (abi_scalar(type) || (slots<64 &&
+            ((native_header_list_type(type) && (i->typed_header_arguments & (UINT64_C(1)<<slots))) ||
+             (native_outcome_row_list(type) && (i->typed_row_arguments & (UINT64_C(1)<<slots)))))) {
             ++slots;
             continue;
         }
@@ -3278,11 +3279,15 @@ static void select_outcome_list_success_entries(Program *p) {
         i->typed_register_arguments = 0;
         reset_argument_storage(i);
     }
-    for (Instance *i=p->instances;i;i=i->next) if (i->typed_header_arguments) {
-        for (int j=0;j<i->arguments;++j)
-            if (native_outcome_scalar_list(packet_argument_type(i,j)) &&
-                !(i->typed_list_arguments & (UINT64_C(1)<<j)))
-                unsupported(i->function->name,"native header-list call lacks a proven scalar-list argument");
+    for (Instance *i=p->instances;i;i=i->next) if (i->typed_header_arguments || i->typed_row_arguments) {
+        for (int j=0;j<i->arguments;++j) {
+            Type type=packet_argument_type(i,j);
+            uint64_t bit=UINT64_C(1)<<j;
+            if ((native_outcome_scalar_list(type) && !(i->typed_list_arguments & bit)) ||
+                (native_outcome_row_list(type) && !(i->typed_row_arguments & bit)) ||
+                (native_header_list_type(type) && !(i->typed_header_arguments & bit)))
+                unsupported(i->function->name,"native collection call lacks a proven argument packet");
+        }
         i->typed_arguments=true;
         i->typed_register_arguments=0;
         reset_argument_storage(i);
@@ -6178,7 +6183,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         text_slot_width(fn, ranges, op->a + j, (unsigned)text_width(packet_argument_type(op->callee, j)));
                     }
                     else if (typed_list_argument(op->callee, j) || typed_table_argument(op->callee, j) ||
-                             typed_header_argument(op->callee,j)) ranges[op->a + j].pinned = true;
+                             typed_owner_pair_argument(op->callee,j)) ranges[op->a + j].pinned = true;
                     else touch(&ranges[op->a + j], pc, block, weight, false);
                 }
                 if (op->native_product_forward) {
@@ -6230,7 +6235,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if ((whole_owner || (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->a])) &&
                        op->op == FINISH && fn->typed_text_result && op->a) {
                 ranges[op->a].text_use = true;
-            } else if (whole_text && ((op->op == VIEW && !op->native_header_slice_source) || text_trim_shape(op))) {
+            } else if (whole_text && ((op->op == VIEW && !op->native_header_slice_source && !op->native_outcome_row_slice) || text_trim_shape(op))) {
                 if (ranges[op->dst].text_view) {
                     ranges[op->dst].text_use = ranges[op->a].text_use = true;
                     if (ranges[op->dst].text_slice) {
@@ -6311,7 +6316,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == VIEW && op->row_slice_plan) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
                 for (int j = 0; j < 2; ++j) touch(&ranges[op->b + j], pc, block, weight, false);
-                unsigned outgoing = op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a]) ? 32 : 16;
+                unsigned outgoing = op->native_outcome_row_slice ||
+                    (op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a])) ? 32 : 16;
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
             } else if ((op->op == ROW_APPEND || op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(fn->storage[op->dst])) {
                 ranges[op->dst].pinned = true;
@@ -7953,7 +7959,7 @@ bool whole_join_direct(Instance *i, Instruction *op) {
 
 bool typed_argument_direct(Instance *i, Instruction *op) {
     if (!op->callee->typed_arguments || !op->a || op->callee->typed_table_arguments ||
-        op->callee->typed_list_take_arguments || op->callee->typed_header_arguments) return false;
+        op->callee->typed_list_take_arguments || op->callee->typed_header_arguments || op->callee->typed_row_arguments) return false;
     Storage *first = i->storage + op->a;
     for (int j = 0; j < op->callee->arguments; ++j) {
         Storage slot = first[j];
@@ -8143,7 +8149,8 @@ static void outgoing_frames(Instance *fn) {
                  (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
             bytes = (unsigned)typed_argument_bytes(native_format_words(op));
         else if (op->op == VIEW && op->row_slice_plan)
-            bytes = op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a]) ? 32 : 16;
+            bytes = op->native_outcome_row_slice ||
+                (op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a])) ? 32 : 16;
         else if (op->op == VIEW && (op->native_header_slice_source || native_nested_list_home(fn->storage[op->dst]))) bytes = 16;
         else if (nested_scalar_path(op) && op->op != EXTEND && native_nested_list_home(fn->storage[op->dst])) bytes = 32;
         else if (op->op == VIEW && (fn->storage[op->dst].borrowed_list || op->slice_plan == SLICE_COPY ||
@@ -8184,7 +8191,7 @@ static bool packet_word(Instance *fn, Range *ranges, Instruction *op, int index)
     Storage slot = fn->storage[j];
     Range *r = ranges + j;
     if (r->packet_home || r->group || r->compact_word || slot.reg || slot.memory_operand || slot.vector ||
-        (typed_table_argument(op->callee, index) || typed_header_argument(op->callee,index))) return false;
+        (typed_table_argument(op->callee, index) || typed_owner_pair_argument(op->callee,index))) return false;
     if (typed_list_argument(op->callee, index)) return slot.list_home && slot.borrowed_list && !slot.slice_home &&
         borrowed_fixed_count(slot) == fixed_parameter_count(op->callee, index);
     if (typed_text_span_argument(op->callee, index)) return slot.text_home == TEXT_HOME_SPAN;
@@ -11940,6 +11947,9 @@ static RowLoanEnd row_snapshot_anchor(Instance *fn, TextOrigin *groups, Instruct
 
 static bool old_outcome_generation_dead(Instance *, Instruction *, bool, int, size_t *);
 static bool take_group_range(TextOrigin *, int, int, int, int);
+static bool constant_slice_bound(Instance *,int,int64_t *);
+static unsigned header_slice_output_mode(Instance *,Instruction *,unsigned);
+
 
 enum { HEADER_LENGTH_UNREACHABLE=-2, HEADER_LENGTH_UNKNOWN=-1 };
 static void header_length_merge(int *lengths, size_t *queue, size_t *tail, size_t limit,
@@ -12101,22 +12111,23 @@ static void collect_row_header_origins(Instance *fn,TextOrigin *groups,Record **
                 facts->fields[j].kinds |= kind;
                 HeaderOrigins *positions=&facts->fields[j].positions;
                 int index=op->op==ROW_APPEND ? lengths[pc] : -1;
+                if (op->op==ROW_SET && !(op->imm & RELATIVE)) {
+                    int64_t at;
+                    if (constant_slice_bound(fn,op->b,&at) && at>=0 && at<INT_MAX) index=(int)at;
+                }
                 if (index<0 || (kind==HEADER_STATIC && index>=64)) positions->unknown=true;
                 else if (index<64) {
                     if (kind==HEADER_STATIC) positions->literals |= UINT64_C(1)<<index;
                     else positions->owners |= UINT64_C(1)<<index;
                 }
-                if (op->op!=ROW_APPEND) facts->changes_positions=true;
+                if (op->op!=ROW_APPEND && (op->op!=ROW_SET || index<0)) facts->changes_positions=true;
             }
         }
     }
 }
 
-static void finalize_row_header_origins(NativeRowHeaderFacts *plans,Program *p) {
-    for (NativeRowHeaderFacts *plan=plans;plan;plan=plan->next) {
+static void finalize_row_header_layout(NativeRowHeaderFacts *plan,RowLayout *layout,Program *p) {
         Record *row=plan->row;
-        if (!row->outcome_row_layout) continue;
-        RowLayout *layout=(RowLayout *)(void *)row->outcome_row_layout;
         RowLeaf *leaves=(RowLeaf *)(void *)(layout->columns+layout->count);
         for (int j=0;j<row->slots;++j) {
             unsigned kinds=plan->fields[j].kinds;
@@ -12135,7 +12146,12 @@ static void finalize_row_header_origins(NativeRowHeaderFacts *plans,Program *p) 
             leaves[j].shape=mode;
             p->has_native_owned_row_outcomes=true;
         }
-    }
+}
+
+static void finalize_row_header_origins(NativeRowHeaderFacts *plans,Program *p) {
+    for (NativeRowHeaderFacts *plan=plans;plan;plan=plan->next)
+        if (plan->row->outcome_row_layout)
+            finalize_row_header_layout(plan,(RowLayout *)(void *)plan->row->outcome_row_layout,p);
 }
 
 static bool row_outcome_site(Instruction *op, Type *nominal, int *base) {
@@ -12204,6 +12220,204 @@ static bool collect_row_outcome_layouts(Instance *fn,NativeRowHeaderFacts **head
     return true;
 }
 
+static void seed_outcome_row_source(Instance *i,int slot,const RowLayout *layout) {
+    if (!i->outcome_row_sources) i->outcome_row_sources=allocate((size_t)i->slots*sizeof(*i->outcome_row_sources));
+    const RowLayout *old=(const RowLayout *)i->outcome_row_sources[slot];
+    if (old && !same_plain_row_layout(old,layout))
+        unsupported(i->function->name,"row source packet has incompatible closed layouts");
+    i->outcome_row_sources[slot]=(const char *)layout;
+}
+
+static const RowLayout *local_row_source_layout(Program *p,Instance *fn,int slot,Record *row) {
+    if (slot<=fn->arguments || slot>=fn->slots) return NULL;
+    if (fn->outcome_row_sources && fn->outcome_row_sources[slot])
+        return (const RowLayout *)fn->outcome_row_sources[slot];
+    size_t n=(size_t)fn->slots;
+    TextOrigin *groups=allocate(n*sizeof(*groups));
+    for (int j=0;j<fn->slots;++j) groups[j].parent=j;
+    for (Instruction *op=fn->first;op;op=op->next)
+        if (row_owner_copy(op) || op->op==ROW_CLONE) text_origin_link(groups,op->a,op->dst);
+    int root=text_origin_root(groups,slot);
+    for (int j=1;j<=fn->arguments;++j) if (text_origin_root(groups,j)==root) return NULL;
+    const RowLayout *layout=NULL;
+    for (Instruction *op=fn->first;op;op=op->next) if (op->op==ROW_NEW && text_origin_root(groups,op->dst)==root) {
+        if (op->contract!=row) return NULL;
+        const RowLayout *next=outcome_row_layout((const RowLayout *)row_bytes(op),row);
+        if (!plain_row_layout(next) || (layout && !same_plain_row_layout(layout,next))) return NULL;
+        layout=next;
+    }
+    if (!layout) return NULL;
+    RowLayout *physical=allocate(row_layout_size(layout->count,layout->slots));
+    memcpy(physical,layout,row_layout_size(layout->count,layout->slots));
+    Record **types=allocate(n*sizeof(*types));
+    types[root]=row;
+    NativeRowHeaderFacts *facts=NULL;
+    collect_row_header_origins(fn,groups,types,&facts);
+    if (facts) finalize_row_header_layout(facts,physical,p);
+    for (int j=fn->arguments+1;j<fn->slots;++j)
+        if (text_origin_root(groups,j)==root) seed_outcome_row_source(fn,j,physical);
+    return physical;
+}
+
+static const RowLayout *row_range_layout(Instance *i,Instruction *op,const RowLayout *source) {
+    RowLayout *layout=allocate(row_layout_size(source->count,source->slots));
+    memcpy(layout,source,row_layout_size(source->count,source->slots));
+    RowLeaf *leaves=(RowLeaf *)(void *)(layout->columns+layout->count);
+    for (unsigned j=0;j<layout->slots;++j) {
+        unsigned literal=leaves[j].shape&NATIVE_ROW_HEADER_LITERAL_MASK;
+        if (!literal) continue;
+        unsigned mode=header_slice_output_mode(i,op,HEADER_PATTERN_BASE+literal-1);
+        if (!mode) return NULL;
+        leaves[j].shape &= ~NATIVE_ROW_HEADER_LITERAL_MASK;
+        if (mode>=HEADER_PATTERN_BASE) leaves[j].shape |= mode-HEADER_PATTERN_BASE+1;
+    }
+    return layout;
+}
+
+/* The escaping row range has a distinct physical descriptor from its
+ * caller's source (a fixed literal may move to a different index).
+ * Both packets retain the same two native words; no owner selector is
+ * carried with a row. Prove every closed direct call edge. */
+static void select_native_row_range_modes(Program *p) {
+    for (Instance *i=p->instances;i;i=i->next) {
+        bool any=false;
+        for (Instruction *op=i->first;op;op=op->next) any |= op->native_outcome_row_slice;
+        if (!any) continue;
+        TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
+        for (int j=0;j<i->slots;++j) groups[j].parent=j;
+        for (Instruction *op=i->first;op;op=op->next)
+            if (row_owner_copy(op) || op->op==ROW_CLONE) text_origin_link(groups,op->a,op->dst);
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (!op->native_outcome_row_slice) continue;
+            int dest=text_origin_root(groups,op->dst),source=text_origin_root(groups,op->a);
+            Record *item=NULL;
+            for (Instruction *fail=i->first;fail;fail=fail->next) {
+                Type nominal;int base;
+                if (!row_outcome_site(fail,&nominal,&base) || fail->op!=FAIL) continue;
+                Record *r=record(nominal);
+                for (int j=0;j<r->slots;++j) if (native_outcome_row_list(r->flat[j]) &&
+                    text_origin_root(groups,base+j)==dest) {
+                    Record *candidate=record(element(r->flat[j]));
+                    if (item && item!=candidate) unsupported(op->token,"row slice has conflicting nominal types");
+                    item=candidate;
+                }
+            }
+            if (!item || source==dest) unsupported(op->token,"typed row range has unproved source or destination");
+            int arg=0;
+            for (int j=1;j<=i->arguments;++j) if (text_origin_root(groups,j)==source) {
+                if (arg) unsupported(op->token,"row slice has multiple caller origins");
+                arg=j;
+            }
+            const RowLayout *layout=NULL;
+            if (!arg) layout=local_row_source_layout(p,i,op->a,item);
+            else {
+                Function *f=i->function;
+                if (i->arguments!=f->count || arg>64 || i->recursive || i->exported || i->external_variant ||
+                    i->entry_dispatch || i->external_imports || i->receiver_result || f->receiver ||
+                    f->rest || f->captures || f->params[arg-1].copy || f->params[arg-1].reference ||
+                    parameter_shape(i,arg-1) || record(element(packet_argument_type(i,arg-1)))!=item)
+                    unsupported(op->token,"typed row range needs a closed read-only parameter");
+                for (Instance *caller=p->instances;caller;caller=caller->next)
+                    for (Instruction *call=caller->first;call;call=call->next)
+                        for (size_t edge=0;edge<target_count(call);++edge) if (target_at(call,edge)==i) {
+                            if (!direct_argument_edge(call) || inline_call(call) || call->pins || call->resource)
+                                unsupported(op->token,"typed row range needs a closed ordinary caller");
+                            const RowLayout *incoming=local_row_source_layout(p,caller,call->a+arg-1,item);
+                            if (!incoming || (layout && !same_plain_row_layout(layout,incoming)))
+                                unsupported(op->token,"row range caller has incompatible native row layout");
+                            layout=incoming;
+                        }
+                if (layout) {
+                    i->typed_row_arguments |= UINT64_C(1)<<(arg-1);
+                    i->typed_arguments=true;
+                    for (int j=1;j<i->slots;++j)
+                        if (text_origin_root(groups,j)==source) seed_outcome_row_source(i,j,layout);
+                }
+            }
+            const RowLayout *result=layout ? row_range_layout(i,op,layout) : NULL;
+            if (!native_outcome_row_shape(result))
+                unsupported(op->token,"typed row range lacks a statically proved contiguous header layout");
+            if (item->outcome_row_layout && !same_plain_row_layout((const RowLayout *)item->outcome_row_layout,result))
+                unsupported(op->token,"typed row range conflicts with another nominal layout");
+            item->outcome_row_layout=(const char *)result;
+            op->row_slice_plan=SLICE_COPY;
+        }
+    }
+}
+
+/* A call packet can contain several staged row aliases before the
+ * final read-only direct edge. A move between those aliases moves
+ * only their two native words, not the original allocation's duty. */
+static bool owner_packet_copy(Instruction *op,bool packed) {
+    return packed ? cell_source_copy(op) && scalar_list_type((Type)op->imm) : row_owner_copy(op);
+}
+
+static bool collection_call_packet_loan(Instance *fn,TextOrigin *groups,Instruction *copy,bool *loans,
+                                        int *anchors,size_t *budget,bool packed) {
+    if (copy->dst<=fn->arguments || copy->dst==copy->a || copy->target || copy->reasons || copy->pins ||
+        copy->resource || copy->inactive || loans[copy->a] || copy->a<=fn->arguments) return false;
+    size_t count=0;
+    for (Instruction *op=fn->first;op;op=op->next) ++count;
+    if (count>*budget/4) return false;
+    *budget-=4*count;
+    bool *members=allocate((size_t)fn->slots);
+    members[copy->dst]=true;
+    for (Instruction *op=copy->next;op;op=op->next) if (owner_packet_copy(op,packed) && members[op->a]) {
+        if (op->dst==copy->a || members[op->dst] || op->imm!=copy->imm || op->target || op->reasons || op->pins ||
+            op->resource || op->inactive) return false;
+        members[op->dst]=true;
+    }
+    size_t pc=0,first=0,last=0;
+    bool seen=false;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        ++pc;
+        if (op->op==LABEL) op->target->position=pc;
+        if (op==copy) { first=pc;continue; }
+        if (op->op>=KEEP_ALIVE || op->op==IF_TAG || op->op==IF_REASON) continue;
+        int output=instruction_output_slots(op),input=instruction_input_slots(op);
+        int bn=op->op==VIEW ? 2 : op->op==DB_WRITE ? (int)op->imm :
+               op->op==THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op,2) : 1;
+        int cn=path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op,3) : 1;
+        if (fixed_read_alias_range(members,fn->slots,op->b,bn) ||
+            fixed_read_alias_range(members,fn->slots,op->c,cn)) return false;
+        bool d=fixed_read_alias_range(members,fn->slots,op->dst,output);
+        bool a=fixed_read_alias_range(members,fn->slots,op->a,input);
+        if (!d && !a) continue;
+        if (!first) return false;
+        if (d && !a && op->op==DROP) continue;
+        if (d && a && owner_packet_copy(op,packed) && members[op->dst] && members[op->a]) continue;
+        if (d || !direct_argument_edge(op) || op->pins || op->resource) return false;
+        uint64_t mask=packed ? op->callee->outcome_scalar_range_arguments : op->callee->typed_row_arguments;
+        if (!mask) return false;
+        for (int j=0;j<input;++j) if (members[op->a+j] &&
+            !(j<64 && (mask&(UINT64_C(1)<<j)))) return false;
+        seen=true;last=pc;
+    }
+    if (!seen || !first || last<=first) return false;
+    int root=text_origin_root(groups,copy->a);
+    pc=0;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        ++pc;
+        bool inside=pc>first && pc<=last;
+        if (!inside && op!=copy && op->target && op->op!=LABEL &&
+            op->target->position>first && op->target->position<=last) return false;
+        if (!inside || op->op>=KEEP_ALIVE || op->op==IF_TAG || op->op==IF_REASON) continue;
+        if (op->op==LABEL || op->op==JUMP || op->op==IF_TRUE || op->op==IF_FALSE ||
+            op->op==IF_COMPARE || op->pins || op->resource || inline_call(op) ||
+            op->op==POINTER_SET || (op->callee && op->callee->pointers && op->callee->pointers->writes)) return false;
+        if ((op->op==DROP && members[op->dst]) ||
+            (owner_packet_copy(op,packed) && members[op->a] && members[op->dst])) continue;
+        if (snapshot_group_access(groups,fn->slots,op->dst,instruction_output_slots(op),root)) return false;
+        if (owner_packet_copy(op,packed) && snapshot_group_access(groups,fn->slots,op->a,instruction_input_slots(op),root))
+            return false;
+    }
+    for (int j=1;j<fn->slots;++j) if (members[j]) {
+        loans[j]=true;
+        if (anchors) anchors[j]=copy->a;
+    }
+    return true;
+}
+
 static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget, bool allow_views, bool outcome) {
     if (fn->resources) {
         if (!outcome) return;
@@ -12212,7 +12426,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
     }
     if ((!outcome && fn->needs_cleanup) || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL) return;
-    bool found = false;
+    bool found = outcome && fn->outcome_row_sources;
     size_t instructions = 0, remaining = proof_budget;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++instructions;
@@ -12234,6 +12448,14 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
         if (row_owner_copy(op) || op->op == ROW_CLONE) text_origin_link(groups, op->a, op->dst);
+    if (outcome && fn->outcome_row_sources) for (int j=1;j<fn->slots;++j) {
+        const RowLayout *layout=(const RowLayout *)fn->outcome_row_sources[j];
+        if (!layout) continue;
+        int root=text_origin_root(groups,j);
+        if (!native_outcome_row_shape(layout) || (layouts[root] && !same_plain_row_layout(layouts[root],layout))) return;
+        layouts[root]=layout;
+        groups[root].whole=true;
+    }
     if (outcome) for (Instruction *op=fn->first;op;op=op->next) {
         Type type; int base;
         if (!row_outcome_site(op,&type,&base)) continue;
@@ -12306,7 +12528,11 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
         }
     }
     for (int j = 1; j <= fn->arguments; ++j)
-        if (text_origin_marked(groups, j)) return;
+        if (text_origin_marked(groups, j)) {
+            if (!outcome || j>64 || !(fn->typed_row_arguments&(UINT64_C(1)<<(j-1)))) return;
+            int root=text_origin_root(groups,j);
+            for (int k=1;k<fn->slots;++k) if (text_origin_root(groups,k)==root) loans[k]=true;
+        }
     NativeOrder order = native_order_plan(fn, groups);
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
@@ -12329,6 +12555,18 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             }
             continue;
         }
+        if (outcome && op->op==VIEW && op->native_outcome_row_slice && dst && a && !b && !c) {
+            if (!same_native_row_physical_layout(layouts[text_origin_root(groups,op->a)],
+                                                 layouts[text_origin_root(groups,op->dst)])) return;
+            continue;
+        }
+        if (outcome && direct_argument_edge(op) && op->callee->typed_row_arguments && a && !dst) {
+            bool valid=true;
+            for (int j=0;j<instruction_input_slots(op);++j)
+                if (text_origin_marked(groups,op->a+j) &&
+                    !(j<64 && (op->callee->typed_row_arguments&(UINT64_C(1)<<j)))) valid=false;
+            if (valid) continue;
+        }
         if (view_kind) {
             int dr = op->dst ? text_origin_root(groups, op->dst) : 0;
             int ar = op->a ? text_origin_root(groups, op->a) : 0;
@@ -12343,15 +12581,20 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             }
         }
         if (dst && a && row_owner_copy(op)) {
+            if (loans[op->dst]) continue;
+            if (loans[op->a]) return;
             if (packed_owner_transfer(op)) continue;
             // Loan/clone interval checks are bounded compiler work.
             if (instructions > remaining / 4) return;
             remaining -= 4 * instructions;
             if (adjacent_row_clone(fn, op)) continue;
             if (staged_clones && (staged_clones[op->dst]=staged_collection_clone(fn,groups,op,ROW_CLONE,&remaining))) continue;
+            if (outcome && collection_call_packet_loan(fn,groups,op,loans,NULL,&remaining,false)) continue;
             if (row_read_loan(fn, groups, op, ends + op->dst)) { loans[op->dst] = true; continue; }
             return;
         }
+        if ((dst && loans[op->dst] && op->op!=DROP) ||
+            (a && loans[op->a] && op->op!=LENGTH && op->op!=CHECK_INDEX && op->op!=ROW_GET)) return;
         if (dst && a && op->op == ROW_CLONE) continue;
         if (dst && a && op->op == ROW_EXTEND) {
             const RowLayout *out = layouts[text_origin_root(groups, op->dst)], *in = layouts[text_origin_root(groups, op->a)];
@@ -12416,7 +12659,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
         link=&op->next;
     }
     RowBorrow **borrows = views ? allocate((size_t)fn->slots * sizeof(*borrows)) : NULL;
-    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+    for (int j = outcome ? 1 : fn->arguments+1; j < fn->slots; ++j) {
         if (!text_origin_marked(groups, j)) continue;
         int root = text_origin_root(groups, j);
         bool span = view_kind && view_kind[root] == SLICE_BORROW;
@@ -12531,6 +12774,12 @@ static void prove_outcome_row_headers(Instance *fn, Storage *plan) {
                 if (!kind || (kind==HEADER_DYNAMIC && (!owned || uses[slot].uses!=1 || op->op!=ROW_APPEND)) ||
                     (kind==HEADER_STATIC && owned && !(leaves[first+j].shape & NATIVE_ROW_HEADER_LITERAL_MASK)))
                     unsupported(op->token,"typed row outcome header origin contradicts its static cleanup layout");
+                if (op->op==ROW_SET && owned) {
+                    int64_t index;
+                    if ((op->imm&RELATIVE) || !constant_slice_bound(fn,op->b,&index) || index<0 ||
+                        (uint64_t)index+1!=(leaves[first+j].shape&NATIVE_ROW_HEADER_LITERAL_MASK))
+                        unsupported(op->token,"typed row literal rebind has no fixed-position proof");
+                }
                 if (kind==HEADER_DYNAMIC) mode=OUTCOME_TEXT_OWNED;
                 mark_row_header_store_chain(fn,uses,slot,mode,op->token);
             } else if (owned) {
@@ -12608,12 +12857,13 @@ static void prove_outcome_row_headers(Instance *fn, Storage *plan) {
 static void select_native_row_outcomes(Program *p) {
     if (p->arch!=ARCH_AMD64) return;
     bool any=false;
+    select_native_row_range_modes(p);
     NativeRowHeaderFacts *header_plans=NULL;
     for (Instance *i=p->instances;i;i=i->next) any |= collect_row_outcome_layouts(i,&header_plans);
     if (!any) return;
     finalize_row_header_origins(header_plans,p);
     for (Instance *i=p->instances;i;i=i->next) {
-        bool needed=false;
+        bool needed=i->outcome_row_sources!=NULL;
         for (Instruction *op=i->first;op;op=op->next) {
             Type nominal; int base;
             if (!row_outcome_site(op,&nominal,&base)) continue;
@@ -12634,6 +12884,10 @@ static void select_native_row_outcomes(Program *p) {
                 if (native_outcome_row_list(r->flat[j]) && !unique_row_home(plan[base+j]))
                     unsupported(op->token,"typed row outcome lacks a proven native unique row owner");
         }
+        if (i->outcome_row_sources) for (int j=1;j<i->slots;++j)
+            if (i->outcome_row_sources[j] && (!native_row_home(plan[j]) ||
+                !same_plain_row_layout(native_row_layout(plan[j]),(const RowLayout *)i->outcome_row_sources[j])))
+                unsupported(i->function->name,"typed row range source lacks a proven native owner or loan");
         prove_outcome_row_headers(i,plan);
         i->row_plan=plan;
     }
@@ -12641,7 +12895,7 @@ static void select_native_row_outcomes(Program *p) {
 
 static void select_native_row_slices(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
-        if (!i->has_row_slices || i->restored || i->storage || i->resources ||
+        if (!i->has_row_slices || i->restored || i->storage || i->row_plan || i->resources ||
             i->needs_cleanup || i->external_variant || i->exported) continue;
         Storage *plan = allocate((size_t)i->slots * sizeof(*plan));
         Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));
@@ -12986,12 +13240,15 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                          !native_outcome_scalar_list(row->flat[j]) || !table_loan_live(members, op->a+j, pc))) return false;
                     read = true;
                 } else if (!d && !b && !c && a && direct_argument_edge(op)) {
-                    if (packed || op->a <= 0 || op->a >= fn->slots ||
+                    if (op->a <= 0 || op->a >= fn->slots ||
                         instruction_input_slots(op) > fn->slots - op->a) return false;
                     for (int j = 0; j < instruction_input_slots(op); ++j) {
                         int slot = op->a + j;
+                        bool borrowed_call=packed ? j<64 &&
+                            (op->callee->outcome_scalar_range_arguments&(UINT64_C(1)<<j)) :
+                            native_loan_read_call(op,slot,text);
                         if (members[slot].definition &&
-                            (!table_loan_live(members, slot, pc) || !native_loan_read_call(op, slot, text))) return false;
+                            (!table_loan_live(members, slot, pc) || !borrowed_call)) return false;
                     }
                     read = true;
                 } else if (text && !d && a && !b && !c &&
@@ -18493,7 +18750,7 @@ static void select_native_header_borrow_arguments(Program *p) {
         bool valid=true;
         for (int j=0;j<i->arguments;++j)
             if (!(mask & (UINT64_C(1)<<j)) && !abi_scalar(packet_argument_type(i,j)) &&
-                !native_outcome_scalar_list(packet_argument_type(i,j))) valid=false;
+                !native_outcome_scalar_list(packet_argument_type(i,j)) && !native_outcome_row_list(packet_argument_type(i,j))) valid=false;
         if (!valid) continue;
         size_t n=(size_t)i->slots;
         TextOrigin *groups=allocate(n*sizeof(*groups));
@@ -18886,7 +19143,7 @@ static void select_outcome_list_takes(Program *p) {
     bool any = false;
     for (Instance *i = p->instances; i; i = i->next) {
         i->outcome_list_take_arguments = 0;
-        i->outcome_call_owned_list_slots = NULL;
+        i->outcome_call_list_slots = NULL;
         i->compact_visit = 0;
         if (!i->retained || i->arguments > 64 || i->pointers || i->resources || i->needs_cleanup ||
             i->directives || i->pin_slots || i->recursive || i->receiver_result ||
@@ -18948,11 +19205,51 @@ static void select_outcome_list_takes(Program *p) {
         if (!i->retained) continue;
         for (Instruction *op = i->first; op; op = op->next) {
             if (!direct_argument_edge(op) || !op->callee->outcome_list_take_arguments) continue;
-            if (!i->outcome_call_owned_list_slots) i->outcome_call_owned_list_slots = allocate((size_t)i->slots);
+            if (!i->outcome_call_list_slots) i->outcome_call_list_slots = allocate((size_t)i->slots);
             for (uint64_t bits = op->callee->outcome_list_take_arguments; bits; bits &= bits-1) {
                 unsigned j = (unsigned)__builtin_ctzll(bits);
                 unsigned width = typed_list_width(op->callee, (int)j);
-                i->outcome_call_owned_list_slots[op->a + j] = (uint8_t)width;
+                i->outcome_call_list_slots[op->a + j] = (uint8_t)width;
+            }
+        }
+    }
+}
+
+static void select_outcome_scalar_range_sources(Program *p) {
+    for (Instance *i=p->instances;i;i=i->next) {
+        bool any=false;
+        for (Instruction *op=i->first;op;op=op->next) any |= op->op==VIEW && op->native_outcome_list_owner;
+        if (!any) continue;
+        TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
+        for (int j=0;j<i->slots;++j) groups[j].parent=j;
+        for (Instruction *op=i->first;op;op=op->next)
+            if (op->op==COPY && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c)
+                text_origin_link(groups,op->a,op->dst);
+        for (Instruction *op=i->first;op;op=op->next) if (op->op==VIEW && op->native_outcome_list_owner) {
+            int root=text_origin_root(groups,op->a);
+            for (int j=1;j<=i->arguments && j<=64;++j)
+                if (text_origin_root(groups,j)==root && native_outcome_scalar_list(packet_argument_type(i,j-1)) &&
+                    !(i->outcome_list_take_arguments&(UINT64_C(1)<<(j-1))))
+                    i->outcome_scalar_range_arguments |= UINT64_C(1)<<(j-1);
+        }
+    }
+    for (Instance *i=p->instances;i;i=i->next) {
+        TextOrigin *groups=NULL;
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (!direct_argument_edge(op) || !op->callee->outcome_scalar_range_arguments) continue;
+            if (!groups) {
+                groups=allocate((size_t)i->slots*sizeof(*groups));
+                for (int j=0;j<i->slots;++j) groups[j].parent=j;
+                for (Instruction *c=i->first;c;c=c->next)
+                    if (c->op==COPY && native_outcome_scalar_list((Type)c->imm) && !c->b && !c->c)
+                        text_origin_link(groups,c->a,c->dst);
+                for (int j=1;j<=i->arguments;++j) text_origin_mark(groups,j);
+            }
+            for (uint64_t bits=op->callee->outcome_scalar_range_arguments;bits;bits&=bits-1) {
+                int j=(int)__builtin_ctzll(bits),slot=op->a+j;
+                if (text_origin_marked(groups,slot)) continue;
+                if (!i->outcome_call_list_slots) i->outcome_call_list_slots=allocate((size_t)i->slots);
+                i->outcome_call_list_slots[slot]=(uint8_t)typed_list_width(op->callee,j);
             }
         }
     }
@@ -18975,7 +19272,7 @@ static bool outcome_list_success_signature(Instance *i) {
 }
 
 static void outcome_list_homes(Instance *i) {
-    bool any = i->outcome_call_owned_list_slots != NULL || i->outcome_list_result;
+    bool any = i->outcome_call_list_slots != NULL || i->outcome_list_result;
     for (Instruction *op = i->first; op && !any; op = op->next) {
         if (outcome_list_success_edge(op)) { any = true; break; }
         Type type = typed_outcome_payload(op);
@@ -19014,9 +19311,9 @@ static void outcome_list_homes(Instance *i) {
         text_origin_mark(groups, slot);
         marked = true;
     }
-    if (i->outcome_call_owned_list_slots)
+    if (i->outcome_call_list_slots)
         for (int j = i->arguments + 1; j < i->slots; ++j) {
-            unsigned width = i->outcome_call_owned_list_slots[j];
+            unsigned width = i->outcome_call_list_slots[j];
             if (!width) continue;
             int root = text_origin_root(groups, j);
             if (widths[root] && widths[root] != width) groups[root].blocked = true;
@@ -19129,12 +19426,13 @@ static void outcome_list_homes(Instance *i) {
             groups[op->dst].defined = true;
             continue;
         }
-        if (direct_argument_edge(op) && op->callee->outcome_list_take_arguments &&
+        if (direct_argument_edge(op) &&
+            (op->callee->outcome_list_take_arguments || op->callee->outcome_scalar_range_arguments) &&
             !dst && a && !b && !c) {
             bool valid = true;
             for (int j = 0; j < input; ++j)
                 if (text_origin_marked(groups, op->a + j) &&
-                    (j >= 64 || !(op->callee->outcome_list_take_arguments & (UINT64_C(1) << j))))
+                    (j >= 64 || !((op->callee->outcome_list_take_arguments | op->callee->outcome_scalar_range_arguments) & (UINT64_C(1) << j))))
                     valid = false;
             if (valid) continue;
         }
@@ -19175,7 +19473,8 @@ static void outcome_list_homes(Instance *i) {
                     anchors = allocate((size_t)i->slots * sizeof(*anchors));
                     ends = allocate((size_t)i->slots * sizeof(*ends));
                 }
-                valid = native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget,true);
+                valid = collection_call_packet_loan(i,groups,op,loans,anchors,&budget,true) ||
+                    native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget,true);
             }
             if (valid) { groups[op->dst].defined = true; continue; }
         }
@@ -19277,11 +19576,16 @@ void select_native_outcome_list_homes(Program *program) {
                     unsupported(op->token, "typed scalar-list result needs a closed native call edge");
             }
     select_outcome_list_takes(program);
+    select_outcome_scalar_range_sources(program);
     for (Instance *i = program->instances; i; i = i->next) outcome_list_homes(i);
 }
 
 void select_native_outcome_list_entries(Program *p) {
     select_outcome_list_success_entries(p);
+    for (Instance *i=p->instances;i;i=i->next)
+        if (i->outcome_scalar_range_arguments & ~i->typed_list_arguments)
+            unsupported(i->function->name,"native outcome range argument lacks a closed scalar span");
+
     for (Instance *i = p->instances; i; i = i->next)
         if (i->outcome_list_take_arguments) {
             i->typed_arguments = true;
@@ -19332,7 +19636,7 @@ void assign_storage(Instance *fn, Program *program) {
     if (program->arch == ARCH_AMD64 && ((!program->coverage && !program->testing) || typed_nested_payloads(fn)))
         nested_list_homes(fn, ranges, program->proof_budget);
     if (fn->row_plan) {
-        for (int j = fn->arguments + 1; j < fn->slots; ++j)
+        for (int j = 1; j < fn->slots; ++j)
             if (fn->row_plan[j].list_home) {
                 fn->storage[j] = fn->row_plan[j];
                 ranges[j].pinned = ranges[j].length_mutated = true;

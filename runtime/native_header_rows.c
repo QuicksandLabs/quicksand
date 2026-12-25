@@ -1,5 +1,7 @@
 #define QS_INLINE_HEAP_QUERY
 #include "runtime.h"
+#include "slice_layout.h"
+#include "row_snapshot_copy.h"
 
 /* A selected header column has a fixed owning range, possibly split
  * around one statically proved immutable literal. Every other column
@@ -99,5 +101,56 @@ int rt_clone_native_header_rows(State *s,PackedList *dst,const PackedList *src,c
         }
     }
     rt_move_native_header_rows(dst,&fresh,layout);
+    return OK;
+}
+
+/* The caller supplies two immutable physical layouts and the ordinary
+ * contiguous window bounds in a transient native packet. Only literal
+ * positions differ; the columns, strides and machine cell widths agree.
+ * The outer allocation and every dynamic header are independent. */
+int rt_snapshot_native_header_rows(State *s,PackedList *dst,const PackedList *src,
+                                   const uint64_t *packet,unsigned flags) {
+    const RowLayout *from=(const RowLayout *)(uintptr_t)packet[2];
+    const RowLayout *to=(const RowLayout *)(uintptr_t)packet[3];
+    SliceWindow w;
+    Reason reason=contiguous_window((uint32_t)src->length,signed_bits(packet[0]),signed_bits(packet[1]),flags,&w);
+    if (reason!=R_OK) return failure(s,reason);
+    PackedList fresh={0};
+    if (rt_new_unique_rows(s,&fresh,to,w.length)) return ERROR;
+    copy_snapshot_window(&fresh,src,w.first,from,w.length);
+    fresh.length=w.length;
+    if (w.length) {
+        size_t from_capacity=plain_row_capacity(from,payload_bytes(src->allocation));
+        size_t to_capacity=plain_row_capacity(to,payload_bytes(fresh.allocation));
+        const RowLeaf *source_leaves=row_leaves(from), *target_leaves=row_leaves(to);
+        for (unsigned j=0;j<to->slots;++j) {
+            const RowLeaf *leaf=target_leaves+j;
+            if (!(leaf->shape & NATIVE_ROW_HEADER_OWNER)) continue;
+            size_t end=header_range_end(leaf,fresh.length);
+            for (size_t k=0;k<end;++k) write_header(fresh,to,to_capacity,k,leaf,NULL);
+            for (size_t k=end<fresh.length ? end+1 : end;k<fresh.length;++k)
+                write_header(fresh,to,to_capacity,k,leaf,NULL);
+        }
+        for (unsigned j=0;j<to->slots;++j) {
+            const RowLeaf *leaf=target_leaves+j;
+            if (!(leaf->shape & NATIVE_ROW_HEADER_OWNER)) continue;
+            size_t end=header_range_end(leaf,fresh.length);
+            for (unsigned pass=0;pass<2;++pass) {
+                size_t start=pass ? (end<fresh.length ? end+1 : end) : 0;
+                size_t limit=pass ? fresh.length : end;
+                for (size_t k=start;k<limit;++k) {
+                    unsigned char *header=read_header(*src,from,from_capacity,w.first+k,source_leaves+j), *copy=NULL;
+                    if (header && (leaf->shape & NATIVE_ROW_HEADER_WIDE ?
+                        rt_unique_clone_native_text16(s,&copy,header+TEXT_PREFIX,whole_text_length(header)) :
+                        rt_unique_clone_native_text(s,&copy,header+TEXT_PREFIX,whole_text_length(header)))) {
+                        release_native_header_rows(fresh,to);
+                        return ERROR;
+                    }
+                    write_header(fresh,to,to_capacity,k,leaf,copy);
+                }
+            }
+        }
+    }
+    rt_move_native_header_rows(dst,&fresh,to);
     return OK;
 }

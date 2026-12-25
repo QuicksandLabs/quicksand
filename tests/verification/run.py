@@ -92,6 +92,9 @@ def commands(tool, large):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "4", "--unwindsetname", "__memcpy_impl:0:10", "--quiet", "--multi-property",
                    "-D", f"ROW_OWNERSHIP_MOVE={move}", "tests/verification/native_header_row_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", "4", "--unwindsetname", "__memcpy_impl:0:64,__memmove_impl:0:20,__memmove_impl:1:20",
+               "--quiet", "-D", "ROW_SNAPSHOT_FAILURE=0", "tests/verification/native_header_row_snapshot.c"]
         yield [*checked, "--multi-property", "tests/verification/contiguous_row_cursor.c"]
         yield [*checked, "--multi-property", "tests/verification/borrowed_parameter_rebind.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
