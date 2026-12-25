@@ -1218,6 +1218,10 @@ static void instance_shape(Program *p, Instance *i) {
         }
     }
     if (i->typed_list_unique_result) hash_string(&h, "unique-packed-list-result");
+    if (i->typed_text_take_arguments) {
+        hash_string(&h, "private-native-text-argument");
+        hash_bytes(&h, &i->typed_text_take_arguments, sizeof(i->typed_text_take_arguments));
+    }
     hash_bytes(&h, &i->compact_frame, sizeof(i->compact_frame));
     hash_bytes(&h, &i->call_stack_bytes, sizeof(i->call_stack_bytes));
     bool writes_receiver = i->receiver_result != UNKNOWN;

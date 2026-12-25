@@ -265,3 +265,102 @@ test "plain" { assert down(-3) == -3 }
         result = self.command("test", status=1)
         self.assertEqual(result.stdout, b"FAIL typed\nFAIL deep\nPASS plain\n")
         self.assertEqual(result.stderr, b"err at line 3: Deep {n=0, text=bottom}\npanic at line 5: StackOverflow\n")
+
+    def test_immutable_parameter_and_borrowed_producer_share_nominal_failure(self):
+        self.source("""struct Bad { str name; int n }
+noinline int err(Bad) check(str s, int n) {
+    if n>0 { return err(Bad(s,n)) }
+    return n
+}
+noinline int err(Bad | OutOfMemory) panic derived(str s, int n) {
+    if n>0 { return err(Bad("prefix "+s,n)) }
+    return n
+}
+match check("literal",1) { ok(v)=>print(v) err(Bad b)=>print(b.name,b.n) }
+name = f"dynamic {read_int(stdin)}"
+match derived(name,1) { ok(v)=>print(v) err(Bad b)=>print(b.name,b.n,name) err(e)=>print(e) panic(p)=>print(p) }
+""")
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run", "--target=" + target, stdin=b'7\n').stdout, b'literal 1\nprefix dynamic 7 1 dynamic 7\n')
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.identical_builds()
+
+    def test_taken_parameter_moves_explicit_copy_and_fresh_owner(self):
+        self.source("""struct Bad { str name; int code }
+noinline int err(Bad | OutOfMemory) check(str s, int n) {
+    if n>0 { return err(Bad(s,n)) }
+    return n
+}
+name = f"dynamic {read_int(stdin)}"
+match check(copy(name),1) {
+    ok(v)=>print(v)
+    err(Bad b)=>print(b.name,b.code,name)
+    err(e)=>print(e)
+}
+match check(f"moved {read_int(stdin)}",1) {
+    ok(v)=>print(v)
+    err(Bad b)=>print(b.name,b.code)
+    err(e)=>print(e)
+}
+""")
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run", "--target=" + target, stdin=b'7\n8\n').stdout, b'dynamic 7 1 dynamic 7\nmoved 8 1\n')
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.identical_builds()
+
+    def test_taken_parameter_keeps_owner_until_frame_entry_succeeds(self):
+        self.source("""struct Bad { str name; int n }
+noinline int err(Bad | OutOfMemory) panic check(str s,int n) stack(64) {
+    if n>0 { return err(Bad(s,n)) }
+    return n
+}
+int err panic run(int value) heap(32768) {
+    name=f"original {value}"
+    total=0
+    for n in 0..2000 {
+        match check(copy(name),n) {
+            ok(v)=>total+=v
+            err(Bad b)=>total+=b.name.len()
+            err(e)=>total+=100
+            panic(p)=>total+=name.len()
+        }
+    }
+    print(total, name)
+    return 0
+}
+print(run(read_int(stdin)))
+""")
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run", "--target=" + target, stdin=b'9\n').stdout, b'20010 original 9\n0\n')
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.identical_builds()
+
+    def test_taken_parameter_moves_last_use(self):
+        self.source("""struct Bad { str name; int n }
+noinline int err(Bad | OutOfMemory) check(str s,int n) {
+    if n>0 { return err(Bad(s,n)) }
+    return n
+}
+name=f"original {read_int(stdin)}"
+match check(name,1) {
+    ok(v)=>print(v)
+    err(Bad b)=>print(b.name,b.n)
+    err(e)=>print(e)
+}
+""")
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run", "--target=" + target, stdin=b'9\n').stdout, b'original 9 1\n')
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.identical_builds()

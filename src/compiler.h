@@ -830,6 +830,8 @@ struct Instance {
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     uint64_t typed_list_take_arguments; /* static transfer of a private native list home */
+    uint64_t typed_text_take_arguments; /* private header owners moved after frame entry */
+    bool *outcome_call_owned_text_slots;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     uint64_t immortal_text_arguments; /* compile-time immortal whole-text argument origins */
     bool thread_word_packet, thread_borrow_relay;
@@ -904,6 +906,10 @@ static inline bool typed_outcome_frame(const Instance *i) {
 
 static inline bool typed_text_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 && (i->typed_text_arguments & (UINT64_C(1) << index));
+}
+
+static inline bool typed_text_take_argument(Instance *i, int index) {
+    return typed_text_argument(i, index) && (i->typed_text_take_arguments & (UINT64_C(1) << index));
 }
 
 static inline bool typed_text_span_argument(Instance *i, int index) {

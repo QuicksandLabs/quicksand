@@ -1,0 +1,177 @@
+from support import CompilerCase
+
+
+class OutcomeCase(CompilerCase):
+    def outputs(self, samples, targets=("v1", "v3")):
+        for target in targets:
+            for stdin, expected in samples.items():
+                with self.subTest(target=target, stdin=stdin):
+                    self.assertEqual(self.command("run", "--target=" + target, stdin=f"{stdin}\n".encode()).stdout,
+                                     expected.encode())
+
+    def uncaught(self, stdin, expected):
+        for target in ("v1", "v3"):
+            with self.subTest(target=target, stdin=stdin):
+                result = self.command("run", "--target=" + target, stdin=f"{stdin}\n".encode(), status=1)
+                self.assertEqual((result.stdout, result.stderr), (b"", expected.encode()))
+
+    def identical_builds(self):
+        binaries = []
+        for arguments in (("--no-cache", "-j1"), ("--no-cache", "-j4"), ("-j1",), ("-j4",)):
+            self.command("build", *arguments)
+            binaries.append((self.work / "main").read_bytes())
+        self.assertEqual(len(set(binaries)), 1)
+
+
+class OutcomeText(OutcomeCase):
+
+
+
+    def test_reordered_rows_and_both_result_forms_keep_ownership(self):
+        self.source("""struct Gone { str name }
+struct Busy { int id; str owner; bool hard; str reason }
+int err(Gone | Busy | OutOfMemory) take(int n) {
+    if n == 1 { err(Gone("g" + str(n))) }
+    if n > 3 { err(Busy(n, "me" + str(n), true, "fixed")) }
+    return n
+}
+int err(OutOfMemory | Busy | Gone) panic(IntegerOverflow) relay(int n) { return take(n) - 1 }
+int err(Gone | OutOfMemory) small(int n) {
+    if n > 3 { err(Gone("small" + str(n))) }
+    return n
+}
+int err(OutOfMemory | Gone) panic(IntegerOverflow) forward(int n) { return small(n) - 1 }
+n = read_int(stdin)
+match relay(n) {
+    ok(v) => print("ok", v)
+    err(Gone g) => print("gone", g.name)
+    err(Busy b) => print("busy", b.id, b.owner, b.hard, b.reason)
+    err(e) => print(e)
+}
+match forward(n) {
+    ok(v) => print("ok", v)
+    err(Gone g) => print("gone", g.name)
+    err(e) => print(e)
+}
+""")
+        self.outputs({1: "gone g1\nok 0\n", 2: "ok 1\nok 1\n", 7: "busy 7 me7 true fixed\ngone small7\n"})
+        report = self.command("layout").stdout.decode()
+        self.assertIn("err(Gone)   tag 0x8000   8 payload bytes   alignment 8", report)
+        self.assertIn("err(Busy)   tag 0x8001   32 payload bytes   alignment 8", report)
+        self.identical_builds()
+
+
+    def test_unread_payloads_are_released(self):
+        self.source("""struct Gone { str name; str other }
+struct Odd { int n; str text }
+int err(Gone | Odd | OutOfMemory) take(int n) {
+    if n > 5 { err(Odd(n, "o" + str(n))) }
+    if n > 3 { err(Gone("g" + str(n), "h" + str(n))) }
+    return n
+}
+n = read_int(stdin)
+match take(n) { ok(v) => print(v) err(_) => print("any") }
+match take(n) { ok(v) => print(v) _ => print("other") }
+match take(n) { ok(v) => print(v) err(Gone _) => print("gone") err(Odd _) => print("odd") err(e) => print(e) }
+match take(n) { ok(v) => print(v) err(Gone g) => print(g.other) err(_) => print("rest") }
+total = 0
+for i in 0..n {
+    match take(i) { ok(v) => total += v err(_) => total += 100 }
+}
+print(total)
+""")
+        self.outputs({2: "2\n2\n2\n2\n3\n", 4: "any\nother\ngone\nh4\n106\n", 7: "any\nother\nodd\nrest\n406\n"})
+
+
+
+    def test_nested_and_wide_text_fields(self):
+        self.source("""struct Pos { int line; str file }
+struct Nothing { }
+struct Bad { bool a; Pos at; utf16 why; unsigned char z; Nothing gap; Pos end; float weight }
+int err(Bad | OutOfMemory | InvalidEncoding) panic(IntegerOverflow) parse(int n) {
+    if n > 3 {
+        err(Bad(true, Pos(n, "f" + str(n)), utf16("né" + str(n)), 9, Nothing(), Pos(n + 1, "lit"), 0.5))
+    }
+    return n
+}
+n = read_int(stdin)
+match parse(n) {
+    ok(v) => print(v)
+    err(Bad b) => print(b.a, b.at.line, b.at.file, b.why, b.why.len(), b.z, b.end.line, b.end.file, b.weight)
+    err(e) => print(e)
+}
+""")
+        self.outputs({1: "1\n", 7: "true 7 f7 né7 3 9 8 lit 0.5\n"})
+
+
+    def test_mutual_recursion_passes_the_same_text_up(self):
+        self.source("""struct Odd { str at; int depth }
+int err(Odd | OutOfMemory) panic(IntegerOverflow | StackOverflow) even(int n, int depth) {
+    if n == 0 { return depth }
+    return odd(n - 1, depth + 1)
+}
+int err(OutOfMemory | Odd) panic(IntegerOverflow | StackOverflow) odd(int n, int depth) {
+    if n == 0 { err(Odd("depth " + str(depth), depth)) }
+    return even(n - 1, depth + 1)
+}
+n = read_int(stdin)
+match even(n, 0) {
+    ok(v) => print("even", v)
+    err(Odd o) => print(o.at, o.depth)
+    err(e) => print(e)
+}
+""")
+        self.outputs({8: "even 8\n", 9: "depth 9 9\n"})
+
+    def test_uncaught_failure_reports_its_fields(self):
+        self.source("""struct Part { str a; int n; str b; bool f }
+struct Wide { Part x; Part y; str _token; tainted str input; str last }
+int err(Wide | OutOfMemory) check(int n, tainted str line) {
+    if n > 3 {
+        p = Part("a" + str(n), n, "lit", true)
+        err(Wide(p, Part("q", 2, "z" + str(n), false), "secret", line, "end" + str(n)))
+    }
+    return n
+}
+n = read_int(stdin)
+print(check(n, "line" + str(n)))
+""")
+        self.uncaught(7, "err at line 6: Wide {x.a=a7, x.n=7, x.b=lit, x.f=true, y.a=q, y.n=2, y.b=z7, y.f=false, "
+                         "last=end7}\n")
+        self.source("""struct Odd { utf16 text; str plain }
+int err(Odd | OutOfMemory | InvalidEncoding) check(int n) {
+    if n > 3 { err(Odd(utf16("né" + str(n)), "p" + str(n))) }
+    return n
+}
+print(check(read_int(stdin)))
+""")
+        self.uncaught(7, "err at line 3: Odd {text=né7, plain=p7}\n")
+        self.source("""struct Gone { str name }
+int err(Gone) check(int n) {
+    if n > 3 { err(Gone("one word")) }
+    return n
+}
+print(check(read_int(stdin)))
+""")
+        self.uncaught(7, "err at line 3: Gone {name=one word}\n")
+
+    def test_uncaught_failure_of_unbounded_recursion(self):
+        source = """struct Deep { int n; str text }
+noinline int err panic down(int n) {
+    if n == 0 { return err(Deep(n, "bottom")) }
+    if n == -7 { return n }
+    return down(n - 1) + 1
+}
+"""
+        self.source(source + "print(down(read_int(stdin)))\n")
+        for depth in (0, 5, 500):
+            self.uncaught(depth, "err at line 3: Deep {n=0, text=bottom}\n")
+        self.uncaught(100000000, "panic at line 5: StackOverflow\n")
+        self.outputs({-3: "-3\n"})
+        self.source(source + """test "typed" { assert down(500) == 1 }
+test "deep" { assert down(100000000) == 1 }
+test "plain" { assert down(-3) == -3 }
+""")
+        result = self.command("test", status=1)
+        self.assertEqual(result.stdout, b"FAIL typed\nFAIL deep\nPASS plain\n")
+        self.assertEqual(result.stderr, b"err at line 3: Deep {n=0, text=bottom}\npanic at line 5: StackOverflow\n")

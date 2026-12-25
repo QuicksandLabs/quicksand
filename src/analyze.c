@@ -131,6 +131,8 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->outcome_text_slots = instance->outcome_list_slots = instance->outcome_header_slots = NULL;
     instance->native_reason_span_slots = instance->native_unique_text_slots = NULL;
     instance->worker_text_return = instance->worker_return_prior_arguments = false;
+    instance->typed_text_take_arguments = 0;
+    instance->outcome_call_owned_text_slots = NULL;
     instance->diagnostic_stride = instance->diagnostic_result_stride = instance->diagnostic_scope_stride = 0;
     instance->typed_return_mask = instance->legacy_custom_mask = 0;
     instance->outcome_register = instance->outcome_leaf = instance->native_cell_pointers = instance->has_scalar_slices = false;

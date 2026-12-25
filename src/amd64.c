@@ -934,7 +934,12 @@ static void runtime_scalar_context(Encoder *e, Instruction *op, int dx, int cx) 
 // A one-word packet is a scalar, a whole-text header address, or a
 // fixed typed array pointer. Compute pointer words before assigning context.
 static void typed_single_word(Encoder *e, Instance *callee, int index, int slot) {
-    if (typed_list_take_argument(callee, index)) {
+    if (typed_text_take_argument(callee, index)) {
+        Storage home = e->function->storage[slot];
+        if (home.text_home != TEXT_HOME_OWNED || !home.unique_owner)
+            fatal("private text argument escaped its native owner home");
+        address(e, AX, slot);
+    } else if (typed_list_take_argument(callee, index)) {
         Storage home = e->function->storage[slot];
         if (!home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home)
             fatal("private list argument escaped its native owner home");
@@ -967,7 +972,7 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
 static bool typed_register_packet(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
     unsigned words = callee->typed_register_arguments;
-    if (!words || typed_result_packet(callee) || callee->typed_list_take_arguments) return false;
+    if (!words || typed_result_packet(callee) || callee->typed_list_take_arguments || callee->typed_text_take_arguments) return false;
     if (op->pins || op->dispatch || op->tail) fatal("invalid typed register packet");
     int slot = op->a;
     if (callee->arguments == 1) {
@@ -5678,6 +5683,19 @@ static void function(Encoder *e, Instance *i) {
             if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(i, j - 1)) continue;
             unsigned base = e->frame_mode == TYPED_BORROWED_SPILLS ? BX : SI;
             unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(i), (size_t)j - 1);
+            if (typed_text_take_argument(i, j - 1)) {
+                if (slot.text_home != TEXT_HOME_OWNED || !slot.unique_owner)
+                    fatal("taken text parameter escaped its native owner home");
+                // Enter succeeded; move one header pointer. On entry
+                // failure the caller still owns its independent value.
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, base, AX, offset);
+                encode(e, 0x48, 0x8b, 0x10);
+                frame_access(e, 0x89, DX, displacement(e, j));
+                encode(e, 0x31, 0xd2);
+                encode(e, 0x48, 0x89, 0x10);
+                continue;
+            }
             if (typed_list_take_argument(i, j - 1)) {
                 if (!slot.list_home || !slot.unique_owner || slot.borrowed_list || slot.slice_home)
                     fatal("taken list parameter escaped its native owner home");

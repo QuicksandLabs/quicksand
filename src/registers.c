@@ -787,7 +787,7 @@ static unsigned char *caller_literal_origins(Instance *i, TextOrigin **out, bool
 static bool immortal_text_result_or_reason(Instance *i) {
     if (i->typed_product_text || whole_text_return(i)) return true;
     for (Instruction *op=i->first;op;op=op->next)
-        if (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) && !typed_outcome_payload(op))
+        if (op->op == FAIL && (typed_outcome_payload(op) || op->imm == E_CUSTOM || op->imm == P_CUSTOM))
             return true;
     return false;
 }
@@ -1401,6 +1401,15 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             continue;
         }
         if (i->typed_text_result && op->op == FINISH && a && !b && instruction_input_slots(op) == 1) continue;
+        if (a && !b && !c && op->op == FAIL && typed_outcome_payload(op) && i->outcome_text_slots) {
+            Record *r = record(typed_outcome_payload(op));
+            for (int j = 0; j < r->slots; ++j) {
+                int slot = op->a + j;
+                if (text_argument_member(groups, slot) &&
+                    (!string(r->flat[j]) || !i->outcome_text_slots[slot])) return false;
+            }
+            continue;
+        }
         if (whole_owner && a && !b && op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) &&
             instruction_input_slots(op) == 1) {
             unsigned char kind=kinds[text_origin_root(aliases, op->a)];
@@ -3225,6 +3234,16 @@ void select_typed_arguments(Program *p) {
     select_typed_arguments_inner(p);
     select_worker_word_packets(p);
     select_parallel_word_packets(p);
+    for (Instance *i = p->instances; i; i = i->next) if (i->outcome_text_slots) {
+        if (i->typed_text_take_arguments) {
+            i->typed_arguments = true;
+            i->typed_text_arguments |= i->typed_text_take_arguments;
+            i->typed_register_arguments = 0;
+            reset_argument_storage(i);
+        }
+        for (int j = 1; j <= i->arguments; ++j)
+            if (i->outcome_text_slots[j] && j <= 64) i->typed_text_spans &= ~(UINT64_C(1) << (j - 1));
+    }
     for (Instance *i = p->instances; i; i = i->next)
         if (i->tail_outcomes) {
             i->typed_arguments = i->typed_plain_packet = true;
@@ -3405,7 +3424,7 @@ static bool drops_argument(Instance *i, Instruction *op) {
 
 static bool typed_text_leaf(Instance *i) {
     Function *f = i->function;
-    if (!i->typed_text_arguments || i->typed_text_spans || uses_pin(i, PIN_BX) ||
+    if (!i->typed_text_arguments || i->typed_text_spans || i->typed_text_take_arguments || uses_pin(i, PIN_BX) ||
         i->tail_slots || i->recursive || i->needs_cleanup || i->resources || i->has_handlers ||
         f->stack || f->heap || f->recursion) return false;
     for (Instruction *op = i->first; op; op = op->next)
@@ -3662,7 +3681,7 @@ void select_typed_register_results(Program *p) {
 }
 
 FrameMode native_frame(Instance *i) {
-    if (i->typed_list_take_arguments) return FULL_FRAME;
+    if (i->typed_list_take_arguments || i->typed_text_take_arguments) return FULL_FRAME;
     if (i->outcome_leaf) return LEAF_SPILLS;
     if (typed_outcome_body(i)) return FULL_FRAME;
     if (i->accounted_calls) return ACCOUNTED_SPILLS;
@@ -5715,7 +5734,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     ranges[0].pinned = true;
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_text_argument(fn, j - 1)) {
-            ranges[j].text_literal = true;
+            if (typed_text_take_argument(fn, j-1)) ranges[j].text_owned = true;
+            else ranges[j].text_literal = true;
             text_slot_width(fn, ranges, j, (unsigned)text_width(packet_argument_type(fn, j - 1)));
         }
     Instruction *empty_consume = NULL;
@@ -8022,7 +8042,7 @@ static bool packet_word(Instance *fn, Range *ranges, Instruction *op, int index)
         borrowed_fixed_count(slot) == fixed_parameter_count(op->callee, index);
     if (typed_text_span_argument(op->callee, index)) return slot.text_home == TEXT_HOME_SPAN;
     if (r->pinned || compact_list_storage(&slot)) return false;
-    if (typed_text_argument(op->callee, index)) return slot.text_home == TEXT_HOME_STATIC;
+    if (typed_text_argument(op->callee, index)) return !typed_text_take_argument(op->callee,index) && slot.text_home == TEXT_HOME_STATIC;
     return r->scalar && !slot.text_home;
 }
 
@@ -16116,6 +16136,15 @@ static void mark_product_forwarding(Instance *fn) {
     }
 }
 
+static uint64_t possible_outcome_text_arguments(Instance *i) {
+    uint64_t mask = 0;
+    for (int j = 0; j < i->arguments && j < 64; ++j) {
+        Type type = packet_argument_type(i, j);
+        if (string(type) && !text_view_type(type)) mask |= UINT64_C(1) << j;
+    }
+    return mask;
+}
+
 static bool outcome_text_producer(Instance *i, Instruction *op) {
     if (!op->dst || op->dst == op->a || op->dst == op->b || op->dst == op->c || op->pins || op->resource)
         return false;
@@ -16247,18 +16276,25 @@ static const uint8_t *catch_variant_modes(Instruction *op) {
     return r->outcome_physical->count == 1 ? r->outcome_physical->modes : NULL;
 }
 
+static bool outcome_payload_origin(Instance *i, TextOrigin *groups, int slot);
+
 bool discover_native_outcome_variants(Program *program) {
     if (program->arch != ARCH_AMD64 || !program->has_typed_failures) return false;
+    prove_immortal_text_arguments(program);
     bool grew = false;
     size_t budget = 50000000;
     for (Instance *i = program->instances; i; i = i->next) {
+        uint64_t previous = i->typed_text_arguments;
+        i->typed_text_arguments |= possible_outcome_text_arguments(i);
         TextOrigin *groups = outcome_text_groups(i);
-        if (!groups) continue;
+        if (!groups) { i->typed_text_arguments = previous; continue; }
         if ((size_t)i->slots > budget) error(i->function->name, "physical outcome layout analysis limit reached");
         budget -= (size_t)i->slots;
         uint8_t *kinds = allocate((size_t)i->slots);
         for (int j = 1; j <= i->arguments; ++j)
-            if (text_origin_marked(groups, j)) kinds[text_origin_root(groups, j)] |= OUTCOME_TEXT_UNKNOWN;
+            if (text_origin_marked(groups, j)) kinds[text_origin_root(groups, j)] |=
+                immortal_text_argument(i, j) ? OUTCOME_TEXT_STATIC :
+                outcome_payload_origin(i, groups, j) ? OUTCOME_TEXT_OWNED : OUTCOME_TEXT_UNKNOWN;
         for (Instruction *op = i->first; op; op = op->next) {
             if (!budget--) error(i->function->name, "physical outcome layout analysis limit reached");
             Type type = typed_outcome_payload(op);
@@ -16298,11 +16334,152 @@ bool discover_native_outcome_variants(Program *program) {
             }
             if (any && known) grew |= append_outcome_variant(r, modes, op->token);
         }
+        i->typed_text_arguments = previous;
     }
     return grew;
 }
 
+static bool outcome_payload_origin(Instance *i, TextOrigin *groups, int slot) {
+    int root = text_origin_root(groups, slot);
+    for (Instruction *op = i->first; op; op = op->next) {
+        Type type = typed_outcome_payload(op);
+        if (op->op != FAIL || !type || !op->a) continue;
+        Record *r = record(type);
+        for (int j = 0; j < r->slots; ++j)
+            if (string(r->flat[j]) && text_origin_root(groups, op->a + j) == root) return true;
+    }
+    return false;
+}
+
+/* A whole-string argument transferred into a failure must have a
+ * unique caller generation. A literal-backed argument is handled by
+ * the immutable proof instead; a shared dynamic owner is not copied. */
+static bool private_outcome_text_packet(Instance *i, Instruction *call, int slot, bool *mark) {
+    if (slot <= i->arguments || slot >= i->slots) return false;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c)
+            text_origin_link(groups, op->a, op->dst);
+    int root = text_origin_root(groups, slot);
+    size_t producer = 0, call_at = 0, pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
+        if (op->op == LABEL) op->target->position = pc;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        bool dst = take_group_range(groups, i->slots, root, op->dst, instruction_output_slots(op));
+        bool a = take_group_range(groups, i->slots, root, op->a, instruction_input_slots(op));
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        bool b = take_group_range(groups, i->slots, root, op->b, bn);
+        bool c = take_group_range(groups, i->slots, root, op->c, cn);
+        if (!dst && !a && !b && !c) continue;
+        if (b || c || op->pins || op->resource) return false;
+        if (op == call) {
+            if (dst || !a || !producer || call_at) return false;
+            for (int j = 0; j < instruction_input_slots(op); ++j)
+                if (op->a + j != slot && text_origin_root(groups, op->a + j) == root) return false;
+            call_at = pc;
+            continue;
+        }
+        if (call_at) return false;
+        if (dst && !a && intrinsically_owned_text(op)) {
+            if (producer || instruction_output_slots(op) != 1) return false;
+            producer = pc;
+            continue;
+        }
+        if (!producer) return false;
+        if (op->op == COPY && string((Type)op->imm) && dst && a && packed_owner_transfer(op)) continue;
+        if (a && !dst && whole_text_read(i, op)) continue;
+        return false;
+    }
+    if (!producer || !call_at) return false;
+    pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL &&
+            op->target->position > producer && op->target->position <= call_at &&
+            (pc <= producer || pc >= call_at)) return false;
+    }
+    if (mark) for (int j = i->arguments + 1; j < i->slots; ++j)
+        if (text_origin_root(groups, j) == root) mark[j] = true;
+    return true;
+}
+
+static void select_outcome_text_takes(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
+    enum { TAKE_SEEN = 1, TAKE_BLOCKED = 2 };
+    bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->typed_text_take_arguments = 0;
+        i->outcome_call_owned_text_slots = NULL;
+        i->compact_visit = 0;
+        if (!i->retained || i->arguments > 64 || i->pointers || i->resources || i->needs_cleanup ||
+            i->directives || i->pin_slots || i->recursive || i->receiver_result ||
+            i->external_variant || i->external_imports || i->entry_dispatch || i->exported ||
+            i->function->inlining == INLINE_CALL || i->function->receiver) continue;
+        uint64_t previous = i->typed_text_arguments;
+        i->typed_text_arguments |= possible_outcome_text_arguments(i);
+        TextOrigin *groups = outcome_text_groups(i);
+        i->typed_text_arguments = previous;
+        if (!groups) continue;
+        for (int j = 1; j <= i->arguments; ++j)
+            if (text_origin_marked(groups, j) && !immortal_text_argument(i, j) &&
+                string(packet_argument_type(i, j-1)) && !text_view_type(packet_argument_type(i, j-1)) &&
+                outcome_payload_origin(i, groups, j))
+                i->typed_text_take_arguments |= UINT64_C(1) << (j-1);
+        // Taking a field changes the packet ABI. Do not override the
+        // ordinary argument graph for another, unproved managed field.
+        for (int j = 0; j < i->arguments; ++j)
+            if (!(i->typed_text_take_arguments & (UINT64_C(1) << j)) &&
+                !abi_scalar(packet_argument_type(i, j))) {
+                i->typed_text_take_arguments = 0;
+                break;
+            }
+        any |= i->typed_text_take_arguments != 0;
+    }
+    if (!any) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained) continue;
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup && r->cleanup->typed_text_take_arguments) r->cleanup->compact_visit |= TAKE_BLOCKED;
+        for (Instruction *op = i->first; op; op = op->next) {
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *callee = target_at(op, j);
+                if (!callee->typed_text_take_arguments) continue;
+                if (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op)) {
+                    callee->compact_visit |= TAKE_BLOCKED;
+                    continue;
+                }
+                callee->compact_visit |= TAKE_SEEN;
+                for (uint64_t bits = callee->typed_text_take_arguments; bits; bits &= bits-1)
+                    if (!private_outcome_text_packet(i, op, op->a + (int)__builtin_ctzll(bits), NULL))
+                        callee->compact_visit |= TAKE_BLOCKED;
+            }
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->compact_visit != TAKE_SEEN) i->typed_text_take_arguments = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->compact_visit = 0;
+        if (!i->retained) continue;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (!direct_argument_edge(op) || !op->callee->typed_text_take_arguments) continue;
+            if (!i->outcome_call_owned_text_slots)
+                i->outcome_call_owned_text_slots = allocate((size_t)i->slots * sizeof(bool));
+            for (uint64_t bits = op->callee->typed_text_take_arguments; bits; bits &= bits-1)
+                if (!private_outcome_text_packet(i, op, op->a + (int)__builtin_ctzll(bits), i->outcome_call_owned_text_slots))
+                    fatal("native text argument ownership proof changed");
+        }
+    }
+}
+
 static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
+    for (int j = 1; j <= i->arguments; ++j)
+        if (text_origin_marked(groups, j) && (i->outcome_text_slots[j] == OUTCOME_TEXT_STATIC ||
+            (j <= 64 && (i->typed_text_take_arguments & (UINT64_C(1) << (j-1))))))
+            groups[j].defined = true;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int output = instruction_output_slots(op), input = instruction_input_slots(op);
@@ -16355,7 +16532,9 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
     text_origin_finish(groups, i->slots);
     for (int j = 1; j < i->slots; ++j) {
         if (!text_origin_marked(groups, j)) continue;
-        if (j <= i->arguments || !text_origin_whole(groups, j))
+        if ((j <= i->arguments && i->outcome_text_slots[j] != OUTCOME_TEXT_STATIC &&
+             !(j <= 64 && (i->typed_text_take_arguments & (UINT64_C(1) << (j-1))))) ||
+            !text_origin_whole(groups, j))
             unsupported(i->function->name, "typed outcome string field lacks a statically proven lifetime");
     }
 }
@@ -16473,6 +16652,8 @@ static OutcomeTextProof *outcome_header_proof(Instance *i, struct OutcomeTextLay
 
 void select_native_outcome_text_modes(Program *program) {
     if (!program->has_native_managed_outcomes) return;
+    prove_immortal_text_arguments(program);
+    select_outcome_text_takes(program);
     struct OutcomeTextLayout *layouts = NULL;
     OutcomeTextProof *proofs = NULL, *headers = NULL;
     for (Instance *i = program->instances; i; i = i->next) {
@@ -16487,16 +16668,27 @@ void select_native_outcome_text_modes(Program *program) {
             header->next = headers;
             headers = header;
         }
+        uint64_t previous = i->typed_text_arguments;
+        i->typed_text_arguments |= possible_outcome_text_arguments(i);
         TextOrigin *groups = outcome_text_groups(i);
-        if (!groups) continue;
+        if (!groups) { i->typed_text_arguments = previous; continue; }
         OutcomeTextProof *proof = allocate(sizeof(*proof) + (size_t)i->slots * sizeof(*proof->sites));
         proof->instance = i;
         proof->groups = groups;
         proof->next = proofs;
         proofs = proof;
         for (int j = 1; j <= i->arguments; ++j)
-            if (text_origin_marked(groups, j))
-                outcome_text_root(&proof->sites[text_origin_root(groups, j)])->kinds |= OUTCOME_TEXT_UNKNOWN;
+            if (text_origin_marked(groups, j)) {
+                // Only a proven immortal argument may leave this
+                // frame directly without moving an independent owner.
+                // A producer input can instead borrow during the call.
+                bool immortal = immortal_text_argument(i, j);
+                bool read_only = !outcome_payload_origin(i, groups, j) &&
+                                 string(packet_argument_type(i, j - 1));
+                outcome_text_root(&proof->sites[text_origin_root(groups, j)])->kinds |=
+                    (j <= 64 && (i->typed_text_take_arguments & (UINT64_C(1) << (j-1)))) ? OUTCOME_TEXT_OWNED :
+                    immortal || read_only ? OUTCOME_TEXT_STATIC : OUTCOME_TEXT_UNKNOWN;
+            }
         for (Instruction *op = i->first; op; op = op->next) {
             Type type = typed_outcome_payload(op);
             if ((op->op == FAIL || op->op == CATCH) && managed_outcome_payload(type)) {
@@ -16529,6 +16721,10 @@ void select_native_outcome_text_modes(Program *program) {
                 outcome_text_root(&proof->sites[text_origin_root(groups, slot)])->kinds |= kind;
             }
         }
+        uint64_t marked = 0;
+        for (int j = 1; j <= i->arguments && j <= 64; ++j)
+            if (text_origin_marked(groups, j)) marked |= UINT64_C(1) << (j - 1);
+        i->typed_text_arguments = previous | (marked & possible_outcome_text_arguments(i));
     }
     for (struct OutcomeTextLayout *layout = layouts; layout; layout = layout->next)
         for (int j = 0; j < layout->record->slots; ++j) {
@@ -16590,6 +16786,16 @@ void select_native_outcome_text_modes(Program *program) {
             op->outcome_variant = (uint16_t)variant;
         }
         verify_outcome_text_groups(i, groups);
+    }
+    for (Instance *i = program->instances; i; i = i->next) {
+        if (!i->outcome_call_owned_text_slots) continue;
+        if (!i->outcome_text_slots) i->outcome_text_slots = allocate((size_t)i->slots);
+        for (int j = i->arguments + 1; j < i->slots; ++j)
+            if (i->outcome_call_owned_text_slots[j]) {
+                if (i->outcome_text_slots[j] && i->outcome_text_slots[j] != OUTCOME_TEXT_OWNED)
+                    fatal("native text argument conflicts with outcome ownership");
+                i->outcome_text_slots[j] = OUTCOME_TEXT_OWNED;
+            }
     }
 }
 
@@ -16749,7 +16955,10 @@ void assign_storage(Instance *fn, Program *program) {
             ranges[j].pinned = ranges[j].length_mutated = true;
         }
     for (int j = 1; j <= fn->arguments; ++j) {
-        if (typed_text_argument(fn, j - 1)) fn->storage[j].text_home = TEXT_HOME_STATIC;
+        if (typed_text_argument(fn, j - 1)) {
+            fn->storage[j].text_home = typed_text_take_argument(fn, j-1) ? TEXT_HOME_OWNED : TEXT_HOME_STATIC;
+            fn->storage[j].unique_owner = typed_text_take_argument(fn, j-1);
+        }
         if (typed_list_argument(fn, j - 1))
             typed_list_parameter_layout(fn, &fn->storage[j], j - 1);
     }
@@ -16860,6 +17069,12 @@ void assign_storage(Instance *fn, Program *program) {
                 (!local_packed_owner(fn->storage[j]) || !fn->storage[j].unique_owner || fn->storage[j].fixed_array))
                 fatal("typed outcome list escaped its statically unique packed home");
     if (fn->outcome_text_slots)
+        for (int j = 1; j <= fn->arguments; ++j)
+            if (fn->outcome_text_slots[j] &&
+                (!typed_text_argument(fn, j - 1) || fn->storage[j].text_home !=
+                 (typed_text_take_argument(fn,j-1) ? TEXT_HOME_OWNED : TEXT_HOME_STATIC)))
+                unsupported(fn->function->name, "typed outcome argument lacks native header borrowing proof");
+    if (fn->outcome_text_slots)
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
             if (fn->outcome_text_slots[j]) {
                 bool owned = fn->outcome_text_slots[j] == OUTCOME_TEXT_OWNED;
@@ -16911,7 +17126,8 @@ void assign_storage(Instance *fn, Program *program) {
         if (typed_fixed_argument(fn, j - 1)) fn->storage[j].fixed_count = fixed_parameter_count(fn, j - 1);
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_text_argument(fn, j - 1) &&
-            fn->storage[j].text_home != (typed_text_span_argument(fn, j - 1) ? TEXT_HOME_SPAN : TEXT_HOME_STATIC))
+            fn->storage[j].text_home != (typed_text_take_argument(fn,j-1) ? TEXT_HOME_OWNED :
+                typed_text_span_argument(fn, j - 1) ? TEXT_HOME_SPAN : TEXT_HOME_STATIC))
             fatal("whole text argument escaped its typed home");
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_list_argument(fn, j - 1) &&
@@ -17046,7 +17262,7 @@ void assign_storage(Instance *fn, Program *program) {
     }
     unsigned typed_words = fn->whole_slots + 2 * (fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots +
                                                 fn->header_list_slots + fn->nested_list_slots + fn->owned_text_table_slots);
-    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+    for (int j = fn->typed_text_take_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home != TEXT_HOME_OWNED || !fn->storage[j].unique_owner) continue;
         fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->unique_whole_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
