@@ -2067,7 +2067,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->reasons) check(e, op->target);
         return;
     }
-    if (op->native_owner_move) {
+    if (op->native_owner_move && op->op!=VIEW) {
         Storage dst = e->function->storage[op->dst], src = e->function->storage[op->a];
         if (op->op != COPY || !dst.list_home || !src.list_home || !dst.unique_owner || !src.unique_owner ||
             !dst.packed || !src.packed || op->dst == op->a) fatal("invalid unique order transfer");
@@ -3417,13 +3417,24 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
-        borrowed_span_words(e, op->a, width);
-        move_scalar(e, CX, DX, false);
-        move_scalar(e, DX, AX, false);
-        if (reserve) encode(e, 0x49, 0x89, 0xe0);
-        else address(e, 8, op->b);
-        load_constant(e, 9, (unsigned)op->imm);
-        invoke_helper(e, op, op->slice_plan == SLICE_COPY ? rt_snapshot_unique_span : rt_view_borrowed_words);
+        if (op->native_owner_move) {
+            Storage source=e->function->storage[op->a];
+            if (op->slice_plan!=SLICE_COPY || !source.unique_owner || !source.list_home ||
+                source.borrowed_list || source.slice_home) fatal("invalid native range owner transfer");
+            address(e,DX,op->a);
+            if (reserve) encode(e,0x48,0x89,0xe1);
+            else address(e,CX,op->b);
+            load_constant(e,8,(unsigned)op->imm);
+            invoke_helper(e,op,rt_take_unique_range);
+        } else {
+            borrowed_span_words(e, op->a, width);
+            move_scalar(e, CX, DX, false);
+            move_scalar(e, DX, AX, false);
+            if (reserve) encode(e, 0x49, 0x89, 0xe0);
+            else address(e, 8, op->b);
+            load_constant(e, 9, (unsigned)op->imm);
+            invoke_helper(e, op, op->slice_plan == SLICE_COPY ? rt_snapshot_unique_span : rt_view_borrowed_words);
+        }
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);

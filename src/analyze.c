@@ -12,6 +12,7 @@
 #include "context_db.h"
 #include "effects.h"
 #include "heap_proof.h"
+#include "native_snapshot_move.h"
 #include "pipeline.h"
 #include "principal.h"
 #include "parallel_loop.h"
@@ -960,6 +961,7 @@ void analyze(Program *program) {
     check_obligations(program);
     if (program->testing) cover_inventory(program);
     expand_directives(program);
+    select_native_snapshot_moves(program);
     bound_compact_calls(program);
     stack_analysis(program);
     select_accounted_frames(program);

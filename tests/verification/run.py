@@ -142,6 +142,9 @@ def commands(tool, large):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "18", "--quiet", "-D", f"SNAPSHOT_WIDTH={width}",
                    "tests/verification/packed_span_snapshot.c"]
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+                   "--unwind", "18", "--quiet", "-D", f"SNAPSHOT_WIDTH={width}",
+                   "tests/verification/packed_span_move.c"]
         yield [*checked, "tests/verification/pointer_ranges.c"]
         yield [*checked, "tests/verification/native_table_layout.c"]
         yield [*checked, "tests/verification/native_table_update.c"]

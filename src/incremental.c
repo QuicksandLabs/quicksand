@@ -1215,7 +1215,7 @@ static void instance_key(Program *p, Instance *i) {
         }
         if (op->native_owner_move) {
             unsigned move[] = {index, op->dst, op->a};
-            hash_string(&h, "native-unique-order-move");
+            hash_string(&h, op->op==VIEW ? "native-unique-range-move" : "native-unique-order-move");
             hash_bytes(&h, move, sizeof(move));
         }
         if (op->slice_plan || op->cell_read_alias || op->native_cell) {

@@ -124,7 +124,7 @@ sample() heap() {
     return xs, prefix
 }
 print(sample())
-""", 64, "([1, 2, 3, 4], [1, 2])\n")
+""", 48, "([1, 2, 3, 4], [1, 2])\n")
 
     def test_in_place_sort_and_reverse_for_private_list(self):
         self.check_boundary("""

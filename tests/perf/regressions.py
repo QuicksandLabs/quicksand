@@ -1881,6 +1881,18 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-dead-scalar-range-move": Case(f"""
+noinline take(int n) {{
+    xs=[i+n for i in 0..64]
+    return xs[2:]
+}}
+int64 total=0
+for i in 1..{loops} {{
+    xs=take(i)
+    total+=(int64)xs[0]+xs[-1]+xs.len()
+}}
+print(total)
+""", f"{loops*(loops+1)+129*loops}\n".encode()),
         "native-local-product-scalar-range": Case(f"""
 dataclass Pair {{ list(int) a; list(int) b }}
 noinline make(int n) {{

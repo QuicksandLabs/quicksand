@@ -1,4 +1,4 @@
-#include "slice_layout.h"
+#include "slice_bound.h"
 #include <assert.h>
 
 extern uint32_t nondet_uint32_t(void);
@@ -27,6 +27,14 @@ int main(void) {
     }
     assert(w.first <= length);
     assert(w.length <= length - w.first);
+    uint32_t source_upper=nondet_uint32_t(), start_lower=nondet_uint32_t(), end_upper=nondet_uint32_t();
+    bool known_start=(nondet_unsigned()&1)!=0, known_end=(nondet_unsigned()&1)!=0;
+    if (length<=source_upper &&
+        (!known_start || (flags&(OMIT_START|RELATIVE)) || (lo>=0 && (uint64_t)lo>=start_lower)) &&
+        (!known_end || (flags&(OMIT_END|REL_END)) || (hi>=0 && (uint64_t)hi<=end_upper))) {
+        uint32_t upper=scalar_snapshot_upper(source_upper,start_lower,known_start,end_upper,known_end,flags);
+        assert(w.length<=upper && upper<=source_upper);
+    }
 #else
     uint32_t length = nondet_uint32_t(), offset = nondet_uint32_t();
     uint32_t first = nondet_uint32_t(), count = nondet_uint32_t();

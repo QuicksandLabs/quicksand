@@ -1,4 +1,4 @@
-#include "runtime.h"
+#include "local_snapshot.h"
 #include "borrowed_layout.h"
 
 /* Local scalar-list snapshots borrow the exact source data span selected
@@ -33,3 +33,26 @@ int rt_snapshot_unique_span(State *s, PackedList *dst, const unsigned char *data
     return OK;
 }
 
+
+/* The compiler proves that both homes are distinct unique owners and
+ * that the source is dead on success. Validate before changing either
+ * home; a failed range calculation leaves the original owners intact. */
+int rt_take_unique_range(State *s, PackedList *dst, PackedList *src,
+                         const int64_t *bounds, unsigned flags) {
+    SliceWindow window;
+    Reason reason=contiguous_window((uint32_t)src->length,bounds[0],bounds[1],flags,&window);
+    if (reason!=R_OK) return failure(s,reason);
+    unsigned width=element_bytes(element(instruction_type(flags)));
+    Allocation *owner=src->allocation;
+    if (window.length) {
+        if (window.first)
+            move_bytes(owner->data,owner->data+(size_t)window.first*width,(size_t)window.length*width);
+    } else {
+        release_unique_packed(*src);
+        owner=NULL;
+    }
+    *src=(PackedList){0};
+    release_unique_packed(*dst);
+    *dst=(PackedList){owner,window.length};
+    return OK;
+}

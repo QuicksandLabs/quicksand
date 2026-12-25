@@ -2,6 +2,7 @@
 #include "rows.h"
 #include "heap_layout.h"
 #include "table_layout.h"
+#include "slice_bound.h"
 #include <string.h>
 
 enum { GLOBAL = 1, POOL = 2, ARENA = 4, PROOF_BYTES = 32 << 20 };
@@ -770,8 +771,20 @@ static bool transfer(Proof *p, Instruction *op) {
         // live source and independent payload in static heap ceilings.
         if (op->row_slice_plan == SLICE_COPY)
             return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true, plain_row_slot(p, op->dst));
-        if (op->slice_plan == SLICE_COPY)
-            return a->extent && make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
+        if (op->slice_plan == SLICE_COPY) {
+            if (!a->extent || op->b<=0 || (unsigned)op->b>=p->count-1) return false;
+            Slot lo=p->slots[op->b],hi=p->slots[op->b+1];
+            uint32_t upper=scalar_snapshot_upper(a->extent-1,lo.lower,lo.extent!=0,
+                    hi.extent?hi.extent-1:0,hi.extent!=0,(unsigned)op->imm);
+            if (op->native_owner_move) {
+                if (dst==a || !discard(p,dst)) return false;
+                *dst=*a;
+                dst->extent=extent(upper);
+                *a=(Slot){0};
+                return true;
+            }
+            return make_list(p,dst,upper,element_bytes(element(type)),true);
+        }
         if (op->row_slice_plan == SLICE_BORROW || op->slice_plan == SLICE_BORROW)
             return replace_block(p, dst, (Slot){.extent = a->extent, .layout = a->layout, .plain_row = a->plain_row});
         forget(a);

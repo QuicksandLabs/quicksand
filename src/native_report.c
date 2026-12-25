@@ -550,7 +550,7 @@ void native_report(Program *p, Instance *i) {
         if (op->row_slice_plan == SLICE_COPY) name = "16-byte independent native row snapshot, source layout preserved";
         else if (op->row_slice_plan == SLICE_BORROW) name = row_anchor_home(i->storage[op->dst]) ?
             "16-byte source-anchored split-row slice, logical first and count" : "native AoS row slice pointer and length";
-        if (op->native_owner_move) name = "move private row sort buffer without retain";
+        if (op->native_owner_move && op->op!=VIEW) name = "move private row sort buffer without retain";
         if (op->op == ROW_ORDER && i->storage && unique_row_home(i->storage[op->a]) &&
             i->storage[op->dst].unique_owner) name = "native unique row ordering buffer";
         if (op->op == ROW_SORT && i->storage && unique_row_home(i->storage[op->dst]))
@@ -631,6 +631,8 @@ void native_report(Program *p, Instance *i) {
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SLICE)
             name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte code-unit width" :
                    "16-byte owned text slice, static element width";
+        else if (op->op==VIEW && op->native_owner_move)
+            name="move dead scalar owner into independent range, no allocation";
         else if (op->op == VIEW && op->slice_plan == SLICE_COPY && i->storage && i->storage[op->dst].unique_owner)
             name = "16-byte statically selected independent scalar snapshot";
         else if (op->op == VIEW && op->slice_plan == SLICE_BORROW && i->storage && i->storage[op->dst].borrowed_list)

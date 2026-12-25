@@ -4347,9 +4347,11 @@ run(3)
         report=self.command("lower").stdout
         self.assertIn(b"noinline choose, typed argument frame ABI, packed list arguments, packed list result",report)
         self.assertIn(b"noinline local, typed argument frame ABI, packed list result",report)
-        self.assertEqual(report.count(b"16-byte statically selected independent scalar snapshot"),4)
+        self.assertEqual(report.count(b"16-byte statically selected independent scalar snapshot"),2)
+        self.assertEqual(report.count(b"move dead scalar owner into independent range"),2)
         listing=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertIn(b"<rt_take_unique_range>",listing)
         self.assertNotIn(b"<rt_view_words>",listing)
         self.assertNotIn(b"<rt_view_packed>",listing)
 
@@ -4865,7 +4867,7 @@ scan(0, 3)
 """)
         self.assertEqual(self.command("run").stdout, b'[3, 4, 5] 3 12\n[1, 2, 3, 4, 5] 5 15\nOutOfBounds\n[] 0 0\n[] 0 0\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertIn(b"<rt_take_unique_range>", asm)
         self.assertNotIn(b"<rt_view_packed>", asm)
 
     def test_snapshot_lifetime_follows_backedges_and_branches(self):
@@ -5761,7 +5763,7 @@ for n in 0..19 { print(scan(n)) }
                     report=self.command("lower","--target="+target).stdout
                     self.assertIn(b"statically unique result owner",report)
                     listing=self.command("build","--asm","--no-cache","--target="+target).stdout
-                    self.assertIn(b"<rt_snapshot_unique_span>",listing)
+                    self.assertIn(b"<rt_take_unique_range>",listing)
                     self.assertIn(b"<rt_drop_unique_packed>",listing)
                     self.assertNotIn(b"<rt_view_words>",listing)
                     image=(self.work/"main").read_bytes()
@@ -5869,3 +5871,77 @@ xs=[1,2,3,4]
 match limited(xs,2) { ok(p) => print(p.a,p.b) err(e) => print(e) panic(e) => print(e) }
 print(xs)
 ""","[1, 2] [3, 4]\n[1, 2, 3, 4]\n")
+
+    def test_move_dead_scalar_range_preserves_static_ceiling_and_failures(self):
+        self.source("""
+dataclass Pair { list(int) a; list(int) b }
+noinline split(int n,int start) heap(48, static) {
+    xs=[n,n+1,n+2,n+3]
+    return Pair(xs[:2],xs[start:])
+}
+match split(9,-1) { ok(p) => print(p.a,p.b) err(e) => print(e) panic(e) => print(e) }
+p=split(9,2)
+print(p.a,p.b)
+q=split(11,4)
+print(q.a,q.b)
+""")
+        expected=b"OutOfBounds\n[9, 10] [11, 12]\n[11, 12] []\n"
+        for target in ("v1","v3"):
+            with self.subTest(target=target):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run",*flags).stdout,expected)
+                report=self.command("lower",*flags).stdout
+                self.assertIn(b"move dead scalar owner into independent range, no allocation",report)
+                listing=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_take_unique_range>",listing)
+                self.assertIn(b"<rt_snapshot_unique_span>",listing)
+                self.assertNotIn(b"<rt_view_words>",listing)
+                image=(self.work/"main").read_bytes()
+                self.command("build",*flags)
+                self.assertEqual((self.work/"main").read_bytes(),image)
+
+    def test_move_dead_scalar_range_does_not_overwrite_a_live_loan(self):
+        source="""
+noinline tail(int n) {
+    xs=[n,n+1,n+2,n+3]
+    return xs[2:]
+}
+print(tail(3))
+"""
+        borrowed=source.replace("return xs[2:]","saved=xs[:2]; result=xs[2:]; print(saved); return result")
+        for program,expected,native in ((source,b"[5, 6]\n",True),
+                                        (borrowed,b"[3, 4]\n[5, 6]\n",False),
+                                        (source,b"[5, 6]\n",True)):
+            self.source(program)
+            self.assertEqual(self.command("run").stdout,expected)
+            report=self.command("lower").stdout
+            self.assertEqual(b"move dead scalar owner into independent range" in report,native)
+            if not native:
+                self.assertIn(b"statically selected borrowed scalar snapshot",report)
+                self.assertIn(b"statically selected independent scalar snapshot",report)
+            self.command("build","-j4")
+            image=(self.work/"main").read_bytes()
+            self.command("build","--no-cache","-j1")
+            self.assertEqual((self.work/"main").read_bytes(),image)
+
+    def test_range_move_does_not_consume_source_across_a_backedge(self):
+        self.source("""
+noinline scan(int n) {
+    xs=[n,n+1,n+2,n+3]
+    total=0
+    for i in 0..2 {
+        part=xs[1:]
+        part[0]=i
+        total+=part[0]+part[-1]
+    }
+    return total
+}
+print(scan(1))
+""")
+        self.assertEqual(self.command("run").stdout,b"15\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"statically selected independent scalar snapshot",report)
+        self.assertNotIn(b"move dead scalar owner into independent range",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_take_unique_range>",listing)
