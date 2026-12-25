@@ -14144,7 +14144,8 @@ static Instruction *local_rest_borrow(Instance *i, Instruction *call) {
  * native thread-launch boundary may borrow a local owner until that copy. Prove exactly one range formation,
  * its alias chain, and no consuming or escaping use of that range.
  * The ordinary snapshot CFG proof supplies the source lifetime check. */
-static Instruction *local_span_consumer_view(Instance *i, Instruction *pack, int slot, size_t *budget, unsigned *mode) {
+static Instruction *local_span_consumer_view(Instance *i, Instruction *pack, int slot, size_t *budget, unsigned *mode,
+                                             bool *inline_source) {
     if (slot <= i->arguments || slot >= i->slots) return NULL;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
@@ -14187,7 +14188,8 @@ static Instruction *local_span_consumer_view(Instance *i, Instruction *pack, int
     }
     if (!view || !copied) return NULL;
     int source = text_origin_root(groups, view->a);
-    bool conflict = false;
+    bool conflict = false, writes = false, ambiguous_drop = false;
+    Instruction *source_drop = NULL;
     pc = 0;
     for (Instruction *op = i->first; op; op = op->next) {
         ++pc;
@@ -14210,11 +14212,28 @@ static Instruction *local_span_consumer_view(Instance *i, Instruction *pack, int
             // An actual write or destruction requires the independent
             // list snapshot. A read does not. Unknown rebinding or
             // indirect source uses remain outside this late proof.
-            if (write || drop) conflict = true;
-            else if (dst || b || c || (a && !list_read_operation(op, op->a))) return NULL;
+            if (write || drop) {
+                conflict = true;
+                writes |= write;
+                if (drop) {
+                    if (source_drop || op->target || op->reasons || op->pins || op->resource || op->inactive)
+                        ambiguous_drop = true;
+                    source_drop = op;
+                }
+            } else if (dst || b || c || (a && !list_read_operation(op, op->a))) return NULL;
         }
     }
     bool copy = snapshot_cfg_copy(i, groups, root, source, view, NULL, budget);
+    // An inline fixed array's logical drop does not release its frame
+    // payload. Ignore only this one exact drop in the CFG proof, and
+    // require the actual inline source home in the closed launch plan.
+    // A heap owner or an intervening mutation must never use this route.
+    if (inline_source && source_drop && !writes && !ambiguous_drop &&
+        !snapshot_cfg_copy(i, groups, root, source, view, source_drop, budget)) {
+        *inline_source = true;
+        *mode = SLICE_BORROW;
+        return view;
+    }
     // Do not allocate merely because a bounded analysis ran out of
     // proof budget: require the observed source lifetime conflict.
     if (copy != conflict) return NULL;
@@ -14527,12 +14546,14 @@ void select_native_thread_spans(Program *p) {
         struct ThreadRestPlan *next;
         Instruction *pack, *clone, original_pack, original_clone;
         Instance *caller;
+        bool inline_fixed;
     } ThreadRestPlan;
     typedef struct ThreadSpanView {
         struct ThreadSpanView *next;
         Instruction *view;
         Instance *caller, *worker;
         Instruction *direct_launch;
+        bool inline_source;
     } ThreadSpanView;
     typedef struct ThreadCallerBorrow {
         struct ThreadCallerBorrow *next;
@@ -14632,9 +14653,11 @@ void select_native_thread_spans(Program *p) {
                     if (!worker->function->rest) {
                         size_t budget = (size_t)p->proof_budget * 16;
                         unsigned mode = SLICE_LEGACY;
+                        bool inline_source = false;
                         Instruction *view = !op->pins && !op->dispatch && !sim_threads(i) &&
-                            !i->pointers && !i->directives && !i->pin_slots && thread_only_resource_frame(i) ?
-                            local_span_consumer_view(i, op, rest_borrow_argument(op), &budget, &mode) : NULL;
+                            !i->pointers && !i->directives && !i->pin_slots &&
+                            ((!i->resources && !i->needs_cleanup) || thread_only_resource_frame(i)) ?
+                            local_span_consumer_view(i, op, rest_borrow_argument(op), &budget, &mode, &inline_source) : NULL;
                         // The slice is read only until the synchronous workspace
                         // copy. An intervening source change needs a separate
                         // owner and is not part of this borrowed launch proof.
@@ -14654,7 +14677,7 @@ void select_native_thread_spans(Program *p) {
                                 *change = (ThreadRestPlan){.next = plans, .pack = origin, .original_pack = *origin, .caller = i};
                                 plans = change;
                                 if (thread_inline_origin(i, origin)) {
-                                    plan->inline_origin = true;
+                                    plan->inline_origin = change->inline_fixed = true;
                                     origin->imm &= ~((uint64_t)PACK_OWNED);
                                     origin->reasons &= ~(1u << E_MEMORY);
                                     if (!origin->reasons) origin->target = NULL;
@@ -14664,7 +14687,7 @@ void select_native_thread_spans(Program *p) {
                             continue;
                         }
                         ThreadSpanView *plan = allocate(sizeof(*plan));
-                        *plan = (ThreadSpanView){.next = views, .view = view, .caller = i, .worker = worker, .direct_launch = op};
+                        *plan = (ThreadSpanView){.next = views, .view = view, .caller = i, .worker = worker, .direct_launch = op, .inline_source = inline_source};
                         views = plan;
                         view->slice_plan = mode;
                         inspect = true;
@@ -14693,7 +14716,7 @@ void select_native_thread_spans(Program *p) {
                         for (unsigned j = 0; j < stack_count(pack->imm) && j < 64; ++j) {
                             if (!(pack->spreads & (UINT64_C(1) << j))) continue;
                             unsigned mode = SLICE_LEGACY;
-                            Instruction *view = local_span_consumer_view(i, pack, pack->a + (int)j, &budget, &mode);
+                            Instruction *view = local_span_consumer_view(i, pack, pack->a + (int)j, &budget, &mode, NULL);
                             if (!view) continue;
                             ThreadSpanView *plan = allocate(sizeof(*plan));
                             *plan = (ThreadSpanView){.next = views, .view = view, .caller = i, .worker = worker};
@@ -14726,10 +14749,11 @@ void select_native_thread_spans(Program *p) {
             }
             if (!inspect) continue;
             // The earlier escape pass conservatively promoted an array
-            // whose slice crosses a thread boundary. Keep that allocation
-            // for now, but use the native unique packed owner whenever
-            // the closed slice source proof can account for every use.
-            // This proposal is rolled back with its worker ABI.
+            // whose slice crosses a thread boundary. A synchronous
+            // launch copy does not itself make that source escape.
+            // Prefer its actual inline home, or retain a native unique
+            // allocation when an independent escape prevents demotion.
+            // Both choices are rolled back with the worker ABI.
             TextOrigin *array_groups = NULL;
             for (ThreadSpanView *view = views; view; view = view->next) {
                 if (view->caller != i || !i->arrays) continue;
@@ -14746,7 +14770,12 @@ void select_native_thread_spans(Program *p) {
                     ThreadRestPlan *plan = allocate(sizeof(*plan));
                     *plan = (ThreadRestPlan){.next = plans, .pack = op, .original_pack = *op, .caller = i};
                     plans = plan;
-                    op->native_fixed_owner = true;
+                    if (thread_inline_origin(i, op)) {
+                        plan->inline_fixed = true;
+                        op->imm &= ~((uint64_t)PACK_OWNED);
+                        op->reasons &= ~(1u << E_MEMORY);
+                        if (!op->reasons) op->target = NULL;
+                    } else op->native_fixed_owner = true;
                 }
             }
             if (caller_borrow && !read_packed_arguments(i, NULL))
@@ -14754,19 +14783,39 @@ void select_native_thread_spans(Program *p) {
                     if (op->op == THREAD_START && native_thread_span_packet(op->callee))
                         op->callee->compact_visit |= THREAD_REST_BLOCKED;
             Storage *layout = thread_span_caller_layout(i, p);
+            // A physical stack home can fail for another use of the
+            // source. Keep a native heap owner in that case rather than
+            // losing an otherwise valid synchronous span argument.
+            bool retry = false;
+            for (ThreadRestPlan *plan = plans; plan; plan = plan->next) {
+                if (plan->caller != i || !plan->inline_fixed ||
+                    (layout && layout[plan->pack->dst].fixed_array)) continue;
+                *plan->pack = plan->original_pack;
+                plan->pack->native_fixed_owner = true;
+                plan->inline_fixed = false;
+                for (ThreadWholeSource *source = whole; source; source = source->next)
+                    if (source->caller == i && source->origin == plan->pack) source->inline_origin = false;
+                retry = true;
+            }
+            if (retry) {
+                reset_argument_storage(i);
+                layout = thread_span_caller_layout(i, p);
+            }
             for (ThreadRestPlan *plan = plans; plan; plan = plan->next)
-                if (plan->caller == i && plan->pack->native_fixed_owner &&
-                    !unique_list_result_home(layout, plan->pack->dst))
+                if (plan->caller == i &&
+                    ((plan->inline_fixed && (!layout || !layout[plan->pack->dst].fixed_array)) ||
+                     (plan->pack->native_fixed_owner && !unique_list_result_home(layout, plan->pack->dst))))
                     for (Instruction *op = i->first; op; op = op->next)
                         if (op->op == THREAD_START && native_thread_span_packet(op->callee))
                             op->callee->compact_visit |= THREAD_REST_BLOCKED;
             for (ThreadSpanView *plan = views; plan; plan = plan->next)
                 if (plan->caller == i &&
-                    (!(plan->view->slice_plan == SLICE_COPY ? unique_list_result_home(layout, plan->view->dst) :
+                    ((plan->inline_source && (!layout || !layout[plan->view->a].fixed_array)) ||
+                     !(plan->view->slice_plan == SLICE_COPY ? unique_list_result_home(layout, plan->view->dst) :
                        rest_borrow_home(layout, plan->view->dst)) ||
                      !(unique_list_result_home(layout, plan->view->a) ||
-                       (layout && plan->view->slice_plan == SLICE_BORROW &&
-                        (layout[plan->view->a].fixed_array || rest_borrow_home(layout, plan->view->a))))))
+                       (layout && (layout[plan->view->a].fixed_array ||
+                        (plan->view->slice_plan == SLICE_BORROW && rest_borrow_home(layout, plan->view->a)))))))
                     plan->worker->compact_visit |= THREAD_REST_BLOCKED;
             for (Instruction *op = i->first; op; op = op->next) {
                 if (op->op == THREAD_JOIN && native_thread_span_packet(op->callee) &&
@@ -14840,16 +14889,16 @@ void select_native_thread_spans(Program *p) {
             }
         }
         if (!changed) {
-            for (ThreadWholeSource *plan = whole; plan; plan = plan->next) {
+            for (ThreadWholeSource *plan = whole; plan; plan = plan->next)
                 plan->launch->native_thread_whole_span = true;
-                if (plan->inline_origin) {
+            for (ThreadRestPlan *plan = plans; plan; plan = plan->next)
+                if (plan->inline_fixed) {
                     unsigned kept = 0;
                     for (Instruction *op = plan->caller->first; op; op = op->next)
                         kept |= op->reasons & ~op->handled;
                     if (!(kept & (1u << E_MEMORY)) && !plan->caller->resources && !plan->caller->needs_cleanup)
                         plan->caller->reason_mask &= ~(1u << E_MEMORY);
                 }
-            }
             for (ThreadReturnView *plan = returned_views; plan; plan = plan->next)
                 if (native_thread_list_result(plan->worker)) {
                     plan->view->reasons |= 1u << E_MEMORY;
@@ -14919,7 +14968,7 @@ void select_native_rest_borrow_results(Program *p) {
                 for (unsigned j = 0; j < stack_count(pack->imm) && j < 64; ++j) {
                     if (!(pack->spreads & (UINT64_C(1) << j))) continue;
                     unsigned mode = SLICE_LEGACY;
-                    Instruction *view = local_span_consumer_view(i, pack, pack->a + (int)j, &spread_budget, &mode);
+                    Instruction *view = local_span_consumer_view(i, pack, pack->a + (int)j, &spread_budget, &mode, NULL);
                     if (!view) continue;
                     RestSpreadView *plan = allocate(sizeof(*plan));
                     *plan = (RestSpreadView){.next = views, .view = view, .caller = i, .callee = op->callee};

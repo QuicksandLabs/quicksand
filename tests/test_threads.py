@@ -298,10 +298,62 @@ print(join(v),zeroes[4])
             self.assertEqual(report.count(b"scalar slice span copied into worker workspace"),0 if rejected else 3)
             self.assertEqual(report,self.command("lower","--no-cache").stdout)
             if not rejected:
-                self.assertEqual(report.count(b"statically unique scalar owner"),2)
+                self.assertEqual(report.count(b"inline stack storage"),2)
+                self.assertNotIn(b"escaping heap storage",report)
                 listing=self.command("build","--asm","--no-cache").stdout
                 for generic in (b"<rt_view_words>",b"<rt_clone>",b"<rt_set_bits>"):
                     self.assertNotIn(generic,listing)
+
+    def test_native_fixed_thread_slice_after_last_source_use(self):
+        source="""
+noinline worker(list(int) xs){return xs.sum()}
+noinline fork(int n) {
+    int a[5]=[n,n+1,n+2,n+3,n+4]
+    t=thread.start(worker,a[1:4])
+    return t
+}
+t=fork(7)
+u=fork(10)
+print(join(t),join(u))
+"""
+        expected=b"27 36\n"
+        for text,suffix,native in (
+            (source,b"",True),
+            (source+"\nprint(worker([1,2,3]))",b"6\n",False),
+            (source,b"",True)):
+            self.source(text)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+suffix)
+            self.assertEqual(self.command("run").stdout,expected+suffix)
+            report=self.command("lower").stdout
+            self.assertEqual(b"scalar slice span copied into worker workspace" in report,native)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if native:
+                self.assertIn(b"inline stack storage",report)
+                self.assertNotIn(b"escaping heap storage",report)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_view_words>",b"<rt_array_unique_packed>",b"<rt_clone>"):
+                    self.assertNotIn(generic,listing)
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        # A small nonzero-origin slice is copied from its actual fixed
+        # source; the surrounding payload does not become a heap owner.
+        for n in (8,8192):
+            self.source(f"""
+noinline worker(list(int) xs) {{ return xs.sum() }}
+noinline fork(int seed) {{
+    int a[{n}]
+    a[2]=seed
+    a[3]=seed+1
+    return thread.start(worker,a[2:4])
+}}
+print(join(fork(17)))
+""")
+            self.assertEqual(self.command("run","--no-cache").stdout,b"35\n")
+            report=self.command("lower").stdout
+            self.assertIn(b"inline stack storage",report)
+            self.assertIn(b"scalar slice span copied into worker workspace",report)
+            self.assertNotIn(b"escaping heap storage",report)
+            listing=self.command("build","--asm","--no-cache").stdout
+            self.assertNotIn(b"<rt_array_unique_packed>",listing)
 
     def test_native_thread_scope_rest_packets_survive_reuse_of_same_launch_site(self):
         self.source("""
