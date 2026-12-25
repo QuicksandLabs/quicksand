@@ -91,6 +91,7 @@ static void complete(Instruction *op, size_t *budget) {
         add_worker(op->group, op->callee);
     } else if (op->op != SCHED_CLOSE && op->op != SCHED_OPEN) return;
     ThreadGroup *group = op->group;
+    if (op->op == SCHED_CLOSE && !op->inactive) group->closes_normally = true;
     if (group->active) return;
     group->active = true;
     for (unsigned j = 0; j < group->count; ++j)

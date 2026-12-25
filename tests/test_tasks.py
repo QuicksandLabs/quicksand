@@ -1342,6 +1342,43 @@ apply(sched=Scheduler(threads=3)) {
             self.assertEqual(self.command("run", "--no-cache").stdout, expected)
             self.assertEqual(self.command("run").stdout, expected)
 
+    def test_a_block_that_only_fails_still_declares_what_its_tasks_panic_with(self):
+        program = """worker(int d) {
+    if d == 7 { panic("seven") }
+    return d
+}
+noinline ROW step(int d) {
+    apply (sched = Scheduler(threads = 2)) {
+        BODY
+        return err("late")
+    }
+}
+for d in 6..7 {
+    match step(d) {
+        ok(v) => print("ok", v)
+        err(e) => print("err", e)
+        PANIC
+    }
+}
+"""
+        leave = """noinline int err leave(int d) {
+    let t = spawn worker(d)
+    err("early")
+}
+"""
+        handled = 'panic(p) => print("panic", p)'
+        for text, body, failure in ((program, "spawn worker(d)", "late"), (leave + program, "_ = leave(d)", "early")):
+            with self.subTest(body=body):
+                source = text.replace("BODY", body)
+                self.reject(source.replace("ROW", "int err").replace("PANIC", ""),
+                            "'step' can propagate an undeclared outcome, add 'panic'")
+                source, output = source.replace("PANIC", handled), f"err {failure}\npanic seven\n"
+                self.output(source.replace("ROW", "int err panic"), output)
+                self.output(source.replace("ROW ", "").replace('ok(v) => print("ok", v)', ""), output)
+        # A worker that cannot panic leaves the declared row as it is.
+        self.output(program.replace("BODY", "spawn worker(d)").replace('panic("seven")', 'err("seven")')
+                    .replace("ROW", "int err").replace("PANIC", ""), "err late\nerr late\n")
+
     def test_native_typed_and_legacy_reason_arms(self):
         source = """struct Bad { int code }
 noinline worker(int n) {
@@ -1363,8 +1400,8 @@ apply(sched=Scheduler(threads=3)) {
         self.source(source)
         self.assertEqual(self.command("run").stdout, b"-3\nlegacy\n7\n")
         (self.work / "main").unlink(missing_ok=True)
-        self.reject(source.replace("            err(Bad b)=>print(b.code)\n", ""),
-                    "an untyped family binding over typed outcome alternatives")
+        self.source(source.replace("            err(Bad b)=>print(b.code)\n", ""))
+        self.assertEqual(self.command("run").stdout, b"Bad(code=-3)\nlegacy\n7\n")
 
     def test_native_typed_nested_secondary_and_root_success(self):
         self.source("""struct Bad { int code }

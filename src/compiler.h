@@ -323,7 +323,7 @@ struct Module {
 typedef struct {
     Instance **entries;
     unsigned count, capacity, diagnostic_stride, diagnostic_offset;
-    bool active, *needed;
+    bool active, closes_normally, *needed;
 } ThreadGroup;
 
 struct Dispatch {
@@ -1057,6 +1057,7 @@ typedef struct {
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
     bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
+    bool has_typed_failures; // some err or panic can carry a record
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset;
     int module_count, instance_count, analysis_depth, record_depth;

@@ -5,7 +5,7 @@
 
 Function *principal_select(Program *p, const char *name);
 void principal_type(Program *p, const char *name);
-void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings);
+void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings, Context *context);
 /* A thread is nominally tied to its actual checked worker specialization.
  * Preserve the solved worker signature until that specialization exists;
  * do not invent a record for a merely structural Thread(result) term. */

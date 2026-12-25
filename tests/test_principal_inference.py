@@ -6,6 +6,43 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def solved(self, source, output):
+        """Every result is inferred, and gives the program the checker alone builds."""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout.decode(), output)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    TASKS = """
+struct Bad { int code }
+noinline work(int n) {
+    if n > 3 { return err(Bad(n)) }
+    return n
+}
+leave(int n) {
+    spawn work(n)
+    return n
+}
+held(int n) {
+    h = spawn work(n)
+    return await h
+}
+scoped(int n) {
+    apply (sched=Scheduler()) { leave(n) }
+    return n
+}
+joined(int n) {
+    t = thread.start(work, n)
+    return thread.join(t)
+}
+grouped(int n) {
+    thread.scope { thread.start(work, n) }
+    return n
+}
+"""
+
     def test_dependent_methods_refinement_cast_and_text_join_results(self):
         source = """
 generic T, N
@@ -6948,3 +6985,212 @@ print(get(Box(8)))
         self.assertIn(b"built-in indexing requires exactly one index",
                       self.command("check", "--check-principal", "parts", status=1).stderr)
         self.output("increment(x) { return x + 1 }\nprint(increment(4))", "5\n")
+
+    def test_text_failures_from_scopes_tasks_and_threads_have_known_bindings(self):
+        self.solved("""
+noinline work(int n) {
+    if n > 3 { return err("big") }
+    return n
+}
+awaited(int n) {
+    apply (sched=Scheduler(threads=2)) {
+        h = spawn work(n)
+        return await h
+    }
+}
+joined(int n) {
+    t = thread.start(work, n)
+    return thread.join(t)
+}
+placed(int n) {
+    apply (alloc=arena) { return work(n) }
+}
+charged(int n) {
+    apply (budget=Fuel(100)) { return work(n) }
+}
+first(int n) { return match awaited(n) { ok(v) => str(v) err(e) => e } }
+second(int n) { return match joined(n) { ok(v) => str(v) err(e) => e } }
+third(int n) { return match placed(n) { ok(v) => str(v) err(e) => e } }
+fourth(int n) { return match charged(n) { ok(v) => str(v) err(e) => e } }
+print(first(2), second(2), third(2), fourth(2))
+print(first(5), second(5), third(5), fourth(5))
+""", "2 2 2 2\nbig big big big\n")
+
+    def test_typed_failures_bind_where_a_task_or_thread_reports_them(self):
+        self.solved(self.TASKS + """
+code(e) { return e.code }
+awaited(int n) {
+    apply (sched=Scheduler()) {
+        h = spawn work(n)
+        match await h {
+            ok(v) => { return v }
+            err(e) => { return code(e) * 10 }
+        }
+    }
+}
+show(int n) {
+    match scoped(n) {
+        ok(v) => print("scoped", v)
+        err(Bad b) => print("scoped bad", b.code)
+        err(e) => print(e.len())
+    }
+    match joined(n) {
+        ok(v) => print("joined", v)
+        err(Bad b) => print("joined bad", b.code)
+        err(e) => print(e.len())
+    }
+    match grouped(n) {
+        ok(v) => print("grouped", v)
+        err(Bad b) => print("grouped bad", b.code)
+        err(e) => print(e.len())
+    }
+}
+print(awaited(2), awaited(5))
+show(2)
+show(5)
+apply (sched=Scheduler()) { print(held(3)) }
+""", "2 50\nscoped 2\njoined 2\ngrouped 2\nscoped bad 5\njoined bad 5\ngrouped bad 5\n3\n")
+
+    def test_schemes_say_which_failures_reach_the_caller_and_which_the_scheduler(self):
+        left = b"reasons left to the scheduler err(Bad)\n"
+        for name, reasons, deferred, tasks in (
+            ("work", b"  reasons err(Bad)\n", b"", b""),
+            ("leave", b"", b"err(OutOfMemory) err(Denied) (", left),
+            ("held", b"  reasons err(Bad)\n", b"err(OutOfMemory) err(Denied) (", b""),
+            ("scoped", b"", b"err(OutOfMemory) err(Denied) err(Bad) (", b""),
+            ("joined", b"  reasons err(Bad)\n", b"err(OutOfMemory) err(Denied) err(Panicked) (", b""),
+            ("grouped", b"", b"err(OutOfMemory) err(Denied) err(Panicked) err(Bad) (", b""),
+        ):
+            with self.subTest(name=name):
+                scheme = self.report(self.TASKS, name).stdout
+                self.assertEqual(b"\n  reasons err" in scheme, bool(reasons))
+                self.assertIn(reasons, scheme)
+                self.assertEqual(b"deferred reasons" in scheme, bool(deferred))
+                self.assertIn(deferred, scheme)
+                self.assertEqual(b"left to the scheduler" in scheme, bool(tasks))
+                self.assertIn(tasks, scheme)
+
+    def test_a_task_nobody_awaits_reports_past_the_handlers_around_its_spawn(self):
+        self.solved(self.TASKS + """
+struct Halt { int why }
+noinline stop(int n) {
+    if n > 4 { panic(Halt(n)) }
+    return n
+}
+quiet(int n) {
+    match leave(n) {
+        ok(v) => { return v }
+        err(e) => { return -1 }
+    }
+}
+both(int n) {
+    apply (sched=Scheduler()) {
+        spawn stop(n)
+        return quiet(n)
+    }
+}
+last(int n) {
+    match both(n) {
+        ok(v) => { return v }
+        err(Bad b) => { return b.code * 10 }
+        panic(Halt h) => { return h.why * 100 }
+        err(e) => { return e.len() }
+    }
+}
+print(last(1), last(4), last(5))
+apply (sched=Scheduler()) { print(held(3)) }
+print(joined(1), grouped(1))
+""", "1 40 500\n3\n1 1\n")
+
+    def test_a_recursive_call_keeps_the_failures_of_the_whole_function(self):
+        self.source("""
+struct Bad { int code }
+noinline walk(int n) {
+    if n == 0 { return err(Bad(1)) }
+    match walk(n - 1) {
+        ok(v) => { return v }
+        err(Bad b) => { return b.code }
+    }
+}
+code_of(x) { return x.code }
+show(int n) {
+    match walk(n) {
+        ok(v) => { return v }
+        err(e) => { return code_of(e) }
+        panic(_) => { return 0 }
+    }
+}
+print(show(0), show(3))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"1 1\n")
+
+    def test_settings_add_their_failures_only_where_they_apply(self):
+        code = """
+struct Bad { int code }
+noinline work(int n) {
+    if n > 3 { return err(Bad(n)) }
+    return n
+}
+code(e) { return e.code }
+text(e) { return e.len() }
+free(int n) {
+    match work(n) {
+        ok(v) => { return v }
+        err(e) => { return code(e) }
+    }
+}
+"""
+        self.solved(code + """
+charged(int n) {
+    apply (budget=Fuel(100)) {
+        match work(n) {
+            ok(v) => { return v }
+            err(Bad b) => { return b.code + 10 }
+            err(e) => { return text(e) }
+        }
+    }
+}
+print(free(2), free(5), charged(2), charged(5))
+""", "2 5 2 15\n")
+        self.source(code + """
+charged(int n) {
+    apply (budget=Fuel(100)) { return free(n) }
+}
+print(charged(2))
+""")
+        self.assertIn(b"expected a tuple or record receiver", self.command("check", status=1).stderr)
+
+    def test_providers_and_simulations_answer_with_failures_of_their_own(self):
+        self.solved("""
+struct Dry { int seen }
+noinline int err(Dry) fixed() { return err(Dry(4)) }
+seen(e) { return e.seen }
+draw() {
+    match rand() {
+        ok(v) => { return v }
+        err(e) => { return seen(e) }
+    }
+}
+apply (rand=fixed) { print(draw()) }
+""", "4\n")
+        self.source("""
+struct Bad { int code }
+noinline work(int n) {
+    print("working")
+    if n > 3 { return err(Bad(n)) }
+    return n
+}
+code(e) { return e.code }
+noinline judge(int n) {
+    h = spawn work(n)
+    match await h {
+        ok(v) => { return v }
+        err(e) => { return code(e) * 10 }
+    }
+}
+test "simulated" (sched=Sim(threads=2)) {
+    assert judge(2) == 2
+    assert judge(5) == 50
+}
+""")
+        self.assertIn(b"PASS simulated", self.command("test", "--require-algebraic-result").stdout)

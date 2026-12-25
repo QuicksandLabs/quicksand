@@ -54,10 +54,11 @@ static void reachability(Program *p, Worklist *work) {
 
 static void propagate(Worklist *work, Instance *callee, Caller via) {
     Instance *i = via.instance;
-    unsigned reasons = call_reasons(via.op, callee);
+    bool unwinds = via.op && via.op->op == SCHED_OPEN;
+    unsigned reasons = unwinds ? callee->reason_mask & PANIC_MASK : call_reasons(via.op, callee);
     if (via.op) reasons &= ~via.op->handled;
     else if (!i->reason_mask) reasons = 0;
-    unsigned effects = joins_workers(via.op) ? 0 : callee->effects & ~(1u << EFFECT_PANIC);
+    unsigned effects = unwinds || joins_workers(via.op) ? 0 : callee->effects & ~(1u << EFFECT_PANIC);
     if (!(reasons & ~i->reason_mask) && !(effects & ~i->effects)) return;
     if (!i->reason_mask && reasons) {
         for (Resource *r = i->resources; r; r = r->next)
@@ -80,6 +81,34 @@ static void requirements(Program *p, Worklist *work) {
             if (caller->context && caller->uses) enqueue(work, caller);
         }
     }
+}
+
+typedef struct CleanupPanicEdge {
+    Caller caller;
+    struct CleanupPanicEdge *next;
+} CleanupPanicEdge;
+
+/* Scope drains that are reachable only by unwinding still report a worker
+ * panic. Keep these edges in the outcome graph, not the argument, stack,
+ * or native calling convention graphs. */
+static CleanupPanicEdge **unwinding_schedulers(Program *p) {
+    CleanupPanicEdge **edges = NULL;
+    size_t budget = 50000000;
+    if (!p->has_tasks) return NULL;
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op != SCHED_OPEN || op->inactive || op->group->closes_normally || !op->group->count) continue;
+            if (!edges) edges = allocate(((size_t)p->instance_count + 1) * sizeof(*edges));
+            if (op->group->count > budget) error(op->token, "scheduler cleanup analysis limit reached");
+            budget -= op->group->count;
+            for (unsigned j = 0; j < op->group->count; ++j) {
+                unsigned ordinal = op->group->entries[j]->ordinal;
+                CleanupPanicEdge *edge = allocate(sizeof(*edge));
+                *edge = (CleanupPanicEdge){.caller = {i, op, NULL}, .next = edges[ordinal]};
+                edges[ordinal] = edge;
+            }
+        }
+    return edges;
 }
 
 void solve_graph(Program *p) {
@@ -139,9 +168,12 @@ void solve_graph(Program *p) {
         for (Instance *i = p->instances; i; i = i->next)
             i->thread_entry = i->reachable && (i->function->test || (p->main && i->function == p->main->function));
     }
+    CleanupPanicEdge **unwinds = unwinding_schedulers(p);
     while (work.head != work.tail) {
         Instance *i = pop(&work);
         for (unsigned j = 0; j < i->caller_count; ++j) propagate(&work, i, i->callers[j]);
+        for (CleanupPanicEdge *edge = unwinds ? unwinds[i->ordinal] : NULL; edge; edge = edge->next)
+            propagate(&work, i, edge->caller);
     }
 }
 
