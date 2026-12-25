@@ -119,6 +119,22 @@ int64 total=0
 for i in 1..n { total+=iteration(i) }
 print(total)
 """, f"{loops*(loops+1)+3*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-inline-expanded-borrowed-list": Case("""
+inline total(list(int) xs) {
+    answer=0
+    for x in xs[:] { answer+=x }
+    return answer
+}
+noinline outer(list(int) xs) {
+    result=0
+    peel(2) interleave(3) for x in xs { result+=x+total(xs) }
+    return result
+}
+n=read_int(stdin)
+int64 result=0
+for i in 1..n { result+=outer([i,i+1,i+2,i+3,i+4,i+5]) }
+print(result)
+""", f"{21*loops*(loops+1)+105*loops}\n".encode(), f"{loops}\n".encode()),
         "native-copy-owner-followed-by-slices": Case("""
 noinline consume(list(int) xs) { xs.append(99); return xs.len() }
 noinline scan(list(int) xs) { return xs.sum() }

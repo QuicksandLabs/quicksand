@@ -1,6 +1,7 @@
 #include "pipeline.h"
 #include "native_pins.h"
 #include "coverage.h"
+#include "instruction_slots.h"
 
 enum { MAX_EXPANSION = 131072, MAX_ENTRY_LANES = 16 };
 
@@ -570,6 +571,58 @@ typedef struct {
     bool trivial;
 } PropagationPath;
 
+static bool mark_expanded_range(bool *used, int slots, int first, int count) {
+    if (!first || !count) return true;
+    if (first < 0 || first >= slots || count < 0 || count > slots - first) return false;
+    for (int j = first; j < first + count; ++j) used[j] = true;
+    return true;
+}
+
+/* Inlining and peeled/repeated regions can reserve a managed source
+ * slot without ever materializing that generation in the final body.
+ * An unconditional cleanup of such an untouched local is a dead drop,
+ * not an ownership operation. Limit the proof to instructions with
+ * explicit slot operands and no aliases through address-taking. */
+static void prune_unreferenced_span_drops(Instance *body) {
+    if (!body->typed_list_arguments || body->typed_list_result || typed_product_result_mask(body) ||
+        body->pointers || body->resources || body->needs_cleanup || body->external_imports || body->pin_slots ||
+        typed_outcome_body(body) || body->diagnostic_stride)
+        return;
+    bool *used = allocate((size_t)body->slots);
+    for (int j = 1; j <= body->arguments; ++j) used[j] = true;
+    for (Instruction *op = body->first; op; op = op->next) {
+        if (op->op == DROP) continue;
+        switch (op->op) {
+        case CONSTANT: case TEXT: case TEXT16: case COPY: case CONVERT: case MATH: case COMPARE:
+        case LENGTH: case CHECK_INDEX: case GET: case VIEW: case PREFETCH:
+        case COUNT: case REDUCE: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
+        case LABEL: case JUMP: case IF_COMPARE: case IF_TRUE: case IF_FALSE:
+        case CHECK_SCOPE: case PROPAGATE: case FINISH: case PRINT: case FAIL:
+            break;
+        default: return;
+        }
+        if (op->pins || op->resource || op->split_result || path_indices(op)) return;
+        int inputs = instruction_input_slots(op);
+        if (op->op == PRINT) inputs = value_slots((Type)op->imm);
+        if (!mark_expanded_range(used, body->slots, op->dst, instruction_output_slots(op)) ||
+            !mark_expanded_range(used, body->slots, op->a, inputs) ||
+            !mark_expanded_range(used, body->slots, op->b, op->op == VIEW ? 2 : 1) ||
+            !mark_expanded_range(used, body->slots, op->c, 1)) return;
+    }
+    Instruction **at = &body->first;
+    body->last = NULL;
+    while (*at) {
+        Instruction *op = *at;
+        if (op->op == DROP && op->dst > body->arguments && op->dst < body->slots && !used[op->dst] &&
+            !op->target && !op->reasons && !op->pins && !op->resource) {
+            *at = op->next;
+            continue;
+        }
+        body->last = op;
+        at = &op->next;
+    }
+}
+
 static void simplify_empty_propagation(Instance *body, size_t count) {
     Instruction **code = allocate((count + 1) * sizeof(*code));
     PropagationPath *paths = allocate((count + 2) * sizeof(*paths));
@@ -645,6 +698,8 @@ static void expand_instance(Program *program, Instance *instance) {
         body->ordinal=instance->ordinal;
         body->allocation=instance->allocation;
     }
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
+        prune_unreferenced_span_drops(body);
     output->count=0;
     for (Instruction *op=body->first;op;op=op->next) ++output->count;
     assign_storage(body, program);

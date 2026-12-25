@@ -2126,7 +2126,15 @@ static bool argument_frame(Instance *i) {
     Function *f = i->function;
     if ((!i->arguments && !i->typed_text_result && !i->typed_list_result && !i->typed_piece_result && !typed_product_result_mask(i)) || i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
         i->thread_entry || i->profile || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
-        i->receiver_result || f->receiver || f->inlining == INLINE_CALL || f->test || !frame_argument_types(i)) return false;
+        i->receiver_result || f->receiver || f->test || !frame_argument_types(i)) return false;
+    // Inline bodies do not need a callable result packet, but their
+    // read-only native scalar list parameters still participate in the
+    // closed argument graph. The exact same read/escape proof below
+    // must succeed before an outer caller can borrow through expansion.
+    if (f->inlining == INLINE_CALL &&
+        (!i->typed_list_arguments || i->typed_text_arguments || i->typed_list_result ||
+         typed_product_result_mask(i) || i->resources || i->needs_cleanup ||
+         !(abi_scalar(i->result) || i->result == VOID || i->result == NEVER))) return false;
     if (i->typed_text_arguments || i->typed_list_arguments || i->typed_text_result || i->typed_list_result || i->typed_piece_result || typed_product_result_mask(i) || i->resources || i->needs_cleanup || i->arrays || i->has_handlers ||
         f->stack || f->heap || f->recursion) return true;
     for (Instruction *op = i->first; op; op = op->next) {

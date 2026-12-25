@@ -89,10 +89,16 @@ outer(list(int) xs) {
 }
 outer([1,2,3,4,5,6])
 """)
-        self.assertEqual(self.command("run").stdout, b'147\n')
-        listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertGreater(listing.count(b"<rt_view_words>"), 1)
-        self.assertNotIn(b"<rt_view>", listing)
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"147\n")
+            report=self.command("lower",*flags).stdout
+            self.assertIn(b"call outer, typed argument frame ABI, packed list arguments",report)
+            self.assertIn(b"peel(2), interleave(3)",report)
+            self.assertEqual(report,self.command("lower","--no-cache",*flags).stdout)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_view_words>",b"<rt_view>",b"<rt_drop>",b"<rt_clone>",b"<rt_copy_packed>"):
+                self.assertNotIn(helper,listing)
 
     def test_source_order_bounds_budget_and_inline_failures(self):
         source = """
