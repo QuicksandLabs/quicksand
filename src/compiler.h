@@ -1028,6 +1028,7 @@ typedef struct {
     size_t code, data, frame, peak;
     Token *site;
     Instance *child;
+    bool tail;
 } RiscSize;
 
 typedef struct {
@@ -1063,7 +1064,7 @@ typedef struct {
     bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     bool has_typed_failures; // some err or panic can carry a record
     uint8_t task_word_packets;
-    unsigned global_bytes, scalar_input_offset;
+    unsigned global_bytes, scalar_input_offset, native_root_stack_extra;
     int module_count, instance_count, analysis_depth, record_depth;
     bool has_models;
     bool testing, examples, notebook_tests, library, warnings_as_errors, explicit_target;

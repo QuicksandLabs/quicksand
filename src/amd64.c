@@ -1605,7 +1605,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
     // complete packet can be stored once without case-by-case repacking.
     unsigned family = callee->outcome_register ?
         outcome_register_passthrough(row, e->function->outcome_active) : 0;
-    if (family && (!callee->outcome_leaf || family == ERROR || family == PANIC)) {
+    if (family && (!native_body(callee)->outcome_leaf || family == ERROR || family == PANIC)) {
         unsigned offset = e->function->outcome_payload_offset;
         // The aligned scratch packet reserves its own 16-byte-rounded
         // interval, including padding; the selected register union is <=8.
@@ -1614,7 +1614,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
         frame_access(e, 0x89, DX, offset);
         encode(e, 0x66, 0x89);
         frame_bytes(e, AX, e->function->outcome_tag_offset);
-        if (callee->outcome_leaf) mark_leaf_failure(e, family, !e->plain_typed_catches);
+        if (native_body(callee)->outcome_leaf) mark_leaf_failure(e, family, !e->plain_typed_catches);
         mark(e, done);
         publish_called_outcome(e, op);
         return;
@@ -1634,7 +1634,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
             load_constant(e, AX, tag);
         }
         store_outcome_tag(e, active_outcome_tag(e, item.family, item.payload));
-        if (callee->outcome_leaf) mark_leaf_failure(e, item.family, true);
+        if (native_body(callee)->outcome_leaf) mark_leaf_failure(e, item.family, true);
         branch(e, 0, done);
         mark(e, next);
     }
@@ -6336,12 +6336,19 @@ static unsigned launch_profile(Program *p) {
         if (i->stack_bound > peak) peak = i->stack_bound;
     }
     unsigned size = ((unsigned)peak + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
-    if (p->main && (typed_outcome_return(p->main) || p->main->diagnostic_result_stride)) {
-        unsigned extra = root_stack_extra(p->main);
-        if (extra > MAX_STACK || size > MAX_STACK - extra)
-            error(p->main->function->name, "root typed outcome and native frames exceed the stack ceiling");
-        size += extra;
+    unsigned extra = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->reachable || (i != p->main && !i->function->test) ||
+            (p->trials && i->function->test) ||
+            (!typed_outcome_return(i) && !i->diagnostic_result_stride)) continue;
+        unsigned need = root_stack_extra(i);
+        if (need > extra) extra = need;
     }
+    // The launcher holds native diagnostics beside the program's
+    // guarded stack. Reserve the largest scratch requirement, then
+    // pass each launch only its own scratch interval plus its budget.
+    p->native_root_stack_extra = extra;
+    size += extra;
     return size | p->cpu | (p->reads_input ? START_READER : 0);
 }
 
@@ -6404,7 +6411,7 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
             literal_address(e, SI, (const char *)metadata.data, metadata.size);
         } else literal_address(e, SI, (const char *)&header, sizeof(header));
     } else if (typed_root) {
-        if (i != p->main || e->reads_cpu)
+        if ((i != p->main && !f->test) || e->reads_cpu)
             unsupported(f->name, "typed outcome in this CPU-dispatched launcher");
         native_plan_address(e, SI, i, false);
     } else if (f->all_variants) {
@@ -6415,7 +6422,19 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
     byte(e, 0xba);
     word(e, f->all_variants ? profile_filter(i->profile) : !f->implicit && i->result == I32);
     encode(e, 0x4c, 0x89, 0xf1, 0x49, 0x89, 0xe0);
-    if (e->resolve_cpu) {
+    unsigned own_extra = typed_root && !controlled ? root_stack_extra(i) : 0;
+    if (own_extra > p->native_root_stack_extra) fatal("unreserved native launcher scratch");
+    unsigned unused = p->native_root_stack_extra - own_extra;
+    if (unused) {
+        encode(e, 0x48, 0x81, 0xe9);
+        word(e, unused);
+    }
+    if (typed_root && !controlled) {
+        if (f->test) {
+            const char *name = f->all_variants ? format("%s [%s]", f->name->text, profile_text(i->profile)) : f->name->text;
+            literal_address(e, 9, name, strlen(name));
+        } else load_constant(e, 9, 0);
+    } else if (e->resolve_cpu) {
         encode(e, 0x4c, 0x8d, 0x0d);
         patch(e)->label = e->resolve_cpu;
     } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);

@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "native_outcome.h"
 #include "native_pins.h"
 #include "coverage.h"
 #include "instruction_slots.h"
@@ -239,10 +240,37 @@ static void expand_body(Invocation *call, Instruction *site) {
     expand_region(call, &all);
 }
 
+/* Inline outcomes belong to the containing machine frame. Preserve
+ * inner handled alternatives in that frame's private tag row, without
+ * adding them to the function's public failure signature. */
+static void inline_outcome_row(Instance *body, const Instance *source) {
+    for (size_t j = 0; j < source->outcome_active.count; ++j) {
+        OutcomeAlternative item = source->outcome_active.items[j];
+        uint16_t tag;
+        if (outcome_row_tag(body->outcome_active, item, &tag)) continue;
+        if (outcome_row_family_count(body->outcome_active, item.family) >= OUTCOME_LIMIT)
+            error(source->function->name, "too many native inline outcome alternatives");
+        OutcomeRow *row = &body->outcome_active;
+        OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
+        if (row->count) memcpy(items, row->items, row->count * sizeof(*items));
+        items[row->count] = item;
+        *row = (OutcomeRow){items, row->count + 1};
+    }
+    if (source->diagnostic_stride > body->diagnostic_stride)
+        body->diagnostic_stride = source->diagnostic_stride;
+    if (body->diagnostic_stride) for (size_t j = 0; j < body->outcome_active.count; ++j) {
+        if (!body->outcome_active.items[j].payload) continue;
+        size_t n = native_diagnostic_bytes(native_outcome_payload_layout(body->outcome_active.items[j].payload).bytes);
+        n = (n + 15) & ~(size_t)15;
+        if (n > body->diagnostic_stride) body->diagnostic_stride = (unsigned)n;
+    }
+}
+
 static void expand_call(Invocation *outer, Instruction *op) {
     Expansion *e = outer->expansion;
     Instance *callee = op->callee;
     if (op->dispatch) error(op->token, "cannot inline a dynamically dispatched call");
+    inline_outcome_row(&e->output->body, callee);
     for (Invocation *c = outer; c; c = c->parent)
         if (c->source == callee) error(op->token, "cannot inline a recursive call");
     if (++e->depth > MAX_DEPTH) error(op->token, "native expansion nesting limit exceeded");

@@ -195,6 +195,9 @@ int main(void) {
     assert(exchange >= (tails - 1) * sizeof(uint64_t));
     assert(exchange - (tails - 1) * sizeof(uint64_t) < 16);
     assert(word_tail_bytes(tails) < tail_bytes(tails));
+    assert(native_outcome_tail_bytes(tails) == exchange + 2 * FRAME_RESERVE + 16);
+    assert(native_outcome_tail_bytes(tails) % 16 == 0);
+    assert(native_outcome_tail_bytes(tails) < tail_bytes(tails));
     unsigned edge_args = (unsigned)(nondet_uint64_t() % 65);
     unsigned arg_index = (unsigned)(nondet_uint64_t() % 65);
     if (edge_args < tails && arg_index < edge_args)

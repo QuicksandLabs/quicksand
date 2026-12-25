@@ -31,7 +31,7 @@ static void report_native_reason(unsigned status, unsigned line, unsigned proble
 }
 
 int QS_TYPED_LAUNCH(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned return_code, Launch layout,
-                    uintptr_t *targets) {
+                    uintptr_t *targets, const char *test) {
     State state;
     launch_state(&state, layout, NULL, targets, NULL);
     // Startup reserved this exact extra interval for the root destination;
@@ -68,6 +68,13 @@ int QS_TYPED_LAUNCH(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned 
         report_native_reason(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
         if (state.secondary.more) report_bytes("additional cleanup failures\n", sizeof("additional cleanup failures\n") - 1);
         code = 1;
+    }
+    if (test) {
+        rt_output_zf(1, (const unsigned char *)(code ? "FAIL " : "PASS "), 5);
+        size_t length = 0;
+        while (test[length]) ++length;
+        rt_output_zf(1, (const unsigned char *)test, length);
+        rt_output_zf(1, (const unsigned char *)"\n", 1);
     }
     if (!launch_release(&state)) {
         report_bytes("qs: runtime storage imbalance\n", sizeof("qs: runtime storage imbalance\n") - 1);

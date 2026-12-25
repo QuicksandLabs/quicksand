@@ -77,7 +77,7 @@ int rt_native_outcome_tail_begin(State *s, uint64_t *dst, const uint64_t *args,
                                  const NativeDiagnosticTarget *diagnostics, unsigned slots) {
     if (!slots || slots > MAX_STACK / sizeof(uint64_t)) return failure(s, P_STACK);
     size_t capacity = typed_argument_bytes(slots - 1);
-    size_t bytes = word_tail_bytes(slots) + 16;
+    size_t bytes = native_outcome_tail_bytes(slots);
     int status = rt_stack_probe(s, bytes);
     if (status) return status;
     s->stack += bytes;

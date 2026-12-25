@@ -113,6 +113,11 @@ static inline size_t word_tail_bytes(unsigned slots) {
     return typed_argument_bytes(slots ? slots - 1 : 0) + 2 * FRAME_RESERVE;
 }
 
+static inline size_t native_outcome_tail_bytes(unsigned slots) {
+    // Seventh C argument and the entry stub's additional return address.
+    return word_tail_bytes(slots) + 16;
+}
+
 enum {
     UNKNOWN, VOID, BOOL, I8, U8, I16, U16, I32, U32, I64, U64,
     F32, F64, ASCII, UTF8, STR, NEVER, UNION_SLOT,

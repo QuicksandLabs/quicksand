@@ -170,11 +170,10 @@ void r_startup(Risc *e) {
     }
     Instance *main = e->program->main;
     RFunction *root = r_callee(e, main);
-    if (root->outcome_return_bytes) {
-        unsigned bytes = (root->outcome_return_bytes + 15) & ~15u;
-        r_step(e, RR_SP, RR_SP, -(int)bytes);
-        r_move(e, RR_T5, RR_SP);
-    }
+    unsigned incoming = (root->incoming * 8 + 15) & ~15u;
+    unsigned bytes = (root->outcome_return_bytes + 15) & ~15u;
+    if (incoming || bytes) r_step(e, RR_SP, RR_SP, -(int)(incoming + bytes));
+    if (root->outcome_return_bytes) r_step(e, RR_T5, RR_SP, (int)incoming);
     r_call(e, &root->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, &e->failed);
     if (main->function->implicit || main->result != I32) r_load(e, RR_A0, 0);

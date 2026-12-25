@@ -16063,6 +16063,42 @@ static TextOrigin *outcome_text_groups(Instance *i) {
         for (int j = 0; j < value_slots(type); ++j)
             if (string(r->flat[j])) text_origin_mark(groups, base + j);
     }
+    // A native allocating text producer reads its inputs without
+    // transferring their lifetime into the result. Select independent
+    // native homes for whole-string inputs needed by this component,
+    // including in resource and inline frames. The union remains only
+    // the transparent-copy graph, never the producer/input lifetime.
+    bool changed;
+    size_t budget = 50000000;
+    do {
+        changed = false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (!budget--) error(op->token, "typed outcome input layout analysis limit reached");
+            if (!op->dst || !text_origin_marked(groups, op->dst)) continue;
+            unsigned parts = 0;
+            int inputs[2] = {0};
+            if (op->op == CONCAT && whole_text_operation(i, op)) {
+                inputs[0] = op->a;
+                inputs[1] = op->b;
+            } else if (native_format_shape_words(op) && !(op->imm >> 16)) {
+                for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                    if (byte_string((unsigned char)op->text[j]) && !text_origin_marked(groups, op->a + (int)j)) {
+                        text_origin_mark(groups, op->a + (int)j);
+                        changed = true;
+                    }
+            } else parts = whole_join_parts(i, op);
+            for (unsigned j = 0; j < parts; ++j)
+                if (!text_origin_marked(groups, op->a + (int)j)) {
+                    text_origin_mark(groups, op->a + (int)j);
+                    changed = true;
+                }
+            for (unsigned j = 0; j < 2; ++j)
+                if (inputs[j] && !text_origin_marked(groups, inputs[j])) {
+                    text_origin_mark(groups, inputs[j]);
+                    changed = true;
+                }
+        }
+    } while (changed);
     return groups;
 }
 
@@ -16448,6 +16484,8 @@ void select_native_outcome_text_modes(Program *program) {
         for (int j = 1; j < i->slots; ++j) {
             if (!text_origin_marked(groups, j)) continue;
             unsigned mode = outcome_text_root(&proof->sites[text_origin_root(groups, j)])->kinds;
+            if (mode && mode != OUTCOME_TEXT_STATIC && mode != OUTCOME_TEXT_OWNED)
+                unsupported(i->function->name, "typed outcome native input has unproven string lifetime");
             i->outcome_text_slots[j] = (uint8_t)(mode ? mode : OUTCOME_TEXT_STATIC);
         }
         for (Instruction *op = i->first; op; op = op->next) {

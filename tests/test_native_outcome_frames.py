@@ -1,3 +1,6 @@
+from support import QS
+import re
+import subprocess
 from test_native_thread_outcomes import OutcomeCase
 
 class NativeOutcomeFrames(OutcomeCase):
@@ -88,3 +91,202 @@ for b in [true, false] {
 }
 """)
         self.outputs({2: "ok 3\nok 6\n", 3: "ok 6\n3 t12\n", 5: "4 t10\n3 t12\n"})
+
+    def test_inlined_calls_keep_inner_and_outer_failures(self):
+        self.source("""struct Bad { int at; str why }
+struct Hidden { list(int) xs }
+struct Small { int code }
+noinline deep(int x) {
+    if x % 2 == 1 { err(Hidden([x, x + 1])) }
+    return x
+}
+inline middle(int x) {
+    v = match deep(x) { ok(v) => v err(Hidden h) => h.xs[0] + h.xs[1] }
+    if v > 20 { err(Bad(v, "mid" + str(x))) }
+    return v
+}
+inline outer(int x) {
+    if x == 6 { err(Small(x)) }
+    return middle(x) + 1
+}
+run(int n) {
+    total = 0
+    for i in 0..n {
+        total += match outer(i) {
+            ok(v) => v
+            err(Bad b) => b.at * 100 + b.why.len()
+            err(Small s) => s.code * 1000
+            err(e) => 0
+            panic(p) => 0
+        }
+    }
+    return total
+}
+n = read_int(stdin)
+print(run(n))
+print(outer(n))
+""")
+
+        def outer(i):
+            if i == 6:
+                return 6000
+            v = 2 * i + 1 if i % 2 else i
+            return v * 100 + 3 + len(str(i)) if v > 20 else v + 1
+        self.outputs({n: f"{sum(outer(i) for i in range(n + 1))}\n{outer(n)}\n" for n in (1, 3, 5, 7)})
+        self.source("""struct Bad { int code; str why }
+linear(commit, fail=rollback) struct Tx { int id; str name }
+commit(Tx t) { id, name = destruct t; print("commit", id, name) }
+rollback(Tx t) { id, name = destruct t; match print("rollback", id, name) { err(_) => {} } }
+inline step(int n, str label) {
+    t = Tx(n, label + str(n))
+    text = "s" + str(n)
+    if n > 5 { err(Bad(n, text)) }
+    commit(t)
+    return text.len()
+}
+use(int n) {
+    first = Tx(n + 10, "outer")
+    a = step(n, "a")
+    b = step(n + 3, "b")
+    commit(first)
+    return a + b
+}
+n = read_int(stdin)
+match use(n) { ok(v) => print("ok", v) err(Bad b) => print(b.code, b.why) err(e) => print(e) panic(p) => print(p) }
+""")
+        self.outputs({1: "commit 1 a1\ncommit 4 b4\ncommit 11 outer\nok 4\n",
+                      3: "commit 3 a3\nrollback 6 b6\nrollback 13 outer\n6 s6\n",
+                      7: "rollback 7 a7\nrollback 17 outer\n7 s7\n"})
+        self.source("""struct Small { int code }
+inline int err(Small) check(int x) {
+    if x > 3 { err(Small(x)) }
+    return x
+}
+int err(Small) pair(int a) { return check(a) }
+int err(Small) twice(int a) {
+    unroll(2) for i in 0..3 { _ = check(a) }
+    return a
+}
+n = read_int(stdin)
+print(match pair(n) { ok(v) => v err(Small s) => s.code * 10 })
+print(match twice(n) { ok(v) => v err(Small s) => s.code * 100 })
+print(match check(n) { ok(v) => v err(Small s) => s.code * 1000 })
+""")
+        self.outputs({1: "1\n1\n1\n", 7: "70\n700\n7000\n"})
+
+    def test_pinned_registers_survive_every_typed_failure(self):
+        functions = self.pinned_functions("work", """    for k in 1..4 {
+        p0 += k
+        match small(n + k) {
+            ok(v) => p0 += v
+            err(Small e) => print("small", e.code, SEEN)
+        }
+        match wide(n + k) {
+            ok(v) => p0 += v
+            err(Wide e) => print("wide", e.a, e.b, e.c, SEEN)
+            err(_) => print("text", SEEN)
+        }
+        match named(n + k) {
+            ok(v) => print(v, SEEN)
+            err(Bad e) => print("named", e.code, e.why, SEEN)
+            panic(p) => print(p, SEEN)
+        }
+        match guarded(n + k) {
+            ok(v) => print("guarded", v, SEEN)
+            err(Bad e) => print("guarded", e.why, SEEN)
+            err(_) => print("guarded other", SEEN)
+            panic(p) => print("guarded", p, SEEN)
+        }
+        match guarded(n + k) {
+            ok(v) => print("again", v, SEEN)
+            err(_) => print("again failed", SEEN)
+            panic(_) => print("again panicked", SEEN)
+        }
+    }
+    t = Tx(n + 20, "outer")
+    if n % 3 == 1 { err(Wide(p0, TOTAL, n)) }
+    v = named(n)
+    commit(t)
+    return v + str(TOTAL)
+""", [range(11), [0], [1, 2], [3, 4], [5], [6], [7], [8], [9, 10]])
+        calls = "".join(f"""    match work{j}(n) {{
+        ok(v) => print("work", v)
+        err(Wide e) => print("work", e.a, e.b, e.c)
+        err(Bad e) => print("work", e.code, e.why)
+        err(e) => print("work", e)
+        panic(p) => print("work", p)
+    }}
+""" for j in range(9))
+        self.same_without_pins(self.transaction.replace("CLEANUP", "100 / (id - 5)") + """struct Small { int code }
+struct Wide { long a; long b; long c }
+struct Halt { int at }
+noinline small(int n) {
+    if n % 3 == 0 { err(Small(n)) }
+    return n + 1
+}
+noinline wide(int n) {
+    if n % 3 == 1 { err(Wide(n, n + 1, n + 2)) }
+    if n % 5 == 3 { err("plain") }
+    return n
+}
+noinline named(int n) {
+    if n % 4 == 1 { err(Bad(n, "x" + str(n))) }
+    if n % 4 == 2 { panic(Halt(n)) }
+    return "v" + str(n)
+}
+inline guarded(int n) {
+    t = Tx(n, "t")
+    if n % 2 == 1 { err(Bad(n, "g" + str(n))) }
+    v = small(n)
+    commit(t)
+    return v
+}
+""" + functions + "for n in 0..5 {\n" + calls + "}\n",
+                               ["guarded DivisionByZero ", "guarded other ", "again panicked ", "small 3 ", "wide 4 5 6 ",
+                                "text ", "named 5 x5 ", "Halt(at=2) ", "work Halt(at=2)", "work v3"])
+
+    def test_blocks_report_typed_failures(self):
+        self.source("""struct Bad { int code; str why }
+struct Wide { int a; int b; int c; list(int) xs }
+check(int n) {
+    if n > 3 { err(Bad(n, "x" + str(n))) }
+    return n
+}
+test "passes" { assert(check(2) == 2) }
+test "typed" { assert(check(7) == 7) }
+test "plain" { assert(check(2) == 3) }
+test "panics" { if check(1) == 1 { panic(Wide(1, 2, 3, [4, 5])) } }
+""")
+        for arguments in ((), ("--target=x86-64-v1",)):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([QS, "test", *arguments, "main.q"], cwd=self.work, capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"PASS passes\nFAIL typed\nFAIL plain\nFAIL panics\n")
+                self.assertEqual(result.stderr, b"err at line 4: Bad {code=7, why=x7}\n"
+                                                b"panic at line 9: AssertionFailed\n"
+                                                b"panic at line 10: Wide {a=1, b=2, c=3, xs=[4, 5]}\n")
+
+    REGISTERS = "arg0 arg4 arg5 temp0 temp1 rbp saved0 saved1 saved2 saved3 saved4".split()
+
+    def pinned_functions(self, prefix, body, sets):
+        """One function per set of registers. Each holds a variable in every register of its set."""
+        functions = []
+        for name, used in enumerate(sets):
+            pins = "".join(f"    {self.REGISTERS[j]} long p{k} = (long) n * {j + 3} + {k}\n" for k, j in enumerate(used))
+            seen = ", ".join(f"p{k}" for k in range(len(used)))
+            total = " + ".join(f"p{k}" for k in range(len(used)))
+            functions.append(f"noinline {prefix}{name}(int n) {{\n{pins}" +
+                             body.replace("SEEN", seen).replace("TOTAL", f"({total})") + "}\n")
+        return "".join(functions)
+
+    def same_without_pins(self, code, expected):
+        """Pins choose registers, never results."""
+        plain = re.sub(rf"^    (?:{'|'.join(self.REGISTERS)}) long", "    long", code, flags=re.M)
+        self.assertNotEqual(plain, code)
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                self.source(plain)
+                output = self.command("run", "--target=" + target).stdout
+                for line in expected: self.assertIn(line.encode(), output)
+                self.source(code)
+                self.assertEqual(self.command("run", "--target=" + target).stdout, output)

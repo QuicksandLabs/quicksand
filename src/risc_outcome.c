@@ -81,7 +81,7 @@ static uint16_t outcome_tag(Risc *e, unsigned family, Type type) {
 void r_prepare_outcomes(Risc *e) {
     for (Instance *i = e->program->instances; i; i = i->next) {
         if (!i->retained) continue;
-        OutcomeRow rows[] = {i->outcome_active, result_row(i), i->function->outcome_row};
+        OutcomeRow rows[] = {native_body(i)->outcome_active, result_row(i), i->function->outcome_row};
         for (size_t k = 0; k < sizeof(rows) / sizeof(*rows); ++k)
             for (size_t j = 0; j < rows[k].count; ++j) {
                 OutcomeAlternative item = rows[k].items[j];

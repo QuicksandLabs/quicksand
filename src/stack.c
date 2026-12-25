@@ -201,7 +201,7 @@ static void measure(Program *program, Instance **queue) {
             size_t cost = combine(frames, node.children > node.extra ? node.children : node.extra);
             if (peak < cost) peak = cost;
         }
-        size_t bound = head->tail_slots ? combine(head->typed_plain_packet ? word_tail_bytes(head->tail_slots) + (head->tail_outcomes ? 16 : 0) :
+        size_t bound = head->tail_slots ? combine(head->typed_plain_packet ? (head->tail_outcomes ? native_outcome_tail_bytes(head->tail_slots) : word_tail_bytes(head->tail_slots)) :
                                                    tail_bytes(head->tail_slots), peak) : peak;
         for (Instance *i = head; i; i = following(chains, i)) {
             if (head->tail_slots && i->typed_plain_packet != head->typed_plain_packet)
@@ -306,8 +306,8 @@ static void risc_stack(Program *program) {
         if (part.peak == SIZE_MAX) printf("unknown");
         else printf("%zu bytes", part.peak);
         if (part.child)
-            printf(", %s call %s at line %u", part.peak == SIZE_MAX ? "unknown" : "limiting",
-                   part.child->function->name->text, part.site->line);
+            printf(", %s %s %s at line %u", part.peak == SIZE_MAX ? "unknown" : "limiting",
+                   part.tail ? "tail jump" : "call", part.child->function->name->text, part.site->line);
         putchar('\n');
     }
     printf("Native stack ceiling %u bytes, recovery reserve %u bytes\n", MAX_STACK, STACK_RECOVERY);

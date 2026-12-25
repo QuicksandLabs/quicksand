@@ -192,8 +192,8 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
     if ((i->op == INVOKE || i->op == TASK_AWAIT || i->op == THREAD_JOIN) && i->callee) {
         Instance *callee = i->callee;
         if (typed_outcome_return(callee)) {
-            if (i->dispatch || callee->function->inlining == INLINE_CALL)
-                unsupported(i->token, "typed outcome in a dynamic or explicitly inlined call");
+            if (i->dispatch)
+                unsupported(i->token, "typed outcome in a dynamic call");
             OutcomeRow row = callee->outcome_result;
             if (!row.count) row = callee->function->outcome_row;
             for (size_t j = 0; j < row.count; ++j) {
