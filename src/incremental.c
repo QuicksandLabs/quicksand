@@ -590,7 +590,7 @@ static bool valid_vector(Instruction *op, int slots, unsigned cpu) {
 
 static bool eligible(Instance *i) {
     Function *f = i->function;
-    if (typed_outcome_body(i)) return false;
+    if (typed_outcome_body(i) || i->observed_text_result || i->text_observer_caller) return false;
     if (i->profile || f->cpu_regions || i->proofs || i->projections || f->trial ||
         i->pointers || i->borrow_layout || f->addresses) return false;
     if (!f->syntax || !f->syntax->tree.size || f->syntax->complex || f->contracts ||

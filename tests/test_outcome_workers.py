@@ -1191,6 +1191,50 @@ print(run(0))
 
 
 
+    def test_real_and_simulated_tests_agree(self):
+        self.source(self.worker + """int err panic pair(int a, int b) {
+    x = spawn work(a)
+    y = spawn work(b)
+    return await x + await y
+}
+str err panic kind(int a, int b) {
+    t = spawn pair(a, b)
+    return match await t {
+        ok(v) => str(v)
+        err(Bad e) => e.text
+        err(e) => str(e)
+        panic(Halt h) => h.why
+        panic(p) => str(p)
+    }
+}
+void err panic cases() {
+    assert kind(0, 0) == "2"
+    assert kind(3, 0) == "value 3"
+    assert kind(3, 4) == "value 3"
+    assert kind(0, 4) == "value 4"
+    assert kind(9, 0) == "halt 9"
+    assert kind(0, 9) == "halt 9"
+    assert kind(3, 9) == "halt 9"
+}
+test "simulated" (sched=Sim(threads=2)) { cases() }
+test "real" (sched=Scheduler(threads=2)) { cases() }
+test "awaited" (sched=Scheduler(threads=2)) { assert await spawn work(4) == 1 }
+test "dropped" (sched=Scheduler(threads=2)) {
+    spawn work(9)
+    assert true
+}
+test "simulated drop" (sched=Sim(threads=2)) {
+    spawn work(9)
+    return err("own")
+}
+""")
+        result = self.command("test", status=1)
+        for line in (b"PASS simulated", b"PASS real\n", b"FAIL awaited\n", b"FAIL dropped\n", b"FAIL simulated drop"):
+            self.assertIn(line, result.stdout)
+        self.assertIn(b"err at line 6: Bad {text=value 4, n=4}\n", result.stderr)
+        self.assertEqual(result.stderr.count(b"panic at line 5: Halt {why=halt 9, n=9}\n"), 2)
+        self.assertIn(b"secondary err at line 42: own\n", result.stderr)
+
     def test_coverage_names_the_failures_of_awaits_joins_and_scheduler_ends(self):
         self.source(self.worker.replace("#from <sched> import Scheduler", "#import <thread>") + """noinline int err panic both(int n) {
     apply (sched=Scheduler(threads=2)) {

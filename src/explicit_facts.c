@@ -233,8 +233,8 @@ static void instance_facts(Decisions *decisions) {
     Function *f = i->function;
     Token *site = f->implicit ? f->start : f->name;
     if (!explicit_result(f) && !f->test && !f->implicit) {
-        const char *shape = explicit_shape(scope, i->result, i->outcomes, instance_failures(i));
-        note(decisions, site, 1, format("%s returns %s", f->name->text, shape ? shape : type_string(i->result)));
+        const char *shape = explicit_shape(scope, i->observed_text_result ? i->observed_text_result : i->result, i->outcomes, instance_failures(i));
+        note(decisions, site, 1, format("%s returns %s", f->name->text, shape ? shape : type_string(i->observed_text_result ? i->observed_text_result : i->result)));
     }
     for (int j = instance_method(f); j < f->count; ++j) {
         Param *parameter = f->params + j;
@@ -279,7 +279,7 @@ static void instance_facts(Decisions *decisions) {
     if (scope->level == 5) {
         const char *bound = i->stack_bound == SIZE_MAX ? "unknown" : format("%zu bytes", i->stack_bound);
         explicit_note(scope->file, site, 5,
-                      format("instance %s returns %s", decisions->label, access_type(i->result, f->result_access)));
+                      format("instance %s returns %s", decisions->label, access_type(i->observed_text_result ? i->observed_text_result : i->result, f->result_access)));
         note(decisions, site, 5, format("frame %u bytes, stack bound %s", frame_size(i), bound));
     }
     events(decisions);

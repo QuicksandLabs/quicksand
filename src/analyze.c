@@ -124,6 +124,8 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->fold_work = 0;
     instance->text_access = NULL;
     instance->result_text_view = false;
+    instance->observed_text_result = UNKNOWN;
+    instance->text_observer_caller = false;
     instance->text_result_aliases = 0;
     instance->table_key_result_loans = instance->table_value_result_loans = 0;
     instance->reason_mask = 0;
@@ -1588,6 +1590,187 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
     return true;
 }
 
+/* A private whole-text result used exclusively for immediate equality
+ * with immutable literal text need not cross a call boundary at all.
+ * Compute its observable equivalence class on each original return
+ * edge. Only the scalar class returns; the original text is observed
+ * and destroyed in its statically established lifetime, including
+ * task scopes. This is a closed-call transformation, not an ownership
+ * tag, conversion of a view to an owner, or hidden allocation.
+ */
+enum { TEXT_OBSERVER_CLASSES=8, TEXT_OBSERVER_CALLS=64, TEXT_OBSERVER_ARMS=16 };
+typedef struct {
+    Instruction *call, *literal, *comparison;
+    Instance *caller;
+    unsigned value;
+} TextObserverCall;
+
+static bool observer_private_op(Instruction *op) {
+    return !op->target && !op->reasons && !op->resource && !op->pins &&
+           !op->inactive && !op->tail && !op->test_copy && !op->contract;
+}
+static bool observer_slot_closed(Instance *fn,int slot,Instruction *definition,Instruction *use,
+                                 size_t *budget) {
+    if (slot<=fn->arguments || slot>=fn->slots) return false;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op==definition || op==use) continue;
+        if (state_reads(op,slot) || state_defines(op,slot)) return false;
+    }
+    return true;
+}
+static Instruction *observer_append(Instruction *at, Instruction shape, Instruction *synthetic) {
+    Instruction *node=allocate(sizeof(*node));
+    shape.token=at->token;
+    shape.profile=at->profile;
+    shape.test_copy=true;
+    shape.test_origin=synthetic;
+    *node=shape;
+    at->next=node;
+    return node;
+}
+static bool lower_text_observer(Program *p,Instance *fn,size_t *budget) {
+    Function *f=fn->function;
+    if (fn->result!=STR || fn->results!=1 || fn->result_text_view || fn->restored ||
+        fn->recursive || fn->exported || fn->thread_entry || fn->external_variant ||
+        fn->entry_dispatch || fn->dispatch_outcomes || fn->tail_outcomes || fn->mock_contract || fn->receiver_result || fn->pointers ||
+        fn->projections || fn->proofs || fn->directives || fn->pin_slots || fn->has_handlers ||
+        f->addresses || f->receiver || f->contracts || f->captures || f->trial ||
+        f->inlining==INLINE_CALL || f->heap_static || f->depth_limit || fn==p->main) return false;
+    Instruction *finish=NULL,*join=NULL,*previous=NULL;
+    bool typed=false,untyped=false;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op==CATCH && op->dst) {
+            Type payload=typed_outcome_payload(op);
+            typed|=payload && managed_outcome_payload(payload);
+            untyped|=!payload;
+        }
+        if (op->op==FINISH) {
+            if (finish || op->imm!=STR || !op->a || !previous || previous->op!=LABEL ||
+                !observer_private_op(op)) return false;
+            finish=op;join=previous;
+        }
+        previous=op;
+    }
+    // Only mixed typed/immutable reason matches need this representation.
+    if (!typed || !untyped || !finish || loop_directive(join->target) ||
+        join->target->detached || join->target->resume) return false;
+    int result=finish->a;
+    if (result<=fn->arguments || result>=fn->slots) return false;
+    Instruction *arms[TEXT_OBSERVER_ARMS],*store=NULL,*end=NULL;
+    unsigned n_arms=0;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op==JUMP && op->target==join->target) {
+            if (!store || !end || end->next!=op || n_arms==TEXT_OBSERVER_ARMS ||
+                op->imm || op->profile!=store->profile) return false;
+            arms[n_arms++]=store;
+        } else if (op!=join && op->target==join->target) return false;
+        if (op!=finish && state_reads(op,result)) return false;
+        bool writes=state_defines(op,result);
+        if (writes) {
+            if (op->op!=COPY || op->dst!=result || op->imm!=STR || !op->a || op->b || op->c ||
+                !observer_private_op(op)) return false;
+            store=end=op;continue;
+        }
+        if (op->op==END_BINDING && end && end->next==op && observer_private_op(op)) {end=op;continue;}
+        store=end=NULL;
+    }
+    if (n_arms<2) return false;
+    // Each assignment must have been the unique preparation of a join
+    // edge. No hidden other definition can change the equivalence class.
+    for (Instruction *op=fn->first;op;op=op->next) if (state_defines(op,result)) {
+        bool found=false;
+        for (unsigned j=0;j<n_arms;++j) found|=op==arms[j];
+        if (!found) return false;
+    }
+    TextObserverCall calls[TEXT_OBSERVER_CALLS];
+    Instruction *literals[TEXT_OBSERVER_CLASSES];
+    unsigned n_calls=0,n_classes=0;
+    for (Instance *caller=p->instances;caller;caller=caller->next) {
+        for (Resource *r=caller->resources;r;r=r->next)
+            if (r->cleanup==fn || r->dead_cleanup==fn) return false;
+        for (Instruction *op=caller->first;op;op=op->next) {
+            if (!*budget) return false;
+            --*budget;
+            if (op->dispatch) {
+                // Address/dispatch paths are not private observation edges.
+                for (size_t edge=0;edge<target_count(op);++edge)
+                    if (target_at(op,edge)==fn) return false;
+                continue;
+            }
+            if (op->callee!=fn) continue;
+            Instruction *literal=op->next,*compare=literal?literal->next:NULL;
+            if (caller==fn || caller->restored || caller->proofs || caller->projections ||
+                op->op!=INVOKE || op->imm!=STR || !op->dst || op->tail ||
+                op->inactive || op->receiver || op->resource || n_calls==TEXT_OBSERVER_CALLS ||
+                !literal || literal->op!=TEXT || !observer_private_op(literal) ||
+                !compare || compare->op!=COMPARE || !observer_private_op(compare) ||
+                (compare->imm!= (STR|(EQ<<8)) && compare->imm!=(STR|(NE<<8))) ||
+                !((compare->a==op->dst && compare->b==literal->dst) ||
+                  (compare->b==op->dst && compare->a==literal->dst)) ||
+                !observer_slot_closed(caller,op->dst,op,compare,budget) ||
+                !observer_slot_closed(caller,literal->dst,literal,compare,budget)) return false;
+            unsigned k=0;
+            while (k<n_classes && (literals[k]->imm!=literal->imm ||
+                   memcmp(literals[k]->text,literal->text,(size_t)literal->imm))) ++k;
+            if (k==n_classes) {
+                if (n_classes==TEXT_OBSERVER_CLASSES) return false;
+                literals[n_classes++]=literal;
+            }
+            calls[n_calls++]=(TextObserverCall){op,literal,compare,caller,k+1};
+        }
+    }
+    if (!n_calls || !n_classes || fn->slots>MAX_SLOTS-(int)(2*n_arms*n_classes)) return false;
+    // Preserve the checked result for source-level inference and explicit
+    // reports. Only this private physical result and its closed call
+    // edges change. Do not cache checked IR selected by its callers.
+    fn->observed_text_result=fn->result;
+    fn->result=I32;
+    fn->text_result_aliases=0;
+    finish->imm=I32;
+    Instruction *synthetic=allocate(sizeof(*synthetic));
+    for (unsigned j=0;j<n_arms;++j) {
+        Instruction *arm=arms[j],*after=arm->next;
+        int text=arm->a;
+        Token *site=arm->token;
+        uint8_t profile=arm->profile;
+        *arm=(Instruction){.op=CONSTANT,.dst=result,.token=site,.profile=profile};
+        Instruction *at=arm;
+        Label *done=label();
+        for (unsigned k=0;k<n_classes;++k) {
+            int literal=fn->slots++,equal=fn->slots++;
+            Label *skip=label();
+            at=observer_append(at,(Instruction){.op=TEXT,.dst=literal,.imm=literals[k]->imm,.text=literals[k]->text},synthetic);
+            at=observer_append(at,(Instruction){.op=COMPARE,.dst=equal,.a=text,.b=literal,.imm=STR|(EQ<<8)},synthetic);
+            at=observer_append(at,(Instruction){.op=IF_FALSE,.a=equal,.target=skip},synthetic);
+            at=observer_append(at,(Instruction){.op=CONSTANT,.dst=result,.imm=k+1},synthetic);
+            at=observer_append(at,(Instruction){.op=JUMP,.target=done},synthetic);
+            at=observer_append(at,(Instruction){.op=LABEL,.target=skip},synthetic);
+        }
+        at=observer_append(at,(Instruction){.op=LABEL,.target=done},synthetic);
+        at->next=after;
+    }
+    for (unsigned j=0;j<n_calls;++j) {
+        TextObserverCall c=calls[j];
+        c.caller->text_observer_caller=true;
+        c.call->imm=I32;
+        c.literal->op=CONSTANT;c.literal->imm=c.value;c.literal->text=NULL;
+        c.comparison->imm=(c.comparison->imm&~UINT64_C(255))|I32;
+    }
+    return true;
+}
+static void lower_closed_text_observers(Program *p) {
+    if (p->arch!=ARCH_AMD64 || !p->has_native_managed_outcomes || p->library || p->querying ||
+        p->has_models || p->lean_model) return;
+    size_t budget=5000000;
+    for (Instance *i=p->instances;i && budget;i=i->next) lower_text_observer(p,i,&budget);
+}
+
 static void prepare_instance(Program *program, Instance *i) {
     if (!program->has_native_diagnostics) prepare_outcome_layout(program, i);
     uint64_t started = program->timings ? nanos() : 0;
@@ -1806,6 +1989,7 @@ void analyze(Program *program) {
     resolve_stack_arguments(program);
     infer_table_result_loans(program);
     prepare_reason_spans(program);
+    lower_closed_text_observers(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     bool piece_results = native_piece_result_candidates(program);
     bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program) ||
@@ -1954,7 +2138,7 @@ void print_inference(Program *p, bool inference_all) {
             (!inference_all && i->function->name->source != &p->root->source)) continue;
         ++count;
         printf("%s: %s result %s\n", i->function->name->text,
-               i->seed_result ? (i->recursive ? "recursive seed" : "algebraic") : "checked", type_string(i->result));
+               i->seed_result ? (i->recursive ? "recursive seed" : "algebraic") : "checked", type_string(i->observed_text_result ? i->observed_text_result : i->result));
         if (inference_all) {
             Token *name = i->function->name;
             printf("  inference instance: %s:%u:%u\t%s(", name->source->path, name->line, name->column, name->text);

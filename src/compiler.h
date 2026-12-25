@@ -833,6 +833,8 @@ struct Instance {
     uint64_t table_key_result_loans, table_value_result_loans;
     bool result_text_view;
     Type result, receiver_result, seed_result;
+    Type observed_text_result; /* source result preserved across closed scalar observation lowering */
+    bool text_observer_caller;
     const char *principal_gap;
     unsigned outcomes, reason_mask;
     OutcomeRow outcome_result, outcome_active;
