@@ -240,3 +240,17 @@ match again(n) {
         self.assertNotIn(b"\nrt_move_whole_text:", listing)
         self.assertNotIn(b"\nrt_copy:", listing)
         self.identical_builds()
+
+    def test_text_after_large_scalar_prefix(self):
+        def program(before):
+            fields = "".join(f"long long a{j}; " for j in range(before))
+            values = "".join("1, " for _ in range(before))
+            return (f"struct Deep {{ {fields}str name }}\n"
+                    "int err(Deep) check(Deep d, int n) {\n    if n > 3 { err(d) }\n    return n\n}\n"
+                    f'n = read_int(stdin)\nprint(match check(Deep({values}"x" + str(n)), n) '
+                    "{ ok(v) => str(v) err(Deep d) => d.name })\n")
+        self.source(program(47))
+        self.outputs({1: "1\n", 7: "x7\n"})
+        for before in (48, 60):
+            self.source(program(before))
+            self.outputs({1: "1\n", 7: "x7\n"})

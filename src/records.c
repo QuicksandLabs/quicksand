@@ -510,7 +510,8 @@ static bool direct_product_clone(Record *r) {
         if (f.merged || f.shape) return false;
         Record *child = record(f.type);
         if (child ? !direct_product_clone(child) :
-            !(string(f.type) || integer(f.type) || floating(f.type) || unqualified(f.type) == BOOL)) return false;
+            !(string(f.type) || native_outcome_scalar_list(f.type) || integer(f.type) ||
+              floating(f.type) || unqualified(f.type) == BOOL)) return false;
     }
     return true;
 }
@@ -520,7 +521,7 @@ static void clone_product_into(Check *s, Token *t, Ref dst, Ref src) {
     if (r) {
         for (int j = 0; j < r->count; ++j)
             clone_product_into(s, t, field_ref(dst, r->fields[j]), field_ref(src, r->fields[j]));
-    } else if (string(src.type)) {
+    } else if (string(src.type) || native_outcome_scalar_list(src.type)) {
         fallible(s, emit(s, t, CLONE, dst.slot, src.slot, 0, src.type), ERROR);
     } else emit(s, t, COPY, dst.slot, src.slot, 0, src.type);
 }

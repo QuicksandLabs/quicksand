@@ -173,6 +173,25 @@ match deep(n * 3, 0) { ok(v) => print(v) err(Bad b) => print(b.code, b.why) err(
                       5: "5 x5\n5 literal\nOutOfMemory\n5\n5 deep5\nTooDeep\n"})
 
 
+    def test_static_heap_limit_counts_owned_payloads(self):
+        source = """struct Bad { FIELD }
+int err(Bad) check(int n) heap(0, static) {
+    if n > 3 { err(Bad(VALUE)) }
+    return n
+}
+n = read_int(stdin)
+match check(n) { ok(v) => print(v) err(Bad b) => print(b) }
+"""
+        self.source(source.replace("FIELD", "int code").replace("VALUE", "n"))
+        self.outputs({1: "1\n", 7: "Bad(code=7)\n"})
+        self.source(source.replace("FIELD", "str why").replace("VALUE", '"literal"'))
+        self.outputs({1: "1\n", 7: "Bad(why=literal)\n"})
+        dynamic = source.replace("FIELD", "str why").replace("VALUE", '"x" + str(n)')
+        dynamic = dynamic.replace("err(Bad) check", "err(Bad | OutOfMemory) check")
+        dynamic = dynamic.replace("print(b) }", "print(b) err(e) => print(e) }")
+        self.reject(dynamic, "exceeds heap(0, static)")
+
+
     def test_blocks_report_typed_failures(self):
         self.source("""struct Bad { int code; str why }
 struct Wide { int a; int b; int c; list(int) xs }

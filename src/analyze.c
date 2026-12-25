@@ -134,6 +134,9 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->worker_text_return = instance->worker_return_prior_arguments = false;
     instance->typed_text_take_arguments = 0;
     instance->outcome_call_owned_text_slots = NULL;
+    instance->outcome_list_take_arguments = 0;
+    instance->outcome_call_owned_list_slots = NULL;
+    instance->outcome_list_borrow_slots = NULL;
     instance->diagnostic_stride = instance->diagnostic_result_stride = instance->diagnostic_scope_stride = 0;
     instance->typed_return_mask = instance->legacy_custom_mask = 0;
     instance->outcome_register = instance->outcome_leaf = instance->native_cell_pointers = instance->has_scalar_slices = false;
@@ -1223,6 +1226,7 @@ void analyze(Program *program) {
             if (native_unique_list_result_candidates(program)) select_native_unique_list_results(program);
         }
         select_native_list_take_calls(program);
+        select_native_outcome_list_entries(program);
         select_native_rest_borrow_results(program);
         if (thread_lists) select_native_thread_list_results(program);
         if (thread_spans) select_native_thread_spans(program);

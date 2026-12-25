@@ -618,6 +618,43 @@ print(run(0))
 
 
 
+    def test_coverage_names_the_failures_of_awaits_joins_and_scheduler_ends(self):
+        self.source(self.worker.replace("#from <sched> import Scheduler", "#import <thread>") + """noinline int err panic both(int n) {
+    apply (sched=Scheduler(threads=2)) {
+        t = spawn work(n)
+        spawn work(0)
+        return await t
+    }
+}
+noinline int err joined(int n) {
+    t = thread.start(work, n)
+    return thread.join(t)
+}
+test "all" {
+    int seen = 0
+    for n in [0, 1, 9] {
+        match both(n) {
+            ok(v) => seen += v
+            err(_) => seen += 10
+            panic(_) => seen += 100
+        }
+        match joined(n) {
+            ok(v) => seen += v
+            err(_) => seen += 1000
+        }
+    }
+    assert seen == 2112
+}
+""")
+        report = self.command("cover").stdout.decode()
+        for line in ("main.q:13:16 both(int) check err.Bad 1 exercised", "main.q:13:16 both(int) check panic.Halt 1 exercised",
+                     "main.q:13:9 both(int) check err.Bad 0 unexplored", "main.q:13:9 both(int) check panic.Halt 0 unexplored",
+                     "main.q:18:19 joined(int) check err.Bad 1 exercised",
+                     "main.q:18:19 joined(int) check err.Panicked 1 exercised"):
+            self.assertIn(line, report)
+        self.assertNotIn("joined(int) check panic", report)
+
+
     def test_untyped_tasks_do_not_link_the_typed_entry_points(self):
         source = """#from <sched> import Scheduler
 noinline str err work(int n) {

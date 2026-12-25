@@ -117,7 +117,7 @@ static void typed_failure_probes(Coverage *all, Instance *i, Instruction *op, Pr
         append_typed_probe(all, i, op, probe, kind, item, 0);
         return;
     }
-    if (op->op != INVOKE && op->op != TASK_AWAIT && op->op != SCHED_CLOSE) return;
+    if (op->op != INVOKE && op->op != TASK_AWAIT && op->op != THREAD_JOIN && op->op != SCHED_CLOSE) return;
     bool typed = false;
     unsigned legacy = 0;
     for (size_t j = 0; j < target_count(op); ++j) {
@@ -129,8 +129,12 @@ static void typed_failure_probes(Coverage *all, Instance *i, Instruction *op, Pr
     probe->typed = allocate(i->outcome_active.count * sizeof(*probe->typed));
     for (size_t j = 0; j < target_count(op); ++j) {
         OutcomeRow row = call_probe_row(target_at(op, j));
-        for (size_t k = 0; k < row.count; ++k)
+        for (size_t k = 0; k < row.count; ++k) {
+            // OS-thread panics arrive as the built-in Panicked error.
+            // A nominal worker error remains the same nominal error.
+            if (op->op == THREAD_JOIN && row.items[k].family != ERROR) continue;
             append_typed_probe(all, i, op, probe, kind, row.items[k], legacy);
+        }
     }
 }
 

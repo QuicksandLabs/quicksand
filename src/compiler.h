@@ -839,6 +839,9 @@ struct Instance {
     uint64_t typed_list_take_arguments; /* static transfer of a private native list home */
     uint64_t typed_text_take_arguments; /* private header owners moved after frame entry */
     bool *outcome_call_owned_text_slots;
+    uint64_t outcome_list_take_arguments; /* statically taken scalar-list failure fields */
+    uint8_t *outcome_call_owned_list_slots;
+    bool *outcome_list_borrow_slots;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     uint64_t immortal_text_arguments; /* compile-time immortal whole-text argument origins */
     bool thread_word_packet, thread_borrow_relay;
@@ -1297,6 +1300,7 @@ unsigned native_outcome_variants(Type nominal);
 const uint8_t *native_outcome_variant_modes(Type nominal, unsigned variant);
 void select_native_outcome_text_modes(Program *program);
 void select_native_outcome_list_homes(Program *program);
+void select_native_outcome_list_entries(Program *program);
 unsigned native_outcome_text_mode(Type nominal, int slot);
 bool native_outcome_has_owned_fields(Type nominal);
 void assign_storage(Instance *instance, Program *program);

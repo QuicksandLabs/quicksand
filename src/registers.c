@@ -11984,7 +11984,8 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                                    TableLoanIndex *index, size_t *budget, bool allow_defer) {
     int source = copy->a, alias = copy->dst;
     bool text = string((Type)copy->imm);
-    bool parameter = !text && source <= fn->arguments && typed_table_argument(fn, source - 1);
+    bool packed = scalar_list_type((Type)copy->imm);
+    bool parameter = !text && !packed && source <= fn->arguments && typed_table_argument(fn, source - 1);
     if ((!parameter && (source <= fn->arguments || loans[source])) ||
         alias <= fn->arguments || alias == source ||
         copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive) return false;
@@ -12038,7 +12039,7 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
     size_t count = 0, first = 0, last = 0;
     size_t barrier = index->next_barrier ? index->next_barrier[copy_pc] : 0;
     size_t peer_end = barrier ? table_peer_end(fn, index, alias, 0) : 0;
-    bool batch = !text && peer_end && peer_end < barrier, peer_open = batch;
+    bool batch = !text && !packed && peer_end && peer_end < barrier, peer_open = batch;
     pc = 0;
     int last_alias = 0;
     TableLoanEnd end = {0};
@@ -12131,7 +12132,7 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                            members[op->dst].born < pc && pc <= members[op->dst].died) {
                     // End of this lexical alias interval.
                 } else if (!d && !b && !c && a && direct_argument_edge(op)) {
-                    if (op->a <= 0 || op->a >= fn->slots ||
+                    if (packed || op->a <= 0 || op->a >= fn->slots ||
                         instruction_input_slots(op) > fn->slots - op->a) return false;
                     for (int j = 0; j < instruction_input_slots(op); ++j) {
                         int slot = op->a + j;
@@ -12151,6 +12152,12 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                         read_a = whole_text_read(fn, op) || native_text_transform(fn, op) ||
                                  whole_text_operation(fn, op);
                         read_b = text_predicate_shape(fn, op) || whole_text_operation(fn, op);
+                    }
+                    if (packed) {
+                        read_a = (list_read_operation(op, op->a) && op->op != ITER_BEGIN &&
+                                  op->op != ITER_END && op->op != ITER_NEXT && op->op != ITER_LOAD &&
+                                  op->op != PREFETCH) || op->op == CLONE;
+                        read_b = false;
                     }
                     if ((a && !read_a) || (b && !read_b)) return false;
                     read = true;
@@ -12181,6 +12188,16 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
         if (end.source_drop && (op->op == FINISH || op->op == PROPAGATE)) return false;
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         bool writes = op->dst > 0 && op->dst <= source && source - op->dst < instruction_output_slots(op);
+        if (packed) {
+            int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                     op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+            int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+            if ((op->b && source >= op->b && source - op->b < bn) ||
+                (op->c && source >= op->c && source - op->c < cn)) return false;
+            if (op->a && source >= op->a && source - op->a < instruction_input_slots(op) &&
+                !list_read_operation(op, source) && op->op != CLONE &&
+                !(op->op == COPY && op->a == source && members[op->dst].definition == op)) return false;
+        }
         if (writes || (op->op == TABLE_REMOVE && op->a == source) ||
             (text && (repeat_last_use_shape(op) || validation_last_use_shape(op)) && op->a == source) ||
             (op->op == COPY && op->a == source && packed_owner_transfer(op) &&
@@ -16905,8 +16922,89 @@ static bool outcome_list_format(Instance *i, Instruction *format) {
     return true;
 }
 
-static void outcome_list_homes(Instance *i) {
+/* Select closed direct edges whose failure field is a scalar-list
+ * parameter. The caller contributes an independent fresh generation,
+ * the callee takes its two native words only after frame entry. */
+static void select_outcome_list_takes(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
+    enum { TAKE_SEEN = 1, TAKE_BLOCKED = 2 };
     bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->outcome_list_take_arguments = 0;
+        i->outcome_call_owned_list_slots = NULL;
+        i->compact_visit = 0;
+        if (!i->retained || i->arguments > 64 || i->pointers || i->resources || i->needs_cleanup ||
+            i->directives || i->pin_slots || i->recursive || i->receiver_result ||
+            i->external_variant || i->external_imports || i->entry_dispatch || i->exported ||
+            i->function->inlining == INLINE_CALL || i->function->receiver || i->thread_entry ||
+            i->tail_outcomes || i->dispatch_outcomes || i->cpu_outcome_packet ||
+            !typed_outcome_body(i)) continue;
+        uint64_t possible = 0;
+        for (int j = 0; j < i->arguments; ++j) {
+            Type type = packet_argument_type(i, j);
+            if (scalar_list_type(type)) possible |= UINT64_C(1) << j;
+            else if (!abi_scalar(type)) { possible = 0; break; }
+        }
+        if (!possible) continue;
+        TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+        uint8_t *widths = allocate((size_t)i->slots);
+        for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+        for (Instruction *op = i->first; op; op = op->next)
+            if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+        if (!mark_outcome_list_groups(i, groups, widths)) continue;
+        uint64_t selected = 0;
+        for (int j = 1; j <= i->arguments; ++j)
+            if (text_origin_marked(groups, j) && (possible & (UINT64_C(1) << (j-1))))
+                selected |= UINT64_C(1) << (j-1);
+        if (selected != possible) continue;
+        bool returns = i->result == VOID || i->result == NEVER || abi_scalar(i->result);
+        if (!returns) continue;
+
+        i->outcome_list_take_arguments = selected;
+        any = true;
+    }
+    if (!any) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained) continue;
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup && r->cleanup->outcome_list_take_arguments) r->cleanup->compact_visit |= TAKE_BLOCKED;
+        for (Instruction *op = i->first; op; op = op->next) {
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *callee = target_at(op, j);
+                if (!callee->outcome_list_take_arguments) continue;
+                if (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op) || op->tail) {
+                    callee->compact_visit |= TAKE_BLOCKED;
+                    continue;
+                }
+                callee->compact_visit |= TAKE_SEEN;
+                for (uint64_t bits = callee->outcome_list_take_arguments; bits; bits &= bits - 1) {
+                    Instruction *origin = private_owner_packet(i, op, op->a + (int)__builtin_ctzll(bits));
+
+                    if (!origin || (origin->op != CLONE && origin->op != NEW_LIST))
+                        callee->compact_visit |= TAKE_BLOCKED;
+                }
+            }
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->compact_visit != TAKE_SEEN) i->outcome_list_take_arguments = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->compact_visit = 0;
+        if (!i->retained) continue;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (!direct_argument_edge(op) || !op->callee->outcome_list_take_arguments) continue;
+            if (!i->outcome_call_owned_list_slots) i->outcome_call_owned_list_slots = allocate((size_t)i->slots);
+            for (uint64_t bits = op->callee->outcome_list_take_arguments; bits; bits &= bits-1) {
+                unsigned j = (unsigned)__builtin_ctzll(bits);
+                unsigned width = typed_list_width(op->callee, (int)j);
+                i->outcome_call_owned_list_slots[op->a + j] = (uint8_t)width;
+            }
+        }
+    }
+}
+
+static void outcome_list_homes(Instance *i) {
+    bool any = i->outcome_call_owned_list_slots != NULL;
     for (Instruction *op = i->first; op && !any; op = op->next) {
         Type type = typed_outcome_payload(op);
         if ((op->op != FAIL && (op->op != CATCH || !op->dst)) || !type) continue;
@@ -16914,13 +17012,38 @@ static void outcome_list_homes(Instance *i) {
         for (int j = 0; j < value_slots(type); ++j) any |= native_outcome_scalar_list(r->flat[j]);
     }
     if (!any) return;
+    bool *loans = NULL;
+    int *anchors = NULL;
+    TableLoanEnd *ends = NULL;
+    TableLoanIndex index = {0};
+    size_t instructions = 0, pc = 0, budget = 5000000;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++instructions;
+        if (op->target && op->op != LABEL) ++index.branches;
+        if (cell_source_copy(op)) ++index.copies;
+    }
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     uint8_t *widths = allocate((size_t)i->slots);
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
         if (op->op == COPY && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c)
             text_origin_link(groups, op->a, op->dst);
-    if (!mark_outcome_list_groups(i, groups, widths)) return;
+    bool marked = mark_outcome_list_groups(i, groups, widths);
+    if (i->outcome_call_owned_list_slots)
+        for (int j = i->arguments + 1; j < i->slots; ++j) {
+            unsigned width = i->outcome_call_owned_list_slots[j];
+            if (!width) continue;
+            int root = text_origin_root(groups, j);
+            if (widths[root] && widths[root] != width) groups[root].blocked = true;
+            widths[root] = (uint8_t)width;
+            text_origin_mark(groups, j);
+            marked = true;
+        }
+    if (!marked) return;
+    for (int j = 1; j <= i->arguments; ++j)
+        if (j <= 64 && (i->outcome_list_take_arguments & (UINT64_C(1) << (j-1))))
+            groups[j].defined = true;
+
     TextOrigin *dependencies = NULL;
     for (Instruction *op = i->first; op; op = op->next)
         if (op->op == CLONE && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c) {
@@ -16952,6 +17075,7 @@ static void outcome_list_homes(Instance *i) {
             }
     }
     for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int output = instruction_output_slots(op), input = instruction_input_slots(op);
         int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
@@ -16972,14 +17096,31 @@ static void outcome_list_homes(Instance *i) {
                 } else if (text_origin_marked(groups, base + j)) groups[base + j].blocked = true;
             continue;
         }
+        if (direct_argument_edge(op) && op->callee->outcome_list_take_arguments &&
+            !dst && a && !b && !c) {
+            bool valid = true;
+            for (int j = 0; j < input; ++j)
+                if (text_origin_marked(groups, op->a + j) &&
+                    (j >= 64 || !(op->callee->outcome_list_take_arguments & (UINT64_C(1) << j))))
+                    valid = false;
+            if (valid) continue;
+        }
         Type collection = instruction_type(op->imm);
         unsigned width = native_outcome_scalar_list(collection) ? element_bytes(element(collection)) : 0;
         bool dst_width = dst && width && widths[text_origin_root(groups, op->dst)] == width;
         bool source_width = a && width && widths[text_origin_root(groups, op->a)] == width;
-        if ((op->op == COPY || op->op == CLONE) && dst_width && source_width && !b && !c &&
-            (op->op == CLONE || packed_owner_transfer(op))) {
-            groups[op->dst].defined = true;
-            continue;
+        if ((op->op == COPY || op->op == CLONE) && dst_width && source_width && !b && !c) {
+            bool valid = op->op == CLONE || (loans && loans[op->dst]) ||
+                         ((!loans || !loans[op->a]) && packed_owner_transfer(op));
+            if (!valid && op->op == COPY && !i->directives && i->function->inlining != INLINE_CALL) {
+                if (!loans) {
+                    loans = allocate((size_t)i->slots * sizeof(*loans));
+                    anchors = allocate((size_t)i->slots * sizeof(*anchors));
+                    ends = allocate((size_t)i->slots * sizeof(*ends));
+                }
+                valid = native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget, false);
+            }
+            if (valid) { groups[op->dst].defined = true; continue; }
         }
         if (op->op == NEW_LIST && dst_width && !a && !b && !c && !op->c) {
             groups[op->dst].defined = true;
@@ -16999,6 +17140,7 @@ static void outcome_list_homes(Instance *i) {
              (op->op == CHECK_INDEX || op->op == GET || op->op == PRINT ||
               op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
               packed_reduction(op) || packed_search_list(op))))) continue;
+
         fixed_block_range(groups, i->slots, op->dst, output);
         fixed_block_range(groups, i->slots, op->a, input);
         fixed_block_range(groups, i->slots, op->b, bn);
@@ -17009,16 +17151,31 @@ static void outcome_list_homes(Instance *i) {
     for (int j = 1; j < i->slots; ++j) {
         if (!text_origin_marked(groups, j)) continue;
         int root = text_origin_root(groups, j);
-        if (j <= i->arguments || !text_origin_whole(groups, j) || !widths[root])
+        if ((j <= i->arguments && !(j <= 64 &&
+             (i->outcome_list_take_arguments & (UINT64_C(1) << (j-1))))) ||
+            !text_origin_whole(groups, j) || !widths[root])
             unsupported(i->function->name, "typed outcome list field lacks a proven unique owner");
         plan[j] = widths[root];
     }
     i->outcome_list_slots = plan;
+    i->outcome_list_borrow_slots = loans;
 }
 
 void select_native_outcome_list_homes(Program *program) {
     if (!program->has_native_managed_outcomes) return;
+    select_outcome_list_takes(program);
     for (Instance *i = program->instances; i; i = i->next) outcome_list_homes(i);
+}
+
+void select_native_outcome_list_entries(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->outcome_list_take_arguments) {
+            i->typed_arguments = true;
+            i->typed_list_arguments = i->typed_list_take_arguments = i->outcome_list_take_arguments;
+            i->typed_fixed_arguments = i->typed_text_arguments = i->typed_text_spans = 0;
+            i->typed_register_arguments = 0;
+            reset_argument_storage(i);
+        }
 }
 
 void assign_storage(Instance *fn, Program *program) {
@@ -17033,12 +17190,16 @@ void assign_storage(Instance *fn, Program *program) {
     } else ranges = allocate(size * sizeof(*ranges));
     fn->storage = allocate(size * sizeof(Storage));
     if (fn->outcome_list_slots)
-        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        for (int j = 1; j < fn->slots; ++j) {
             unsigned width = fn->outcome_list_slots[j];
             if (!width) continue;
             Storage *slot = &fn->storage[j];
-            slot->list_home = true; slot->packed = true; slot->unique_owner = true;
-            slot->slice_width = width;
+            if (fn->outcome_list_borrow_slots && fn->outcome_list_borrow_slots[j])
+                borrowed_list_layout(slot, width);
+            else {
+                slot->list_home = true; slot->packed = true; slot->unique_owner = true;
+                slot->slice_width = width;
+            }
             ranges[j].pinned = ranges[j].length_mutated = true;
         }
     for (int j = 1; j <= fn->arguments; ++j) {
@@ -17153,9 +17314,13 @@ void assign_storage(Instance *fn, Program *program) {
             }
     if (fn->outcome_list_slots)
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
-            if (fn->outcome_list_slots[j] &&
-                (!local_packed_owner(fn->storage[j]) || !fn->storage[j].unique_owner || fn->storage[j].fixed_array))
-                fatal("typed outcome list escaped its statically unique packed home");
+            if (fn->outcome_list_slots[j]) {
+                if (fn->outcome_list_borrow_slots && fn->outcome_list_borrow_slots[j]) {
+                    if (!fn->storage[j].borrowed_list || fn->storage[j].unique_owner)
+                        fatal("typed outcome list loan escaped its native span");
+                } else if (!local_packed_owner(fn->storage[j]) || !fn->storage[j].unique_owner || fn->storage[j].fixed_array)
+                    fatal("typed outcome list escaped its statically unique packed home");
+            }
     if (fn->outcome_text_slots)
         for (int j = 1; j <= fn->arguments; ++j)
             if (fn->outcome_text_slots[j] &&
