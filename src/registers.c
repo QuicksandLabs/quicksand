@@ -14411,9 +14411,49 @@ static bool thread_caller_borrow_edges(Program *p, Instance *body) {
     return seen;
 }
 
+typedef struct ThreadReturnView {
+    struct ThreadReturnView *next;
+    Instance *worker;
+    Instruction *view;
+    unsigned old_plan;
+    bool old_result;
+} ThreadReturnView;
+
+/* Re-propose returned scalar ranges on actual thread entries. The
+ * ordinary call graph correctly withheld these plans before the
+ * worker's native result ABI was known. Only ranges sourced from its
+ * selected list parameter and directly feeding a return are candidates. */
+static void propose_thread_return_views(Instance *i, uint64_t span, ThreadReturnView **plans) {
+    if (!i->has_scalar_slices) return;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+    int source = text_origin_root(groups, (int)__builtin_ctzll(span) + 1);
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == FINISH && op->a > i->arguments && scalar_list_type((Type)op->imm))
+            text_origin_mark(groups, op->a);
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op != VIEW || op->contract || op->pins || op->resource || op->inactive ||
+            !scalar_list_type(instruction_type(op->imm)) ||
+            text_origin_root(groups, op->a) != source ||
+            text_origin_root(groups, op->dst) == source || !text_origin_marked(groups, op->dst)) continue;
+        ThreadReturnView *plan = allocate(sizeof(*plan));
+        *plan = (ThreadReturnView){*plans, i, op, op->slice_plan, op->native_slice_result};
+        *plans = plan;
+        op->native_slice_result = true;
+        op->slice_plan = SLICE_COPY;
+    }
+}
+
+static void restore_thread_return_view(ThreadReturnView *plan) {
+    plan->view->slice_plan = plan->old_plan;
+    plan->view->native_slice_result = plan->old_result;
+}
+
 /* A real thread's scalar input packet has its own lifetime inside the
- * worker workspace. The launcher only lends a valid local span until
- * start_worker has copied it, before starting the actual thread. */
+ * worker workspace or child allocator. The launcher only lends a valid
+ * local span until start_worker has copied it before starting the thread. */
 void select_native_thread_spans(Program *p) {
     if (!native_thread_span_candidates(p)) return;
     enum { THREAD_REST_SEEN = 1, THREAD_REST_BLOCKED = 2 };
@@ -14432,6 +14472,7 @@ void select_native_thread_spans(Program *p) {
         struct ThreadCallerBorrow *next;
         Instance *caller;
     } ThreadCallerBorrow;
+    ThreadReturnView *returned_views = NULL;
     // Only actual launch targets can acquire this private worker ABI.
     // Merely having a read-only list signature does not make an
     // ordinary function a worker or invalidate its existing call graph.
@@ -14446,18 +14487,20 @@ void select_native_thread_spans(Program *p) {
             bool valid = false;
             if (scalar_list_type(i->result)) {
                 i->typed_list_result = i->typed_list_unique_result = true;
-                // First try the ordinary read-only workspace span: an
-                // independent freshly constructed result does not need
-                // a heap allocation for its input. Only when that body
-                // proof fails try the native taken owner ABI.
+                ThreadReturnView *earlier = returned_views;
+                propose_thread_return_views(i, span, &returned_views);
+                bool ranges = returned_views != earlier;
+                // Prefer a taken input for a last-use returned range:
+                // it reuses the child's single allocated owner rather
+                // than constructing a second result. For fresh results
+                // prefer the existing read-only workspace span.
                 bool borrowed = read_packed_arguments(i, NULL);
-                for (unsigned mode = borrowed ? 0 : 1; mode < 2 && !valid; ++mode) {
-                    // On the taking path the caller's formation-time
-                    // span is copied once, into the child's allocator.
-                    // Its worker may move that owner to the result.
-                    i->typed_list_take_arguments = mode ? span : 0;
+                for (unsigned attempt = 0; attempt < 2 && !valid; ++attempt) {
+                    bool take = ranges ? !attempt : attempt != 0;
+                    if (!take && !borrowed) continue;
+                    i->typed_list_take_arguments = take ? span : 0;
                     Storage *layout = native_list_result_layout(i, p);
-                    valid = layout && (!mode || unique_list_result_home(layout, (int)__builtin_ctzll(span) + 1));
+                    valid = layout && (!take || unique_list_result_home(layout, (int)__builtin_ctzll(span) + 1));
                     bool returned = false;
                     for (Instruction *ret = i->first; ret; ret = ret->next)
                         if (ret->op == FINISH && ret->a) {
@@ -14465,7 +14508,20 @@ void select_native_thread_spans(Program *p) {
                             valid &= unique_list_result_home(layout, ret->a);
                         }
                     valid &= returned;
+                    if (valid && take && ranges) {
+                        Storage *old = i->storage;
+                        i->storage = layout;
+                        size_t budget = (size_t)p->proof_budget * 16;
+                        for (ThreadReturnView *plan = returned_views; plan != earlier; plan = plan->next)
+                            if (!native_snapshot_move_available(i, plan->view, &budget)) valid = false;
+                        i->storage = old;
+                    }
                     reset_argument_storage(i);
+                }
+                if (!valid) {
+                    for (ThreadReturnView *plan = returned_views; plan != earlier; plan = plan->next)
+                        restore_thread_return_view(plan);
+                    returned_views = earlier;
                 }
             } else valid = read_packed_arguments(i, NULL);
             if (!valid) {
@@ -14657,6 +14713,8 @@ void select_native_thread_spans(Program *p) {
             i->typed_arguments = i->thread_word_packet = false;
             i->typed_list_arguments = i->typed_list_take_arguments = 0;
             i->typed_list_result = i->typed_list_unique_result = false;
+            for (ThreadReturnView *plan = returned_views; plan; plan = plan->next)
+                if (plan->worker == i) restore_thread_return_view(plan);
             changed = true;
         }
         if (changed)
@@ -14682,7 +14740,14 @@ void select_native_thread_spans(Program *p) {
                 *link = plan->clone->next;
             }
         }
-        if (!changed) return;
+        if (!changed) {
+            for (ThreadReturnView *plan = returned_views; plan; plan = plan->next)
+                if (native_thread_list_result(plan->worker)) {
+                    plan->view->reasons |= 1u << E_MEMORY;
+                    plan->worker->reason_mask |= plan->view->reasons & ~plan->view->handled;
+                }
+            return;
+        }
     }
 }
 

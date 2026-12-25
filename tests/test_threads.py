@@ -475,6 +475,59 @@ print(run_one([5,6,7,8],3))
         for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>"):
             self.assertNotIn(generic,listing)
 
+    def test_native_thread_returned_subrange_moves_dead_owner(self):
+        source="""
+noinline worker(list(int) xs,int lo,int hi) {return xs[lo:hi]}
+a=[1,2,3,4,5]
+x=thread.start(worker,a[:],1,4)
+y=thread.start(worker,a[:],0,0)
+a[2]=99
+print(join(y),join(x),a)
+"""
+        expected=b"[] [2, 3, 4] [1, 2, 99, 4, 5]\n"
+        for text,suffix,native in (
+            (source,b"",True),
+            (source+"\nprint(worker([6,7,8],1,3))",b"[7, 8]\n",False),
+            (source,b"",True)):
+            self.source(text)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+suffix)
+            self.assertEqual(self.command("run").stdout,expected+suffix)
+            report=self.command("lower").stdout
+            self.assertEqual(b"move dead scalar owner into independent range, no allocation" in report,native)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if native:
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_take_unique_range>",listing)
+                for generic in (b"<rt_snapshot_unique_span>",b"<rt_view_words>",b"<rt_clone>"):
+                    self.assertNotIn(generic,listing)
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        self.source("""
+noinline worker(list(int) xs) {
+    y=xs[1:]
+    print(xs[0])
+    return y
+}
+a=[1,2,3,4,5]
+t=thread.start(worker,a[:])
+print(join(t),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"1\n[2, 3, 4, 5] [1, 2, 3, 4, 5]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"worker workspace, native unique scalar list result",report)
+        self.assertNotIn(b"move dead scalar owner",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_take_unique_range>",listing)
+        source="""
+noinline worker(list(int) xs,int lo) {return xs[lo:]}
+a=[1,2,3]
+t=thread.start(worker,a[:],-1)
+print(a[0])
+join(t)
+"""
+        self.fails(source,"Panicked","err")
+        self.assertIn(b"move dead scalar owner into independent range, no allocation",self.command("lower").stdout)
+
     def test_native_readonly_thread_span_with_fresh_list_result(self):
         self.source("""
 noinline worker(int prefix,list(int) xs,int suffix) {

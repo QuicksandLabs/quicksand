@@ -117,8 +117,12 @@ bool native_snapshot_move_available(Instance *fn, Instruction *view, size_t *bud
 
 void select_native_snapshot_moves(Program *program) {
     if (program->arch!=ARCH_AMD64 || program->coverage || program->testing ||
-        program->contexts || program->has_tasks || program->threaded || program->cpu_regions || program->library) return;
+        program->contexts || program->has_tasks || program->cpu_regions || program->library) return;
     for (Instance *fn=program->instances;fn;fn=fn->next) {
+        // A native taken thread argument belongs to the child's own
+        // allocator. Its closed body cannot expose that allocation to
+        // any other worker; the same dead-origin proof is sufficient.
+        if (program->threaded && !(native_thread_list_result(fn) && fn->typed_list_take_arguments)) continue;
         if (!fn->storage || fn->lowered || fn->resources || fn->needs_cleanup || fn->has_handlers ||
             fn->pointers || fn->pin_slots || fn->tail_loop || fn->tail_slots || fn->directives || fn->recursive) continue;
         bool any=false;
