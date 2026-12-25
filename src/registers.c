@@ -5643,8 +5643,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 else fn->storage[op->dst].text_home = fixed ? TEXT_HOME_STATIC : TEXT_HOME_OWNED;
                 for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j) {
                     Range *input = &ranges[op->a + (int)j];
-                    if (byte_string((unsigned char)op->text[j])) input->text_use = true;
-                    else touch(input, pc, block, weight, false);
+                    Type type=(unsigned char)op->text[j];
+                    if (byte_string(type)) input->text_use = true;
+                    else if (format_scalar_list(type)) {
+                        input->pinned=true;
+                        extend_range(input,pc,block,weight,false);
+                    } else touch(input,pc,block,weight,false);
                 }
                 unsigned outgoing = (unsigned)typed_argument_bytes(native_format_words(op));
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
@@ -6643,6 +6647,12 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
             op->a > 0 && op->a < fn->slots && input <= fn->slots - op->a) {
             for (int j = 0; j < input; ++j)
                 if (!typed_list_argument(op->callee, j)) fixed_block_range(groups, fn->slots, op->a + j, 1);
+        } else if (native_format_words(op) && fn->storage[op->dst].text_home ==
+                   (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED) &&
+                   op->a>0 && input<=fn->slots-op->a) {
+            for (int j=0;j<input;++j)
+                if (!format_scalar_list((unsigned char)op->text[j]))
+                    fixed_block_range(groups,fn->slots,op->a+j,1);
         } else if (!read) fixed_block_range(groups, fn->slots, op->a, input);
         if (!compare && (!searched || searched != op->b)) fixed_block_range(groups, fn->slots, op->b, other);
         fixed_block_range(groups, fn->slots, op->c, third);
@@ -6800,8 +6810,12 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case TEXT_FORMAT:
             if (!native_format_words(op) || fn->storage[op->dst].text_home !=
                 (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED)) return false;
-            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
-                if (byte_string((unsigned char)op->text[j]) && !whole_storage(fn, op->a + (int)j)) return false;
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j) {
+                Type part=(unsigned char)op->text[j];
+                Storage source=fn->storage[op->a+(int)j];
+                if (byte_string(part) && !whole_storage(fn,op->a+(int)j)) return false;
+                if (format_scalar_list(part) && !compact_list_storage(&source) && !source.fixed_array) return false;
+            }
             break;
         case FORMAT:
             if (!typed_scalar_format(op) || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;

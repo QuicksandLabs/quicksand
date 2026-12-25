@@ -2862,13 +2862,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid native interpolation packet");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
-        bool real = false;
+        bool real = false, lists=false;
         for (unsigned j = 0; j < count; ++j) {
             Type type = (unsigned char)op->text[j];
             int slot = op->a + (int)j;
-            if (byte_string(type)) {
-                if (!e->function->storage[slot].text_home) fatal("invalid native interpolation text source");
-                text_span_words(e, slot, AX, DX);
+            if (byte_string(type) || format_scalar_list(type)) {
+                if (format_scalar_list(type)) {
+                    lists=true;
+                    real|=floating(element(type));
+                    borrowed_span_words(e,slot,element_bytes(element(type)));
+                } else {
+                    if (!e->function->storage[slot].text_home) fatal("invalid native interpolation text source");
+                    text_span_words(e, slot, AX, DX);
+                }
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, word++ * 8);
                 encode(e, 0x48, 0x89);
@@ -2889,12 +2895,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             frame_access(e, 0x8d, CX, op->scratch);
             load_constant(e, 8, (unsigned)op->imm);
             literal_address(e, 9, op->text, count);
-            invoke_helper(e, op, real ? rt_format_native_fixed : rt_format_native_fixed_plain);
+            invoke_helper(e, op, lists ? (real ? rt_format_native_list_fixed : rt_format_native_list_fixed_plain) :
+                (real ? rt_format_native_fixed : rt_format_native_fixed_plain));
         } else {
             load_constant(e, CX, count);
             literal_address(e, 8, op->text, count);
-            invoke_helper(e, op, real ? (unique_text ? rt_unique_format_native_parts : rt_format_native_parts) :
-                                        (unique_text ? rt_unique_format_native_parts_plain : rt_format_native_parts_plain));
+            size_t routine=lists ? (real ? (unique_text ? rt_unique_format_native_list_parts : rt_format_native_list_parts) :
+                (unique_text ? rt_unique_format_native_list_parts_plain : rt_format_native_list_parts_plain)) :
+                (real ? (unique_text ? rt_unique_format_native_parts : rt_format_native_parts) :
+                (unique_text ? rt_unique_format_native_parts_plain : rt_format_native_parts_plain));
+            invoke_helper(e,op,routine);
         }
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;

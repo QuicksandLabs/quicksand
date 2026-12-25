@@ -4,8 +4,14 @@
 #include "heap_layout.h"
 #include "types.h"
 
+static inline bool format_scalar_list(Type type) {
+    Type item=element(type);
+    return (type&LIST) && list_depth(type)==1 &&
+           (integer(item) || floating(item) || unqualified(item)==BOOL);
+}
+
 static inline unsigned format_part_words(Type type) {
-    if (byte_string(type)) return 2;
+    if (byte_string(type) || format_scalar_list(type)) return 2;
     return integer(type) || floating(type) || unqualified(type) == BOOL ? 1 : 0;
 }
 

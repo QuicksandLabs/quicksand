@@ -1881,6 +1881,15 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-fixed-scalar-list-format": Case(f"""
+noinline measure(int n) {{
+    int vals[4]=[n%5,n%5+1,n%5+2,n%5+3]
+    return f"v={{vals}}".len()
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=measure(i) }}
+print(total)
+""", f"{14*loops}\n".encode()),
         "native-dead-scalar-range-move": Case(f"""
 noinline take(int n) {{
     xs=[i+n for i in 0..64]

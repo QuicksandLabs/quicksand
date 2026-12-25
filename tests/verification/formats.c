@@ -15,7 +15,7 @@ int main(void) {
         unsigned width = format_part_words(type);
         if (!width) return 0;
         assert(width == 1 || width == 2);
-        assert((width == 2) == byte_string(type));
+        assert((width == 2) == (byte_string(type) || format_scalar_list(type)));
         words += width;
         assert(words <= 2 * (j + 1));
     }

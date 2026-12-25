@@ -1212,3 +1212,33 @@ match read_range(2,11,1) { ok(v) => print(v) panic(e) => print(e) }
                 image=(self.work/"main").read_bytes()
                 self.command("build","--target="+target)
                 self.assertEqual((self.work/"main").read_bytes(),image)
+
+    def test_native_fixed_scalar_list_interpolation_on_stack(self):
+        self.source("""
+noinline display(int n) heap(0, static) {
+    bool flags[3]=[true,false,n>0]
+    int8 small[3]=[-8,0,7]
+    uint16 wide[2]=[513,65535]
+    float fs[2]=[1.25,-2.5]
+    double ds[2]=[3.75,4.5]
+    print(f"{n}: {flags} {small} {wide} {fs} {ds}!")
+}
+display(3)
+""")
+        expected=b"3: [true, false, true] [-8, 0, 7] [513, 65535] [1.25, -2.5] [3.75, 4.5]!\n"
+        for target in ("v1","v3"):
+            with self.subTest(target=target):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run",*flags).stdout,expected)
+                lower=self.command("lower",*flags).stdout
+                self.assertEqual(lower.count(b"descriptor-free frame"),5)
+                self.assertIn(b"interpolate using native packet and fixed stack buffer",lower)
+                listing=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_format_native_list_fixed>",listing)
+                self.assertNotIn(b"<rt_format_fixed>",listing)
+                self.assertNotIn(b"<rt_array>",listing)
+                self.assertNotIn(b"<rt_move>",listing)
+                self.assertNotIn(b"<rt_drop>",listing)
+                image=(self.work/"main").read_bytes()
+                self.command("build",*flags)
+                self.assertEqual((self.work/"main").read_bytes(),image)
