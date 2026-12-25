@@ -315,3 +315,22 @@ test "all" {
         report = self.command("cover").stdout
         self.assertEqual(report.count(b"main.q:7:10 show(int) check ok 2 exercised"), 2)
         self.assertNotIn(b"main.q:7:10 show(int) check ok 1 exercised", report)
+
+    def test_dynamic_repeat_is_a_native_owned_outcome_even_at_unit_count(self):
+        self.source("""struct Bad { str why }
+int err(Bad | OutOfMemory) check(int n) {
+    err(Bad("ab" * n))
+}
+n=read_int(stdin)
+match check(n) {
+    ok(v)=>print(v)
+    err(Bad b)=>print(b.why, b.why.len())
+    err(e)=>print(e)
+}
+""")
+        self.outputs({-1: " 0\n", 0: " 0\n", 1: "ab 2\n", 2: "abab 4\n"})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_unique_repeat_native:", listing)
+        self.assertNotIn(b"\nrt_text_repeat:", listing)
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.identical_builds()

@@ -1726,6 +1726,14 @@ static bool read_local_borrowed_clones(Instance *i, TextOrigin *borrowed) {
             (text_argument_range(copies, i->slots, op->a, instruction_input_slots(op)) ||
              text_argument_range(copies, i->slots, op->dst, instruction_output_slots(op))))
             return false;
+    // The dedicated typed-outcome proof has already validated these
+    // independent owner homes; the argument proof checks their sources.
+    if (i->outcome_list_slots) {
+        bool closed = true;
+        for (int j = 1; j < i->slots; ++j)
+            if (text_argument_member(copies, j) && !i->outcome_list_slots[j]) closed = false;
+        if (closed) return true;
+    }
     Storage *layout = unique_list_result_layout(i);
     if (!layout) return false;
     for (Instruction *op = i->first; op; op = op->next)
@@ -2454,7 +2462,10 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
         slots += value_slots(i->args[j]);
     }
     if (slots != i->arguments) return false;
-    bool result = i->result == NEVER;
+    // A declared success type does not require a reachable success
+    // path: a worker that always raises a typed outcome still uses its
+    // declared native result packet, with the inactive success unread.
+    bool result = i->result == NEVER || typed_outcome_return(i);
     for (Instruction *op = i->first; op; op = op->next) {
         if ((self_loop || siblings) && op->op == FINISH && op->tail == TAIL_RESULT) continue;
         if (op->pins || (op->tail && !(self_loop && op->tail == TAIL_LOOP && op->callee == i) &&
@@ -4514,7 +4525,11 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
                 continue;
             }
             if (op->op == CLONE && scalar_list((Type)op->imm) && ranges[op->a].list_borrowed) {
-                link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->dst));
+                // A typed outcome independently fixes the destination's
+                // owner home; do not let its nominal FAIL consumer block
+                // the source span in the ordinary packed-layout graph.
+                if (!fn->outcome_list_slots || !fn->outcome_list_slots[op->dst])
+                    link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->dst));
                 continue;
             }
             if (packed_comparison(op) && (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
@@ -6333,7 +6348,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
                 else fn->storage[op->dst].text_home = TEXT_HOME_OWNED;
                 combined_text = true;
-            } else if (whole_owner && native_repeat(fn, op)) {
+            } else if ((whole_owner || (fn->outcome_text_slots && fn->outcome_text_slots[op->dst])) &&
+                       native_repeat(fn, op)) {
                 Range *r = &ranges[op->dst];
                 r->text_use = r->text_owned = ranges[op->a].text_use = true;
                 if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
@@ -16316,6 +16332,7 @@ static bool outcome_text_producer(Instance *i, Instruction *op) {
     return typed_scalar_format(op) || (op->op == INPUT && !op->a && !op->b && !op->c) ||
            (native_format_words(op) && !(op->imm >> 16)) || native_text_transform(i, op) ||
            (op->op == CONCAT && whole_text_operation(i, op)) ||
+           native_repeat(i, op) ||
            (whole_join_parts(i, op) && !(op->imm & GROW_TEXT));
 }
 
@@ -16359,6 +16376,8 @@ static TextOrigin *outcome_text_groups(Instance *i) {
             if (op->op == CONCAT && whole_text_operation(i, op)) {
                 inputs[0] = op->a;
                 inputs[1] = op->b;
+            } else if (native_repeat(i, op) && op->dst != op->a) {
+                inputs[0] = op->a;
             } else if (native_format_shape_words(op) && !(op->imm >> 16)) {
                 for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
                     if (byte_string((unsigned char)op->text[j]) && !text_origin_marked(groups, op->a + (int)j)) {
@@ -17190,9 +17209,28 @@ static void outcome_list_homes(Instance *i) {
         if (j <= 64 && (i->outcome_list_take_arguments & (UINT64_C(1) << (j-1))))
             groups[j].defined = true;
 
+    // A clone from a read-only caller parameter or its contiguous
+    // subview produces a new owner, not a second owner of that span.
+    // The later native argument graph independently checks the borrow.
+    TextOrigin *borrowed = NULL;
+    for (int j = 1; j <= i->arguments; ++j) {
+        if (!native_outcome_scalar_list(packet_argument_type(i, j-1)) ||
+            (j <= 64 && (i->outcome_list_take_arguments & (UINT64_C(1) << (j-1))))) continue;
+        if (!borrowed) {
+            borrowed = allocate((size_t)i->slots * sizeof(*borrowed));
+            for (int k = 0; k < i->slots; ++k) borrowed[k].parent = k;
+            for (Instruction *op = i->first; op; op = op->next)
+                if ((op->op == COPY && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c) ||
+                    (op->op == VIEW && native_outcome_scalar_list(instruction_type(op->imm)) &&
+                     !op->contract && !op->c && op->slice_plan != SLICE_COPY))
+                    text_origin_link(borrowed, op->a, op->dst);
+        }
+        text_origin_mark(borrowed, j);
+    }
     TextOrigin *dependencies = NULL;
     for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == CLONE && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c) {
+        if (op->op == CLONE && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c &&
+            !(borrowed && text_origin_marked(borrowed, op->a))) {
             if (!dependencies) {
                 dependencies = allocate((size_t)i->slots * sizeof(*dependencies));
                 for (int j = 0; j < i->slots; ++j) dependencies[j].parent = j;
@@ -17255,6 +17293,11 @@ static void outcome_list_homes(Instance *i) {
         unsigned width = native_outcome_scalar_list(collection) ? element_bytes(element(collection)) : 0;
         bool dst_width = dst && width && widths[text_origin_root(groups, op->dst)] == width;
         bool source_width = a && width && widths[text_origin_root(groups, op->a)] == width;
+        if (op->op == CLONE && dst_width && !a && !b && !c && borrowed &&
+            text_origin_marked(borrowed, op->a)) {
+            groups[op->dst].defined = true;
+            continue;
+        }
         if ((op->op == COPY || op->op == CLONE) && dst_width && source_width && !b && !c) {
             bool valid = op->op == CLONE || (loans && loans[op->dst]) ||
                          ((!loans || !loans[op->a]) && packed_owner_transfer(op));
@@ -17491,6 +17534,13 @@ void assign_storage(Instance *fn, Program *program) {
             }
     for (Instruction *op = fn->first; op; op = op->next) {
         int source = nested_list_store_operand(op);
+        if (op->op == CLONE && fn->outcome_list_slots && fn->outcome_list_slots[op->dst] &&
+            native_outcome_scalar_list((Type)op->imm)) {
+            Storage span = fn->storage[op->a];
+            if (!span.packed || !span.list_home || span.slice_home ||
+                !(span.unique_owner || span.borrowed_list || span.fixed_array))
+                unsupported(op->token, "typed outcome copy lacks a native scalar source span");
+        }
         if (op->native_stream_owner) {
             Storage home = fn->storage[op->dst];
             if (!home.fixed_array && (!home.list_home || !home.packed || !home.unique_owner ||

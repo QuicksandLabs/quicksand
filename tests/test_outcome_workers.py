@@ -187,6 +187,31 @@ match relay(t, n % 10) {
         self.outputs({0: "ok 11\n", 40: "bad value 4 4\n", 3: "panic three\n", 43: "panic three\n", 90: "err Panicked\n"})
 
 
+    def test_parent_without_room_for_the_payload_runs_out_of_memory(self):
+        self.source("""#import <thread>
+struct Heavy { str text }
+noinline int err(Heavy | OutOfMemory) panic work(int n) { return err(Heavy("0123456789" * n)) }
+int err panic tight(int n, int held) heap(12000) {
+    t = thread.start(work, n)
+    list(long) xs = []
+    for i in 1..held { xs.append((long) i) }
+    return thread.join(t) + xs.len()
+}
+show(int n, int held) {
+    match tight(n, held) {
+        ok(v) => print("ok", v)
+        err(Heavy h) => print("heavy", h.text.len())
+        err(e) => print("err", e)
+    }
+}
+show(300, 2)
+show(300, 1000)
+show(300, 2)
+show(2000, 2)
+""")
+        self.outputs({0: "heavy 3000\nerr OutOfMemory\nheavy 3000\nerr OutOfMemory\n"})
+
+
     def test_types_must_be_declared_and_panics_end_at_the_join(self):
         source = self.worker + """int err(OutOfMemory | Panicked | Denied%s) panic run(int n) {
     t = thread.start(work, n)
@@ -764,6 +789,59 @@ apply (sched=Scheduler(threads=2)) {
 }
 """)
         self.outputs({0: "ok 0\nok 7\n", 1: "none\nbad 0 ran out\n", 2: "bad 2 two\nok 7\n"})
+
+
+    def test_limits_reach_the_task_and_its_payload(self):
+        self.output("""#from <sched> import Scheduler
+struct Heavy { str text; list(int) seen }
+struct Slow { int total; str text }
+noinline int err work(int n) {
+    list(int) xs = []
+    for i in 1..n { xs.append(i) }
+    if n > 0 { return err(Heavy("0123456789" * n, xs)) }
+    return n
+}
+noinline int err tight(int n) heap(60000) {
+    apply (sched=Scheduler()) {
+        t = spawn work(n)
+        return await t
+    }
+}
+noinline int err panic count(int n) {
+    int total = 0
+    for i in 1..n { total += i % 7 }
+    return err(Slow(total, "finished"))
+}
+noinline int err panic paid(int n, int credit) {
+    apply (budget=Fuel(credit)) {
+        apply (sched=Scheduler(threads=2)) {
+            t = spawn count(n)
+            return await t
+        }
+    }
+}
+show(int n) {
+    match tight(n) {
+        ok(v) => print("ok", v)
+        err(Heavy h) => print("heavy", h.text.len(), h.seen.len())
+        err(e) => print("err", e)
+    }
+}
+charge(int n, int credit) {
+    match paid(n, credit) {
+        ok(v) => print("ok", v)
+        err(Slow s) => print("slow", s.total, s.text)
+        err(e) => print("err", e)
+        panic(p) => print("panic", p)
+    }
+}
+show(0)
+show(10)
+show(100000)
+show(20)
+charge(5, 100000)
+charge(5000, 100)
+""", "ok 0\nheavy 100 10\nerr OutOfMemory\nheavy 200 20\nslow 15 finished\nerr OverBudget\n")
 
 
     def test_threads_and_schedulers_nest(self):

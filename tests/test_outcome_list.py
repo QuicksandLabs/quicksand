@@ -127,3 +127,38 @@ print(run(read_int(stdin)))
         self.source(source.replace(" stack(64)", ""))
         self.outputs({9: "6000 [9, 2, 3]\n0\n"})
         self.identical_builds()
+
+    def test_copy_without_memory_reports_exhaustion_and_leaks_nothing(self):
+        self.source("""struct Bad { list(int) a; list(int) b; str why }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(int) xs, list(int) ys, int n) heap(4096) {
+    if n > 3 { err(Bad(copy(xs[1:]), copy(ys[1:]), "copied")) }
+    return n
+}
+n = read_int(stdin)
+list(int) small = [n, 2, 3]
+list(int) large = [n]
+for i in 1..5000 { large.append(i) }
+for round in 0..2 {
+    match check(small, small, n) {
+        ok(v) => print("ok", v)
+        err(Bad b) => print(b.a, b.b, b.why)
+        err(e) => print(e)
+        panic(p) => print(p)
+    }
+    match check(small, large, n) {
+        ok(v) => print("ok", v)
+        err(Bad b) => print(b.a, b.b.len(), b.why)
+        err(e) => print(e)
+        panic(p) => print(p)
+    }
+}
+""")
+        self.outputs({1: "ok 1\nok 1\n" * 3, 7: "[2, 3] [2, 3] copied\nOutOfMemory\n" * 3})
+
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_clone_unique_span:", listing)
+        self.assertIn(b"\nrt_native_outcome_take_list:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_clone:", listing)
+        self.assertNotIn(b"\nrt_view_words:", listing)
+        self.identical_builds()
