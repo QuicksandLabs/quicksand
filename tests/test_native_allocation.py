@@ -71,6 +71,7 @@ print(compute(1, 0), compute(2, 0))
                 self.output(source + "\nprint([0])", "\n".join(expected) + "\n[0]\n")
 
     def test_helper_arguments_survive_capacity_and_copy_on_write_paths(self):
+        listings=[]
         cases = [
             ("bool", "X % 3 == 0", lambda i: str(i % 3 == 0).lower()),
             ("int8", "(int8) ((X & 255) - 128)", lambda i: (i & 255) - 128),
@@ -108,6 +109,12 @@ check(int n) {{
                 ]))
             with self.subTest(ty=ty):
                 self.output(code, "\n".join(expected) + "\n")
+                listings.append((ty,code))
+        # Keep the original execution replay sequence stable across all
+        # widths, then independently inspect the native layouts.
+        for ty,code in listings:
+            with self.subTest(layout=ty):
+                self.source(code)
                 listing=self.command("build","--asm","--no-cache").stdout
                 self.assertIn(b"<rt_snapshot_unique_span>",listing)
                 for name in (b"rt_view_packed",b"rt_view_slice",b"rt_copy_packed",b"rt_drop_slice"):
