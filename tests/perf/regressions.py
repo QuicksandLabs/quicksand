@@ -1881,6 +1881,17 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-borrowed-scalar-slice-mutation": Case(f"""
+noinline edit(list(int) values,int seed) {{
+    window=values[1:]
+    window[0]=seed%16
+    return (int64)values[1]+window[0]+window[-1]
+}}
+values=[i for i in 1..64]
+int64 total=0
+for i in 1..{loops} {{ total+=edit(values,i) }}
+print(total,values[1])
+""", f"{sum(66+i%16 for i in range(1,loops+1))} 2\n".encode()),
         "native-slice-of-unique-result": Case(f"""
 noinline make(int n) {{ return [n,n+1,n+2,n+3] }}
 noinline relay(int n) {{ return make(n) }}

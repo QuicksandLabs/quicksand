@@ -3396,8 +3396,43 @@ run(5)
 """)
         report = self.command("lower").stdout
         self.assertIn(b"noinline escape, typed argument frame ABI, packed list arguments, packed list result", report)
-        self.assertNotIn(b"noinline edit, typed argument frame ABI, packed list arguments", report)
+        self.assertIn(b"noinline edit, typed argument frame ABI, packed list arguments", report)
         self.assertEqual(self.command("run").stdout, b"[99, 3, 4, 5]\n[2, 3, 4, 5] 20 [1, 20, 3, 4, 5]\n")
+
+    def test_native_borrowed_scalar_slice_mutation_is_independent(self):
+        self.source("""
+noinline check(list(int) values, int start, int end) {
+    part=values[start:end]
+    result=part.reversed()
+    result[0]=99
+    part.reverse()
+    print(values,part,result)
+}
+check([1,2,3,4,5],1,4)
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 2, 3, 4, 5] [4, 3, 2] [99, 3, 2]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline check, typed argument frame ABI, packed list arguments",report)
+        self.assertIn(b"16-byte statically selected independent scalar snapshot",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.source("""
+noinline edit(list(int) values) heap(0) {
+    window=values[1:]
+    window[0]=99
+    return window[0]
+}
+run(int n) {
+    values=[i for i in 1..n]
+    match edit(values) { ok(v) => print(v) err(e) => print(e) }
+    print(values)
+}
+run(5)
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\n[1, 2, 3, 4, 5]\n")
+        self.assertIn(b"noinline edit, typed argument frame ABI, packed list arguments",self.command("lower").stdout)
 
     def test_borrowed_span_stride_invalidation(self):
         source = """

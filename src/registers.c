@@ -1528,7 +1528,7 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
             continue;
         }
         if (!a && !b) continue;
-        if (a && !b && op->op==VIEW && op->native_slice_result && op->slice_plan==SLICE_COPY &&
+        if (a && !b && op->op==VIEW && (op->native_slice_result || op->native_slice_argument_copy) && op->slice_plan==SLICE_COPY &&
             instruction_input_slots(op)==1 && scalar_list_type(instruction_type(op->imm))) continue;
         if (a && !b && op->op==STACK_ARGS && !op->contract && !(op->imm&PACK_OWNED) &&
             op->spreads && scalar_list_type(instruction_type(op->imm))) {
@@ -7305,6 +7305,8 @@ bool native_scalar_slice_result_candidates(Program *p) {
         if (!i->has_scalar_slices || i->external_imports || i->external_variant ||
             i->exported || i->function->inlining==INLINE_CALL) continue;
         if (list_result_signature(i)) return true;
+        for (int j=0;j<i->arguments;++j)
+            if (scalar_list_type(packet_argument_type(i,j))) return true;
         for (Instruction *op=i->first;op;op=op->next)
             if (direct_argument_edge(op) && op->dst && list_result_signature(op->callee)) return true;
     }
@@ -7322,7 +7324,13 @@ void prepare_native_scalar_slice_results(Program *p) {
         for (Instruction *op=i->first;op;op=op->next)
             if (op->op==COPY && scalar_list_type((Type)op->imm) && op->a && op->dst && !op->b && !op->c &&
                 !op->reasons && !op->target) text_origin_link(groups,op->a,op->dst);
+        bool *arguments=allocate((size_t)i->slots),*writes=allocate((size_t)i->slots);
+        for (int j=1;j<=i->arguments;++j)
+            if (scalar_list_type(packet_argument_type(i,j-1))) arguments[text_origin_root(groups,j)]=true;
         for (Instruction *op=i->first;op;op=op->next) {
+            int mutated=packed_mutation_list(op);
+            if (list_preserving_mutation(op)) mutated=op->dst;
+            if (mutated) writes[text_origin_root(groups,mutated)]=true;
             if (list_result_signature(i) && op->op==FINISH && op->a>i->arguments && scalar_list_type((Type)op->imm))
                 text_origin_mark(groups,op->a);
             if (direct_argument_edge(op) && op->dst && list_result_signature(op->callee))
@@ -7331,6 +7339,15 @@ void prepare_native_scalar_slice_results(Program *p) {
         for (Instruction *op=i->first;op;op=op->next) {
             if (op->op!=VIEW || !op->a || !scalar_list_type(instruction_type(op->imm)) || op->contract) continue;
             if (groups[text_origin_root(groups,op->a)].result) op->native_slice_call_source=true;
+            int source=text_origin_root(groups,op->a),destination=text_origin_root(groups,op->dst);
+            // Writes to a logical slice of a caller's read-only span need
+            // independent storage at formation, not mutation of that span
+            // or a generic retained view. The finalized packet and owner
+            // proofs below must both admit this provisional candidate.
+            if (!i->has_handlers && source!=destination && arguments[source] && writes[destination]) {
+                op->native_slice_argument_copy=true;
+                op->slice_plan=SLICE_COPY;
+            }
             if (!text_origin_marked(groups,op->dst)) continue;
             // A returned range is independent of either a local source
             // or a caller's read-only argument. The closed typed argument
@@ -7739,11 +7756,11 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
         ++formations[dst];
         if (!plans[dst].view) {
             plans[dst] = (CellSlice){.view = op, .source = src, .position = pc, .last = pc,
-                                      .copy = src == dst || op->native_slice_result,
-                                      .required_copy = op->native_slice_result};
+                                      .copy = src == dst || op->native_slice_result || op->native_slice_argument_copy,
+                                      .required_copy = op->native_slice_result || op->native_slice_argument_copy};
             selected[count++] = dst;
         }
-        if (op->native_slice_result) plans[dst].copy=plans[dst].required_copy=true;
+        if (op->native_slice_result || op->native_slice_argument_copy) plans[dst].copy=plans[dst].required_copy=true;
         text_origin_mark(groups, op->dst);
     }
     // A binding that may also contain an independently allocated list
@@ -8078,7 +8095,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
     bool *borrowed=NULL;
     for (int j = 1; j <= fn->arguments; ++j) {
         if (!text_origin_marked(groups,j)) continue;
-        if (!slices_only || !fn->typed_list_result || !candidate_list_slot(fn,j)) return false;
+        if (!slices_only || !candidate_list_slot(fn,j)) return false;
         if (!borrowed) borrowed=allocate((size_t)fn->slots);
         int root=text_origin_root(groups,j);
         borrowed[root]=true;
@@ -8089,7 +8106,8 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
     // selection until their complete lifetime proof is integrated.
     if (borrowed)
         for (Instruction *op=fn->first;op;op=op->next)
-            if (op->op==VIEW && borrowed[text_origin_root(groups,op->a)] && !op->native_slice_result) return false;
+            if (op->op==VIEW && borrowed[text_origin_root(groups,op->a)] &&
+                !op->native_slice_result && !op->native_slice_argument_copy) return false;
     bool valid = true;
     CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget, slices_only, scalar_pins);
     if (!valid) return false;
@@ -8245,7 +8263,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         // a self-rebound owning group, move rather than allocate/copy the
         // entire payload. Only select after all loans' drops were placed.
         for (Instruction *op=fn->first;op;op=op->next) {
-            if (op->op!=VIEW || op->slice_plan!=SLICE_COPY || op->native_slice_result ||
+            if (op->op!=VIEW || op->slice_plan!=SLICE_COPY || op->native_slice_result || op->native_slice_argument_copy ||
                 (op->imm & (OMIT_START|OMIT_END))!=(OMIT_START|OMIT_END)) continue;
             int root=text_origin_root(groups,op->dst);
             if (root!=text_origin_root(groups,op->a) || !heap[root] || blocked[root] ||
@@ -8461,6 +8479,8 @@ void select_native_cells(Program *p) {
                 // already rely on this snapshot being independent; clearing
                 // it here would leave a borrowed packet with generic VIEW.
                 op->slice_plan=i->typed_list_result?SLICE_COPY:SLICE_LEGACY;
+            } else if (op->native_slice_argument_copy) {
+                op->slice_plan=i->typed_list_arguments?SLICE_COPY:SLICE_LEGACY;
             }
     }
     if (!scalar_snapshot_platform(p)) return;
@@ -8495,14 +8515,24 @@ void select_native_cells(Program *p) {
 bool reject_unproved_scalar_slice_results(Program *p) {
     bool rejected=false;
     for (Instance *i=p->instances;i;i=i->next) {
-        bool fail=false, sources=false;
+        bool fail=false, sources=false, argument_copies=false;
         for (Instruction *op=i->first;op;op=op->next) {
             if (op->native_slice_result && (!i->typed_list_result ||
                 !i->typed_list_unique_result || op->slice_plan!=SLICE_COPY)) fail=true;
+            if (op->native_slice_argument_copy) {
+                argument_copies=true;
+                if (!i->typed_list_arguments || op->slice_plan!=SLICE_COPY) fail=true;
+            }
             if (op->native_slice_call_source) {
                 sources=true;
                 if (op->slice_plan==SLICE_LEGACY) fail=true;
             }
+        }
+        if (argument_copies && !fail) {
+            Storage *layout=unique_list_result_layout(i);
+            for (Instruction *op=i->first;op;op=op->next)
+                if (op->native_slice_argument_copy && !unique_list_result_home(layout,op->dst)) fail=true;
+            reset_argument_storage(i);
         }
         if (sources && !fail) {
             TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
@@ -8516,7 +8546,8 @@ bool reject_unproved_scalar_slice_results(Program *p) {
                     text_origin_marked(groups,op->dst) && !op->callee->typed_list_unique_result) fail=true;
         }
         if (!fail) continue;
-        for (Instruction *op=i->first;op;op=op->next) op->native_slice_result=op->native_slice_call_source=false;
+        for (Instruction *op=i->first;op;op=op->next)
+            op->native_slice_result=op->native_slice_call_source=op->native_slice_argument_copy=false;
         clear_snapshot_plan(i);
         rejected=true;
     }
