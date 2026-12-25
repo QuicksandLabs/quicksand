@@ -18,6 +18,49 @@ apply (sched = Scheduler()) {
 }
 """, "red!blue!\n")
 
+    def test_mutating_task_requires_copy_of_live_dynamic_owner(self):
+        source="""noinline int err(OutOfMemory) change(list(int) values) {
+    values.append(9)
+    return values.len()
+}
+noinline relay(list(int) values) {
+    apply(sched=Scheduler()) {
+        task=spawn change(values)
+        return await task
+    }
+}
+"""
+        for worker in ("change","relay"):
+            self.reject(source+f"""
+apply(sched=Scheduler()) {{
+    values=[1,2]
+    task=spawn {worker}(values)
+    print(await task,values)
+}}
+""","requires copy(argument)")
+            self.output(source+f"""
+apply(sched=Scheduler()) {{
+    values=[1,2]
+    task=spawn {worker}(copy(values))
+    print(await task,values)
+}}
+""","3 [1, 2]\n")
+            self.output(source+f"""
+apply(sched=Scheduler()) {{
+    values=[1,2]
+    task=spawn {worker}(values)
+    print(await task)
+}}
+""","3\n")
+        self.output("""
+noinline int read(list(int) values) { return values.len() }
+apply(sched=Scheduler()) {
+    values=[1,2]
+    task=spawn read(values)
+    print(await task,values)
+}
+""","2 [1, 2]\n")
+
     def test_qualified_scheduler(self):
         self.output("""
 #import <sched> as tasks

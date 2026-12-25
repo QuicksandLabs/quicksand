@@ -16,6 +16,57 @@ b = thread.start(worker, 10, b = 7, name = "second")
 print(thread.join(b), join(a))
 """, "1007 2005\n")
 
+    def test_mutating_worker_requires_copy_of_live_dynamic_owner(self):
+        source="""noinline int err(OutOfMemory) change(list(int) values) {
+    values.append(9)
+    return values.len()
+}
+"""
+        self.reject(source+"""
+values=[1,2]
+task=thread.start(change,values)
+print(join(task),values)
+""","requires copy(argument)")
+        self.reject(source+"""
+values=[1,2]
+alias=values
+task=thread.start(change,values)
+print(join(task),alias)
+""","requires copy(argument)")
+        self.output(source+"""
+values=[1,2]
+task=thread.start(change,copy(values))
+print(join(task),values)
+""","3 [1, 2]\n")
+        self.output(source+"""
+values=[1,2]
+task=thread.start(change,values)
+print(join(task))
+""","3\n")
+        self.output(source+"""
+values=[1,2]
+match thread.start(change,values,name="this name is too long") {
+    err(e)=>print(e,values)
+    ok(t)=>print(join(t))
+}
+""","TooLong [1, 2]\n")
+        self.reject(source+"""
+values=[1,2]
+match thread.start(change,values) {
+    err(e)=>print(e)
+    ok(t)=>match join(t) {
+        err(e)=>print(e,values)
+        ok(n)=>print(n)
+    }
+}
+""","requires copy(argument)")
+        self.output("""
+noinline int read(list(int) values) { return values.len() }
+values=[1,2]
+task=thread.start(read,values)
+print(join(task),values)
+""","2 [1, 2]\n")
+
     def test_imports_and_generic_worker(self):
         self.output("""
 #from <thread> import start, join

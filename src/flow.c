@@ -1005,6 +1005,14 @@ static uint64_t value_owner_origins(Graph *g, Instance *fn, int pc, int slot) {
     return origins;
 }
 
+static bool owner_launch(Instruction *op) {
+    return op->op == THREAD_START || op->op == TASK_SPAWN;
+}
+
+static bool owner_call(Instruction *op) {
+    return !op->dispatch && (op->op == INVOKE || owner_launch(op));
+}
+
 static uint64_t value_owner_writes(ValueOwnerBody *body, ValueOwnerSummaries *summaries) {
     Instance *fn = body->fn;
     Graph *g = &body->graph;
@@ -1015,7 +1023,7 @@ static uint64_t value_owner_writes(ValueOwnerBody *body, ValueOwnerSummaries *su
         if (op->inactive) continue;
         int mutated = list_owner_mutation(op);
         if (mutated) result |= value_owner_origins(g, fn, pc, mutated);
-        ValueOwnerBody *callee = op->op == INVOKE && !op->dispatch ?
+        ValueOwnerBody *callee = owner_call(op) ?
                                  value_owner_summary(summaries, op->callee) : NULL;
         if (!callee) continue;
         uint64_t writes = callee->writes;
@@ -1077,6 +1085,30 @@ static bool owner_used_after(Graph *g, int call, int slot, bool *seen, int *queu
     return false;
 }
 
+static Paths new_paths(Graph *g);
+static void follow(Paths *paths, int pc, unsigned outcomes);
+static unsigned advance(Graph *g, Paths *paths, int pc, unsigned state, bool pending);
+
+static bool owner_used_after_launch(Graph *g, int launch, int slot, Paths *paths) {
+    memset(paths->seen, 0, (size_t)paths->length * sizeof(*paths->seen));
+    memset(paths->pending, 0, (size_t)paths->length * sizeof(*paths->pending));
+    paths->count = 0;
+    Instruction *start = g->code[launch];
+    if (start->direction != ONLY_JUMP) follow(paths, launch + 1, 1);
+    while (paths->count) {
+        int pc = paths->queue[--paths->count];
+        unsigned state = paths->pending[pc];
+        paths->pending[pc] = 0;
+        Instruction *op = g->code[pc];
+        if (!op->inactive) {
+            if (value_owner_used(op, slot)) return true;
+            if ((op->op == DROP && op->dst == slot) || value_defines(op, slot)) continue;
+            advance(g, paths, pc, state, false);
+        } else follow(paths, pc + 1, state);
+    }
+    return false;
+}
+
 /* At joins, walk the two aliases backwards along the same predecessor
  * edges. Following independent sets of origins could conflate two
  * mutually exclusive aliases. A clone, snapshot, redefinition or
@@ -1117,7 +1149,8 @@ static bool owner_pairs_overlap(Graph *g, Work *work, Token *site) {
  * A later read of any surviving alias prohibits moving the original. */
 static bool persistent_owner_binding(Graph *g, Instance *fn, int pc, int slot);
 
-static bool live_owner_alias_after(Graph *g, Instance *fn, int call, int packet, bool success_only) {
+static bool live_owner_alias_after(Graph *g, Instance *fn, int call, int packet,
+                                   bool success_only, bool persistent_only) {
     size_t *origin = allocate((size_t)fn->slots * sizeof(*origin));
     size_t next = (size_t)fn->slots;
     for (int j = 1; j < fn->slots; ++j) origin[j] = (size_t)j;
@@ -1142,6 +1175,8 @@ static bool live_owner_alias_after(Graph *g, Instance *fn, int call, int packet,
     bool *seen = allocate((size_t)length);
     int *queue = allocate((size_t)length * sizeof(*queue));
     bool *copies = allocate((size_t)fn->slots);
+    Paths launch_paths = {0};
+    if (owner_launch(g->code[call])) launch_paths = new_paths(g);
     for (int pc = 0; pc < length; ++pc) {
         Instruction *op = g->code[pc];
         if (op->inactive || !list_owner_copy(op, op->dst)) continue;
@@ -1152,8 +1187,10 @@ static bool live_owner_alias_after(Graph *g, Instance *fn, int call, int packet,
     for (int j = 1; j < fn->slots; ++j) {
         bool immediate = origin[j] == owner;
         if ((!immediate && (!block || !copies[j])) || j == packet) continue;
-        if (!owner_used_after(g, call, j, seen, queue, success_only)) continue;
-        if (success_only && !persistent_owner_binding(g, fn, call, j)) continue;
+        bool used = launch_paths.length ? owner_used_after_launch(g, call, j, &launch_paths) :
+                    owner_used_after(g, call, j, seen, queue, success_only);
+        if (!used) continue;
+        if (persistent_only && !persistent_owner_binding(g, fn, call, j)) continue;
         if (immediate) return true;
         pending_key_fact(&pairs, block, packet, j, call, g->code[call]->token);
     }
@@ -1292,7 +1329,7 @@ static void check_dynamic_owner_alias_mutations(Program *program) {
             int slot = explicit_collection_mutation(op);
             if (!slot || !copy_slots[slot] || (!prior_copy && body.count == 1)) continue;
             if (persistent_owner_binding(&body, fn, pc, slot) &&
-                live_owner_alias_after(&body, fn, pc, slot, true) &&
+                live_owner_alias_after(&body, fn, pc, slot, true, true) &&
                 dynamic_owner_generation(&body, fn, pc, slot))
                 error(op->token, "cannot mutate a dynamic collection while an owning alias is still used; use copy(...) before modifying an alias");
         }
@@ -1322,8 +1359,7 @@ void check_mutating_value_calls(Program *program) {
         if (!candidates) continue;
         bool mutating = false;
         for (Instruction *op = fn->first; op; op = op->next)
-            if (list_owner_mutation(op) || (op->op == INVOKE && !op->dispatch && op->callee &&
-                independent_owner_call_result(op->callee))) { mutating = true; break; }
+            if (list_owner_mutation(op) || (owner_call(op) && op->callee && independent_owner_call_result(op->callee))) { mutating = true; break; }
         if (!mutating) continue;
         ValueOwnerBody *body = allocate(sizeof(*body));
         *body = (ValueOwnerBody){fn, value_owner_graph(fn, &saved), 0};
@@ -1345,7 +1381,7 @@ void check_mutating_value_calls(Program *program) {
     for (Instance *fn = program->instances; fn; fn = fn->next) {
         bool calls = false;
         for (Instruction *op = fn->first; op; op = op->next) {
-            ValueOwnerBody *callee = op->op == INVOKE && !op->dispatch ?
+            ValueOwnerBody *callee = owner_call(op) ?
                                      value_owner_summary(&summaries, op->callee) : NULL;
             if (callee && callee->writes) { calls = true; break; }
         }
@@ -1355,7 +1391,7 @@ void check_mutating_value_calls(Program *program) {
         int length = g->blocks[g->count-1].end;
         for (int pc = 0; pc < length; ++pc) {
             Instruction *op = g->code[pc];
-            ValueOwnerBody *callee = op->op == INVOKE && !op->inactive && !op->dispatch ?
+            ValueOwnerBody *callee = !op->inactive && owner_call(op) ?
                                      value_owner_summary(&summaries, op->callee) : NULL;
             if (!callee) continue;
             uint64_t writes = callee->writes;
@@ -1363,7 +1399,7 @@ void check_mutating_value_calls(Program *program) {
                 unsigned j = (unsigned)__builtin_ctzll(writes);
                 writes &= writes - 1;
                 int packet = op->a + table_parameter_slot(op->callee, j) - 1;
-                if (live_owner_alias_after(g, fn, pc, packet, false))
+                if (live_owner_alias_after(g, fn, pc, packet, owner_launch(op), false))
                     error(op->token, "mutating value parameter '%s' of '%s' requires copy(argument) when the original owner is still used",
                           op->callee->function->params[j].name->text, op->callee->function->name->text);
             }

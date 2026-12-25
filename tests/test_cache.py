@@ -96,6 +96,35 @@ main() {
         self.assertEqual(self.command("run","-j4").stdout,b"3 [1, 2]\n")
         self.assertEqual(self.command("run","--no-cache","-j1").stdout,b"3 [1, 2]\n")
 
+    def test_mutating_worker_callee_requires_copy_on_cached_caller(self):
+        templates=(
+            """noinline int err(OutOfMemory) edit(list(int) xs) { %s return xs.len() }
+main() {
+    values=[1,2]
+    t=thread.start(edit,%s)
+    print(join(t),values)
+}
+""",
+            """noinline int err(OutOfMemory) edit(list(int) xs) { %s return xs.len() }
+main() {
+    apply(sched=Scheduler()) {
+        values=[1,2]
+        t=spawn edit(%s)
+        print(await t,values)
+    }
+}
+""")
+        for template in templates:
+            self.source(template % ("","values"))
+            self.assertEqual(self.command("run","-j4").stdout,b"2 [1, 2]\n")
+            self.source(template % ("xs.append(9);","values"))
+            cached=self.command("check","-j4",status=1).stderr
+            self.assertIn(b"requires copy(argument)",cached)
+            self.assertEqual(cached,self.command("check","--no-cache","-j1",status=1).stderr)
+            self.source(template % ("xs.append(9);","copy(values)"))
+            self.assertEqual(self.command("run","-j4").stdout,b"3 [1, 2]\n")
+            self.assertEqual(self.command("run","--no-cache","-j1").stdout,b"3 [1, 2]\n")
+
     def test_persistent_record_owner_alias_check_survives_cache(self):
         template="""
 struct Box { list(int) data }
