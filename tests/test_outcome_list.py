@@ -162,3 +162,11 @@ for round in 0..2 {
         self.assertNotIn(b"\nrt_clone:", listing)
         self.assertNotIn(b"\nrt_view_words:", listing)
         self.identical_builds()
+
+    def test_unsupported_elements_are_rejected(self):
+        for field in ("dict(str, int)", "set(int)", "list(str_view)", "str_view"):
+            with self.subTest(field=field):
+                self.reject(f"struct Bad {{ {field} held; int n }}\n"
+                            "int err(Bad) check(Bad b) {\n    if b.n > 3 { err(b) }\n    return b.n\n}\n",
+                            "typed outcome field has incompatible or unproven string lifetimes" if field == "str_view"
+                            else "native outcome payload outside supported records on this target")

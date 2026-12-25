@@ -1300,6 +1300,11 @@ static void instance_key(Program *p, Instance *i) {
             hash_string(&h, "native-unique-fixed-array");
             hash_bytes(&h, &index, sizeof(index));
         }
+        if (op->outcome_local_text_loans) {
+            hash_string(&h, "local-outcome-text-loans");
+            hash_bytes(&h, &index, sizeof(index));
+            hash_bytes(&h, &op->outcome_local_text_loans, sizeof(op->outcome_local_text_loans));
+        }
         if (op->native_text_last_use) {
             unsigned move[] = {index, op->dst, op->a};
             hash_string(&h, "native-unique-text-last-use-move");

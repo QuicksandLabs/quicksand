@@ -238,7 +238,7 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
         fatal("native static reason span escaped immutable header image proof");
     bool native = program->has_native_diagnostics;
     if (live[image->helpers[rt_catch_native_header_span]] &&
-        (!native || external || generic || owned_header))
+        ((!native && !program->has_native_managed_outcomes) || external || generic || owned_header))
         fatal("native diagnostic reason span escaped immutable header image proof");
     if (!native && !runtime_reason_headers_only(outside, generic)) return NULL;
     const unsigned pairs[][2] = {
@@ -1375,7 +1375,7 @@ static void raw_payload_to_slot(Encoder *e, Type scalar, int slot) {
     store_scalar(e, slot, AX);
 }
 
-static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode) {
+static void move_outcome_fields_mask(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode, uint64_t loans) {
     if (native_outcome_list_payload(type)) {
         unsigned offset = e->function->outcome_payload_offset + relative;
         if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS) {
@@ -1419,7 +1419,7 @@ static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relati
             if (mode == PAYLOAD_FROM_SLOTS) {
                 whole_text_pointer(e, AX, slot);
                 frame_payload_store(e, WHOLE_SLOT_SIZE, offset);
-                if (owned) {
+                if (owned && !(loans & 1)) {
                     load_constant(e, AX, 0);
                     store_scalar(e, slot, AX);
                 }
@@ -1495,8 +1495,13 @@ static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relati
     }
     for (int j = 0; j < r->count; ++j) {
         Field f = r->fields[j];
-        move_outcome_fields(e, f.type, slot + f.offset, relative + native_outcome_field_offset(type, j), mode);
+        move_outcome_fields_mask(e, f.type, slot + f.offset, relative + native_outcome_field_offset(type, j), mode,
+                                 f.offset < 64 ? loans >> f.offset : 0);
     }
+}
+
+static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode) {
+    move_outcome_fields_mask(e, type, slot, relative, mode, 0);
 }
 
 static void initialize_diagnostic_destination(Encoder *e) {
@@ -4168,7 +4173,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 leaf_outcome_return(e, tag, payload, op->a);
                 return;
             }
-            move_outcome_fields(e, payload, op->a, 0, PAYLOAD_FROM_SLOTS);
+            move_outcome_fields_mask(e, payload, op->a, 0, PAYLOAD_FROM_SLOTS, op->outcome_local_text_loans);
             store_outcome_tag(e, active_outcome_tag(e, typed_outcome_family(op), payload));
             if (e->function->diagnostic_stride) {
                 location(e, op->token);

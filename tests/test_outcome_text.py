@@ -334,3 +334,66 @@ match check(n) {
         self.assertNotIn(b"\nrt_text_repeat:", listing)
         self.assertNotIn(b"\nrt_copy_whole_text:", listing)
         self.identical_builds()
+
+    def test_failure_caught_in_its_own_function(self):
+        source = """struct Gone { str name; int n }
+work(int n) {
+    g = Gone("keep" + str(n), n)
+    text = match (err(g) if n > 3 else n) {
+        ok(v) => "fine" + str(v)
+        err(Gone e) => e.name + "/" + g.name
+        err(e) => e
+    }
+    return text + "/" + g.name
+}
+print(work(read_int(stdin)))
+"""
+        self.source(source)
+        self.outputs({1: "fine1/keep1\n", 7: "keep7/keep7/keep7\n"})
+
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_unique_join_whole:", listing)
+        self.assertNotIn(b"\nrt_native_outcome_take_text:", listing)
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.identical_builds()
+
+        self.source(source.replace("print(work(read_int(stdin)))", """int err panic run(int n) heap(65536) {
+    total=0
+    for i in 0..n {
+        answer=work(i%10)
+        total+=answer.len()
+    }
+    return total
+}
+print(run(read_int(stdin)))"""))
+        self.outputs({10000: "146011\n"})
+        self.source(source.replace("print(work(read_int(stdin)))", """test "all" {
+    print(work(1))
+    print(work(7))
+}"""))
+        self.assertEqual(self.command("test").stdout, b"fine1/keep1\nkeep7/keep7/keep7\nPASS all\n")
+        coverage = self.command("cover").stdout
+        self.assertIn(b"fine1/keep1\nkeep7/keep7/keep7\nPASS all\n", coverage)
+        self.assertIn(b"work(int) check ok 2 exercised", coverage)
+        self.assertNotIn(b"main.q:9:23 work(int) check ok 1 exercised", coverage)
+
+    def test_local_caught_wide_text_keeps_the_source_owner(self):
+        self.source("""struct Gone { utf16 name; int n }
+work(int n) {
+    g = Gone(utf16("né" + str(n)), n)
+    text = match (err(g) if n > 3 else n) {
+        ok(v) => utf16("fine" + str(v))
+        err(Gone e) => e.name + utf16("/") + g.name
+        err(_) => utf16("bad")
+    }
+    return text + utf16("/") + g.name
+}
+print(work(read_int(stdin)))
+""")
+        self.outputs({1: "fine1/né1\n", 7: "né7/né7/né7\n"})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_unique_join_whole16:", listing)
+        self.assertNotIn(b"\nrt_native_outcome_take_text:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.identical_builds()

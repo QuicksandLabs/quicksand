@@ -1026,6 +1026,164 @@ static bool split_text_print_join(Program *program, Instance *i, Instruction *pr
     return true;
 }
 
+/* Sink an independent allocating text read through a closed match join.
+ * The consumer may have a short straight-line preparation (binding
+ * metadata, single-word copies and literals). Clone those private homes
+ * on each incoming edge; only the fresh owning result joins afterwards.
+ * No allocation or observable effect other than the original consumer
+ * is duplicated along an executed path. */
+static bool split_text_allocating_join(Program *p, Instance *i, Instruction *sink, size_t *budget) {
+    bool joined = sink->op == TEXT_JOIN && !(sink->imm & ~(uint64_t)(TEXT_PARTS | WIDE_TEXT)) && !sink->b && !sink->c;
+    bool concat = sink->op == CONCAT && !(sink->imm & ~(uint64_t)WIDE_TEXT) && !sink->c;
+    if ((!joined && !concat) || !sink->dst || sink->dst <= i->arguments ||
+        sink->target || sink->pins || sink->resource || sink->inactive || sink->test_copy) return false;
+    Instruction *join = NULL, *prior = NULL, *previous = NULL;
+    for (Instruction *op = i->first; op && op != sink; op = op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op == LABEL) { join = op; prior = previous; }
+        previous = op;
+    }
+    if (!join || !prior || prior->op != JUMP || prior->target != join->target ||
+        loop_directive(join->target) || join->target->detached || join->target->resume) return false;
+    struct Edge { Instruction *store, *end; } edges[MAX_ARGS];
+    unsigned n = 0;
+    int slot = 0;
+    Instruction *store = NULL, *end = NULL;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op == JUMP && op->target == join->target) {
+            if (!store || !end || end->next != op || n == MAX_ARGS ||
+                store->dst <= i->arguments || store->dst == sink->dst ||
+                (slot && store->dst != slot) || store->profile != sink->profile ||
+                op->profile != sink->profile) return false;
+            slot = store->dst;
+            edges[n++] = (struct Edge){store, end};
+        } else if (op->op != LABEL && op->target == join->target) return false;
+        if (op->op == END_BINDING && store && end && end->next == op &&
+            !op->target && !op->reasons && !op->pins && !op->resource) { end = op; continue; }
+        if (((op->op == COPY && string((Type)op->imm) && !text_view_type((Type)op->imm)) ||
+             op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons &&
+            !op->resource && !op->pins && !op->inactive && instruction_output_slots(op) == 1) store = end = op;
+        else store = end = NULL;
+    }
+    if (n < 2) return false;
+    // Limit this transaction to a small, straight-line preparation. The
+    // source expressions in the match arms remain completely untouched.
+    Instruction *suffix[64], *ends[64];
+    unsigned length = 0, deaths = 0;
+    size_t slots = (size_t)i->slots;
+    if (slots > *budget) return false;
+    *budget -= slots;
+    bool *local = allocate(slots), *derived = allocate(slots);
+    local[slot] = derived[slot] = true;
+    int ids[64] = {slot};
+    unsigned locals = 1;
+    int low = slot, high = slot;
+    for (Instruction *op = join->next; op && op != sink; op = op->next) {
+        if (length == 63 || !*budget) return false;
+        --*budget;
+        if (op->target || op->reasons || op->resource || op->pins || op->inactive || op->test_copy ||
+            op->profile != sink->profile || op->b || op->c) return false;
+        if (op->op == READ_BINDING || op->op == WRITE_BINDING) {
+            if (op->op == WRITE_BINDING && (op->dst <= 0 || op->dst >= i->slots || !local[op->dst])) return false;
+            suffix[length++] = op;
+            continue;
+        }
+        if (op->op != COPY && op->op != TEXT && op->op != TEXT16 && op->op != CONSTANT) return false;
+        if (op->op == COPY && instruction_output_slots(op) != 1) return false;
+        if (op->dst <= i->arguments || op->dst >= i->slots || op->dst == sink->dst || local[op->dst]) return false;
+        if (locals == 64) return false;
+        local[op->dst] = true;
+        ids[locals++] = op->dst;
+        derived[op->dst] = op->op == COPY && op->a && derived[op->a];
+        if (op->dst < low) low = op->dst;
+        if (op->dst > high) high = op->dst;
+        suffix[length++] = op;
+    }
+    if (!length || suffix[length-1]->next != sink) return false;
+    suffix[length++] = sink;
+    bool uses_join = false;
+    unsigned inputs = joined ? (unsigned)(sink->imm & TEXT_PARTS) : 1;
+    if (!inputs || sink->a <= 0 || inputs > (unsigned)(i->slots - sink->a)) return false;
+    for (unsigned j = 0; j < inputs; ++j) {
+        int input = sink->a + (int)j;
+        uses_join |= derived[input];
+        // A remapped packet must remain contiguous. External inputs
+        // can be read by scalar CONCAT, or copied into a private packet.
+        if (joined && !local[input]) return false;
+    }
+    if (!joined) {
+        if (sink->b <= 0 || sink->b >= i->slots) return false;
+        uses_join |= derived[sink->b];
+    }
+    if (!uses_join) return false;
+    bool after = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op == join) { op = sink; after = true; continue; }
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op == LABEL || op->op == JUMP || op->op == PROPAGATE) continue;
+        bool arm = false;
+        for (unsigned j = 0; j < n; ++j) if (edges[j].store == op) arm = true;
+        int out = instruction_output_slots(op), in = instruction_input_slots(op);
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if (after && op->op == END_BINDING && op->dst > 0 && local[op->dst] &&
+            !op->target && !op->reasons && !op->pins && !op->resource && deaths < 64) { ends[deaths++] = op; continue; }
+        if (locals > *budget) return false;
+        *budget -= locals;
+        for (unsigned k = 0; k < locals; ++k) {
+            int j = ids[k];
+            if ((join_slot_in(j, op->dst, out) && !(arm && j == slot)) ||
+                join_slot_in(j, op->a, in) || join_slot_in(j, op->b, bn) || join_slot_in(j, op->c, cn)) return false;
+        }
+    }
+    int width = high - low + 1;
+    if (width > (MAX_SLOTS - i->slots) / (int)(n-1)) return false;
+    // Remove the original suffix and ending metadata, then place one
+    // copy after each arm's existing binding cleanup and before its jump.
+    join->next = sink->next;
+    if (i->last == sink) i->last = join;
+    for (unsigned j = 0; j < deaths; ++j) {
+        Instruction **link = &i->first, *before = NULL;
+        while (*link && *link != ends[j]) { before = *link; link = &(*link)->next; }
+        if (!*link) fatal("missing joined text binding end");
+        *link = ends[j]->next;
+        if (i->last == ends[j]) i->last = before;
+    }
+    Instruction originals[64];
+    for (unsigned j = 0; j < length; ++j) originals[j] = *suffix[j];
+    for (unsigned k = 0; k < n; ++k) {
+        int shift = k ? i->slots - low : 0;
+        if (k) i->slots += width;
+        Instruction *at = edges[k].end, *jump = at->next;
+        edges[k].store->dst += shift;
+        for (unsigned j = 0; j < length; ++j) {
+            Instruction *copy = k ? allocate(sizeof(*copy)) : suffix[j];
+            *copy = originals[j];
+            if (copy->dst && copy->dst < (int)slots && local[copy->dst]) copy->dst += shift;
+            if (copy->a && copy->a < (int)slots && local[copy->a]) copy->a += shift;
+            if (copy->b && copy->b < (int)slots && local[copy->b]) copy->b += shift;
+            if (k && p->testing && copy->op != READ_BINDING && copy->op != WRITE_BINDING) {
+                copy->test_copy = true;
+                copy->test_origin = suffix[j];
+            }
+            at->next = copy; at = copy;
+        }
+        for (unsigned j = 0; j < deaths; ++j) {
+            Instruction *copy = k ? allocate(sizeof(*copy)) : ends[j];
+            *copy = *ends[j];
+            if (k) copy->dst += shift;
+            at->next = copy; at = copy;
+        }
+        at->next = jump;
+    }
+    return true;
+}
+
 static void split_native_text_joins(Program *p, Instance *i) {
     if (p->arch != ARCH_AMD64 || !p->has_native_managed_outcomes || i->resources ||
         i->needs_cleanup || i->pointers || i->directives || i->pin_slots || i->has_handlers) return;
@@ -1033,6 +1191,7 @@ static void split_native_text_joins(Program *p, Instance *i) {
     for (Instruction *op = i->first; op && budget;) {
         Instruction *next = op->next;
         if (op->op == PRINT) split_text_print_join(p, i, op, &budget);
+        else if (op->op == TEXT_JOIN || op->op == CONCAT) split_text_allocating_join(p, i, op, &budget);
         op = next;
     }
 }
@@ -1301,6 +1460,7 @@ void analyze(Program *program) {
             parallel(program, prepare_outcome_layout);
         }
         if (post_flow_arguments) {
+            prepare_reason_spans(program);
             // Borrowed results need exact scheduled owner deaths and
             // aggregate packets need the expanded per-leaf copies. Select
             // closed ABI components after flow, before frame layout, once.
