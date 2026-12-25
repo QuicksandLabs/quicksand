@@ -12172,14 +12172,58 @@ bool native_unique_list_result_candidates(Program *p) {
     return false;
 }
 
+/* A counted scalar loop may duplicate reads of a list whose unique
+ * owner is defined and destroyed outside the expansion. None of the
+ * remapped lane-local slots may denote a managed value; in particular
+ * the generated cursor arithmetic must never duplicate a move or drop.
+ * Other directive forms still require an expanded-body layout proof. */
+static bool scalar_reader_expansion(Instance *i) {
+    // The original instruction labels are authoritative here: usage()
+    // has not necessarily populated the function's directives flag.
+    bool any=false;
+    for (Instruction *op=i->first;op;op=op->next)
+        if (op->op==LABEL && expand_loop(op->target)) { any=true; break; }
+    if (!any) return !i->directives;
+    int *managed=managed_slots(i);
+    Label *loop=NULL;
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (op->op==LABEL && expand_loop(op->target)) {
+            Label *start=op->target;
+            if (loop || !start->counted || start->interleave || start->switch_slot ||
+                start->past_slot>i->slots || start->first_slot>start->past_slot) return false;
+            if (managed) for (int j=start->first_slot;j<start->past_slot;++j)
+                if (managed[j]) return false;
+            loop=start;
+            continue;
+        }
+        if (!loop) continue;
+        if (op->target==loop && op->op!=LABEL) {
+            if (op->op!=IF_COMPARE && op->op!=JUMP) return false;
+            loop=NULL;
+        }
+        switch (op->op) {
+        case CONSTANT: case CONVERT: case MATH: case COMPARE: case COPY:
+        case ITER_LOAD: case ITER_NEXT: case LENGTH: case GET: case CHECK_INDEX:
+        case LABEL: case IF_COMPARE: case IF_TRUE: case IF_FALSE: case JUMP:
+            break;
+        default: return false;
+        }
+        if (op->dst && managed) {
+            int count=instruction_output_slots(op);
+            if (count<0 || count>i->slots-op->dst) return false;
+            for (int j=0;j<count;++j) if (managed[op->dst+j]) return false;
+        }
+    }
+    return !loop;
+}
+
 static Storage *unique_list_result_layout(Instance *i) {
-    if (i->resources || i->needs_cleanup || i->pointers || i->has_handlers || i->directives ||
-        i->tail_slots || i->tail_loop || typed_outcome_body(i)) return NULL;
+    if (i->resources || i->needs_cleanup || i->pointers || i->has_handlers ||
+        i->tail_slots || i->tail_loop || typed_outcome_body(i) || !scalar_reader_expansion(i)) return NULL;
     for (Instruction *op = i->first; op; op = op->next)
         if (op->pins || op->resource || op->tail || inline_call(op) || op->op == PIN ||
             op->op == UNPIN || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
-            op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES ||
-            (op->op == LABEL && expand_loop(op->target))) return NULL;
+            op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES) return NULL;
     Storage *old = i->storage;
     Storage *layout = allocate((size_t)i->slots * sizeof(*layout));
     Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));

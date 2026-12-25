@@ -5731,3 +5731,69 @@ for i in 0..2 {
                     expected.append(" ".join(row + [str(x < value).lower()]))
             with self.subTest(ty=ty):
                 self.output("\n".join(statements), "\n".join(expected) + "\n")
+
+    def test_native_unique_list_result_in_counted_scalar_expansion(self):
+        source="""
+noinline items(int n) {
+    xs=[i*3-5 for i in 0..n]
+    return xs[2:]
+}
+noinline scan(int n) {
+    xs=items(n)
+    wrap int total=0
+    DIRECTIVE for x in xs { total=total*31+(wrap int)x }
+    return total
+}
+for n in 0..19 { print(scan(n)) }
+"""
+        expected=[]
+        for n in range(20):
+            total=0
+            for i in range(2,n+1):
+                total=(total*31+i*3-5+2**31)%2**32-2**31
+            expected.append(str(total))
+        output=("\n".join(expected)+"\n").encode()
+        for target in ("v1","v3"):
+            for directive in ("unroll(2)","unroll(4)","unroll(16)","peel(2) unroll(3)"):
+                with self.subTest(target=target,directive=directive):
+                    self.source(source.replace("DIRECTIVE",directive))
+                    self.assertEqual(self.command("run","--target="+target).stdout,output)
+                    report=self.command("lower","--target="+target).stdout
+                    self.assertIn(b"statically unique result owner",report)
+                    listing=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    self.assertIn(b"<rt_snapshot_unique_span>",listing)
+                    self.assertIn(b"<rt_drop_unique_packed>",listing)
+                    self.assertNotIn(b"<rt_view_words>",listing)
+                    image=(self.work/"main").read_bytes()
+                    self.command("build","--target="+target)
+                    self.assertEqual((self.work/"main").read_bytes(),image)
+
+    def test_native_unique_list_result_expansion_rejects_managed_lanes(self):
+        safe="""
+noinline items(int n) {
+    xs=[i*3-5 for i in 0..n]
+    return xs[2:]
+}
+noinline scan(int n) {
+    xs=items(n)
+    wrap int total=0
+    unroll(4) for x in xs { total=total*31+(wrap int)x }
+    return total
+}
+print(scan(4),scan(9))
+"""
+        managed=safe.replace("total=total*31+(wrap int)x",
+            "scratch=[j for j in 0..n]; total=total*31+(wrap int)(x+scratch.len()-n-1)")
+        previous=None
+        for source,native in ((safe,True),(managed,False),(safe,True)):
+            self.source(source)
+            self.assertEqual(self.command("run").stdout,b"1092 1207900300\n")
+            report=self.command("lower").stdout
+            self.assertEqual(b"statically unique result owner" in report,native)
+            self.command("build","-j4")
+            cached=(self.work/"main").read_bytes()
+            self.command("build","--no-cache","-j1")
+            self.assertEqual((self.work/"main").read_bytes(),cached)
+            if native:
+                if previous is not None: self.assertEqual(cached,previous)
+                previous=cached
