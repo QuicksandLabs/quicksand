@@ -5797,3 +5797,75 @@ print(scan(4),scan(9))
             if native:
                 if previous is not None: self.assertEqual(cached,previous)
                 previous=cached
+
+    def test_flat_product_local_scalar_ranges_own_independent_storage(self):
+        source="""
+dataclass Pair { list(int) a; list(int) b }
+noinline make(int n) heap(64, static) {
+    xs=[n,n+1,n+2,n+3]
+    prefix=xs[:2]
+    xs[0]=99
+    return Pair(xs,prefix)
+}
+noinline relay(int n) { return make(n) }
+run(int n) {
+    p=relay(n)
+    p.a[1]=77
+    p.b[0]=88
+    print(p.a,p.b)
+}
+run(3)
+"""
+        nested=source.replace("p=relay(n)","nested=[relay(n)]; p=nested[0]")
+        expected=b"[99, 77, 5, 6] [88, 4]\n"
+        for target in ("v1","v3"):
+            previous=None
+            for program,native in ((source,True),(nested,False),(source,True)):
+                self.source(program)
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run",*flags).stdout,expected)
+                report=self.command("lower",*flags).stdout
+                self.assertEqual(b"flat native unique packed-list product result" in report,native)
+                if native:
+                    self.assertIn(b"statically selected independent scalar snapshot",report)
+                listing=self.command("build","--asm","-j4",*flags).stdout
+                cached=(self.work/"main").read_bytes()
+                if native:
+                    self.assertIn(b"<rt_snapshot_unique_span>",listing)
+                    self.assertNotIn(b"<rt_view_words>",listing)
+                    self.assertNotIn(b"<rt_copy_packed>",listing)
+                    if previous is not None: self.assertEqual(cached,previous)
+                    previous=cached
+                self.command("build","--no-cache","-j1",*flags)
+                self.assertEqual((self.work/"main").read_bytes(),cached)
+
+    def test_local_returned_product_ranges_respect_allocation_ceiling(self):
+        self.source("""
+dataclass Pair { list(int) a; list(int) b }
+noinline tight(int n) heap(32) {
+    xs=[n,n+1,n+2,n+3]
+    return Pair(xs[:2],xs[2:])
+}
+noinline enough(int n) heap(64) {
+    xs=[n,n+1,n+2,n+3]
+    return Pair(xs[:2],xs[2:])
+}
+for i in 1..3 {
+    match tight(i) { ok(p) => print(p.a,p.b) err(e) => print(e) panic(e) => print(e) }
+}
+p=enough(9)
+print(p.a,p.b)
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\nOutOfMemory\nOutOfMemory\n[9, 10] [11, 12]\n")
+        self.assertIn(b"flat native unique packed-list product result",self.command("lower").stdout)
+
+    def test_read_only_caller_product_ranges_do_not_require_allocation(self):
+        self.output("""
+dataclass Pair { list(int) a; list(int) b }
+noinline limited(list(int) xs,int n) heap(0) {
+    return Pair(xs[:n],xs[n:])
+}
+xs=[1,2,3,4]
+match limited(xs,2) { ok(p) => print(p.a,p.b) err(e) => print(e) panic(e) => print(e) }
+print(xs)
+""","[1, 2] [3, 4]\n[1, 2, 3, 4]\n")

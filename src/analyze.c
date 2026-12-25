@@ -927,6 +927,7 @@ void analyze(Program *program) {
         // the provisional producer and recompute connected ABIs if not.
         while (reject_unproved_scalar_slice_results(program)) {
             select_typed_arguments(program);
+            select_native_product_results(program);
             if (projected_cell_candidates(program)) select_native_cells(program);
             if (native_table_call_candidates(program)) select_native_table_calls(program);
             if (native_unique_text_result_candidates(program)) select_native_unique_text_results(program);
