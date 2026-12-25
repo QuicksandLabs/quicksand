@@ -478,6 +478,74 @@ print(check(n))
                 self.assertEqual((result.stdout, result.stderr),
                                  (b"1 check\n", b"err at line 7: Bad {code=1, why=check}\n"))
 
+    def test_pinned_registers_survive_workers_and_tail_calls(self):
+        functions = self.pinned_functions("tasks", """    for workers in 1..2 {
+        apply (sched = Scheduler(threads = workers)) {
+            for k in 1..3 {
+                p0 += k
+                a = spawn work(n + k)
+                b = spawn work(n + k + 1)
+                match await a {
+                    ok(v) => print("task", v, SEEN)
+                    err(Bad e) => print("task", e.why, SEEN)
+                    err(_) => print("task failed", SEEN)
+                    panic(p) => print("task", p, SEEN)
+                }
+                match await b {
+                    ok(v) => print("task", v, SEEN)
+                    err(_) => print("task failed", SEEN)
+                    panic(_) => print("task panicked", SEEN)
+                }
+            }
+        }
+        match block(n + workers, workers) {
+            ok(v) => print("block", v, SEEN)
+            err(Bad e) => print("block", e.why, SEEN)
+            err(_) => print("block failed", SEEN)
+            panic(p) => print("block", p, SEEN)
+        }
+    }
+    h = thread.start(work, n)
+    match thread.join(h) {
+        ok(v) => print("thread", v, SEEN)
+        err(Bad e) => print("thread", e.why, SEEN)
+        err(e) => print("thread", e, SEEN)
+    }
+    become last(n, TOTAL)
+""", [range(11), [0, 6, 7, 8], [1, 2, 3, 4, 5, 9, 10]])
+        calls = "".join(f"""    match tasks{j}(n) {{
+        ok(v) => print("last", v)
+        err(Bad e) => print("last", e.why)
+        err(e) => print("last", e)
+        panic(p) => print("last", p)
+    }}
+""" for j in range(3))
+        self.same_without_pins("""#from <sched> import Scheduler
+#import <thread>
+struct Bad { int code; str why }
+struct Halt { int at }
+noinline work(int n) {
+    if n % 3 == 1 { err(Bad(n, "x" + str(n))) }
+    if n % 4 == 3 { panic(Halt(n)) }
+    return "v" + str(n)
+}
+noinline last(int n, long sum) {
+    if n % 2 == 1 { err(Bad(n, "tail " + str(sum))) }
+    if n % 5 == 4 { panic(Halt(n)) }
+    return sum
+}
+inline block(int n, int workers) {
+    apply (sched = Scheduler(threads = workers)) {
+        spawn work(n)
+        t = spawn work(n + 1)
+        return await t
+    }
+}
+""" + functions + "for n in 0..4 {\n" + calls + "}\n",
+                               ["task v2 ", "task x4 ", "task Halt(at=3) ", "task failed ", "task panicked ", "block x1 ",
+                                "block Halt(at=3) ", "thread x1 ", "thread Panicked ", "last tail ", "last Halt(at=4)"])
+
+
     def test_processor_specific_entry_reports_typed_failures(self):
         source = """struct Bad { int code; long at }
 struct Named { int code; str why }

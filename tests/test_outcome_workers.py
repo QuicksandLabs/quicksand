@@ -521,6 +521,39 @@ print(pair(floordiv(n, 100), floordiv(n, 10) % 10, n % 10))
         self.identical_builds()
 
 
+    def test_repeated_worker_result_reads_borrow_the_same_live_owner(self):
+        source = """#from <sched> import Scheduler
+struct Bad { str why }
+noinline str err(Bad | OutOfMemory) work(int n) {
+    if n<0 { err(Bad(f"bad {n}")) }
+    return f"x{n}"
+}
+n=read_int(stdin)
+apply(sched=Scheduler(threads=2)) {
+    t=spawn work(n)
+    match await t {
+        ok(v) => {
+            for i in 0..2 {
+                label=v
+                print(label,i)
+            }
+            print(v, v.len())
+        }
+        err(Bad b) => print(b.why)
+        err(e) => print(e)
+    }
+}
+"""
+        for code, extra in ((source, "x7 2\n"), (source.replace("            print(v, v.len())\n", ""), "")):
+            self.source(code)
+            self.outputs({7: "x7 0\nx7 1\nx7 2\n" + extra, -1: "bad -1\n"})
+            self.assertIn(b"borrow whole-text header, statically bounded lifetime", self.command("lower").stdout)
+            listing = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(b"\nrt_task_spawn_native_owned_text_outcome_raw:", listing)
+            self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+            self.assertNotIn(b"\nrt_copy:", listing)
+            self.identical_builds()
+
     def test_task_reports_the_failures_of_tasks_it_left_behind(self):
         self.source(self.worker + """struct Mine { int k }
 noinline int err panic parent(int own, int child) {

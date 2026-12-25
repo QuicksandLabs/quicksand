@@ -2883,8 +2883,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if ((text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) ||
             (text_home == TEXT_HOME_BORROWED_HEADER &&
              (source_home == TEXT_HOME_BORROWED_HEADER ||
-              (source_home == TEXT_HOME_OWNED && e->function->whole_text_borrows &&
-               e->function->whole_text_borrows[op->dst] && e->function->storage[op->a].unique_owner)))) {
+              (source_home == TEXT_HOME_OWNED &&
+               ((e->function->whole_text_borrows && e->function->whole_text_borrows[op->dst]) ||
+                (e->function->worker_borrowed_text_slots && e->function->worker_borrowed_text_slots[op->dst])) &&
+               e->function->storage[op->a].unique_owner)))) {
             whole_text_pointer(e, AX, op->a);
             store_scalar(e, op->dst, AX);
             return;
@@ -2895,7 +2897,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, DI, op->dst);
         address(e, SI, op->a);
         if (unique_text != e->function->storage[op->a].unique_owner ||
-            (unique_text && !transfer && op->a != op->dst && !op->inactive))
+            (unique_text && !transfer && !op->native_text_last_use && op->a != op->dst && !op->inactive))
             fatal("unique whole text copy must transfer ownership");
         invoke_helper(e, op, unique_text ? rt_move_unique_whole_text :
                                        transfer ? rt_move_whole_text : rt_copy_whole_text);

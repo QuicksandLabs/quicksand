@@ -102,6 +102,7 @@ static void apply_slot_modes(Expansion *e) {
         COPY_MODES(outcome_list_slots, uint8_t);
         COPY_MODES(outcome_header_slots, uint8_t);
         COPY_MODES(worker_owned_text_slots, bool);
+        COPY_MODES(worker_borrowed_text_slots, bool);
 #undef COPY_MODES
     }
 }
@@ -673,6 +674,16 @@ static void expand_region(Invocation *call, Region *region) {
                 call->destination && call->managed && original->a>source->arguments &&
                 call->managed[original->a] && !source->resources && !source->needs_cleanup &&
                 !source->pointers && !source->receiver_result && !call->checkpoint;
+            // The closed worker-return graph proves the inline FINISH
+            // transfers an independent native whole header. Even when
+            // the inline frame has a scheduler checkpoint, this result
+            // is moved before success cleanup and is no longer owned by
+            // its local slot. Failure edges still destroy it if not moved.
+            bool text_move = string(result) && call->destination && call->managed &&
+                original->a > source->arguments && call->managed[original->a] &&
+                source->typed_text_unique_result && source->worker_owned_text_slots &&
+                source->worker_owned_text_slots[original->a];
+            move |= text_move;
             if (move) insert(call,&op,DROP,NULL)->dst=op.a;
             if (!move || (call->moved_result && call->moved_result!=original->a))
                 call->moved_result=-1;

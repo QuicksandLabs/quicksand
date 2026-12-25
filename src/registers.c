@@ -9972,9 +9972,10 @@ static bool whole_text_read(Instance *fn, Instruction *op) {
 }
 
 static void whole_text_borrow_homes(Instance *fn) {
-    if (!fn->whole_text_borrows) return;
+    if (!fn->whole_text_borrows && !fn->worker_borrowed_text_slots) return;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->whole_text_borrows[j]) continue;
+        if (!(fn->whole_text_borrows && fn->whole_text_borrows[j]) &&
+            !(fn->worker_borrowed_text_slots && fn->worker_borrowed_text_slots[j])) continue;
         if (fn->storage[j].text_home != TEXT_HOME_OWNED) fatal("whole-text borrow escaped its header layout");
         fn->storage[j].text_home = TEXT_HOME_BORROWED_HEADER;
     }
@@ -13487,12 +13488,115 @@ static bool owned_worker_result_edge(Instruction *op) {
             (direct_argument_edge(op) && op->callee->worker_text_return)) && op->callee->typed_text_unique_result;
 }
 
+/* A worker's result temporary may remain scheduled for destruction at
+ * a loop or match boundary, rather than immediately after binding it.
+ * If the COPY is its only observation, every repetition transfers the
+ * generation; later scheduled drops see the empty native owner. */
+static bool worker_result_last_use(Instance *i, Instruction *copy, size_t *budget) {
+    int slot = copy->a;
+    if (slot <= i->arguments || copy->dst == slot || copy->native ||
+        copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive) return false;
+    size_t instructions = 0, start = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!*budget) return false;
+        --*budget;
+        ++instructions;
+        if (op->op == LABEL) op->target->position = instructions;
+        if (op == copy) start = instructions;
+        if (op == copy || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON ||
+            op->op == LABEL || op->op == JUMP || op->op == PROPAGATE) continue;
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if ((op->a && slot >= op->a && slot - op->a < instruction_input_slots(op)) ||
+            (op->b && slot >= op->b && slot - op->b < bn) ||
+            (op->c && slot >= op->c && slot - op->c < cn)) return false;
+        if (op->dst && slot >= op->dst && slot - op->dst < instruction_output_slots(op) &&
+            !((owned_worker_result_edge(op) && op->dst == slot) ||
+              (op->op == COPY && op->dst == slot && string((Type)op->imm)))) return false;
+    }
+    if (!start || instructions > *budget / 6) return false;
+    *budget -= 6 * instructions;
+    Instruction **code = allocate((instructions + 1) * sizeof(*code));
+    size_t pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) code[++pc] = op;
+    // A sole syntactic read is not sufficient in a loop. Starting
+    // after the move, prove no path returns to that read without first
+    // ending or replacing the generation. Track whether the active
+    // outcome is OK: a failed producer or argument computation cannot
+    // subsequently enter the match's success arm without a new call
+    // or an explicit catch. Unknown failure families remain a union.
+    unsigned char *seen = allocate(instructions + 1);
+    size_t *work = allocate(2 * (instructions + 1) * sizeof(*work));
+    size_t pending = 0;
+#define REACH(pc, failed) do { \
+        size_t where = (pc); unsigned state = (failed); \
+        if (!(seen[where] & (1u << state))) { \
+            seen[where] |= (uint8_t)(1u << state); work[pending++] = 2 * where + state; \
+        } \
+    } while (0)
+    if (start < instructions) { REACH(start + 1, 0); REACH(start + 1, 1); }
+    while (pending) {
+        size_t point = work[--pending];
+        pc = point / 2;
+        bool failed = (point & 1) != 0;
+        if (pc == start) return false;
+        Instruction *op = code[pc];
+        // A nonfallible scheduled destruction ends this generation.
+        if (op->op == DROP && op->dst == slot && !op->inactive &&
+            !op->target && !op->reasons) continue;
+        bool redefined = op->dst == slot && !op->inactive;
+        bool jump = op->target && op->op != LABEL && op->direction != ONLY_NEXT;
+        bool next = pc < instructions && !op->tail && op->op != JUMP &&
+                    op->op != FAIL && op->op != FINISH && op->op != PROPAGATE &&
+                    op->direction != ONLY_JUMP && !redefined;
+        bool failure_edge = op->op != JUMP && op->op != IF_TRUE && op->op != IF_FALSE &&
+                            op->op != IF_COMPARE && op->op != IF_TAG && op->op != IF_REASON &&
+                            op->op != IF_CPU && op->op != PROPAGATE;
+        if (op->op == IF_TAG) {
+            if (op->a == OK) { if (failed) jump = false; else next = false; }
+            else if (!failed) jump = false;
+        }
+        if (jump) {
+            size_t target = op->target->position;
+            if (!target || target > instructions || code[target]->op != LABEL ||
+                code[target]->target != op->target) return false;
+            REACH(target, failed || failure_edge);
+        }
+        if (op->tail == TAIL_LOOP) REACH(1, 0);
+        if (next) {
+            if (op->op == CATCH) REACH(pc + 1, 0);
+            else {
+                REACH(pc + 1, failed);
+                // A successful potentially fallible operation in an
+                // existing failure context may clear its active status.
+                if (failed && (op->reasons || op->op == INVOKE)) REACH(pc + 1, 0);
+            }
+        }
+    }
+#undef REACH
+    return true;
+}
+
 static bool owned_worker_result_homes(Instance *i) {
     bool any = false;
     for (Instruction *op = i->first; op; op = op->next)
         any |= op->dst && owned_worker_result_edge(op);
     if (!any) return true;
-    if (i->pointers || i->directives || i->pin_slots) return false;
+    // Native expansion remaps each worker result slot; scalar pins
+    // cannot alias a whole-header home, and the complete use graph
+    // below proves that no managed result escapes through a pin.
+    if (i->pointers) return false;
+    bool *loans = NULL;
+    int *anchors = NULL;
+    TableLoanEnd *ends = NULL;
+    TableLoanIndex index = {0};
+    size_t instructions = 0, pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++instructions;
+        if (op->target && op->op != LABEL) ++index.branches;
+        if (op->op == COPY && string((Type)op->imm)) ++index.copies;
+    }
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
@@ -13530,7 +13634,7 @@ static bool owned_worker_result_homes(Instance *i) {
     if (returned) {
         bool scalar = !i->pointers && !i->receiver_result && !i->recursive && !i->tail_slots && !i->tail_loop &&
             !i->exported && !i->external_variant && !i->entry_dispatch && !i->thread_entry &&
-            i->function->inlining != INLINE_CALL && !i->function->receiver &&
+            !i->function->receiver &&
             i->results == 1 && string(i->result) && !text_view_type(i->result) &&
             !i->outcome_register && i->arguments == i->function->count &&
             !i->typed_text_arguments && !i->typed_list_arguments && !i->task_word_packet && !i->thread_word_packet;
@@ -13544,6 +13648,7 @@ static bool owned_worker_result_homes(Instance *i) {
         }
     }
     for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int output = instruction_output_slots(op), input = instruction_input_slots(op);
         int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
@@ -13558,9 +13663,26 @@ static bool owned_worker_result_homes(Instance *i) {
             groups[op->dst].defined = true;
             continue;
         }
-        if (op->op == COPY && dst && a && !b && !c && string((Type)op->imm) && packed_owner_transfer(op)) {
-            groups[op->dst].defined = true;
-            continue;
+        if (op->op == COPY && dst && a && !b && !c && string((Type)op->imm)) {
+            bool valid = loans && loans[op->dst];
+            if (!valid && (!loans || !loans[op->a]))
+                valid = packed_owner_transfer(op) || op->native_text_last_use ||
+                        (op->native_text_last_use = worker_result_last_use(i, op, &budget));
+            if (!valid) {
+                if (!loans) {
+                    loans = allocate((size_t)i->slots * sizeof(*loans));
+                    anchors = allocate((size_t)i->slots * sizeof(*anchors));
+                    ends = allocate((size_t)i->slots * sizeof(*ends));
+                }
+                // Only a closed read loan whose original owner already
+                // survives every observed alias is allowed here. No
+                // destructor movement is required across expansion.
+                valid = native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget, false);
+            }
+            if (valid) {
+                groups[op->dst].defined = true;
+                continue;
+            }
         }
         if (dst && a && !b && !c && native_format_words(op) && !(op->imm >> 16)) {
             bool valid = true;
@@ -13571,6 +13693,8 @@ static bool owned_worker_result_homes(Instance *i) {
         }
         if (!dst && a && !b && !c && (op->op == LENGTH || native_trial_text_read(op) ||
             (op->op == FINISH && i->worker_text_return) || (op->op == PRINT && string((Type)op->imm)))) continue;
+
+
         fixed_block_range(groups, i->slots, op->dst, output);
         fixed_block_range(groups, i->slots, op->a, input);
         fixed_block_range(groups, i->slots, op->b, bn);
@@ -13584,24 +13708,30 @@ static bool owned_worker_result_homes(Instance *i) {
         plan[j] = true;
     }
     i->worker_owned_text_slots = plan;
+    i->worker_borrowed_text_slots = loans;
     return true;
 }
 
 void select_native_owned_worker_packets(Program *p) {
     if (!native_owned_worker_candidates(p)) return;
-    for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->compact_visit = 0;
+        for (Instruction *op = i->first; op; op = op->next) op->native_text_last_use = false;
+    }
     enum { OWNED_TASK = 1, OWNED_THREAD = 2, OWNED_WORKER = 3, REJECTED_WORKER = 4 };
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next) {
             if (!owned_worker_candidate(p, i, op)) continue;
             Instance *worker = op->callee;
-            if (op->pins || op->resource || op->dispatch) {
+            if ((op->pins && !p->has_native_task_outcomes) || op->resource || op->dispatch) {
+
                 worker->compact_visit = REJECTED_WORKER;
                 continue;
             }
             if (!worker->compact_visit && (worker->typed_arguments || worker->typed_text_result ||
                 worker->typed_text_unique_result || !scalar_task_worker(worker, p->testing || p->coverage, true, true)))
                 worker->compact_visit = REJECTED_WORKER;
+
             if (worker->compact_visit != REJECTED_WORKER)
                 worker->compact_visit |= op->op == TASK_SPAWN ? OWNED_TASK : OWNED_THREAD;
         }
@@ -13613,7 +13743,7 @@ void select_native_owned_worker_packets(Program *p) {
                 Instance *target = target_at(op, j);
                 if (!(target->compact_visit & OWNED_WORKER)) continue;
                 if (op->op != SCHED_CLOSE && op->op != GROUP_EXIT &&
-                    (op->pins || op->resource || op->dispatch ||
+                    ((op->pins && !p->has_native_task_outcomes) || op->resource || op->dispatch ||
                      (op->op != TASK_SPAWN && op->op != TASK_AWAIT && op->op != THREAD_START &&
                       op->op != THREAD_JOIN) || ((p->testing || p->coverage) && !sim_threads(i) && !p->has_native_task_outcomes)))
                     target->compact_visit = REJECTED_WORKER;
@@ -13644,6 +13774,7 @@ void select_native_owned_worker_packets(Program *p) {
                         if (!text_origin_whole(origins, op->a)) origins = NULL;
                     }
                 valid = origins && returned;
+
             }
         }
         unsigned rounds = 0, chosen = 0;
@@ -13666,7 +13797,8 @@ void select_native_owned_worker_packets(Program *p) {
             for (Instruction *op = i->first; op && valid; op = op->next)
                 for (size_t j = 0; j < target_count(op); ++j)
                     if (target_at(op, j)->worker_text_return &&
-                        (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op))) valid = false;
+                        (!direct_argument_edge(op) || (op->pins && !inline_call(op)) || op->resource ||
+                         (inline_call(op) != (target_at(op, j)->function->inlining == INLINE_CALL)))) valid = false;
         }
     }
     if (!valid) {
@@ -13681,7 +13813,8 @@ void select_native_owned_worker_packets(Program *p) {
                 i->typed_text_result = TEXT_HOME_VALUE;
                 i->typed_text_unique_result = i->worker_text_return = false;
             }
-            i->worker_owned_text_slots = NULL;
+            i->worker_owned_text_slots = i->worker_borrowed_text_slots = NULL;
+            for (Instruction *op = i->first; op; op = op->next) op->native_text_last_use = false;
             i->compact_visit = 0;
         }
         return;
@@ -17295,7 +17428,7 @@ void assign_storage(Instance *fn, Program *program) {
     }
     if (program->arch == ARCH_AMD64 && ((!program->coverage && !program->testing) ||
         (sim_text && (fn->typed_text_unique_result || fn->worker_owned_text_slots)) ||
-        (fn->outcome_text_slots && fn->whole_text_borrows))) {
+        (fn->outcome_text_slots && fn->whole_text_borrows) || fn->worker_borrowed_text_slots)) {
         whole_text_borrow_homes(fn);
         unique_whole_text_homes(fn, program->proof_budget);
         unsigned kept = 0;
@@ -17321,9 +17454,10 @@ void assign_storage(Instance *fn, Program *program) {
     if (fn->worker_owned_text_slots)
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
             if (fn->worker_owned_text_slots[j]) {
-                if (fn->storage[j].text_home != TEXT_HOME_OWNED)
+                bool borrowed = fn->worker_borrowed_text_slots && fn->worker_borrowed_text_slots[j];
+                if (fn->storage[j].text_home != (borrowed ? TEXT_HOME_BORROWED_HEADER : TEXT_HOME_OWNED))
                     fatal("unique task result escaped its statically selected home");
-                fn->storage[j].unique_owner = true;
+                fn->storage[j].unique_owner = !borrowed;
             }
     if (fn->outcome_list_slots)
         for (int j = fn->arguments + 1; j < fn->slots; ++j)

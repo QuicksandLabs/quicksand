@@ -596,6 +596,7 @@ static bool transfer(Proof *p, Instruction *op) {
         *dst = *a;
         if (p->instance->storage && (p->instance->storage[op->dst].header_list_alias ||
             (p->instance->whole_text_borrows && p->instance->whole_text_borrows[op->dst]) ||
+            (p->instance->worker_borrowed_text_slots && p->instance->worker_borrowed_text_slots[op->dst]) ||
             (p->instance->storage[op->dst].borrowed_list &&
              (native_table_home(p->instance->storage[op->dst]) || op->cell_read_alias)))) {
             // The owner remains live in its own slot; the borrow carries
@@ -603,7 +604,7 @@ static bool transfer(Proof *p, Instruction *op) {
             forget(dst);
             return true;
         }
-        if (!op->next || op->next->op != DROP || op->next->dst != op->a) forget(dst);
+        if (!op->native_text_last_use && (!op->next || op->next->op != DROP || op->next->dst != op->a)) forget(dst);
         if (dst->take_origin && (!p->instance->storage ||
             !p->instance->storage[op->a].unique_owner || !p->instance->storage[op->dst].unique_owner ||
             !p->instance->storage[op->a].list_home || !p->instance->storage[op->dst].list_home ||

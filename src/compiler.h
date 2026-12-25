@@ -462,6 +462,7 @@ struct Instruction {
     uint8_t nested_extension_plan; // compile-time short-lived child-cell loan
     uint16_t parallel_owner_slot; // source owner of a proved single-chunk writable borrow
     uint16_t outcome_variant; // physical alternative within the same nominal outcome (zero for uniform layout)
+    bool native_text_last_use; /* nonadjacent native ownership move after sole-use proof */
     bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed, native_thread_whole_span;
     union {
         int region_boundary;
@@ -853,7 +854,7 @@ struct Instance {
     Storage *storage, *row_plan;
     int *whole_text_borrows;
     struct WholeTextLoanPlan *whole_text_plan;
-    bool *worker_owned_text_slots;
+    bool *worker_owned_text_slots, *worker_borrowed_text_slots;
     bool worker_text_return, worker_return_prior_arguments;
     uint8_t *outcome_text_slots, *outcome_list_slots, *outcome_header_slots;
     bool *native_reason_span_slots, *native_unique_text_slots;

@@ -72,7 +72,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->storage = NULL;
     instance->whole_text_borrows = NULL;
     instance->whole_text_plan = NULL;
-    instance->worker_owned_text_slots = NULL;
+    instance->worker_owned_text_slots = instance->worker_borrowed_text_slots = NULL;
     instance->full_slots = instance->whole_slots = instance->unique_whole_slots = instance->static_text_slots = instance->borrowed_span_words = instance->packed_slots = instance->view_list_slots = instance->unique_packed_slots = instance->header_list_slots = instance->owned_text_table_slots = instance->frame_bytes = instance->saved = instance->compact_frame = instance->call_stack_bytes = 0;
     instance->no_calls = false;
     instance->query_facts = NULL;
