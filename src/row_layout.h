@@ -33,6 +33,42 @@ static inline const RowLeaf *row_leaves(const RowLayout *layout) {
     return (const RowLeaf *)(const void *)(layout->columns + layout->count);
 }
 
+/* Convert a validated logical row layout to a physically packed native
+ * header layout. The caller proves header origins and selects destruction;
+ * this function changes only static layout metadata, not runtime rows. */
+static inline bool native_header_row_repack(RowLayout *layout) {
+    RowLeaf *leaves=(RowLeaf *)(void *)(layout->columns+layout->count);
+    if (!layout->count || !layout->slots || layout->inline_bytes || !layout->managed) return false;
+    unsigned managed=0, align=1;
+    size_t offset=0, span=layout->block ? layout->block : 1;
+    for (unsigned j=0;j<layout->count;++j) {
+        RowColumn *column=layout->columns+j;
+        if (!column->width || !column->slots || !column->alignment ||
+            (column->alignment & (column->alignment-1)) ||
+            column->first>=layout->slots || column->slots>layout->slots-column->first) return false;
+        for (unsigned k=0;k<column->slots;++k) {
+            RowLeaf *leaf=leaves+column->first+k;
+            if (!string(leaf->type)) continue;
+            if (text_view_type(leaf->type) || column->slots!=1 || leaf->offset || leaf->shape) return false;
+            leaf->type=U64;
+            column->width=column->alignment=8;
+            ++managed;
+        }
+        if (column->alignment>align) align=column->alignment;
+        if (layout->block) offset=(offset+column->alignment-1)&~(size_t)(column->alignment-1);
+        if (span>MAX_HEAP/column->width || offset>MAX_HEAP-span*column->width) return false;
+        column->offset=(uint32_t)offset;
+        offset+=span*column->width;
+    }
+    if (managed!=layout->managed) return false;
+    if (layout->block) offset=(offset+align-1)&~(size_t)(align-1);
+    if (offset>MAX_HEAP) return false;
+    layout->pitch=(uint32_t)offset;
+    layout->quantum=(uint16_t)align;
+    layout->managed=0;
+    return true;
+}
+
 static inline size_t row_payload(const RowLayout *layout, size_t capacity) {
     if (!capacity) return 0;
     if (capacity > MAX_LENGTH) return SIZE_MAX;

@@ -2,6 +2,18 @@ from test_outcome_text import OutcomeCase
 
 
 class OutcomeList(OutcomeCase):
+    def test_uncaught_failure_reports_its_lists(self):
+        self.source("""struct Part { int id; str name }
+struct Bad { list(int) a; list(str) b; list(Part) c; list(list(int)) d; list(bool) e; list(double) f; str h }
+int err(Bad | OutOfMemory) check(int n) {
+    if n > 3 { err(Bad([n, 2], ["x" + str(n), "y"], [Part(1, "p")], [[1], [2]], [true, false], [0.5], "h")) }
+    return n
+}
+print(check(read_int(stdin)))
+""")
+        self.uncaught(7, "err at line 4: Bad {a=[7, 2], b=[x7, y], c=[1 item], d=[[1], [2]], e=[true, false], "
+                         "f=[0.5], h=h}\n")
+
     def test_plain_record_rows_use_native_outcome_packet(self):
         source = """struct Part { int id; double weight }
 struct Bad { list(Part) parts }
@@ -33,6 +45,36 @@ match check(n) {
         self.identical_builds()
         self.source(source[:source.index("n = read_int")] + "print(check(read_int(stdin)))\n")
         self.uncaught(7, "err at line 5: Bad {parts=[2 items]}\n")
+
+    def test_immutable_header_rows_keep_native_layout_across_outcomes(self):
+        source = """struct Part { int id; str name; utf16 wide }
+struct Bad { list(Part) parts }
+noinline int err(Bad | OutOfMemory) panic work(int n) {
+    LAYOUT list(Part) rows = [Part(n,"alpha",utf16("hé")), Part(n+1,"beta",utf16("友"))]
+    if n>0 { err(Bad(rows)) }
+    return n
+}
+n=read_int(stdin)
+match work(n) {
+    ok(v)=>print(v)
+    err(Bad b)=> {
+        for p in b.parts { print(p.id, p.name, p.wide) }
+        other = copy(b)
+        other.parts[0].name = "different"
+        print(b.parts[0].name, other.parts[0].name)
+    }
+    err(e)=>print(e)
+}
+"""
+        for layout in ("aos", "soa", "aosoa(8)"):
+            self.source(source.replace("LAYOUT", layout))
+            self.outputs({0: "0\n", 7: "7 alpha hé\n8 beta 友\nalpha different\n"})
+            listing = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(b"\nrt_new_unique_rows:", listing)
+            self.assertIn(b"\nrt_native_outcome_take_list:", listing)
+            self.assertNotIn(b"\nrt_rows_new:", listing)
+            self.assertNotIn(b"\nrt_copy:", listing)
+            self.identical_builds()
 
     def test_plain_record_failure_crosses_worker_boundary(self):
         self.source("""#import <thread>

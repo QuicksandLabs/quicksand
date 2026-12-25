@@ -84,6 +84,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/risc.c"]
         yield [*checked, "tests/verification/heap.c"]
         yield [*checked, "tests/verification/rows.c"]
+        yield [*checked, "--multi-property", "tests/verification/native_header_rows.c"]
         yield [*checked, "--multi-property", "tests/verification/contiguous_row_cursor.c"]
         yield [*checked, "--multi-property", "tests/verification/borrowed_parameter_rebind.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",

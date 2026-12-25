@@ -318,7 +318,18 @@ bool native_outcome_row_list(Type type) {
     if (!(type & LIST) || list_depth(type) != 1 || pointer_type(type) || table_type(type)) return false;
     Type item = element(type);
     Record *r = record(item);
-    return r && !r->view_of && !r->borrows && !r->links && !r->pool && plain_outcome_payload(item);
+    if (!r || r->view_of || r->borrows || r->links || r->pool) return false;
+    if (plain_outcome_payload(item)) return true;
+    if (!r->count || r->packed || r->reorder || r->tag_type || r->quantity || r->worker || r->task ||
+        r->capability || r->destroyers || r->constrained || r->invariants || vector_type(item)) return false;
+    // A whole header is a scalar physical word when its immutable origin
+    // is proved. Nested managed fields need their own layout proof.
+    for (int j=0;j<r->count;++j) {
+        Field field=r->fields[j];
+        if (field.shape || !(plain_outcome_payload(field.type) ||
+            (string(field.type) && !text_view_type(field.type)))) return false;
+    }
+    return true;
 }
 
 bool native_outcome_payload_supported(Type type) {

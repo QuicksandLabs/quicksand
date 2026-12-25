@@ -5126,6 +5126,39 @@ static void unique_plain_rows(State *s, unsigned block) {
     free(layout);
 }
 
+static void unique_static_header_rows(State *s, unsigned block) {
+    _Alignas(RowLayout) unsigned char metadata[sizeof(RowLayout)+3*sizeof(RowColumn)+3*sizeof(RowLeaf)]={0};
+    RowLayout *layout=(RowLayout *)(void *)metadata;
+    unsigned span=block ? block : 1;
+    *layout=(RowLayout){.block=block,.pitch=72*span,.count=3,.slots=3,.quantum=8,.managed=2};
+    layout->columns[0]=(RowColumn){0,4,0,1,4};
+    layout->columns[1]=(RowColumn){8*span,32,1,1,8};
+    layout->columns[2]=(RowColumn){40*span,32,2,1,8};
+    RowLeaf *leaves=(RowLeaf *)(void *)(layout->columns+3);
+    leaves[0]=(RowLeaf){I32,0,0,0};
+    leaves[1]=(RowLeaf){STR,1,0,0};
+    leaves[2]=(RowLeaf){UTF16,2,0,0};
+    assert(native_header_row_repack(layout));
+    _Alignas(uint64_t) static const unsigned char raw[TEXT_PREFIX+2]={1,0,0,0,0,0,0,0,'x',0};
+    _Alignas(uint64_t) static const unsigned char wide[TEXT_PREFIX+4]={1,0,0,0,0,0,0,0,0x2b,0x4e,0,0};
+    PackedList rows={0}, clone={0};
+    assert(!rt_new_unique_rows(s,&rows,layout,1));
+    for (unsigned j=0;j<70;++j) {
+        uint64_t words[]={j,(uintptr_t)raw,(uintptr_t)wide};
+        assert(!rt_push_unique_rows(s,&rows,layout,words));
+    }
+    assert(!rt_clone_unique_rows(s,&clone,&rows,layout));
+    uint64_t out[3];
+    for (unsigned j=0;j<70;++j) {
+        assert(!rt_read_unique_row(s,out,&clone,j,layout,0));
+        assert(out[0]==j && out[1]==(uintptr_t)raw && out[2]==(uintptr_t)wide);
+    }
+    rt_drop_unique_packed(&rows);
+    assert(!rt_read_unique_row(s,out,&clone,69,layout,0) && out[1]==(uintptr_t)raw);
+    rt_drop_unique_packed(&clone);
+    assert(!s->heap);
+}
+
 static RowLayout *sample_layout(unsigned block) {
     RowLayout *layout = calloc(1, row_layout_size(3, 4));
     assert(layout);
@@ -5545,6 +5578,9 @@ int main(void) {
     unique_plain_rows(&s, 1);
     unique_plain_rows(&s, 0);
     unique_plain_rows(&s, 4);
+    unique_static_header_rows(&s, 1);
+    unique_static_header_rows(&s, 0);
+    unique_static_header_rows(&s, 4);
     packed_list_layout(&s);
     scalar_list_search();
     scalar_list_mutations();

@@ -2329,7 +2329,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (row_write) for (unsigned j = 0; j < count; ++j) {
-            load_scalar(e, AX, op->a + (int)j);
+            int first=row_column(op)<0 ? 0 : op->contract->fields[row_column(op)].offset;
+            if (string(op->contract->flat[first+j])) whole_text_pointer(e,AX,op->a+(int)j);
+            else load_scalar(e, AX, op->a + (int)j);
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, AX, j * sizeof(uint64_t));
         }
@@ -2417,7 +2419,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (op->op == ROW_APPEND) for (unsigned j = 0; j < layout->slots; ++j) {
-            load_scalar(e, AX, op->a + (int)j);
+            if (string(op->contract->flat[j])) whole_text_pointer(e,AX,op->a+(int)j);
+            else load_scalar(e, AX, op->a + (int)j);
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, AX, j * sizeof(uint64_t));
         }
