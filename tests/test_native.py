@@ -5959,7 +5959,7 @@ show([1,2,3,4,5])
         expected=b"values: [2, 3]\nempty: []\n"
         for target in ("v1","v3"):
             previous=None
-            for program,native in ((source,True),(nested,False),(source,True)):
+            for program,native in ((source,True),(nested,True),(source,True)):
                 self.source(program)
                 flags=("--target="+target,)
                 self.assertEqual(self.command("run",*flags).stdout,expected)
@@ -5972,8 +5972,9 @@ show([1,2,3,4,5])
                     self.assertIn(b"<rt_format_native_list_fixed_plain>",listing)
                     self.assertNotIn(b"<rt_view_words>",listing)
                     self.assertNotIn(b"<rt_format_fixed_plain>",listing)
-                    if previous is not None: self.assertEqual(cached,previous)
-                    previous=cached
+                    if program==source:
+                        if previous is not None: self.assertEqual(cached,previous)
+                        previous=cached
                 self.command("build","--no-cache","-j1",*flags)
                 self.assertEqual((self.work/"main").read_bytes(),cached)
         self.source("""
@@ -6012,3 +6013,60 @@ match measure(xs,-1) { ok(v) => print(v) panic(e) => print(e) }
 noinline show(list(int) xs) {print(f"{xs[:1000000]}")}
 show([1,2,3])
 ""","[1, 2, 3]\n")
+
+    def test_nested_bounded_list_interpolation_and_multiple_use_fallback(self):
+        source="""
+noinline show(list(int) xs) heap(0, static) {
+    for i in 1..3 {
+        a=f"{i}: {xs[1:3]}"
+        print(f"label: {a}!")
+    }
+}
+show([i for i in 1..5])
+"""
+        multiple=source.replace('print(f"label: {a}!")','print(f"label: {a}!"); print(a)')
+        direct=b"label: 1: [2, 3]!\nlabel: 2: [2, 3]!\nlabel: 3: [2, 3]!\n"
+        mixed=b"label: 1: [2, 3]!\n1: [2, 3]\nlabel: 2: [2, 3]!\n2: [2, 3]\nlabel: 3: [2, 3]!\n3: [2, 3]\n"
+        for target in ("v1","v3"):
+            previous=None
+            for program,expected,native in ((source,direct,True),(multiple,mixed,False),(source,direct,True)):
+                self.source(program)
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run",*flags).stdout,expected)
+                lower=self.command("lower",*flags).stdout
+                self.assertEqual(b"packed list arguments" in lower,native)
+                listing=self.command("build","--asm","-j4",*flags).stdout
+                image=(self.work/"main").read_bytes()
+                if native:
+                    self.assertEqual(lower.count(b"interpolate using native packet and fixed stack buffer"),2)
+                    self.assertIn(b"<rt_format_native_list_fixed_plain>",listing)
+                    self.assertIn(b"<rt_format_native_fixed_plain>",listing)
+                    self.assertNotIn(b"<rt_view_words>",listing)
+                    self.assertNotIn(b"<rt_format_fixed_plain>",listing)
+                    if previous is not None: self.assertEqual(image,previous)
+                    previous=image
+                self.command("build","--no-cache","-j1",*flags)
+                self.assertEqual((self.work/"main").read_bytes(),image)
+
+    def test_native_list_format_packet_observes_independent_scalar_snapshots(self):
+        self.source("""
+noinline show(int n) {
+    xs=[n,n+1,n+2,n+3]
+    saved=xs[:]
+    xs[0]=99
+    print(f"old={saved[:2]}, new={xs[:2]}")
+    print(saved,xs)
+}
+show(1)
+""")
+        expected=b"old=[1, 2], new=[99, 2]\n[1, 2, 3, 4] [99, 2, 3, 4]\n"
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            lower=self.command("lower",*flags).stdout
+            self.assertIn(b"statically selected independent scalar snapshot",lower)
+            self.assertEqual(lower.count(b"statically selected borrowed scalar snapshot"),2)
+            self.assertIn(b"native indexed store, statically unique owner",lower)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_format_native_list_fixed_plain>",listing)
+            self.assertNotIn(b"<rt_view_words>",listing)

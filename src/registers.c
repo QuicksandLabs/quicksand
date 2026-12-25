@@ -1497,11 +1497,55 @@ static bool format_literal_input(Instance *i,int slot,Instruction *use,size_t *b
     return false;
 }
 
-/* Initially admit only a directly printed or measured stack-bounded
- * interpolation with scalar/primitive-list slots and literal text inputs.
- * Thus its native header home cannot depend on an unproved general text
- * result or generic aggregate consumer. This also serves the pre-layout
- * borrowed-list argument and local slice proofs. */
+/* Each produced fixed text buffer may move through single-use text
+ * staging slots into another bounded native interpolation, or terminate
+ * in a print/length read. Other text inputs in that chain must be known
+ * literal staging; no generic consumer can pin this native text group. */
+static bool fixed_format_output_chain(Instance *i,Instruction *format,size_t *budget) {
+    int slot=format->dst;
+    Instruction *definition=format;
+    for (unsigned depth=0;depth<MAX_DEPTH;++depth) {
+        if (slot<=i->arguments || slot>=i->slots) return false;
+        Instruction *use=NULL;
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (!*budget) return false;
+            --*budget;
+            if (op==definition) continue;
+            if (op->op!=DROP && op->op!=IF_TAG && op->op!=IF_REASON && op->op<KEEP_ALIVE &&
+                format_range_contains(slot,op->dst,instruction_output_slots(op))) return false;
+            if (!format_reads_slot(op,slot)) continue;
+            if (use) return false;
+            use=op;
+        }
+        if (!use) return false;
+        if (use->a==slot && !use->b && !use->c) {
+            if (use->op==LENGTH || (use->op==PRINT && !(use->imm&END_PRINT) &&
+                byte_string(instruction_type(use->imm)))) return true;
+            if (use->op==COPY && byte_string((Type)use->imm) && !use->target &&
+                !use->reasons && !use->inactive) {
+                slot=use->dst;
+                definition=use;
+                continue;
+            }
+        }
+        if (!native_format_words(use) || !(use->imm>>16) || use->b || use->c ||
+            use->a<=0 || instruction_input_slots(use)>i->slots-use->a ||
+            !format_range_contains(slot,use->a,instruction_input_slots(use))) return false;
+        for (int j=0;j<instruction_input_slots(use);++j) {
+            Type part=(unsigned char)use->text[j];
+            if (use->a+j==slot) {
+                if (!byte_string(part)) return false;
+            } else if (format_scalar_list(part)) return false;
+            else if (byte_string(part) && !format_literal_input(i,use->a+j,use,budget)) return false;
+        }
+        slot=use->dst;
+        definition=use;
+    }
+    return false;
+}
+
+/* Close the fixed interpolation's native text use chain before allowing
+ * a caller-owned scalar list or a local slice into its typed packet. */
 static bool fixed_list_format_read(Instance *i,Instruction *format) {
     if (!native_format_words(format) || !(format->imm>>16) ||
         format->dst<=i->arguments || format->dst>=i->slots || format->a<=0 ||
@@ -1509,7 +1553,7 @@ static bool fixed_list_format_read(Instance *i,Instruction *format) {
     int count=(int)(format->imm&TEXT_PARTS);
     if (!count || count>i->slots-format->a ||
         format_range_contains(format->dst,format->a,count)) return false;
-    bool list=false,consumed=false;
+    bool list=false;
     size_t budget=4096;
     for (Instruction *op=i->first;op;op=op->next) {
         if (!budget) return false;
@@ -1518,22 +1562,13 @@ static bool fixed_list_format_read(Instance *i,Instruction *format) {
             op->op==ENTER_SCOPE || op->op==EXIT_SCOPE || op->op==GROUP_ENTER ||
             op->op==SCHED_OPEN || op->op==UNWIND_DUTIES || inline_call(op) ||
             (op->op==LABEL && expand_loop(op->target))) return false;
-        if (op==format) continue;
-        if (op->op!=DROP && op->op!=IF_TAG && op->op!=IF_REASON && op->op<KEEP_ALIVE &&
-            format_range_contains(format->dst,op->dst,instruction_output_slots(op))) return false;
-        if (!format_reads_slot(op,format->dst)) continue;
-        if (op->a!=format->dst || op->b || op->c ||
-            (op->op!=LENGTH && (op->op!=PRINT || (op->imm&END_PRINT) ||
-                !byte_string(instruction_type(op->imm))))) return false;
-        consumed=true;
     }
-    if (!consumed) return false;
     for (int j=0;j<count;++j) {
         Type part=(unsigned char)format->text[j];
         list|=format_scalar_list(part);
         if (byte_string(part) && !format_literal_input(i,format->a+j,format,&budget)) return false;
     }
-    return list;
+    return list && fixed_format_output_chain(i,format,&budget);
 }
 
 static bool list_read_operation(Instruction *op, int slot) {
@@ -7595,6 +7630,9 @@ static bool scalar_alias_read(Instruction *op, int slot) {
     if (op->op == VIEW && op->a == slot && scalar_list_type(instruction_type(op->imm))) return true;
     if (op->op == INVOKE && op->callee && !op->dispatch && op->a && op->a <= slot &&
         slot-op->a < call_inputs(op)) return typed_list_argument(op->callee,slot-op->a);
+    if (native_format_words(op) && op->a>0 && slot>=op->a &&
+        slot-op->a<instruction_input_slots(op))
+        return format_scalar_list((unsigned char)op->text[slot-op->a]);
     if (packed_search_list(op) == slot || (packed_reduction(op) && op->a == slot)) return true;
     if (packed_comparison(op) && scalar_list_type(instruction_type(op->imm)) &&
         (op->a == slot || op->b == slot)) return true;
@@ -8866,7 +8904,9 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         if ((op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT) &&
             a && loans[op->a].alias) loans[op->a].blocked = true;
         packed_loan_use(loans, op->a, pc);
-        if (direct_argument_edge(op) && op->callee->typed_arguments)
+        if ((direct_argument_edge(op) && op->callee->typed_arguments) ||
+            (native_format_words(op) && fn->storage[op->dst].text_home ==
+                (op->imm>>16?TEXT_HOME_STATIC:TEXT_HOME_OWNED)))
             for (int j = 1; j < instruction_input_slots(op); ++j) packed_loan_use(loans, op->a + j, pc);
         packed_loan_use(loans, op->b, pc);
         packed_loan_use(loans, op->c, pc);

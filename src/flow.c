@@ -1993,11 +1993,53 @@ typedef struct {
     Instruction *source;
     int block;
     bool seen;
+    uint32_t upper_plus_one;
 } TextUse;
 
 static void escape(TextUse *slot) {
     if (slot->source) slot->source->scratch = 0;
+    slot->upper_plus_one=0;
     slot->seen = true;
+}
+
+static uint32_t format_stack_upper(unsigned blocks) {
+    size_t capacity;
+    return format_fixed_capacity(blocks,&capacity)?(uint32_t)capacity+1:0;
+}
+
+/* An already bounded local formatting buffer cannot contain more bytes
+ * than its payload. Reuse that bound across same-block text copies,
+ * without treating it as a fixed string type or moving any lifetimes. */
+static uint32_t local_format_upper(TextUse *part,int block) {
+    if (part->block!=block || !part->upper_plus_one) return 0;
+    if (!part->source) return part->upper_plus_one;
+    unsigned blocks=(unsigned)(part->source->imm>>16);
+    if (!blocks) blocks=part->source->scratch;
+    return format_stack_upper(blocks);
+}
+
+static void bound_local_interpolation(Instruction *op,TextUse *input,int block) {
+    if (op->op!=TEXT_FORMAT || op->scratch!=UINT32_MAX) return;
+    size_t bytes=TEXT_PREFIX+1;
+    bool chained=false;
+    for (unsigned k=0;k<(op->imm&TEXT_PARTS);++k) {
+        Type type=(unsigned char)op->text[k];
+        size_t extra;
+        if (byte_string(type)) {
+            uint32_t upper=local_format_upper(input+k,block);
+            if (!upper) return;
+            chained |= input[k].source!=NULL;
+            extra=upper-1;
+        } else {
+            if (type&LIST) return;
+            extra=formatted_width(type);
+            if (!extra) return;
+        }
+        if (!format_length_step(bytes,MAX_STACK,extra,&bytes)) return;
+    }
+    // This is composition of an already bounded local format, not a
+    // replacement for general range analysis of ordinary text values.
+    if (chained) op->scratch=(unsigned)((bytes+15)/16);
 }
 
 static void text_storage(Instance *fn, Graph *g) {
@@ -2010,18 +2052,32 @@ static void text_storage(Instance *fn, Graph *g) {
             if (op->op >= READ_BINDING || op->op == IF_TAG || op->op == IF_REASON) continue;
             TextUse *dst = slots + op->dst, *input = slots + op->a;
             if (dst->seen) escape(dst);
-            if (input->source && input->block != j) escape(input);
-            if (slots[op->b].source && slots[op->b].block != j) escape(slots + op->b);
+            if (op->dst) {
+                int outputs=instruction_output_slots(op);
+                for (int k=1;k<outputs && k<fn->slots-op->dst;++k)
+                    dst[k].upper_plus_one=0;
+            }
+            if ((input->source || input->upper_plus_one) && input->block != j) escape(input);
+            if ((slots[op->b].source || slots[op->b].upper_plus_one) && slots[op->b].block != j) escape(slots + op->b);
             switch (op->op) {
+            case TEXT:
+                if (!dst->seen && op->imm<=MAX_LENGTH)
+                    *dst=(TextUse){.block=j,.seen=true,.upper_plus_one=(uint32_t)op->imm+1};
+                break;
             case COPY:
-                if (string(op->imm) && !dst->seen && input->source)
+                if (string(op->imm) && !dst->seen &&
+                    (input->source || (input->upper_plus_one && input->block==j)))
                     *dst = *input;
                 else escape(input);
                 break;
             case TEXT_FORMAT: case TEXT_JOIN:
+                if (!dst->seen) bound_local_interpolation(op,input,j);
                 if (op->op == TEXT_FORMAT && op->scratch) {
                     if (dst->seen) op->scratch = 0;
-                    else *dst = (TextUse){op, j, true};
+                    else *dst = (TextUse){.source=op,.block=j,.seen=true,
+                        .upper_plus_one=format_stack_upper(op->scratch)};
+                } else if (op->op==TEXT_FORMAT && (op->imm>>16) && !dst->seen) {
+                    *dst=(TextUse){.block=j,.seen=true,.upper_plus_one=format_stack_upper((unsigned)(op->imm>>16))};
                 }
                 for (int k = 0; k < (int)(op->imm & TEXT_PARTS); ++k) {
                     TextUse *part = input + k;

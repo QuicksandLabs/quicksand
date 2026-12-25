@@ -1881,6 +1881,16 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-nested-bounded-list-format": Case(f"""
+noinline measure(list(int) xs,int n) heap(0, static) {{
+    a=f"{{n}}: {{xs[1:3]}}"
+    return f"label: {{a}}!".len()
+}}
+xs=[1,2,3,4,5]
+int64 total=0
+for i in 1..{loops} {{ total+=measure(xs,i%10) }}
+print(total)
+""", f"{17*loops}\n".encode()),
         "native-bounded-list-format-arg": Case(f"""
 noinline measure(list(int) xs,int start) {{
     return f"{{xs[start:3]}}".len()
