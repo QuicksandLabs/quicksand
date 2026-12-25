@@ -602,3 +602,23 @@ print(cut(0,8,10))
                 image,_=self.build(target,"--asm","--no-cache","-j1")
                 self.assertEqual(self.build(target,"-j4")[0],image)
                 self.expect(target,expected)
+
+    def test_nested_small_dynamic_fixed_range_copy(self):
+        self.source("""
+noinline cut(int start,int end,int n) {
+    uint8 values[7]=[1,2,3,4,5,6,7]
+    uint8 saved[3]=values[:][start:end]
+    values[2]=(uint8)n
+    return (int)saved[0]*100+(int)saved[1]*10+(int)saved[2],(int)values[2]
+}
+print(cut(2,5,99))
+print(cut(4,7,42))
+match cut(2,4,99) { ok(v) => print(v) panic(e) => print(e) }
+""")
+        expected=b"(345, 99)\n(567, 42)\nOutOfBounds\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image,_=self.build(target,"--asm","--no-cache","-j1")
+                self.assertEqual(self.build(target,"-j4")[0],image)
+                self.expect(target,expected)
