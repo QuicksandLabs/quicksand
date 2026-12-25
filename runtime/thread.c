@@ -1,6 +1,7 @@
 #include "pages.h"
 #include "native_machine.h"
 #include "task_layout.h"
+#include "thread_span_layout.h"
 
 #ifdef QS_THREADS
 
@@ -165,9 +166,14 @@ static inline void drop_arguments(Worker *w, bool typed) {
 
 static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t *handle, const void *input,
                                                                  ThreadEntry entry, uint64_t layout,
-                                                                 const ThreadOptions *options, bool words, bool mixed, bool typed) {
+                                                                 const ThreadOptions *options, bool words, bool mixed, bool typed, bool spans) {
     if (s->region || s->request || s->authority) return failure(s, E_DENIED);
     unsigned count = task_argument_count((unsigned)layout);
+    ThreadSpanLayout span = {0};
+    if (spans) {
+        if (!words || !thread_span_launch_decode(count, &span)) return failure(s, E_DENIED);
+        count = span.count;
+    }
     bool descriptor = typed && ((unsigned)layout & TASK_STATE);
     unsigned results = ((unsigned)layout & ~(TASK_WORDS | (typed ? TASK_STATE : 0))) >> 16;
     TaskResultTransfer transfer = NULL;
@@ -196,13 +202,29 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
     stack = (stack + 15) & ~(size_t)15;
     drain_heap(s);
     size_t payload = task_payload_bytes(count, results, words) + (typed ? sizeof(transfer) : 0);
-    Worker *w = workspace(s, count, results, stack, payload, mixed && words);
+    size_t span_bytes = 0;
+    if (span.width) {
+        const uint64_t *args = input;
+        if (!thread_span_payload_size(payload, args[span.index + 1], span.width, &span_bytes))
+            return failure(s, E_MEMORY);
+        if (span_bytes && !args[span.index]) return failure(s, E_DENIED);
+    }
+    Worker *w = workspace(s, count, results, stack, payload + span_bytes, mixed && words);
     if (!w) return failure(s, E_MEMORY);
     if (typed) __builtin_memcpy(w->payload, &transfer, sizeof(transfer));
     if (words) {
         const uint64_t *args = input;
         uint64_t *packet = worker_word_values(w, typed);
         for (unsigned i = 0; i < count; ++i) packet[i] = args[i];
+        if (span.width) {
+            // The scalar rest packet is an independent value, formed
+            // in the launcher's stack frame. Copy its cells directly
+            // into the worker workspace before the new thread exists.
+            // The mapping owns their lifetime; no reference is retained.
+            unsigned char *data = w->payload + payload;
+            if (span_bytes) move_bytes(data, (const void *)(uintptr_t)args[span.index], span_bytes);
+            packet[span.index] = span_bytes ? (uintptr_t)data : 0;
+        }
     } else {
         const Value *args = input;
         Value *packet = worker_values(w, typed);
@@ -242,22 +264,32 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
 
 int rt_thread_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
                     const ThreadOptions *options) {
-    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true, false);
+    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true, false, false);
 }
 
 int rt_thread_start_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
                           const ThreadOptions *options) {
-    return start_worker(s, handle, args, entry, layout, options, true, false, false);
+    return start_worker(s, handle, args, entry, layout, options, true, false, false, false);
 }
 
 int rt_thread_start_typed(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
                           const ThreadOptions *options) {
-    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true, true);
+    return start_worker(s, handle, args, entry, layout, options, ((unsigned)layout & TASK_WORDS) != 0, true, true, false);
 }
 
 int rt_thread_start_typed_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
                                 const ThreadOptions *options) {
-    return start_worker(s, handle, args, entry, layout, options, true, false, true);
+    return start_worker(s, handle, args, entry, layout, options, true, false, true, false);
+}
+
+int rt_thread_start_span_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
+                               const ThreadOptions *options) {
+    return start_worker(s, handle, args, entry, layout, options, true, true, false, true);
+}
+
+int rt_thread_start_typed_span_words(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout,
+                                     const ThreadOptions *options) {
+    return start_worker(s, handle, args, entry, layout, options, true, true, true, true);
 }
 
 static inline __attribute__((always_inline)) int collect(State *s, Worker *w, void *out, bool words, bool typed) {

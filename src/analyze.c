@@ -878,7 +878,8 @@ void analyze(Program *program) {
     bool text_results = native_unique_text_result_candidates(program);
     bool list_results = native_unique_list_result_candidates(program);
     bool owned_tasks = native_owned_worker_candidates(program);
-    if (cells || tables || text_results || list_results || piece_results || post_flow_arguments || owned_tasks ||
+    bool thread_spans = native_thread_rest_candidates(program);
+    if (cells || tables || text_results || list_results || piece_results || post_flow_arguments || owned_tasks || thread_spans ||
         frame_register_candidates(program)) {
         parallel(program, prepare_instance);
         if (program->has_native_diagnostics) {
@@ -937,6 +938,7 @@ void analyze(Program *program) {
         }
         select_native_list_take_calls(program);
         select_native_rest_borrow_results(program);
+        if (thread_spans) select_native_thread_rest_spans(program);
         if (owned_tasks) select_native_owned_worker_packets(program);
         if (program->has_native_task_outcomes) {
             for (Instance *i = program->instances; i; i = i->next)

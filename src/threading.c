@@ -1,3 +1,4 @@
+#include "arguments.h"
 #include "check.h"
 #include "unit.h"
 #include "context.h"
@@ -111,7 +112,7 @@ static void worker_inputs(Instruction *op, Instance *worker, Ref *values) {
     }
 }
 
-Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *options, Ref *values) {
+Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *options, Ref *values, StackUse *rest) {
     if (worker->active) error(site, "cannot start a worker with an unresolved result");
     check_transfer(site, worker);
     Type type = handle_type(site, worker, stack_borrow(worker, values));
@@ -119,6 +120,7 @@ Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *option
     unsigned reasons = (1u << E_MEMORY) | (1u << E_DENIED);
     int config = settings(s, options, &reasons);
     Instruction *op = emit(s, site, THREAD_START, dst, args, config, type);
+    if (rest) rest->call = op;
     op->reasons = reasons;
     worker_inputs(op, worker, values);
     fallible(s, op, ERROR);

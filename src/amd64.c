@@ -5,6 +5,7 @@
 #include "argument_layout.h"
 #include "amd64.h"
 #include "native_slice_inline.h"
+#include "thread_span_layout.h"
 #include "runtime_specialization.h"
 #include "artifact.h"
 #include "relocation.h"
@@ -4531,7 +4532,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     case THREAD_START: {
         Instance *worker = op->callee;
-        unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments) : 0;
+        size_t words = thread_packet_words(worker);
+        unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_bytes(words) : 0;
         unsigned descriptor = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
         unsigned reserve = descriptor + (worker->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
         if (reserve > e->function->call_stack_bytes || e->temporary_stack || (worker->thread_word_packet && op->pins))
@@ -4539,7 +4541,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (worker->thread_word_packet) {
+            uint64_t pairs = native_thread_span_packet(worker) ? typed_pair_arguments(worker) : 0;
             for (int j = 0; j < worker->arguments; ++j) {
+                unsigned offset = (unsigned)typed_argument_packet_word(pairs, (size_t)j) * WHOLE_SLOT_SIZE;
+                if (typed_list_argument(worker, j)) {
+                    Storage source = e->function->storage[op->a + j];
+                    if (!source.borrowed_list || !source.packed || source.slice_home)
+                        fatal("native thread rest argument lacks its caller span");
+                    borrowed_span_words(e, op->a + j, typed_list_width(worker, j));
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SP, AX, offset);
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SP, DX, offset + WHOLE_SLOT_SIZE);
+                    continue;
+                }
                 if (typed_text_argument(worker, j)) {
                     unsigned home = e->function->storage[op->a + j].text_home;
                     if (home != TEXT_HOME_LITERAL && home != TEXT_HOME_STATIC)
@@ -4547,7 +4562,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     whole_text_pointer(e, AX, op->a + j);
                 } else load_scalar(e, AX, op->a + j);
                 encode(e, 0x48, 0x89);
-                address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
+                address_bytes(e, SP, AX, offset);
             }
         }
         if (op->b) {
@@ -4581,7 +4596,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         size_t stack = op->callee->stack_bound;
         encode(e, 0x49, 0xb8);
-        word(e, (unsigned)worker->arguments | (worker_packet_results(worker) << 16) |
+        unsigned argument_layout = (unsigned)words;
+        if (native_thread_span_packet(worker)) {
+            unsigned j = (unsigned)__builtin_ctzll(worker->typed_list_arguments);
+            unsigned index = (unsigned)typed_argument_packet_word(typed_pair_arguments(worker), j);
+            argument_layout = thread_span_launch_layout((unsigned)words, index, typed_list_width(worker, (int)j));
+        }
+        word(e, argument_layout | (worker_packet_results(worker) << 16) |
                 (worker->thread_word_packet ? TASK_WORDS : 0) |
                 (worker->typed_text_unique_result ? TASK_STATE : 0));
         word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
@@ -4589,7 +4610,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x4c, 0x8d);
             address_bytes(e, SP, 9, arguments);
         } else encode(e, 0x45, 0x31, 0xc9);
-        encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
+        if (native_thread_span_packet(worker))
+            helper(e, e->typed_thread_results ? rt_thread_start_typed_span_words : rt_thread_start_span_words);
+        else encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         if (op->pins) preserve_pins(e, op->pins, true);
@@ -5109,7 +5132,7 @@ void upper_report(Program *program, Instance *instance) {
         if (!vector_op(op) || vector_bytes(op->imm & 255) < 32) continue;
         Encoder e = {.cpu = program->library ? 1 : program->cpu, .function = i,
                      .frame_base = uses_pin(i, PIN_BX) ? SP : BX, .reporting = true,
-                     .word_tasks = program->task_word_packets};
+                     .word_tasks = program->task_word_packets, .typed_thread_results = program->typed_thread_results};
         e.frame_mode = native_frame(i);
         if (e.frame_mode >= BORROWED_ARGUMENTS) e.frame_base = SP;
         operations(&e, i);
@@ -5608,6 +5631,7 @@ static void encode_instance(Program *p, Instance *i) {
     if (p->coverage) part->coverage = cover_plan(p->coverage, i);
     part->threaded = p->threaded;
     part->word_tasks = p->task_word_packets;
+    part->typed_thread_results = p->typed_thread_results;
     part->numa = p->numa;
     part->plain_typed_catches = p->plain_typed_catches;
     part->reason_span_mode=p->reason_span_mode;

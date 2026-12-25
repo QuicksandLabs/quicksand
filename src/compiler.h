@@ -881,6 +881,15 @@ static inline uint64_t typed_pair_arguments(Instance *i) {
     return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments | i->typed_list_take_arguments, i->typed_text_spans);
 }
 
+static inline bool native_thread_span_packet(const Instance *i) {
+    return i->thread_word_packet && i->typed_list_arguments;
+}
+
+static inline size_t thread_packet_words(Instance *i) {
+    return typed_argument_packet_word(native_thread_span_packet(i) ? typed_pair_arguments(i) : 0,
+                                      (size_t)i->arguments);
+}
+
 static inline bool typed_list_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 &&
            (i->typed_list_arguments & (UINT64_C(1) << index));
@@ -1203,6 +1212,8 @@ bool native_table_call_candidates(Program *program);
 void select_native_table_calls(Program *program);
 void select_native_list_take_calls(Program *program);
 void select_native_rest_borrow_results(Program *program);
+bool native_thread_rest_candidates(Program *program);
+void select_native_thread_rest_spans(Program *program);
 bool native_unique_text_result_candidates(Program *program);
 void select_native_unique_text_results(Program *program);
 bool native_owned_worker_candidates(Program *program);

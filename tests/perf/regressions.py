@@ -3161,6 +3161,15 @@ for i in 1..{min(64,loops)} {{
 }}
 print(total)
 """, f"{sum(5+2*i for i in range(1,min(64,loops)+1))}\n".encode()),
+        "native-thread-rest-span": Case(f"""
+noinline worker(int prefix,int ...xs) {{return prefix+xs.sum()}}
+int64 total=0
+for i in 1..{min(64,loops)} {{
+    t=thread.start(worker,i,i+1,i+2,i+3)
+    total+=join(t)
+}}
+print(total)
+""", f"{sum(4*i+6 for i in range(1,min(64,loops)+1))}\n".encode()),
         "native-thread-local-handles": Case(f"""
 noinline worker(int x) {{return x*x}}
 int total=0

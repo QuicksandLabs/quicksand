@@ -462,7 +462,7 @@ Ref task_expression(Check *s, Node *n);
 Ref begin_task(Check *s, Token *site, Instance *worker, int args, Ref *values);
 void defer_task(Check *s, Token *site, Ref handle);
 void add_worker(ThreadGroup *group, Instance *worker);
-Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *options, Ref *values);
+Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *options, Ref *values, struct StackUse *rest);
 Ref thread_call(Check *s, Node *n, Token *site);
 bool hold_thread(Check *s, Token *site, Ref handle);
 Ref memory_database(Check *s, Node *n);

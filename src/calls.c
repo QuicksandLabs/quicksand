@@ -450,7 +450,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         }
         if (virtual_call || borrowed) error(n->token, "worker requires a concrete entry without borrowed views");
         if (thread->kind == SPAWN) return begin_task(s, n->token, instance, base, args);
-        return begin_thread(s, n->token, instance, base, thread->next, args);
+        return begin_thread(s, n->token, instance, base, thread->next, args, rest[0].stack);
     }
     Type transfer = transfer_type(instance);
     int dst = slots(s, n->token, value_slots(transfer));

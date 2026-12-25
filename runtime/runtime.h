@@ -179,6 +179,8 @@ int rt_thread_join(State *, void *, uint64_t *) __attribute__((visibility("hidde
 int rt_thread_join_words(State *, void *, uint64_t *) __attribute__((visibility("hidden")));
 int rt_thread_start_typed(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_thread_start_typed_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
+int rt_thread_start_span_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
+int rt_thread_start_typed_span_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_thread_join_typed(State *, void *, uint64_t *);
 int rt_thread_join_typed_words(State *, void *, uint64_t *);
 int rt_thread_cleanup(State *, void *, void *) __attribute__((visibility("hidden")));

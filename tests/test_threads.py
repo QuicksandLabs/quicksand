@@ -97,6 +97,61 @@ thread.scope { thread.start(empty,7) }
         report=self.command("lower","--no-cache").stdout
         self.assertIn(b"native word packet",report)
 
+    def test_native_scalar_thread_rest_span_packets(self):
+        source="""
+noinline worker(int prefix,int ...xs) { return prefix+xs.sum() }
+a=thread.start(worker,7,1,2,3,name="span",stack=256KiB)
+b=thread.start(worker,10,4,5)
+c=thread.start(worker,20)
+print(join(b),join(a),join(c))
+bad=thread.start(worker,0,2147483647,1)
+match join(bad) { err(e)=>print(e) ok(v)=>print(v) }
+for i in 1..20 {
+    t=thread.start(worker,i,i+1,i+2)
+    assert join(t)==3*i+3
+}
+"""
+        expected=b"19 13 20\nPanicked\n"
+        for text,suffix,helper,count in (
+            (source,b"",b"<rt_thread_start_span_words>",5),
+            (source+'\nnoinline managed(str s) {return s+"!"}\nm=thread.start(managed,"x")\nprint(join(m))',b"x!\n",b"<rt_thread_start_span_words>",5),
+            (source+'\nnoinline owned(int n) {return "value"+str(n)}\nt=thread.start(owned,7)\nprint(join(t))',b"value7\n",b"<rt_thread_start_typed_span_words>",5),
+            (source+'\nprint(worker(2,3))',b"5\n",None,0),
+            (source,b"",b"<rt_thread_start_span_words>",5)):
+            self.source(text)
+            self.assertEqual(self.command("run").stdout,expected+suffix)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+suffix)
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"scalar rest span copied into worker workspace"),count)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            listing=self.command("build","--asm","--no-cache").stdout
+            if helper: self.assertIn(helper,listing)
+            if text==source:
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+                for generic in (b"<rt_stack_args>",b"<rt_clone>"):
+                    self.assertNotIn(generic,listing)
+        self.source("""
+noinline worker(int ...xs) { return xs.sum() }
+a=thread.start(worker,1,2,3)
+b=thread.start(worker,4,5)
+c=thread.start(worker)
+print(join(a),join(b),join(c))
+""")
+        self.assertEqual(self.command("run").stdout,b"6 9 0\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        for generic in (b"<rt_stack_args>",b"<rt_clone>",b"<rt_drop>"):
+            self.assertNotIn(generic,listing)
+        self.output("""
+noinline worker(int ...xs) { return xs.sum() }
+match thread.start(worker,1,2,3,name="this name is too long") {
+    err(e)=>print(e)
+    ok(t)=>print(join(t))
+}
+t=thread.start(worker,4,5)
+print(join(t))
+""","TooLong\n9\n")
+        self.assertEqual(self.command("lower").stdout.count(b"scalar rest span copied into worker workspace"),2)
+
     def test_native_unique_thread_owned_results(self):
         source = """
 noinline worker(int n) {if n<0 {panic("bad")}; return "value"+str(n)}

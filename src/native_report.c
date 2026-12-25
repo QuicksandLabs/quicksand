@@ -491,6 +491,8 @@ void native_report(Program *p, Instance *i) {
             name = op->callee->thread_word_packet ? "start OS thread, native handle, native word packet" : "start OS thread, native handle";
         if (i->storage && op->op == THREAD_JOIN && i->storage[op->a].raw_handle)
             name = op->callee->thread_word_packet ? "join OS thread, native handle, native word packet" : "join OS thread, native handle";
+        if (op->op == THREAD_START && native_thread_span_packet(op->callee))
+            name = format("%s, scalar rest span copied into worker workspace", name);
         if ((op->op == THREAD_START || op->op == THREAD_JOIN) && op->callee->thread_word_packet &&
             op->callee->typed_text_unique_result)
             name = format("%s, native unique text result", name);
