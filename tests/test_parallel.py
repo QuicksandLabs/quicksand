@@ -408,6 +408,40 @@ print(x)
         self.assertEqual(self.command("run").stdout,b"[1, 4, 6, 8]\n")
         self.assertIn(b"single chunk on caller, native disjoint output span",self.command("lower").stdout)
 
+    def test_native_parallel_borrowed_inputs_and_owned_list_results(self):
+        source="""
+noinline scale(list(int) a,int factor) {
+    out=[0 for x in a]
+    par for (i=0;i<a.len();i++) {out[i]=a[i]*factor}
+    return out
+}
+a=[1,2,3,4]
+b=scale(a,2)
+c=scale(a[1:3],3)
+a[0]=77
+b[0]=99
+print(a,b,c)
+"""
+        fallback=source+"""
+noinline relay(list(int) input) {return scale(input,4)}
+print(relay([5,6]))
+"""
+        expected=b"[77, 2, 3, 4] [99, 4, 6, 8] [6, 9]\n"
+        for text in (source,fallback,source):
+            self.source(text)
+            rejected=text==fallback
+            output=expected+(b"[20, 24]\n" if rejected else b"")
+            self.assertEqual(self.command("run","--no-cache").stdout,output)
+            self.assertEqual(self.command("run").stdout,output)
+            report=self.command("lower").stdout
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if not rejected:
+                self.assertEqual(report.count(b"packed list result, statically unique result owner"),2)
+                self.assertIn(b"native disjoint output span",report)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_thread_parallel>",b"<rt_view_words>",b"<rt_clone>"):
+                    self.assertNotIn(generic,listing)
+
     def test_invalid_headers_and_dependencies(self):
         examples = [
             ("par for i in [1,2,3] { assert i>0 }",

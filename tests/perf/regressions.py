@@ -3258,6 +3258,16 @@ int64 total=0
 for i in 1..{loops} {{ total+=work(i) }}
 print(total)
 """,f"{5*loops*(loops+1)//2+18*loops}\n".encode()),
+        "native-parallel-owned-list-result": Case(f"""
+noinline scale(list(int) a,int factor) {{
+    out=[0 for x in a]
+    par for (i=0;i<a.len();i++) {{out[i]=a[i]*factor}}
+    return out
+}}
+a=[i%17 for i in 1..{size}]
+b=scale(a,3)
+print(b[0],b[-1],b.sum(),a[0])
+""",f"3 {3*(size%17)} {3*((size//17)*136+sum(range(1,size%17+1)))} 1\n".encode()),
         "parallel-mixed-scalar-array": Case(f"""
 noinline work(int n,int factor) {{
     int64 total=10

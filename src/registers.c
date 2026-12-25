@@ -1753,7 +1753,8 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
                     op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool b = packed_argument_range(i, groups, op->b, other);
-        if (packed_argument_range(i, groups, op->c, third)) return false;
+        if (packed_argument_range(i, groups, op->c, third) ||
+            (parallel_output_owner(op) && packed_argument_range(i, groups, parallel_output_owner(op), 1))) return false;
         if (op->op == PAR_STORE && i->parallel_output_packet && i->function->parallel &&
             op->dst == i->arguments && candidate_list_slot(i, op->dst) && !a && !b) continue;
         if (packed_argument_range(i, groups, op->dst, instruction_output_slots(op))) {
@@ -1791,15 +1792,15 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
                     !(op->spreads & (UINT64_C(1)<<j))) return false;
             continue;
         }
-        if (borrowed_argument_edge(op) && a && !b && op->callee->typed_list_arguments) {
+        if ((borrowed_argument_edge(op) || parallel_output_owner(op)) && a && !b && op->callee->typed_list_arguments) {
             // The dependency must be tracked by the argument graph; a
             // standalone proof cannot assume another tentative ABI.
-            if (!graph) return false;
+            if (!graph && !parallel_output_owner(op)) return false;
             int count = instruction_input_slots(op);
             if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
             for (int j = 0; j < count; ++j)
                 if (packed_argument_range(i, groups, op->a + j, 1) && !candidate_list_slot(op->callee, j + 1)) return false;
-            layout_dependency(graph, argument_node(op->callee), layout_node(i));
+            if (graph) layout_dependency(graph, argument_node(op->callee), layout_node(i));
             continue;
         }
         if (a && b && instruction_input_slots(op) == 1 && other == 1 && packed_comparison(op)) continue;
@@ -1898,12 +1899,13 @@ static bool read_packed_results(Instance *i, ArgumentGraph *graph, bool incoming
         if (a && !b && !dst && op->op==VIEW && op->native_slice_call_source &&
             instruction_input_slots(op)==1 && scalar_list_type(instruction_type(op->imm))) continue;
         if (packed_comparison(op) && a && b) continue;
-        if (direct_argument_edge(op) && a && !b && op->callee->typed_list_arguments) {
+        if ((direct_argument_edge(op) || parallel_output_owner(op)) && a && !b && op->callee->typed_list_arguments) {
+            if (!graph && !parallel_output_owner(op)) return false;
             int count = instruction_input_slots(op);
             if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
             for (int j = 0; j < count; ++j)
                 if (text_argument_member(groups, op->a + j) && !candidate_list_slot(op->callee, j + 1)) return false;
-            layout_dependency(graph, argument_node(op->callee), layout_node(i));
+            if (graph) layout_dependency(graph, argument_node(op->callee), layout_node(i));
             continue;
         }
         int mutated = packed_mutation_list(op);
@@ -13145,6 +13147,18 @@ static bool parallel_local_snapshot_reads(Instance *fn, TextOrigin *groups, Inst
         else if (!dst && a && list_read_operation(op, op->a)) {
             read = true;
             last = pc;
+        } else if (!dst && a && direct_argument_edge(op) && op->callee->typed_arguments &&
+                   !op->callee->parallel_output_packet && !op->callee->typed_list_borrowed_result &&
+                   !op->callee->typed_list_take_arguments &&
+                   (abi_scalar(op->callee->result) || op->callee->result == VOID ||
+                    op->callee->result == NEVER || op->callee->typed_list_unique_result)) {
+            int inputs = call_inputs(op);
+            if (op->a <= 0 || op->a >= fn->slots || inputs > fn->slots - op->a) return false;
+            for (int j = 0; j < inputs; ++j)
+                if (text_origin_root(groups, op->a + j) == root &&
+                    (!typed_list_argument(op->callee, j) || typed_list_take_argument(op->callee, j))) return false;
+            read = true;
+            last = pc;
         } else return false;
     }
     if (!formation || !read) return false;
@@ -13266,6 +13280,112 @@ static bool parallel_output_captures(Instance *i, Instruction *op, const Storage
     return true;
 }
 
+typedef struct ParallelCallerBorrow {
+    struct ParallelCallerBorrow *next;
+    Instance *caller;
+    uint64_t old_lists;
+    bool old_arguments, old_result, old_unique;
+} ParallelCallerBorrow;
+
+static uint64_t parallel_caller_signature(Instance *i) {
+    Function *f = i->function;
+    if (i->typed_arguments || f->parallel || i->arguments != f->count || i->arguments > MAX_ARGS ||
+        i->results != 1 || i->resources || i->needs_cleanup || i->pointers || i->has_handlers ||
+        i->directives || i->pin_slots || i->tail_slots || i->tail_loop || i->recursive ||
+        i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
+        i->thread_entry || i->receiver_result || i->profile || f->receiver || f->captures || f->test ||
+        f->inlining == INLINE_CALL || typed_outcome_body(i) ||
+        !(abi_scalar(i->result) || i->result == VOID || i->result == NEVER || scalar_list_type(i->result))) return 0;
+    uint64_t lists = 0;
+    for (int j = 0; j < f->count; ++j) {
+        if (abi_scalar(i->args[j])) continue;
+        if (f->params[j].copy || f->params[j].reference || f->params[j].rest || parameter_shape(i, j) ||
+            !scalar_list_type(i->args[j])) return 0;
+        lists |= UINT64_C(1) << j;
+    }
+    return lists;
+}
+
+static void propose_parallel_caller_views(Instance *from, Program *p, Instance *body,
+                                         TextOrigin *origins, ParallelOutputView **plans) {
+    if (!origins || !from->has_scalar_slices || from->pointers || from->resources || from->needs_cleanup ||
+        from->directives || from->pin_slots || from->tail_slots || from->tail_loop) return;
+    TextOrigin *groups = allocate((size_t)from->slots * sizeof(*groups));
+    for (int j = 0; j < from->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = from->first; op; op = op->next)
+        if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+    bool *needed = allocate((size_t)from->slots);
+    for (Instruction *op = from->first; op; op = op->next) {
+        if (!direct_argument_edge(op) || op->callee != body) continue;
+        for (uint64_t bits = body->typed_list_arguments; bits; bits &= bits - 1) {
+            int slot = op->a + (int)__builtin_ctzll(bits);
+            if (slot > 0 && slot < from->slots) needed[text_origin_root(origins, slot)] = true;
+        }
+    }
+    size_t budget = (size_t)p->proof_budget * 16;
+    for (Instruction *view = from->first; view; view = view->next) {
+        if (view->op != VIEW || view->slice_plan || view->contract || view->native_slice_result ||
+            view->native_slice_argument_copy || (view->reasons & (1u << E_MEMORY)) ||
+            !scalar_list_type(instruction_type(view->imm)) || view->a <= from->arguments ||
+            view->dst <= from->arguments || !needed[text_origin_root(origins, view->a)]) continue;
+        int source = text_origin_root(groups, view->a), destination = text_origin_root(groups, view->dst);
+        if (source == destination || !parallel_local_snapshot_reads(from, groups, view) ||
+            snapshot_cfg_copy(from, groups, destination, source, view, NULL, &budget)) continue;
+        ParallelOutputView *plan = allocate(sizeof(*plan));
+        *plan = (ParallelOutputView){*plans, from, view, false, SLICE_BORROW};
+        *plans = plan;
+        view->slice_plan = SLICE_BORROW;
+    }
+}
+
+static bool parallel_caller_edges(Program *p, Instance *body, ParallelOutputView **views) {
+    bool seen = false;
+    for (Instance *from = p->instances; from; from = from->next) {
+        Storage *layout = NULL;
+        TextOrigin *origins = NULL;
+        bool inspected = false, valid = true;
+        for (Instruction *op = from->first; op && valid; op = op->next) {
+            for (size_t n = 0; n < target_count(op); ++n) {
+                if (target_at(op, n) != body) continue;
+                if (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op)) {
+                    valid = false; break;
+                }
+                if (!inspected) {
+                    origins = packed_argument_origins(from);
+                    propose_parallel_caller_views(from, p, body, origins, views);
+                    layout = native_list_result_layout(from, p);
+                    inspected = true;
+                }
+                if (!origins || !layout) { valid = false; break; }
+                for (uint64_t bits = body->typed_list_arguments; bits; bits &= bits - 1) {
+                    int slot = op->a + (int)__builtin_ctzll(bits);
+                    if (slot <= 0 || slot >= from->slots || !text_origin_whole(origins, slot) ||
+                        !(layout[slot].fixed_array ||
+                          (layout[slot].packed && (layout[slot].list_home || layout[slot].slice_home)))) {
+                        valid = false; break;
+                    }
+                }
+                if (body->typed_list_unique_result && op->dst &&
+                    !unique_list_result_home(layout, op->dst)) valid = false;
+                seen = true;
+            }
+        }
+        if (inspected) {
+            for (ParallelOutputView *plan = *views; plan; plan = plan->next) {
+                if (plan->caller != from || plan->mode != SLICE_BORROW) continue;
+                Instruction *view = plan->view;
+                if (!layout || !layout[view->dst].packed || !layout[view->dst].borrowed_list ||
+                    layout[view->dst].slice_home || !(layout[view->a].fixed_array ||
+                    unique_list_result_home(layout, view->a) ||
+                    (layout[view->a].packed && layout[view->a].borrowed_list))) valid = false;
+            }
+            reset_argument_storage(from);
+        }
+        if (!valid) return false;
+    }
+    return seen;
+}
+
 typedef struct ParallelSingleOutput {
     struct ParallelSingleOutput *next;
     Instance *caller;
@@ -13338,6 +13458,7 @@ void select_native_parallel_outputs(Program *p) {
         }
     for (unsigned pass = 0; pass < 8; ++pass) {
         ParallelOutputView *views = NULL;
+        ParallelCallerBorrow *borrows = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (i->parallel_output_packet)
                 i->compact_visit = 0;
@@ -13355,6 +13476,21 @@ void select_native_parallel_outputs(Program *p) {
                         continue;
                     }
                     if (!inspected) {
+                        uint64_t lists = parallel_caller_signature(i);
+                        if (lists) {
+                            ParallelCallerBorrow *borrow = allocate(sizeof(*borrow));
+                            *borrow = (ParallelCallerBorrow){borrows, i, i->typed_list_arguments, i->typed_arguments,
+                                                             i->typed_list_result, i->typed_list_unique_result};
+                            borrows = borrow;
+                            i->typed_arguments = true;
+                            i->typed_list_arguments = lists;
+                            i->typed_list_result = i->typed_list_unique_result = scalar_list_type(i->result);
+                            bool valid = read_packed_arguments(i, NULL) && read_packed_results(i, NULL, false);
+                            if (!valid) {
+                                for (Instruction *edge = i->first; edge; edge = edge->next)
+                                    if (parallel_output_owner(edge)) edge->callee->compact_visit |= OUTPUT_BLOCKED;
+                            }
+                        }
                         propose_parallel_output_views(i, p, &views);
                         layout = native_list_result_layout(i, p);
                         inspected = true;
@@ -13370,6 +13506,17 @@ void select_native_parallel_outputs(Program *p) {
                 }
             }
             if (inspected) {
+                if (i->typed_list_unique_result) {
+                    bool returned = false, valid = true;
+                    for (Instruction *ret = i->first; ret; ret = ret->next)
+                        if (ret->op == FINISH && ret->a) {
+                            returned = true;
+                            if (!unique_list_result_home(layout, ret->a)) valid = false;
+                        }
+                    if (!valid || !returned)
+                        for (Instruction *edge = i->first; edge; edge = edge->next)
+                            if (parallel_output_owner(edge)) edge->callee->compact_visit |= OUTPUT_BLOCKED;
+                }
                 for (ParallelOutputView *plan = views; plan; plan = plan->next) {
                     if (plan->caller != i) continue;
                     Instruction *view = plan->view;
@@ -13384,6 +13531,10 @@ void select_native_parallel_outputs(Program *p) {
                 reset_argument_storage(i);
             }
         }
+        for (ParallelCallerBorrow *plan = borrows; plan; plan = plan->next)
+            if (!parallel_caller_edges(p, plan->caller, &views))
+                for (Instruction *edge = plan->caller->first; edge; edge = edge->next)
+                    if (parallel_output_owner(edge)) edge->callee->compact_visit |= OUTPUT_BLOCKED;
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
             if (!i->parallel_output_packet) continue;
@@ -13392,6 +13543,13 @@ void select_native_parallel_outputs(Program *p) {
             i->typed_list_arguments = 0;
             changed = true;
         }
+        if (changed)
+            for (ParallelCallerBorrow *plan = borrows; plan; plan = plan->next) {
+                plan->caller->typed_arguments = plan->old_arguments;
+                plan->caller->typed_list_arguments = plan->old_lists;
+                plan->caller->typed_list_result = plan->old_result;
+                plan->caller->typed_list_unique_result = plan->old_unique;
+            }
         for (ParallelSingleOutput *plan = singles; plan; plan = plan->next)
             if (plan->call->parallel_owner_slot && !plan->call->callee->parallel_output_packet) {
                 plan->call->parallel_owner_slot = 0;
