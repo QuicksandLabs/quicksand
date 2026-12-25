@@ -90,3 +90,7 @@ int rt_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix) {
 int rt_unique_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix) {
     return extend_whole_selected16(s, dst, suffix, true);
 }
+
+int rt_unique_extend_self16(State *s, unsigned char **dst) {
+    return extend_whole_selected16(s, dst, *dst, true);
+}

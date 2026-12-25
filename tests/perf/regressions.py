@@ -93,6 +93,30 @@ int64 err panic run(int n) {
 }
 print(run(read_int(stdin)))
 """, f"{sum(3*len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-staged-text-view": Case("""
+noinline work(int i) {
+    first=str(i)+"x"
+    saved=first
+    return first.len()+saved[1:].len()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(2*len(str(j))+1 for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-last-alias-self-extension": Case("""
+noinline work(int i) {
+    initial=str(i)
+    text=initial
+    saved=copy(text)
+    text+=initial
+    return saved.len()+text.len()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(3*len(str(j)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-staged-list-read-calls": Case("""
 noinline measure(list(int) xs) { return xs.sum() }
 noinline combine(list(int) xs,int other) { return xs.sum()+other }

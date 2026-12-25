@@ -2815,9 +2815,32 @@ grow(false)
 grow(true)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertTextHelper(b"<rt_extend_whole16>", listing)
+        self.assertIn(b"<rt_unique_extend_self16>", listing)
         self.assertNotIn(b"<rt_extend16>", listing)
+        self.assertNotIn(b"<rt_copy_whole_text>", listing)
+        self.assertNotIn(b"<rt_drop_whole_text>", listing)
         self.assertEqual(self.command("run").stdout, "é|éé|2\n東京|東京東京|4\n".encode())
+
+    def test_unique_self_extension_last_alias_and_allocation_failure(self):
+        self.source("""
+noinline grow(str a,str b) heap(128) {
+    initial=a+b
+    text=initial
+    text+=initial
+    return text.len()
+}
+match grow("abcdefghijklmnopqrstuvwxyzabcdefghijklmno","abcdefghijklmnopqrstuvwxyzabcdefghijklmno") {
+    ok(n)=>print(n)
+    err(e)=>print(e)
+}
+print(grow("ab","cd"))
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\n8\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_extend_self>",listing)
+        self.assertNotIn(b"<rt_unique_extend_whole>",listing)
+        self.assertNotIn(b"<rt_copy_whole_text>",listing)
+        self.assertNotIn(b"<rt_drop_whole_text>",listing)
 
     def test_native_wide_transcoding_and_whole_header_copies(self):
         self.source("""

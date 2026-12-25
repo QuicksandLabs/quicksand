@@ -71,4 +71,59 @@ static void repeated_join_loan(void) {
     assert(reclaimed[1] == success && objects[0]->references == 7 && objects[1]->references == 8);
 }
 
-int main(void) { deferred_rebind(); repeated_join_loan(); return 0; }
+/* A direct read may finish before a dependent view. Keep the same
+ * owner through both observations, and destroy it once even when
+ * computing the subview or earlier output fails. */
+static void delayed_view_observation(void) {
+    _Alignas(Allocation) unsigned char storage[2][sizeof(Allocation) + 16] = {{0}};
+    for (unsigned j=0;j<2;++j) {
+        objects[j]=(Allocation *)(void *)storage[j];
+        objects[j]->references=11+j;
+        reclaimed[j]=0;
+    }
+    unsigned char *source=objects[0]->data;
+    unsigned char *base=source+TEXT_PREFIX;
+    for (unsigned j=0;j<3;++j) base[j]=(unsigned char)('a'+j);
+    bool view_failed=(nondet_unsigned()&1)!=0;
+    bool first_failed=(nondet_unsigned()&1)!=0;
+    assert(source==objects[0]->data && !reclaimed[0]);
+    if (!view_failed && !first_failed) {
+        const unsigned char *view=base+1;
+        assert(view[0]=='b' && view[1]=='c' && !reclaimed[0]);
+    }
+    rt_drop_unique_whole_text(&source);
+    assert(reclaimed[0]==1 && !source && objects[0]->references==11);
+}
+
+/* Ownership handoff precedes a self-extension that may fail. A native
+ * move leaves exactly one location for automatic cleanup in either
+ * outcome, without consulting the allocation's reference field. */
+static void self_grow_owner(void) {
+    _Alignas(Allocation) unsigned char storage[2][sizeof(Allocation) + 16] = {{0}};
+    for (unsigned j=0;j<2;++j) {
+        objects[j]=(Allocation *)(void *)storage[j];
+        objects[j]->references=17+j;
+        reclaimed[j]=0;
+    }
+    unsigned char *source=objects[0]->data,*alias=NULL;
+    bool grow_alias=(nondet_unsigned()&1)!=0;
+    bool grow_fails=(nondet_unsigned()&1)!=0;
+    if (grow_alias) rt_move_unique_whole_text(&alias,&source);
+    unsigned char **owner=grow_alias?&alias:&source;
+    assert(*owner==objects[0]->data && !reclaimed[0] && !(grow_alias?source:alias));
+    if (!grow_fails) {
+        // Model successful relocated allocation; the C runtime tests
+        // separately exercise actual native self-extension and remap.
+        unsigned char *fresh=objects[1]->data;
+        rt_move_unique_whole_text(owner,&fresh);
+        assert(*owner==objects[1]->data && reclaimed[0]==1 && !fresh);
+    }
+    rt_drop_unique_whole_text(&source);
+    rt_drop_unique_whole_text(&alias);
+    assert(reclaimed[0]==1 && reclaimed[1]==!grow_fails);
+    assert(objects[0]->references==17 && objects[1]->references==18);
+}
+
+int main(void) {
+    deferred_rebind(); repeated_join_loan(); delayed_view_observation(); self_grow_owner(); return 0;
+}

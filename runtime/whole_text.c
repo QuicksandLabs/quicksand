@@ -88,6 +88,10 @@ int rt_unique_extend_whole(State *s, unsigned char **dst, unsigned char *suffix)
     return extend_whole_selected(s, dst, suffix, true);
 }
 
+int rt_unique_extend_self(State *s, unsigned char **dst) {
+    return extend_whole_selected(s, dst, *dst, true);
+}
+
 static uint64_t compare_whole(unsigned char *a, unsigned char *b, unsigned info, CompareBytes compare) {
     size_t first = whole_text_length(a), second = whole_text_length(b);
     size_t common = first < second ? first : second;

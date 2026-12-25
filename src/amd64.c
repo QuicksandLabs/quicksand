@@ -3612,6 +3612,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             whole_text_pointer(e, CX, op->b);
             invoke_helper(e, op, op->imm & WIDE_TEXT ? (unique_text ? rt_unique_concat_whole16 : rt_concat_whole16) :
                                                       (unique_text ? rt_unique_concat_whole : rt_concat_whole));
+        } else if (unique_text && op->dst == op->a && op->a == op->b) {
+            invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_unique_extend_self16 : rt_unique_extend_self);
         } else {
             whole_text_pointer(e, DX, op->b);
             invoke_helper(e, op, op->imm & WIDE_TEXT ? (unique_text ? rt_unique_extend_whole16 : rt_extend_whole16) :

@@ -504,7 +504,7 @@ print(joined,joined.len())
                              b"hi:7hi:7 8\n")
             asm=self.command("build","--no-cache","--asm","--target="+target).stdout
             for helper in (b"<rt_unique_input_whole>", b"<rt_unique_format_whole_integer>",
-                           b"<rt_unique_join_whole>", b"<rt_unique_extend_whole>",
+                           b"<rt_unique_join_whole>", b"<rt_unique_extend_self>",
                            b"<rt_move_unique_whole_text>", b"<rt_drop_unique_whole_text>",
                            b"<rt_leave_unique_owned>", b"<acquire_unique>"):
                 self.assertIn(helper, asm)

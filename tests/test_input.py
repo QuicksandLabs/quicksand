@@ -197,7 +197,7 @@ show()
         line = (b"abcXYZ" * 25000)
         result = self.command("run", stdin=line + b"\n")
         self.assertTrue(result.stdout == b"300000 " + line * 2 + b"\n")
-        self.assertTextHelper(b"<rt_extend_whole>", self.command("build", "--asm").stdout)
+        self.assertIn(b"<rt_unique_extend_self>", self.command("build", "--asm").stdout)
 
     def test_static_whole_text_choices_and_copy(self):
         self.source("""
@@ -333,7 +333,55 @@ show() {
 show()
 """)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b'abc bc\n')
-        self.assertTextHelper(b"<rt_input_whole>", self.command("build", "--asm").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"<rt_unique_input_whole>",b"<rt_view_text_span>",b"<rt_drop_unique_whole_text>"):
+            self.assertIn(helper,listing)
+        for helper in (b"<rt_copy_whole_text>",b"<rt_drop_whole_text>",b"<rt_view_text_owned_whole>"):
+            self.assertNotIn(helper,listing)
+
+    def test_one_owner_spans_across_earlier_print_and_failure(self):
+        source="""
+noinline raw() {
+    first=read_line(stdin)
+    saved=first
+    print(first,saved[1:][1:],saved[:2])
+}
+noinline wide() {
+    first=utf16(read_line(stdin))
+    saved=first
+    print(first,saved[1:][2:],saved[:1])
+}
+raw()
+wide()
+"""
+        self.source(source)
+        for profile in ("v1","v3"):
+            flags=("--target="+profile,)
+            self.assertEqual(self.command("run",*flags,stdin="abcde\na😀b\n".encode()).stdout,
+                             "abcde cde ab\na😀b b a\n".encode())
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_view_text_span>",b"<rt_view_text_span16>",b"<rt_drop_unique_whole_text>"):
+                self.assertIn(helper,listing)
+            for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,listing)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+noinline check() {
+    first=utf16(read_line(stdin))
+    saved=first
+    print(first,saved[2:])
+    return 1
+}
+match check() {ok(x)=>print(x); err(e)=>print(e)}
+match check() {ok(x)=>print(x); err(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run",stdin="a😀b\nabc\n".encode()).stdout,
+                         b"InvalidEncoding\nabc c\n1\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span16>",listing)
+        self.assertNotIn(b"<rt_copy_whole_text>",listing)
 
     def test_owned_text_copy_paths_and_failed_replacement(self):
         self.source("""

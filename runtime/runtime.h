@@ -1073,6 +1073,7 @@ int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned ch
 int rt_unique_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_unique_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
+int rt_unique_extend_self(State *s, unsigned char **dst);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags);
 int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);
@@ -1164,6 +1165,7 @@ uint64_t rt_count_whole16(State *s, unsigned char *text, unsigned char *needle);
 uint64_t rt_contains_whole16(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
 int rt_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_unique_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix);
+int rt_unique_extend_self16(State *s, unsigned char **dst);
 int rt_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_unique_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);

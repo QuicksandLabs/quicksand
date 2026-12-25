@@ -1515,6 +1515,126 @@ static void close_linear_list_transfers(Program *p, Instance *i) {
     }
 }
 
+/* A whole-string owner may have an earlier direct read and a later
+ * immutable subview read through a temporary alias. Keep its single
+ * header alive until the last lexical view endpoint, not a retained
+ * header plus a borrowed span. The existing view layout proof still
+ * chooses the physical pointer/count representation. */
+typedef struct { int slot; Instruction *definition, *drop; } DeferredTextView;
+
+static bool direct_text_view_read(Instruction *op, int slot) {
+    return op->op == VIEW && op->a == slot && string(instruction_type(op->imm)) &&
+           op->dst > 0 && op->dst != slot && op->b > 0 && !op->c &&
+           op->b != slot && op->b+1 != slot && !op->contract;
+}
+
+static bool close_text_view_alias(Instance *i, Instruction **link, size_t *budget) {
+    Instruction *copy=*link;
+    if (copy->op != COPY || !string((Type)copy->imm) || text_view_type((Type)copy->imm) ||
+        copy->native || copy->target || copy->reasons || copy->pins || copy->resource ||
+        copy->inactive || copy->b || copy->c || copy->a <= i->arguments ||
+        copy->dst <= i->arguments || copy->a==copy->dst) return false;
+    int source=copy->a, alias=copy->dst;
+    Instruction *source_drop=NULL,*alias_drop=NULL;
+    Instruction *reads[64];
+    DeferredTextView views[32];
+    unsigned used=0,count=0;
+    for (Instruction *op=i->first;op && op!=copy;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (state_reads(op,alias) || state_defines(op,alias)) return false;
+    }
+    for (Instruction *op=copy->next;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->target || op->inactive || op->resource || op->pins || op->tail ||
+            op->profile != copy->profile) return false;
+        // This interval may contain unrelated scalar work and reads,
+        // but cannot mutate an allocation through any sibling alias.
+        switch (op->op) {
+        case COPY: case DROP: case CONSTANT: case TEXT: case TEXT16: case VIEW:
+        case CONVERT: case MATH: case COMPARE: case PRINT: case LENGTH: case CLONE:
+        case GET: case CHECK_INDEX: case FIND: case COUNT: break;
+        default: return false;
+        }
+        if (op->op == DROP && op->dst == alias) {
+            if (!count || !source_drop || op->reasons) return false;
+            alias_drop=op;
+            break;
+        }
+        if (op->op == DROP && op->dst == source) {
+            if (source_drop || op->reasons) return false;
+            source_drop=op;
+            continue;
+        }
+        if (state_reads(op,source) || state_defines(op,source)) {
+            if (source_drop || !native_alias_read(op,source) || state_defines(op,source)) return false;
+        }
+        bool view=direct_text_view_read(op,alias);
+        if (state_reads(op,alias) || state_defines(op,alias)) {
+            if (used == 64 || (!view && !native_alias_read(op,alias)) || state_defines(op,alias)) return false;
+            reads[used++]=op;
+        }
+        for (unsigned j=0;j<count;++j) {
+            DeferredTextView *v=&views[j];
+            if (op->op == DROP && op->dst == v->slot) {
+                if (v->drop || op->reasons) return false;
+                v->drop=op;
+            } else if (state_reads(op,v->slot) || state_defines(op,v->slot)) {
+                if (v->drop || state_defines(op,v->slot) ||
+                    (!native_alias_read(op,v->slot) && !direct_text_view_read(op,v->slot))) return false;
+                view |= direct_text_view_read(op,v->slot);
+            }
+        }
+        if (view) {
+            if (count == 32 || op->dst <= i->arguments || op->dst == source || op->dst == alias) return false;
+            views[count++]=(DeferredTextView){op->dst,op,NULL};
+        }
+    }
+    if (!alias_drop) return false;
+    // All derived spans must have one closed lexical generation and
+    // die before the alias. In particular, a copy/return of a view or
+    // a later reuse of its slot cannot escape this proof.
+    for (unsigned j=0;j<count;++j) {
+        DeferredTextView v=views[j];
+        if (!v.drop) return false;
+        bool inside=false;
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (!*budget) return false;
+            --*budget;
+            if (op==v.definition) {inside=true;continue;}
+            if (op==v.drop) {inside=false;continue;}
+            if (!inside && (state_reads(op,v.slot) || state_defines(op,v.slot))) return false;
+        }
+    }
+    bool ended=false;
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op==alias_drop) {ended=true;continue;}
+        if (ended && (state_reads(op,alias) || state_defines(op,alias))) return false;
+    }
+    for (unsigned j=0;j<used;++j) reads[j]->a=source;
+    *link=copy->next;
+    Instruction **at=link;
+    while (*at && *at!=source_drop) at=&(*at)->next;
+    if (!*at) fatal("lost text view owner death");
+    *at=source_drop->next;
+    alias_drop->dst=source;
+    return true;
+}
+
+static void close_text_view_aliases(Program *p, Instance *i) {
+    if (p->arch!=ARCH_AMD64 || p->coverage || p->testing || i->pointers ||
+        i->resources || i->needs_cleanup || i->pin_slots || i->has_handlers || i->external_variant ||
+        i->recursive) return;
+    size_t budget=250000;
+    for (Instruction **at=&i->first;*at && budget;) {
+        if (close_text_view_alias(i,at,&budget)) continue;
+        at=&(*at)->next;
+    }
+}
+
 /* A flattened concatenation reads a contiguous packet of headers.
  * Several fields may borrow the same original whole string. When the
  * last direct source read currently transfers the owner to a packet
@@ -1618,7 +1738,7 @@ static void close_join_argument_loans(Program *p, Instance *i) {
 typedef struct {
     Instruction *op;
     size_t target;
-    bool seen[2], transfer, discard, read_alias, rebind_source, rebind_alias;
+    bool seen[2], transfer, discard, read_alias, rebind_source, rebind_alias, self_grow, grow_move, grow_drop;
 } DeferredAliasNode;
 
 static void deferred_alias_enqueue(DeferredAliasNode *nodes, size_t count, size_t at, unsigned pending,
@@ -1696,6 +1816,23 @@ static bool defer_native_alias(Instance *i, Instruction *copy, size_t *budget) {
                 node->rebind_alias = op->dst == alias;
                 ++changes;
                 next = 0;
+            } else if (op->op == TEXT_EXTEND && string((Type)copy->imm) &&
+                       op->dst == op->a && ((op->dst == alias && op->b == source) ||
+                                           (op->dst == source && op->b == alias)) &&
+                       !(op->imm & ~(uint64_t)WIDE_TEXT) &&
+                       text_width((Type)copy->imm) == (op->imm & WIDE_TEXT ? 2 : 1) &&
+                       !op->c && !op->target && op->profile == copy->profile &&
+                       op->next && op->next->op == DROP && op->next->dst == op->b &&
+                       !op->next->target && !op->next->reasons && op->next->profile == copy->profile) {
+                // The suffix is the old contents of the destination
+                // itself, and the other name dies immediately. Resolve
+                // the destination owner before the fallible growth;
+                // the native self-extension kernel preserves the old
+                // length and remaps its source on successful growth.
+                node->self_grow = true;
+                node->grow_move = op->dst == alias;
+                ++changes;
+                next = 0;
             } else if (native_alias_read(op, alias) && !state_defines(op, source) && !state_defines(op, alias)) {
                 node->read_alias = true;
             } else if (native_alias_read(op, source) && !state_defines(op, alias) && !state_defines(op, source)) {
@@ -1710,16 +1847,29 @@ static bool defer_native_alias(Instance *i, Instruction *copy, size_t *budget) {
         if (node->target) deferred_alias_enqueue(nodes, count, node->target, pending, work, &tail);
     }
     if (!nodes[formation].seen[0] || !changes) return false;
-    for (pc = 1; pc <= count; ++pc)
+    for (pc = 1; pc <= count; ++pc) {
         if ((nodes[pc].transfer || nodes[pc].discard || nodes[pc].read_alias ||
-             nodes[pc].rebind_source || nodes[pc].rebind_alias) && nodes[pc].seen[0]) return false;
+             nodes[pc].rebind_source || nodes[pc].rebind_alias || nodes[pc].self_grow) && nodes[pc].seen[0]) return false;
+        if (nodes[pc].self_grow) nodes[pc+1].grow_drop = true;
+    }
     Instruction **link = &i->first;
     Instruction *last = NULL;
     for (pc = 1; pc <= count; ++pc) {
         DeferredAliasNode *node = &nodes[pc];
         Instruction *op = node->op;
         if (*link != op) fatal("deferred owner alias instruction inventory changed");
-        if (op == copy || node->discard) { *link = op->next; continue; }
+        if (op == copy || node->discard || node->grow_drop) { *link = op->next; continue; }
+        if (node->self_grow) {
+            if (node->grow_move) {
+                Instruction *move=allocate(sizeof(*move)), *drop=allocate(sizeof(*drop));
+                *move=*copy;
+                move->token=op->token;
+                move->next=drop;
+                *drop=(Instruction){.op=DROP,.dst=source,.token=op->token,.profile=op->profile,.next=op};
+                *link=move;
+            }
+            op->b=op->dst;
+        }
         if (node->transfer || node->rebind_source) {
             Instruction *move = allocate(sizeof(*move));
             *move = *copy;
@@ -2287,6 +2437,7 @@ static void prepare_instance(Program *program, Instance *i) {
         check_flow(i);
         collapse_native_read_aliases(program, i);
         close_linear_list_transfers(program, i);
+        close_text_view_aliases(program, i);
         close_join_argument_loans(program, i);
         defer_native_owner_aliases(program, i);
     }
