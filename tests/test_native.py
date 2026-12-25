@@ -4737,9 +4737,10 @@ scan(5, 2)
 """)
         self.assertEqual(self.command("run").stdout, b'[1, 2, 3, 4, 5] [99, 3, 4, 5, 7]\n[1, 2, 3, 8]\n[1, 2, 3, 4, 5] [99, 4, 5, 7]\n[1, 2, 3, 8]\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_new_slice>", asm)
-        self.assertIn(b"<rt_set_slice>", asm)
-        self.assertNotIn(b"<rt_view_words>", asm)
+        self.assertIn(b"<rt_new_unique_packed>", asm)
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        for name in (b"rt_new_slice", b"rt_copy_slice", b"rt_move_view_slice", b"rt_set_slice", b"rt_view_words"):
+            self.assertNotIn(b"<"+name+b">", asm)
 
     def test_scalar_list_search_uses_typed_cells_and_signed_strides(self):
         self.source("""
@@ -5248,7 +5249,41 @@ for i in 1..4 {
 }
 print(other)
 """, '[0, 1, 2, 3, 1, 2, 3, 4]\n2\n[1, 2, 1, 3, 4]\n')
-        self.assertNotIn(b"cached length", self.command("lower").stdout)
+        self.assertIn(b"cached length", self.command("lower").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_move_view_slice>",listing)
+        self.assertNotIn(b"<rt_view_slice>",listing)
+
+    def test_self_slice_rebind_moves_full_range_and_copies_partial_range(self):
+        self.source("""
+noinline scan(int n) heap(48KiB) {
+    xs=[i for i in 1..n]
+    for i in 1..5 { xs=xs[:] }
+    print(xs.len(),xs[0],xs[-1])
+}
+scan(8192)
+""")
+        self.assertEqual(self.command("run").stdout,b"8192 1 8192\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_move_unique_packed>",listing)
+        self.assertNotIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_move_view_slice>",listing)
+        self.source("""
+noinline scan(int n,int lo) {
+    xs=[i for i in 1..n]
+    for i in 1..2 { xs=xs[lo:] }
+    xs.append(99)
+    print(xs)
+}
+scan(8,2)
+scan(3,5)
+""")
+        self.assertEqual(self.command("run").stdout,b"[5, 6, 7, 8, 99]\n[99]\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertIn(b"<rt_move_unique_packed>",listing)
+        self.assertNotIn(b"<rt_move_view_slice>",listing)
 
     def test_checked_conversion_failure_order(self):
         self.output("""

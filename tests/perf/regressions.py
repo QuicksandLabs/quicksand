@@ -1871,6 +1871,30 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17-(2+i%2))], [j%7 for j in range(i%8+2,i%8+18-(2+i%2))])])}\n".encode()),
+        "native-scalar-self-range-move": Case(f"""
+scan(int n) {{
+    values=[i for i in 1..64]
+    int64 total=0
+    for i in 1..n {{
+        values=values[:]
+        total+=(int64)values[i%64]
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{(loops//64)*2080 + (loops%64)*((loops%64)+3)//2}\n".encode()),
+        "native-scalar-alias-range-rebind": Case(f"""
+noinline scan(int seed) {{
+    xs=[seed,seed+1,seed+2,seed+3]
+    v=xs
+    v=v[1:]
+    v[0]=99
+    return (int64)xs[0]+(int64)v.sum()
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=scan(i) }}
+print(total)
+""", f"{3*loops*(loops+1)//2 + 104*loops}\n".encode()),
         "scalar-list-extend-sort": Case(f"""
 scan(int n) {{
     values = [64-i for i in 1..64]

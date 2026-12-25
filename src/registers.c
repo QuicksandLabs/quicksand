@@ -7549,14 +7549,15 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
             inline_call(op) || (op->op == LABEL && loop_directive(op->target))) { *valid = false; return NULL; }
         if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm)) || !roots[op->a]) continue;
         int src = text_origin_root(groups, op->a), dst = text_origin_root(groups, op->dst);
-        if (op->dst <= fn->arguments || (!nested_allowed && roots[op->dst]) || src == dst ||
-            (plans[dst].view && plans[dst].source != src)) {
+        if (op->dst <= fn->arguments || (!nested_allowed && roots[op->dst]) ||
+            (!nested_allowed && src == dst) || (plans[dst].view && plans[dst].source != src)) {
             *valid = false; return NULL;
         }
         nested |= roots[op->dst];
         ++formations[dst];
         if (!plans[dst].view) {
-            plans[dst] = (CellSlice){.view = op, .source = src, .position = pc, .last = pc};
+            plans[dst] = (CellSlice){.view = op, .source = src, .position = pc, .last = pc,
+                                      .copy = src == dst};
             selected[count++] = dst;
         }
         text_origin_mark(groups, op->dst);
@@ -7581,6 +7582,11 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
         for (size_t k = 0; k < count; ++k) {
             int j = selected[k], source = plans[j].source;
             CellSlice *plan = &plans[j];
+            // Rebinding an owning list from its own range must preserve a
+            // single owning layout across every generation and backedge.
+            // Materialize the selected range before replacing the old
+            // owner; no retained subview or runtime discriminator.
+            if (source == j) { anchors[j] = j; continue; }
             if (formations[j] != 1 || (plans[source].view && !anchors[source])) {
                 *valid = false;
                 return NULL;
@@ -7777,6 +7783,69 @@ static bool native_projected_row_cell(Instruction *op) {
     return true;
 }
 
+/* An initial read-only scalar alias consumed solely by a slice is not
+ * a second owning value. Forward the source before representation
+ * groups are formed, so a later rebinding of that local can have an
+ * independently owning layout. The source must survive the entire
+ * unbranched setup; no handler may observe the eliminated binding. */
+static void forward_scalar_slice_aliases(Instance *fn, size_t budget) {
+    if (fn->has_handlers || fn->tail_loop || fn->tail_slots || fn->directives) return;
+    size_t n=0;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        ++n;
+        if (op->op==LABEL) op->target->position=n;
+    }
+    if (!n || n>budget) return;
+    Instruction **ops=allocate((n+1)*sizeof(*ops));
+    bool *defined=allocate((size_t)fn->slots);
+    int *rewind=allocate((n+1)*sizeof(*rewind));
+    size_t i=0;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        ops[++i]=op;
+        if (op->target && op->op!=LABEL && op->target->position<i)
+            rewind[op->target->position]=(int)i;
+    }
+    text_loan_rewinds(rewind,(int)n);
+    Instruction **link=&fn->first;
+    for (i=1;i<=n;++i) {
+        Instruction *copy=ops[i];
+        if (!copy) continue;
+        if (copy->op==IF_TAG || copy->op==IF_REASON || copy->op>=KEEP_ALIVE) {
+            link=&copy->next; continue;
+        }
+        bool first=copy->dst>fn->arguments && copy->dst<fn->slots && !defined[copy->dst];
+        for(int j=copy->dst;j>0 && j<fn->slots && j-copy->dst<instruction_output_slots(copy);++j)
+            defined[j]=true;
+        if (!first || !cell_source_copy(copy) || !scalar_list_type((Type)copy->imm) ||
+            packed_owner_transfer(copy) || copy->native || copy->target || copy->reasons ||
+            copy->pins || copy->resource || copy->inactive || rewind[i]>=(int)i ||
+            copy->a==copy->dst) { link=&copy->next; continue; }
+        int alias=copy->dst, source=copy->a;
+        size_t j=i+1;
+        for (;j<=n && j-i<=32;++j) {
+            Instruction *q=ops[j];
+            if (q->op==VIEW) break;
+            if (!(q->op==CONSTANT || q->op==COPY || q->op==MATH || q->op==CONVERT) ||
+                (q->op!=CONSTANT && !abi_scalar(instruction_type(q->imm))) || q->target || q->reasons ||
+                q->pins || q->resource || q->inactive || q->profile!=copy->profile ||
+                q->dst==source || q->dst==alias || q->a==alias || q->b==alias || q->c==alias) break;
+        }
+        if (j>=n || j-i>32 || ops[j]->op!=VIEW) { link=&copy->next; continue; }
+        Instruction *view=ops[j], *drop=ops[j+1];
+        if (view->a!=alias || view->dst==alias || view->dst==source ||
+            !scalar_list_type(instruction_type(view->imm)) || view->target ||
+            view->pins || view->resource || view->inactive || view->profile!=copy->profile ||
+            drop->op!=DROP || drop->dst!=alias || drop->target || drop->reasons ||
+            drop->pins || drop->inactive || drop->profile!=copy->profile) { link=&copy->next; continue; }
+        if (*link!=copy) fatal("lost scalar slice alias formation");
+        *link=copy->next;
+        view->a=source;
+        view->next=drop->next;
+        if (fn->last==drop) fn->last=view;
+        ops[j+1]=NULL;
+    }
+}
+
 static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget) {
     bool found = false, row_cells = false;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -7797,6 +7866,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
     if (!found) return true;
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->function->inlining == INLINE_CALL || fn->external_imports || fn->external_variant) return false;
+    if (slices_only) forward_scalar_slice_aliases(fn,(size_t)budget*16);
     if (row_cells)
         for (Instruction *op = fn->first; op; op = op->next)
             if (op->op == PIN || op->op == UNPIN || inline_call(op) ||
@@ -7943,6 +8013,38 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
                     op->slice_plan = plan->copy ? SLICE_COPY : SLICE_BORROW;
             }
     if (alias_drops) apply_text_owner_drops(fn,alias_drops,operations,false);
+    if (slices_only && slices) {
+        bool *heap=allocate((size_t)fn->slots), *blocked=allocate((size_t)fn->slots);
+        for (Instruction *op=fn->first;op;op=op->next) {
+            if (!op->dst || (op->op!=NEW_LIST && op->op!=ARRAY_STORAGE && !cell_source_copy(op))) continue;
+            int root=text_origin_root(groups,op->dst);
+            if (op->op==NEW_LIST && scalar_list_type(instruction_type(op->imm))) heap[root]=true;
+            if (op->op==ARRAY_STORAGE || (cell_source_copy(op) && !packed_owner_transfer(op)))
+                blocked[root]=true;
+        }
+        // A complete range of a dead heap owner is the same value. For
+        // a self-rebound owning group, move rather than allocate/copy the
+        // entire payload. Only select after all loans' drops were placed.
+        for (Instruction *op=fn->first;op;op=op->next) {
+            if (op->op!=VIEW || op->slice_plan!=SLICE_COPY ||
+                (op->imm & (OMIT_START|OMIT_END))!=(OMIT_START|OMIT_END)) continue;
+            int root=text_origin_root(groups,op->dst);
+            if (root!=text_origin_root(groups,op->a) || !heap[root] || blocked[root] ||
+                op->pins || op->inactive || op->resource ||
+                (op->reasons & ~((1u<<P_INDEX)|(1u<<E_MEMORY)))) continue;
+            Instruction *drop=op->next;
+            if (op->a!=op->dst && (!drop || drop->op!=DROP || drop->dst!=op->a ||
+                drop->target || drop->reasons || drop->inactive || drop->pins || drop->profile!=op->profile)) continue;
+            op->op=COPY;
+            op->imm=instruction_type(op->imm);
+            op->b=op->c=0;
+            op->target=NULL;
+            op->discharged|=op->reasons;
+            op->reasons=0;
+            op->native=false;
+            op->slice_plan=SLICE_LEGACY;
+        }
+    }
     return true;
 }
 
