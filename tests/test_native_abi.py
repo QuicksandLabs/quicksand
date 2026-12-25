@@ -786,8 +786,8 @@ print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
         self.assertIn(b"<rt_unique_transcode_native>",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
         self.assertNotIn(b"<rt_lines_view_list16>",asm)
-        # A second, dynamically allocated definition must disqualify the
-        # entire source component, even on the branch containing a literal.
+        # Static and owned definitions take separately verified native
+        # continuations; the literal branch never becomes a heap owner.
         self.source("""
 tainted str text="xa,b,cy"
 if read_int(stdin)>0 { text=read_line(stdin) }
@@ -799,8 +799,63 @@ print(parts.len(),parts[0],parts[-1])
         self.assertEqual(self.command("run",stdin=b"1\nxp,q,ry\n1\n").stdout,b"3 p r\n")
         self.assertEqual(self.command("run",stdin=b"0\n1\n").stdout,b"3 a c\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertNotIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertIn(b"<rt_split_unique_view_list_span",asm)
         self.assertNotIn(b"<rt_split_view_list_span_borrowed",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_drop_view_list>",asm)
+        self.assertNotIn(b"<rt_copy_whole_text>",asm)
+
+    def test_mixed_static_and_owned_wide_piece_continuations(self):
+        self.source(r"""
+noinline run() {
+    tainted utf16 text=utf16("x😀\u{0085}by")
+    if read_int(stdin)>0 {text=utf16(read_line(stdin))}
+    n=read_int(stdin)
+    view=text[n:-1]
+    parts=view.lines()
+    print(parts.len(),parts[0],parts[-1],view.len())
+    return 1
+}
+match run() {ok(v)=>print(v);err(e)=>print(e)}
+match run() {ok(v)=>print(v);err(e)=>print(e)}
+match run() {ok(v)=>print(v);err(e)=>print(e)}
+""")
+        data="0\n1\n1\nxA\u0085By\n1\n0\n2\n".encode()
+        expected="2 😀 b 4\n1\n2 A B 3\n1\nInvalidEncoding\n".encode()
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=data).stdout,expected)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_lines_unique_view_list_span16>",b"<rt_view_text_span16>",b"<rt_drop_unique_whole_text>"):
+                self.assertIn(helper,listing)
+            for helper in (b"<rt_get_view_list>",b"<rt_drop_view_list>",b"<rt_copy_whole_text>",b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,listing)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+noinline run(bool dynamic) heap(0) {
+    mut tainted str text="abcd"
+    if dynamic {text=read_line(stdin)}
+    let view=text[1:]
+    return view.len()
+}
+match run(false) {ok(v)=>print(v);err(e)=>print(e)}
+match run(true) {ok(v)=>print(v);err(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run",stdin=b"hello\n").stdout,b"3\nOutOfMemory\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span>",listing)
+        self.assertIn(b"<rt_unique_input_whole>",listing)
+        self.assertNotIn(b"<rt_copy_whole_text>",listing)
+        (self.work/"main").unlink(missing_ok=True)
+        self.reject("""
+tainted str text="abc"
+if read_int(stdin)>0 {text=read_line(stdin)}
+view=text[1:]
+text=read_line(stdin)
+print(view)
+""","cannot be used after its source")
 
     def test_nested_dynamic_spans_keep_source_live_and_bound_delimiters(self):
         for encoding, conversion, delimiter, width, total in (

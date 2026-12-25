@@ -118,4 +118,37 @@ static void independent_rebind(void) {
     for (unsigned j=0;j<4;++j) assert(objects[j]->references==51+j);
 }
 
-int main(void) {single_source();two_sources();independent_rebind();return 0;}
+/* A source-level branch chooses literal or fresh text. The native
+ * continuations have the same pointer/count observations, but only the
+ * owned lane has an owner to destroy. The piece array is a separate
+ * native allocation, regardless of which lane created it. */
+static void static_or_owned_lane(void) {
+    _Alignas(Allocation) unsigned char storage[2][sizeof(Allocation)+32]={{0}};
+    for (unsigned j=0;j<2;++j) {
+        objects[j]=(Allocation *)(void *)storage[j];
+        objects[j]->references=61+j;
+        released[j]=0;
+    }
+    static const unsigned char literal[]="ab";
+    unsigned char *owner=NULL;
+    bool dynamic=(nondet_unsigned()&1)!=0;
+    bool failed=(nondet_unsigned()&1)!=0;
+    const unsigned char *view;
+    if (dynamic) {
+        owner=objects[0]->data;
+        owner[TEXT_PREFIX]='c';owner[TEXT_PREFIX+1]='d';
+        view=owner+TEXT_PREFIX+1;
+    } else view=literal+1;
+    PackedList pieces={objects[1],1};
+    TextBytes *cell=(TextBytes *)(void *)objects[1]->data;
+    *cell=(TextBytes){(uintptr_t)view,1};
+    TextBytes span=*cell;
+    rt_drop_unique_packed(&pieces);
+    assert(!released[0] && released[1]==1);
+    if (!failed) assert(span.length==1 && *(const unsigned char *)span.address==(dynamic?'d':'b'));
+    if (dynamic) rt_drop_unique_whole_text(&owner);
+    assert(!owner && released[0]==dynamic && released[1]==1);
+    assert(objects[0]->references==61 && objects[1]->references==62);
+}
+
+int main(void) {single_source();two_sources();independent_rebind();static_or_owned_lane();return 0;}

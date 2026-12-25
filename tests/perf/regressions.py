@@ -93,6 +93,18 @@ int64 err panic run(int n) {
 }
 print(run(read_int(stdin)))
 """, f"{sum(3*len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-mixed-origin-pieces": Case(f"""
+noinline work(int n,bool dynamic) {{
+    mut str text="xa,b,cy"
+    if dynamic {{text=str(n)+",b,cx"}}
+    let view=text[1:-1]
+    let pieces=view.split(",")
+    return pieces.len()+pieces[0].len()+pieces[-1].len()
+}}
+int64 total=0
+for i in 1..{loops} {{total+=work(i,i%2==0)}}
+print(total)
+""", f"{sum(5 if j%2 else 4+max(0,len(str(j))-1) for j in range(1,loops+1))}\n".encode(), b""),
         "native-piece-rebind-origins": Case("""
 noinline work(int i) {
     source=str(i)+",x"

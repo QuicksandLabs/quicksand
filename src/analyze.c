@@ -1983,6 +1983,30 @@ static void defer_native_owner_aliases(Program *p, Instance *i) {
     }
 }
 
+enum { LANE_TEXT_VIEW=1, LANE_TEXT_PIECES=2 };
+
+/* Local immutable views and arrays of pieces follow their backing
+ * source's statically selected continuation. Their representation
+ * is not an owning state, so track them separately from whole headers.
+ * Any escape or lifetime across a lane transition is rejected below. */
+static unsigned lane_text_derivation(Instruction *op, unsigned source) {
+    if (!op->a || !op->dst || instruction_output_slots(op)!=1 || op->contract || path_indices(op)) return 0;
+    if (op->op==COPY && source && !op->b && !op->c && !op->target && !op->reasons) {
+        if (source==LANE_TEXT_VIEW && string((Type)op->imm)) return LANE_TEXT_VIEW;
+        if (source==LANE_TEXT_PIECES && text_piece_result_type((Type)op->imm)) return LANE_TEXT_PIECES;
+    }
+    if (op->op==VIEW && source!=LANE_TEXT_PIECES && string(instruction_type(op->imm)) && !op->c)
+        return LANE_TEXT_VIEW;
+    if (op->op==STRING_OP && source!=LANE_TEXT_PIECES && string((Type)(op->imm>>8))) {
+        unsigned method=op->imm&255;
+        if (method==SPLIT || method==LINES) return LANE_TEXT_PIECES;
+        if (method>=STRIP && method<=RSTRIP) return LANE_TEXT_VIEW;
+    }
+    if (op->op==GET && source==LANE_TEXT_PIECES && (instruction_type(op->imm)&LIST) &&
+        string(element(instruction_type(op->imm))) && !op->c) return LANE_TEXT_VIEW;
+    return 0;
+}
+
 static void state_enqueue(TextStateNode *nodes, size_t count, size_t pc, unsigned state,
                           size_t *queue, size_t *tail) {
     if (!pc || pc > count || nodes[pc].reachable[state]) return;
@@ -1996,11 +2020,11 @@ static void state_enqueue(TextStateNode *nodes, size_t count, size_t pc, unsigne
  * proved dead at each layout-changing assignment. Repeating this
  * transaction builds a bounded product of independent origins. */
 static bool specialize_text_owner_states(Program *p, Instance *i) {
-    if (p->arch != ARCH_AMD64 || !p->has_native_managed_outcomes ||
+    if (p->arch != ARCH_AMD64 ||
         i->pointers || i->directives || i->pin_slots || i->has_handlers || i->external_imports ||
         i->external_variant || i->function->inlining == INLINE_CALL || i->recursive) return false;
     size_t count = 0, budget = 5000000;
-    bool typed_catch = false;
+    bool typed_catch = false, local_view=false;
     for (Instruction *op = i->first; op; op = op->next) {
         ++count;
         if (op->pins || op->tail || op->dispatch || op->contract || op->inactive ||
@@ -2010,8 +2034,12 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
             op->op == TASK_SPAWN || op->op == THREAD_JOIN || op->op == TASK_AWAIT || (op->op == LABEL && (loop_directive(op->target) || op->target->resume || op->imm)) ||
             (op->op == JUMP && op->imm) || (op->op == FAIL && typed_outcome_payload(op))) return false;
         typed_catch |= op->op == CATCH && managed_outcome_payload(typed_outcome_payload(op));
+        local_view |= lane_text_derivation(op,0)!=0;
     }
-    if (!typed_catch || !count || count > 2048) return false;
+    bool ordinary=!typed_catch;
+    if (!count || count>2048 || (typed_catch && !p->has_native_managed_outcomes) ||
+        (ordinary && (!local_view || p->coverage || p->testing || i->resources || i->needs_cleanup || count>256)))
+        return false;
     size_t slots = (size_t)i->slots;
     uint8_t *modes = allocate(slots), *fixed = allocate(slots);
     TextStateNode *nodes = allocate((count + 1) * sizeof(*nodes));
@@ -2109,19 +2137,27 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
     // Other independently rebound origins are left in their own slots
     // for a subsequent bounded product specialization.
     map[primary] = 1; ++mapped;
+    uint8_t *derived=allocate(slots);
+    unsigned derived_count=0;
     do {
         changed = false;
         for (pc = 1; pc <= count; ++pc) {
             if (!budget--) return false;
             Instruction *op = nodes[pc].original;
-            if (op->op != COPY || !op->dst || !op->a || instruction_output_slots(op) != 1 ||
-                !state_copy_leaf(op,0) || !map[op->a] || map[op->dst]) continue;
-            if (modes[op->dst] != ORIGIN_MIXED || direct[op->dst] ||
-                mapped == 32 || i->slots + mapped >= MAX_SLOTS) return false;
-            map[op->dst] = 1; ++mapped;
-            changed = true;
+            if (!op->dst || !op->a || instruction_output_slots(op)!=1 ||
+                !map[op->a] || map[op->dst]) continue;
+            unsigned kind=lane_text_derivation(op,derived[op->a]);
+            bool whole=op->op==COPY && state_copy_leaf(op,0) && !derived[op->a];
+            if (!kind && !whole) continue;
+            if ((whole && (modes[op->dst]!=ORIGIN_MIXED || direct[op->dst])) ||
+                op->dst<=i->arguments || mapped==32 || i->slots+mapped>=MAX_SLOTS) return false;
+            map[op->dst]=1; ++mapped;
+            derived[op->dst]=(uint8_t)kind;
+            derived_count+=kind!=0;
+            changed=true;
         }
     } while (changed);
+    if (ordinary && !derived_count) return false;
     // Keep an interpolation/join's staged packet contiguous in both
     // lanes. Nonmixed packet cells are private staging slots, not
     // additional ownership roots. Prove them dead at each transition.
@@ -2179,17 +2215,26 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
         for (int k = 0; k < mapped; ++k) {
             int j = ids[k];
             if (!budget--) return false;
-            if (state_defines(op,j) && (op->dst != j || instruction_output_slots(op) != 1 ||
-                (j != primary && (!state_copy_leaf(op,0) || (!packet[j] && !map[op->a]))))) return false;
+            if (state_defines(op,j)) {
+                if (op->dst!=j || instruction_output_slots(op)!=1) return false;
+                if (j!=primary) {
+                    if (derived[j]) {
+                        if (!op->a || !map[op->a] || lane_text_derivation(op,derived[op->a])!=derived[j]) return false;
+                    } else if (!state_copy_leaf(op,0) || (!packet[j] && !map[op->a])) return false;
+                }
+            }
             if (state_reads(op,j)) {
-                // A derived view, escaping call or returned mixed value
-                // needs its own continuation/lifetime proof. This lane
-                // transaction only admits ordinary reads and operations
-                // that construct an independent result.
-                if (op->op == COPY && !state_copy_leaf(op,0)) return false;
-                if (op->op != COPY && op->op != PRINT && op->op != LENGTH && op->op != GET &&
-                    op->op != CHECK_INDEX && op->op != COMPARE && op->op != COUNT && op->op != PARSE_INT &&
-                    !native_owned_text_source(op)) return false;
+                // A derived cell must remain in this same closed lane.
+                // Escape, unproved call, or a returned mixed value still
+                // requires a separate continuation/lifetime proof.
+                bool local_derivation=op->a==j && op->dst && map[op->dst] && derived[op->dst] &&
+                                      lane_text_derivation(op,derived[j])==derived[op->dst];
+                bool piece_join=derived[j]==LANE_TEXT_PIECES && op->a==j && op->op==STRING_OP &&
+                                (op->imm&255)==JOIN;
+                if (op->op==COPY && !state_copy_leaf(op,0) && !local_derivation) return false;
+                if (op->op!=COPY && op->op!=PRINT && op->op!=LENGTH && op->op!=GET &&
+                    op->op!=CHECK_INDEX && op->op!=COMPARE && op->op!=COUNT && op->op!=PARSE_INT &&
+                    !native_owned_text_source(op) && !local_derivation && !piece_join) return false;
                 int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
                          op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
                 int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
@@ -2244,7 +2289,7 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
              op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) && nodes[pc].reachable[1])
             return false;
     }
-    if (!tail || tail > count * 2 || tail <= count/2) return false;
+    if (!tail || tail > count * 2 || tail <= count/2 || (ordinary && tail>count+96)) return false;
     bool changed_lane = false;
     for (pc = 1; pc <= count; ++pc) changed_lane |= nodes[pc].reachable[1];
     if (!changed_lane) return false;
