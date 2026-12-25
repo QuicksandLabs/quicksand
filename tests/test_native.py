@@ -1885,7 +1885,47 @@ extend_other(0,1)
 extend_other(1,1)
 """)
         self.assertEqual(self.command("run").stdout,b"[[1, 2, 3, 4], [3, 4]]\n[[1, 2], [3, 4, 3, 4]]\n")
-        self.assertNotIn(b"<rt_extend_nested_scalar_self>",self.command("build","--asm").stdout)
+        asm=self.command("build","--asm").stdout
+        self.assertNotIn(b"<rt_extend_nested_scalar_self>",asm)
+        self.assertNotIn(b"<rt_extend_nested_scalar_span>",asm)
+
+    def test_native_nested_scalar_disjoint_extension(self):
+        for ty, values, expected in (
+            *((ty, "1,2,3,4", "[[1, 2, 3, 4], [3, 4, 1, 2, 3, 4]]")
+              for ty in ("int8","uint8","int16","uint16","int","uint32","int64","uint64")),
+            *((ty, "1.25,2.5,3.75,4.5", "[[1.25, 2.5, 3.75, 4.5], [3.75, 4.5, 1.25, 2.5, 3.75, 4.5]]")
+              for ty in ("float","double")),
+            ("bool", "true,false,true,true", "[[true, false, true, true], [true, true, true, false, true, true]]"),
+        ):
+            a,b,c,d=values.split(",")
+            self.source(f"""
+list(list({ty})) xs=[[{a},{b}],[{c},{d}]]
+first=0
+second=1
+xs[first].extend(xs[second])
+xs[-1].extend(xs[-2])
+print(xs)
+""")
+            for target in ("v1","v3"):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run","--no-cache",*flags).stdout,(expected+"\n").encode())
+                self.assertEqual(self.command("run",*flags).stdout,(expected+"\n").encode())
+                asm=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_extend_nested_scalar_span>",asm)
+                self.assertNotIn(b"<rt_list_path>",asm)
+                self.assertNotIn(b"<rt_extend>",asm)
+        self.source("""
+list(list(int)) xs=[[],[3,4]]
+xs[1].extend(xs[0])
+xs[0].extend(xs[1])
+print(xs)
+""")
+        self.assertEqual(self.command("run").stdout,b"[[3, 4], [3, 4]]\n")
+        self.assertIn(b"<rt_extend_nested_scalar_span>",self.command("build","--asm").stdout)
+        for expr in ("xs[2].extend(xs[0])", "xs[0].extend(xs[2])", "xs[-3].extend(xs[-1])"):
+            self.source("xs=[[1,2],[3,4]]\n"+expr+"\nprint(xs)\n")
+            self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+            self.assertNotIn(b"<rt_list_path>",self.command("build","--asm").stdout)
 
     def test_native_nested_child_independent_snapshot(self):
         self.source("""

@@ -10621,7 +10621,8 @@ static bool nested_fresh_chain(NestedItemUse *items, int slot, Instruction *cons
 
 /* An index's single-definition copy chain resolves to a stable scalar
  * origin. Distinct constants can also be equal without shared slots.
- * No runtime alias comparison is needed for a self-extension. */
+ * Equal origins select self-extension. Distinct constants in the same
+ * index coordinate system select a disjoint child span. */
 static int nested_index_origin(Instance *fn, const HeaderUse *uses, int slot, int before) {
     for (int steps = 0; steps < fn->slots && slot > 0 && slot < fn->slots; ++steps) {
         const HeaderUse *use = &uses[slot];
@@ -10635,7 +10636,7 @@ static int nested_index_origin(Instance *fn, const HeaderUse *uses, int slot, in
     return 0;
 }
 
-static bool nested_path_self_extension(Instance *fn, const HeaderUse *indices, NestedItemUse *item,
+static unsigned nested_path_extension_plan(Instance *fn, const HeaderUse *indices, NestedItemUse *item,
                                        Instruction *extend) {
     Instruction *get = item->producer;
     if (!indices || item->blocked || !get || get->op != GET || item->last_read != extend ||
@@ -10643,13 +10644,19 @@ static bool nested_path_self_extension(Instance *fn, const HeaderUse *indices, N
         get->dst != extend->a || get->a != extend->dst ||
         element(instruction_type(get->imm)) != instruction_type(extend->imm) ||
         !!(get->imm & RELATIVE) != !!((extend->imm >> 40) & 1) ||
-        !nested_clean_drop(extend->next, get->dst, extend)) return false;
+        !nested_clean_drop(extend->next, get->dst, extend)) return NESTED_EXTENSION_NONE;
     int a = nested_index_origin(fn, indices, get->b, item->born);
     int b = nested_index_origin(fn, indices, extend->c, item->last);
-    if (a && a == b) return true;
+    if (a && a == b) return NESTED_EXTENSION_SELF;
     uint64_t first, second;
-    return header_index_constant(indices, fn->slots, get->b, item->born, &first) &&
-           header_index_constant(indices, fn->slots, extend->c, item->last, &second) && first == second;
+    if (!header_index_constant(indices, fn->slots, get->b, item->born, &first) ||
+        !header_index_constant(indices, fn->slots, extend->c, item->last, &second))
+        return NESTED_EXTENSION_NONE;
+    /* On the checked path both absolute indices, or both end-relative
+     * indices, are valid; their logical positions differ iff the
+     * original constants differ. The outer length cannot change
+     * while the short-lived child read is live. */
+    return first == second ? NESTED_EXTENSION_SELF : NESTED_EXTENSION_DISJOINT;
 }
 
 /* A nested child view borrows the actual outer owner, not a temporary
@@ -10727,7 +10734,7 @@ static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse
     if (item->last <= item->born) return nested_clean_drop(get->next, get->dst, get);
     bool extend = item->last_read->op == EXTEND && nested_scalar_path(item->last_read);
     bool snapshot = item->last_read->op == VIEW;
-    if (extend && !nested_path_self_extension(fn, indices, item, item->last_read)) return false;
+    if (extend && !nested_path_extension_plan(fn, indices, item, item->last_read)) return false;
     if (snapshot && (!child_snapshots || child_snapshots[item->last_read->dst] != item->last_read)) return false;
     bool take = !extend && !snapshot && !(borrowed && borrowed[get->a]) &&
                 nested_clean_drop(get->next, get->a, get) &&
@@ -11036,7 +11043,8 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         int source = nested_list_store_operand(op);
         if (source > fn->arguments && nested_fresh_chain(items, source, op)) continue;
         if (nested_scalar_path(op) && op->dst > fn->arguments &&
-            (op->op != EXTEND || nested_path_self_extension(fn, indices, &items[op->a], op))) {
+            (op->op != EXTEND || (op->nested_extension_plan =
+                nested_path_extension_plan(fn, indices, &items[op->a], op)))) {
             int root = text_origin_root(groups, op->dst);
             Type outer = instruction_type(op->imm) + LIST_LEVEL;
             if (types[root] && types[root] != outer) groups[root].blocked = true;

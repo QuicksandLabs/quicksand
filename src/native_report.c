@@ -592,7 +592,9 @@ void native_report(Program *p, Instance *i) {
                    "native nested scalar list print";
         if (nested_scalar_path(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
             name = op->op == SET ? (op->imm & STREAM_STORE ? "movnti, sfence through 1 native nested scalar cell" :
-                   "set native nested scalar cell") : op->op == EXTEND ? "extend native nested scalar cell from itself" :
+                   "set native nested scalar cell") : op->op == EXTEND ? (op->nested_extension_plan == NESTED_EXTENSION_DISJOINT ?
+                   "extend native nested scalar cell from statically disjoint child span" :
+                   "extend native nested scalar cell from itself") :
                    "append native nested scalar cell";
         if (nested_list_store_operand(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
             name = op->op == SET ? "replace native nested scalar-list owner" :

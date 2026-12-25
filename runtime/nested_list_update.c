@@ -71,6 +71,19 @@ int rt_extend_nested_scalar_self(State *s, PackedList *list, uint64_t index, uin
     return OK;
 }
 
+/* The caller has proved the source span is a different child. Growth
+ * may relocate the selected destination but cannot invalidate the
+ * source. Commit the destination home only after successful reserve. */
+int rt_extend_nested_scalar_span(State *s, PackedList *list, const unsigned char *data,
+                                 size_t count, uint64_t index, uint64_t flags) {
+    NestedCell *cell = nested_scalar_child(list, index, flags);
+    if (!cell) return failure(s, P_INDEX);
+    PackedList child = {cell->allocation, cell->length};
+    if (rt_extend_unique_packed_span(s, &child, data, count, instruction_type(flags))) return ERROR;
+    *cell = (NestedCell){child.allocation, child.length};
+    return OK;
+}
+
 int rt_set_nested_list(State *s, PackedList *list, PackedList *source, uint64_t index, unsigned flags) {
     uint32_t position;
     if (!scalar_mutation_index((uint32_t)list->length, index, flags & RELATIVE, false, &position))

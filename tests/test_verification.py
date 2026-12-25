@@ -375,7 +375,10 @@ class Verification(unittest.TestCase):
                 self.assertIn("--unsigned-overflow-check",command)
             nested_update = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/nested_list_update.c"]
             nested_path = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/nested_scalar_path.c"]
-            self.assertEqual(len(nested_path), 3)
+            self.assertEqual(len(nested_path), 4)
+            for mode, command in enumerate(nested_path):
+                self.assertIn(f"NESTED_PATH_PUSH={mode}", command)
+                self.assertIn("--unsigned-overflow-check", command)
             self.assertEqual(len(nested_update), 6)
             for mode, command in enumerate(nested_update):
                 self.assertIn(f"NESTED_UPDATE_MODE={mode}", command)

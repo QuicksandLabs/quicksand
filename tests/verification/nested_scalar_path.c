@@ -46,6 +46,18 @@ int rt_extend_unique_packed_list(State *s, PackedList *home, const PackedList *s
     return OK;
 }
 
+/* A distinct child span stays live after a relocating reserve; only the
+ * destination handle can change, and failure leaves both unchanged. */
+int rt_extend_unique_packed_span(State *s, PackedList *home, const unsigned char *data,
+                                 size_t count, Type type) {
+    assert(++calls == 1 && home->allocation == child(selected));
+    assert(home->length == 2 && data == child(1-selected)->data && count == 2 && type == (LIST | U32));
+    if (refuse) return failure(s, E_MEMORY);
+    home->allocation = (Allocation *)(void *)grown_mem;
+    home->length = 4;
+    return OK;
+}
+
 static bool valid_index(int64_t index, bool relative, unsigned length) {
     return relative ? index < 0 && index >= -(int64_t)length :
                       index >= 0 && (uint64_t)index < length;
@@ -72,6 +84,8 @@ int main(void) {
 #if NESTED_PATH_PUSH
 #if NESTED_PATH_PUSH == 2
     result = rt_extend_nested_scalar_self(NULL,&list,args[0],flags);
+#elif NESTED_PATH_PUSH == 3
+    result = rt_extend_nested_scalar_span(NULL,&list,child(1-selected)->data,2,args[0],flags);
 #else
     result = rt_push_nested_scalar(NULL,&list,args,flags);
 #endif
@@ -91,7 +105,7 @@ int main(void) {
     for (unsigned k = 0; k < 2; ++k) {
         bool moved = NESTED_PATH_PUSH && changed && k == selected;
         assert(nested_cells(list)[k].allocation == (moved ? (Allocation *)(void *)grown_mem : child(k)));
-        assert(nested_cells(list)[k].length == (moved ? (NESTED_PATH_PUSH == 2 ? 4 : 3) : 2));
+        assert(nested_cells(list)[k].length == (moved ? (NESTED_PATH_PUSH >= 2 ? 4 : 3) : 2));
         assert(child(k)->references == 17+k);
         for (unsigned j = 0; j < 2; ++j) {
             bool set = !NESTED_PATH_PUSH && changed && k == selected && j == inner;

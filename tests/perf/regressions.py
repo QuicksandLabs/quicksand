@@ -3638,6 +3638,17 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)measure(i)}
 print(total)
 """,f"{9*loops*(loops+1)//2+22*loops}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-scalar-disjoint-extension": Case("""
+noinline measure(int n) {
+    xs=[[n,n+1],[n+2]]
+    xs[0].extend(xs[1])
+    return sum(xs[0])+xs[1][0]
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i)}
+print(total)
+""",f"{2*loops*(loops+1)+5*loops}\n".encode(),f"{loops}\n".encode()),
         "native-nested-scalar-self-extension": Case("""
 noinline measure(int n) {
     xs=[[n,n+1],[n+2]]

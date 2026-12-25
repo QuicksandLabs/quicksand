@@ -252,7 +252,7 @@ def commands(tool, large):
                 yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                        "--unwind", "20", "--quiet", "--multi-property", "-D", f"HEADER_CLONE_WIDTH={width}",
                        "-D", f"HEADER_CLONE_FAILURE={mode}", "tests/verification/header_list_clone.c"]
-        for mode in range(3):
+        for mode in range(4):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "5", "--quiet", "--multi-property", "-D", f"NESTED_PATH_PUSH={mode}",
                    "tests/verification/nested_scalar_path.c"]
