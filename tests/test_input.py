@@ -298,9 +298,11 @@ show()
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                for helper in (b"rt_copy_whole_text", b"rt_move_whole_text", b"rt_input_whole",
-                               b"rt_leave_owned"):
-                    self.assertTextHelper(b"<" + helper + b">", listing)
+                for helper in (b"rt_move_unique_whole_text", b"rt_unique_input_whole",
+                               b"rt_leave_unique_owned"):
+                    self.assertIn(b"<" + helper + b">", listing)
+                self.assertNotIn(b"<rt_copy_whole_text>", listing)
+                self.assertNotIn(b"<rt_drop_whole_text>", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:input|copy|move)>")
                 if level <= 3:
                     self.assertEqual(self.command("run", target, stdin=b"alpha\nbeta\n").stdout,
@@ -347,7 +349,10 @@ show()
 """)
         self.assertEqual(self.command("run", stdin=b"\nsecond\nthird\n").stdout, b"second second third\n")
         self.assertEqual(self.command("run", stdin=b"first\nsecond\nthird\n").stdout, b"first first third\n")
-        self.assertIn(b"<rt_copy_whole_text>", self.command("build", "--asm").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_unique_whole_text>", listing)
+        self.assertNotIn(b"<rt_copy_whole_text>", listing)
+        self.assertNotIn(b"<rt_drop_whole_text>", listing)
         self.source("""
 show() heap(128) {
     first = read_line(stdin)
@@ -361,7 +366,10 @@ print(read_line(stdin))
 """)
         data = b"one\n" + b"x" * 4095 + b"\r\nnext\n"
         self.assertEqual(self.command("run", stdin=data).stdout, b"one one\nrejected\nnext\n")
-        self.assertIn(b"<rt_copy_whole_text>", self.command("build", "--asm").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_unique_whole_text>", listing)
+        self.assertNotIn(b"<rt_copy_whole_text>", listing)
+        self.assertNotIn(b"<rt_drop_whole_text>", listing)
 
     def test_descriptor_free_frame_spills_and_tail_entry(self):
         values = ", ".join("abcdefgh")

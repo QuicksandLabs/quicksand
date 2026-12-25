@@ -78,6 +78,21 @@ int64 total=0
 for i in 1..n { total+=pick(i%2==0) }
 print(total)
 """, f"{3*loops+3*(loops//2)}\n".encode(), f"{loops}\n".encode()),
+        "native-deferred-whole-text-rebind": Case("""
+noinline int err panic work(int i) {
+    first=str(i)
+    saved=first
+    n=first.len()+saved.len()
+    first=str(i+1)
+    return n+saved.len()+first.len()
+}
+int64 err panic run(int n) {
+    int64 total=0
+    for i in 1..n { total+=work(i) }
+    return total
+}
+print(run(read_int(stdin)))
+""", f"{sum(3*len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-owned-copy-relay": Case("""
 noinline edit(copy list(int) xs) { xs[0]+=1; return xs }
 noinline relay(list(int) xs) { return edit(xs) }

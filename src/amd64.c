@@ -2167,6 +2167,10 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
 
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
+    if (op->native_join_deferred_move && op->op == COPY) {
+        unsigned home = e->function->storage[op->dst].text_home;
+        if (home == TEXT_HOME_VALUE || home == TEXT_HOME_OWNED) transfer = true;
+    }
     if ((op->op == DROP && e->function->storage[op->dst].fixed_array) ||
         (op->op == COPY && e->function->storage[op->dst].fixed_array &&
          e->function->storage[op->a].fixed_array)) return;

@@ -1375,6 +1375,11 @@ static void instance_key(Program *p, Instance *i) {
             hash_string(&h, "native-static-reason-header");
             hash_bytes(&h, &index, sizeof(index));
         }
+        if (op->native_join_deferred_move) {
+            unsigned move[] = {index, op->dst, op->a};
+            hash_string(&h, "deferred-join-native-loan-or-move");
+            hash_bytes(&h, move, sizeof(move));
+        }
         if (op->native_text_last_use) {
             unsigned move[] = {index, op->dst, op->a};
             hash_string(&h, "native-unique-text-last-use-move");

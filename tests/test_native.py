@@ -2797,6 +2797,8 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertTextHelper(b"<rt_join_whole16>", listing)
         self.assertNotIn(b"<rt_text_join>", listing)
+        self.assertNotIn(b"<rt_copy_whole_text>", listing)
+        self.assertNotIn(b"<rt_drop_whole_text>", listing)
         self.assertEqual(self.command("run", stdin="hé\n".encode()).stdout,
                          "hé𐐨hé|6\n".encode())
         self.source("""
@@ -3278,6 +3280,15 @@ run()
         self.assertIn(b"noinline size, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"ab\n").stdout, b"5 ab!ab\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b"1 !\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_move_unique_whole_text>",listing)
+        self.assertNotIn(b"<rt_copy_whole_text>",listing)
+        self.assertNotIn(b"<rt_drop_whole_text>",listing)
+        image=(self.work/"main").read_bytes()
+        self.command("build")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+        self.command("build","--no-cache","-j1")
+        self.assertEqual(image,(self.work/"main").read_bytes())
 
     def test_whole_text_join_many_parts(self):
         parts = ' + ":" + '.join(["text"] * 60)
@@ -6779,7 +6790,7 @@ match run() { ok(v)=>print(v) err(e)=>print(e) }
         self.assertIn(b"private native list argument transfer",self.command("lower").stdout)
 
     def test_native_copy_parameter_discard_and_closed_callers(self):
-        self.source("""
+        discarded = """
 noinline edit(copy list(int) xs) {
     xs[0]=99
     return xs
@@ -6790,13 +6801,10 @@ noinline run() heap(48) {
     print(a)
 }
 run()
-""")
+"""
+        self.source(discarded)
         self.assertEqual(self.command("run").stdout,b"[1, 2]\n")
         self.assertIn(b"private native list argument transfer",self.command("lower").stdout)
-        listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"\nrt_clone_unique_packed:", listing)
-        self.assertNotIn(b"\nrt_copy_packed:", listing)
-        self.assertNotIn(b"\nrt_retain_reference:", listing)
         self.source("""
 noinline edit(copy list(int) xs) { xs[0]=99; return xs }
 noinline forward(list(int) xs) { return edit(xs) }
@@ -6812,6 +6820,11 @@ print(edit(a),forward(a),a)
         self.assertNotIn(b"\nrt_copy_packed:", listing)
         self.assertNotIn(b"\nrt_clone:", listing)
         self.assertNotIn(b"\nrt_copy:", listing)
+        self.source(discarded)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_clone_unique_packed:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        self.assertNotIn(b"\nrt_retain_reference:", listing)
 
     def test_native_copy_parameter_relays_preserve_caller_owner_and_failure(self):
         self.source("""noinline edit(copy list(int) xs) { xs[0]=99; return xs }

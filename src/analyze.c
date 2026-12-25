@@ -1273,26 +1273,31 @@ static bool state_defines(Instruction *op, int slot) {
            op->op != COV_MATCH && join_slot_in(slot, op->dst, instruction_output_slots(op));
 }
 
-static bool scalar_alias_read(Instruction *op, int alias) {
-    return (op->op == PRINT || (op->op == CLONE && !op->contract && op->dst != alias)) &&
-        op->a == alias && !op->b && !op->c && instruction_input_slots(op) == 1 &&
-        native_outcome_scalar_list(instruction_type(op->imm));
+static bool native_owner_alias_type(Type type) {
+    return native_outcome_scalar_list(type) || (string(type) && !text_view_type(type));
+}
+
+static bool native_alias_read(Instruction *op, int alias) {
+    return op->a == alias && !op->b && !op->c && instruction_input_slots(op) == 1 &&
+        ((op->op == LENGTH && op->dst != alias) ||
+         ((op->op == PRINT || (op->op == CLONE && !op->contract && op->dst != alias)) &&
+          native_owner_alias_type(instruction_type(op->imm))));
 }
 
 /* A print argument or explicit snapshot source is a read, not an owning
  * assignment. The parser stages arguments before emitting the reads. A
- * temporary scalar-list alias need not retain the backing allocation
+ * temporary managed alias need not retain the backing allocation
  * merely because an earlier argument or a clone allocation can fail.
  * Elide the staging cell when all uses read the statically live owner.
  * A straight-line formation/read interval cannot be entered by a jump;
  * failure may leave it early, but must never consume the empty alias. */
-static void collapse_scalar_read_aliases(Program *p, Instance *i) {
+static void collapse_native_read_aliases(Program *p, Instance *i) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || i->pointers ||
         i->pin_slots || i->resources || i->needs_cleanup || i->external_variant) return;
     size_t budget = 5000000;
     for (Instruction **link = &i->first; *link && budget;) {
         Instruction *copy = *link;
-        if (copy->op != COPY || !native_outcome_scalar_list((Type)copy->imm) || copy->native ||
+        if (copy->op != COPY || !native_owner_alias_type((Type)copy->imm) || copy->native ||
             copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive ||
             copy->b || copy->c || copy->a == copy->dst || copy->dst <= i->arguments || !copy->a ||
             (copy->next && copy->next->op == DROP && copy->next->dst == copy->a)) {
@@ -1313,7 +1318,7 @@ static void collapse_scalar_read_aliases(Program *p, Instance *i) {
                 continue;
             }
             if (!state_reads(op, alias) && !state_defines(op, alias)) continue;
-            if (!formed || ended || !scalar_alias_read(op, alias) ||
+            if (!formed || ended || !native_alias_read(op, alias) ||
                 op->pins || op->resource || op->inactive) {
                 valid = false; break;
             }
@@ -1326,7 +1331,7 @@ static void collapse_scalar_read_aliases(Program *p, Instance *i) {
             --budget;
             if (op->op == LABEL || op->op == JUMP || op->op == IF_TAG || op->op == IF_REASON ||
                 op->op == IF_TRUE || op->op == IF_FALSE || op->op == IF_COMPARE || op->tail ||
-                (op->target && op->op != PRINT && !scalar_alias_read(op, alias)) || op->resource || op->pins || op->profile != copy->profile ||
+                (op->target && op->op != PRINT && !native_alias_read(op, alias)) || op->resource || op->pins || op->profile != copy->profile ||
                 state_reads(op, source) || state_defines(op, source) || (op->op == DROP && op->dst == source)) {
                 valid = false; break;
             }
@@ -1338,7 +1343,7 @@ static void collapse_scalar_read_aliases(Program *p, Instance *i) {
         for (Instruction **at = &i->first; *at;) {
             Instruction *op = *at;
             if (op->op == DROP && op->dst == alias) { *at = op->next; continue; }
-            if (scalar_alias_read(op, alias)) op->a = source;
+            if (native_alias_read(op, alias)) op->a = source;
             last = op;
             at = &op->next;
         }
@@ -1346,10 +1351,110 @@ static void collapse_scalar_read_aliases(Program *p, Instance *i) {
     }
 }
 
+/* A flattened concatenation reads a contiguous packet of headers.
+ * Several fields may borrow the same original whole string. When the
+ * last direct source read currently transfers the owner to a packet
+ * field, retain the single original home until all packet fields have
+ * been read instead. The allocation was already live through the join;
+ * this is a statically proved last-use change, not an extra retention. */
+static void close_join_argument_loans(Program *p, Instance *i) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || i->resources || i->needs_cleanup ||
+        i->pointers || i->pin_slots || i->external_variant || i->has_handlers || i->tail_slots || i->tail_loop) return;
+    size_t budget = 250000;
+    for (Instruction *join=i->first;join && budget;join=join->next) {
+        if (join->op != TEXT_JOIN || (join->imm & ~(uint64_t)(TEXT_PARTS | WIDE_TEXT)) || join->target || join->pins || join->resource ||
+            join->inactive || !join->a || join->c) continue;
+        unsigned parts=(unsigned)(join->imm & TEXT_PARTS);
+        if (!parts || parts > 64 || (int)parts > i->slots-join->a) continue;
+        Instruction *writers[64]={0};
+        for (Instruction *op=i->first;op && budget;op=op->next) {
+            --budget;
+            if (op->op==DROP || op->op==LABEL || op->op==IF_TAG || op->op==IF_REASON) continue;
+            int output=instruction_output_slots(op);
+            for (unsigned j=0;j<parts;++j) if (join_slot_in(join->a+(int)j,op->dst,output)) {
+                if (writers[j] || op->op!=COPY || op->dst!=join->a+(int)j || op->b || op->c ||
+                    op->target || op->reasons || op->pins || op->resource || op->inactive || op->native ||
+                    !string((Type)op->imm) || text_view_type((Type)op->imm) || op->a<=i->arguments)
+                    writers[j]=join;
+                else writers[j]=op;
+            }
+        }
+        for (unsigned j=0;j<parts && budget;++j) {
+            Instruction *copy=writers[j];
+            if (!copy || copy==join) continue;
+            int source=copy->a;
+            if (source==join->dst || join_slot_in(source,join->a,(int)parts)) continue;
+            uint64_t mask=0, formed=0, dropped=0;
+            for (unsigned k=0;k<parts;++k)
+                if (writers[k] && writers[k]!=join && writers[k]->a==source) mask |= UINT64_C(1)<<k;
+            // Analyze the shared source once, independent of packet arity.
+            if (!(mask & (mask-1)) || (unsigned)__builtin_ctzll(mask)!=j) continue;
+            Instruction *old_drop=NULL,*last_drop=NULL,*last_writer=NULL;
+            bool joined=false,valid=true;
+            for (Instruction *op=i->first;op;op=op->next) {
+                if (!budget) { valid=false; break; }
+                --budget;
+                if (op==join) {
+                    if (formed!=mask || dropped || !old_drop) { valid=false; break; }
+                    joined=true;
+                    continue;
+                }
+                bool writes_part=false;
+                for (uint64_t bits=mask;bits;bits&=bits-1) {
+                    unsigned k=(unsigned)__builtin_ctzll(bits);
+                    uint64_t bit=UINT64_C(1)<<k;
+                    int slot=join->a+(int)k;
+                    if (op==writers[k]) {
+                        if (joined || old_drop || op->profile!=join->profile ||
+                            text_width((Type)op->imm) != (join->imm&WIDE_TEXT?2:1)) valid=false;
+                        formed|=bit;
+                        writes_part=true;
+                        last_writer=op;
+                    } else if (op->op==DROP && op->dst==slot) {
+                        if (!joined || !(formed&bit) || (dropped&bit) || op->target || op->reasons ||
+                            op->pins || op->profile!=join->profile) valid=false;
+                        dropped|=bit;
+                        last_drop=op;
+                    } else if (state_reads(op,slot) || state_defines(op,slot)) valid=false;
+                }
+                if (!valid) break;
+                if (!joined && formed==mask && op->op==DROP && op->dst==source) {
+                    if (old_drop || !last_writer || last_writer->next!=op || op->target || op->reasons ||
+                        op->pins || op->resource || op->profile!=join->profile) { valid=false; break; }
+                    old_drop=op;
+                    continue;
+                }
+                if (formed && !old_drop && !joined && !writes_part &&
+                    (state_reads(op,source) || state_defines(op,source) || (op->op==DROP && op->dst==source))) {
+                    valid=false; break;
+                }
+                if (!old_drop || dropped==mask) continue;
+                if (op->op==LABEL || op->op==JUMP || op->op==IF_TRUE || op->op==IF_FALSE ||
+                    op->op==IF_COMPARE || op->op==IF_TAG || op->op==IF_REASON || op->tail ||
+                    op->target || op->resource || op->pins || op->profile!=join->profile ||
+                    state_reads(op,source) || state_defines(op,source) || !state_fallthrough(op)) { valid=false; break; }
+            }
+            if (!valid || !old_drop || !last_drop || dropped!=mask) continue;
+            Instruction **link=&i->first;
+            while (*link && *link!=old_drop) link=&(*link)->next;
+            if (!*link) fatal("lost native join owner death");
+            // This is a compile-time alternative: a selected native loan
+            // needs the owner through the join. If layout selection declines
+            // that loan, emission still uses the original last-use move
+            // so the delayed source drop observes an empty owner.
+            last_writer->native_join_deferred_move=true;
+            *link=old_drop->next;
+            old_drop->next=last_drop->next;
+            last_drop->next=old_drop;
+            if(i->last==last_drop) i->last=old_drop;
+        }
+    }
+}
+
 typedef struct {
     Instruction *op;
     size_t target;
-    bool seen[2], transfer, discard;
+    bool seen[2], transfer, discard, read_alias, rebind_source, rebind_alias;
 } DeferredAliasNode;
 
 static void deferred_alias_enqueue(DeferredAliasNode *nodes, size_t count, size_t at, unsigned pending,
@@ -1359,16 +1464,17 @@ static void deferred_alias_enqueue(DeferredAliasNode *nodes, size_t count, size_
     work[(*tail)++] = 2 * at + pending;
 }
 
-/* An owning scalar-list alias may be selected by control flow only
+/* An owning list or whole-text alias may be selected by control flow only
  * after one of its two names is dead. Keep a single physical owner
  * before the choice. A source death commits the move into the alias;
  * an alias death needs no native operation. Prove that every rewritten
  * death is reached exclusively with the deferred alias pending, and
- * that neither name is observed or changed before that choice.
+ * that any earlier observation reads the one statically live owner.
+ * Infallible rebinding is also a death of the previous generation.
  * A failed path can leave the single owner in its original frame home.
  * This proof is deliberately acyclic; loop-carried generations require
  * a separate backedge ownership proof. */
-static bool defer_scalar_alias(Instance *i, Instruction *copy, size_t *budget) {
+static bool defer_native_alias(Instance *i, Instruction *copy, size_t *budget) {
     int source = copy->a, alias = copy->dst;
     size_t count = 0, formation = 0;
     for (Instruction *op = i->first; op; op = op->next) {
@@ -1416,6 +1522,20 @@ static bool defer_scalar_alias(Instance *i, Instruction *copy, size_t *budget) {
                 node->discard = op->dst == alias;
                 ++changes;
                 next = 0;
+            } else if (op->op == COPY && (op->dst == source || op->dst == alias) &&
+                       native_owner_alias_type((Type)op->imm) && (Type)op->imm == (Type)copy->imm &&
+                       op->a != source && op->a != alias && op->a > 0 && !op->b && !op->c &&
+                       !op->native && !op->reasons && !op->target && op->profile == copy->profile) {
+                // The assignment replaces, rather than mutates, the old
+                // logical value. The old owner follows the surviving name.
+                node->rebind_source = op->dst == source;
+                node->rebind_alias = op->dst == alias;
+                ++changes;
+                next = 0;
+            } else if (native_alias_read(op, alias) && !state_defines(op, source) && !state_defines(op, alias)) {
+                node->read_alias = true;
+            } else if (native_alias_read(op, source) && !state_defines(op, alias) && !state_defines(op, source)) {
+                // The original owner remains in source until the choice.
             } else if (state_reads(op, source) || state_defines(op, source) ||
                        state_reads(op, alias) || state_defines(op, alias)) return false;
         }
@@ -1427,21 +1547,28 @@ static bool defer_scalar_alias(Instance *i, Instruction *copy, size_t *budget) {
     }
     if (!nodes[formation].seen[0] || !changes) return false;
     for (pc = 1; pc <= count; ++pc)
-        if ((nodes[pc].transfer || nodes[pc].discard) && nodes[pc].seen[0]) return false;
+        if ((nodes[pc].transfer || nodes[pc].discard || nodes[pc].read_alias ||
+             nodes[pc].rebind_source || nodes[pc].rebind_alias) && nodes[pc].seen[0]) return false;
     Instruction **link = &i->first;
     Instruction *last = NULL;
     for (pc = 1; pc <= count; ++pc) {
         DeferredAliasNode *node = &nodes[pc];
         Instruction *op = node->op;
-        if (*link != op) fatal("deferred scalar alias instruction inventory changed");
+        if (*link != op) fatal("deferred owner alias instruction inventory changed");
         if (op == copy || node->discard) { *link = op->next; continue; }
-        if (node->transfer) {
+        if (node->transfer || node->rebind_source) {
             Instruction *move = allocate(sizeof(*move));
             *move = *copy;
             move->token = op->token;
             move->next = op;
+            if (node->rebind_source) {
+                Instruction *drop = allocate(sizeof(*drop));
+                *drop = (Instruction){.op=DROP, .dst=source, .token=op->token, .profile=op->profile, .next=op};
+                move->next = drop;
+            }
             *link = move;
         }
+        if (node->read_alias) op->a = source;
         last = op;
         link = &op->next;
     }
@@ -1449,18 +1576,18 @@ static bool defer_scalar_alias(Instance *i, Instruction *copy, size_t *budget) {
     return true;
 }
 
-static void defer_scalar_list_aliases(Program *p, Instance *i) {
+static void defer_native_owner_aliases(Program *p, Instance *i) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || i->pointers || i->pin_slots ||
         i->resources || i->needs_cleanup || i->external_variant || i->recursive) return;
     // Bound repeated CFG scans and temporary analysis storage per body.
     size_t budget = 250000;
     for (Instruction **link = &i->first; *link && budget;) {
         Instruction *copy = *link;
-        if (copy->op == COPY && native_outcome_scalar_list((Type)copy->imm) && !copy->native &&
+        if (copy->op == COPY && native_owner_alias_type((Type)copy->imm) && !copy->native &&
             !copy->target && !copy->reasons && !copy->pins && !copy->resource && !copy->inactive &&
             !copy->b && !copy->c && copy->a > i->arguments && copy->dst > i->arguments && copy->a != copy->dst &&
             !(copy->next && copy->next->op == DROP && copy->next->dst == copy->a) &&
-            defer_scalar_alias(i, copy, &budget)) continue;
+            defer_native_alias(i, copy, &budget)) continue;
         link = &copy->next;
     }
 }
@@ -1994,8 +2121,9 @@ static void prepare_instance(Program *program, Instance *i) {
         split_native_text_joins(program, i);
         for (unsigned lane = 0; lane < 3 && specialize_text_owner_states(program, i); ++lane) {}
         check_flow(i);
-        collapse_scalar_read_aliases(program, i);
-        defer_scalar_list_aliases(program, i);
+        collapse_native_read_aliases(program, i);
+        close_join_argument_loans(program, i);
+        defer_native_owner_aliases(program, i);
     }
     if (i->arrays) prepare_first_touch(i);
     if (i->compact_call && !i->restored) verify_compact_call(i);
