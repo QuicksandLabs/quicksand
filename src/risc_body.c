@@ -177,6 +177,38 @@ static void fixed_array_copy(Risc *e, RFunction *f, int dst, int src) {
     r_branch(e, RC_NE, RR_T2, RR_ZERO, loop);
 }
 
+static void fixed_span_copy(Risc *e,RFunction *f,Instruction *op) {
+    RSlot out=f->slots[op->dst],source=f->slots[op->a];
+    unsigned width=element_bytes(element(out.array_type));
+    if (!out.array_count || source.span_type!=out.array_type)
+        fatal("incompatible native fixed span copy");
+    // Check the exact target extent before any destination byte is
+    // written. The input span is a read-only loan, ending at this copy.
+    if (op->reasons & (1u<<P_INDEX)) {
+        r_move(e,RR_T1,r_length(e,f,op->a,RR_T1));
+        r_load(e,RR_T2,out.array_count);
+        r_branch(e,RC_NE,RR_T1,RR_T2,r_failure(e,op->token,P_INDEX));
+    }
+    r_move(e,RR_T0,r_read(e,f,op->a,0,RR_T0));
+    if (out.array_count<=4) {
+        for (unsigned j=0;j<out.array_count;++j) {
+            r_memory(e,true,width,RR_T1,RR_T0,j*width);
+            r_memory(e,false,width,RR_T1,RR_SP,out.offset+j*width);
+        }
+        return;
+    }
+    r_step(e,RR_T1,RR_SP,(int)out.offset);
+    r_load(e,RR_T2,out.array_count);
+    Label *loop=r_label();
+    r_bind(e,loop);
+    r_memory(e,true,width,RR_T3,RR_T0,0);
+    r_memory(e,false,width,RR_T3,RR_T1,0);
+    r_step(e,RR_T0,RR_T0,(int)width);
+    r_step(e,RR_T1,RR_T1,(int)width);
+    r_step(e,RR_T2,RR_T2,-1);
+    r_branch(e,RC_NE,RR_T2,RR_ZERO,loop);
+}
+
 static void fixed_array_storage(Risc *e, RFunction *f, Instruction *op) {
     RSlot out = f->slots[op->dst];
     unsigned width = element_bytes(element(out.array_type));
@@ -188,7 +220,8 @@ static void fixed_array_storage(Risc *e, RFunction *f, Instruction *op) {
         }
         return;
     case ARRAY_COPY:
-        fixed_array_copy(e, f, op->dst, op->a);
+        if (f->slots[op->a].span_type) fixed_span_copy(e,f,op);
+        else fixed_array_copy(e, f, op->dst, op->a);
         return;
     case ARRAY_ZERO:
         if (out.array_count <= 4) {

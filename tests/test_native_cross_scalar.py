@@ -578,3 +578,27 @@ print(grow(true,3), grow(false,7))
                 if target == "riscv64":
                     self.assertRegex(listing, rb"b(?:eq|ne) .*\n[^\n]*  j 0x[0-9a-f]+")
                 self.expect(target, f"3 {sum(range(721)) + 7}\n".encode())
+
+
+class CrossFixedSpanCopy(CrossCase):
+    def test_dynamic_fixed_range_copy_and_extent_check(self):
+        self.source("""
+noinline cut(int start,int end,int n) {
+    int values[20]=[n,n+1,n+2,n+3,n+4,n+5,n+6,n+7,n+8,n+9,n+10,n+11,n+12,n+13,n+14,n+15,n+16,n+17,n+18,n+19]
+    int saved[8]=values[start:end]
+    values[start]=99
+    return saved.sum(),values[start]
+}
+print(cut(3,11,10))
+match cut(3,10,10) { ok(v) => print(v) panic(e) => print(e) }
+match cut(17,25,10) { ok(v) => print(v) panic(e) => print(e) }
+match cut(-1,7,10) { ok(v) => print(v) panic(e) => print(e) }
+print(cut(0,8,10))
+""")
+        expected=b"(132, 99)\nOutOfBounds\nOutOfBounds\nOutOfBounds\n(108, 99)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image,_=self.build(target,"--asm","--no-cache","-j1")
+                self.assertEqual(self.build(target,"-j4")[0],image)
+                self.expect(target,expected)

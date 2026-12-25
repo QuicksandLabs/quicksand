@@ -357,7 +357,10 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             for (unsigned j = 0; j < count; ++j) note(f, op->a + (int)j);
         } else if (mode == ARRAY_COPY) {
             RSlot source = f->slots[op->a];
-            if (source.array_count != count || source.array_type != type)
+            bool fixed=source.array_count==count && source.array_type==type;
+            bool span=source.span_type==type && source.span_root &&
+                      source.span_root!=f->slots[op->dst].array_root;
+            if (!fixed && !span)
                 r_unsupported(e, op->token, "copying into a fixed scalar array");
             note(f, op->a);
         }
@@ -600,7 +603,9 @@ static void prove_scalar_spans(Risc *e, RFunction *f) {
         ++operations;
         if (op->op == LABEL) op->target->position = (size_t)operations;
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || omitted_check(op)) continue;
-        if ((is_scalar_span(f, op->a) && !scalar_span_read(op->op)) ||
+        bool fixed_copy=op->op==ARRAY_STORAGE && array_mode(op->imm)==ARRAY_COPY &&
+                        f->slots[op->dst].array_count;
+        if ((is_scalar_span(f, op->a) && !scalar_span_read(op->op) && !fixed_copy) ||
             is_scalar_span(f, op->b) || is_scalar_span(f, op->c) ||
             (is_scalar_span(f, op->dst) && op->op != VIEW && op->op != COPY))
             r_unsupported(e, op->token, "this scalar slice operation");
