@@ -7336,6 +7336,26 @@ void prepare_native_scalar_slice_results(Program *p) {
             if (direct_argument_edge(op) && op->dst && list_result_signature(op->callee))
                 groups[text_origin_root(groups,op->dst)].result=true;
         }
+        // A read-only intermediate subview can carry the caller's span
+        // to a later independently mutated range. Do not propagate the
+        // borrowed origin through any destination already needing its own
+        // value, including a returned or a written slice.
+        int *parents=NULL;
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (op->op!=VIEW || !op->a || !op->dst || op->contract ||
+                !scalar_list_type(instruction_type(op->imm))) continue;
+            int source=text_origin_root(groups,op->a),destination=text_origin_root(groups,op->dst);
+            if (source==destination || writes[destination] || text_origin_marked(groups,op->dst)) continue;
+            if (!parents) parents=allocate((size_t)i->slots*sizeof(*parents));
+            link_dependency(parents,source,destination);
+        }
+        if (parents) {
+            bool *anchored=allocate((size_t)i->slots);
+            for (int j=1;j<i->slots;++j)
+                if (arguments[j]) anchored[dependency_root(parents,j)]=true;
+            for (int j=1;j<i->slots;++j)
+                if (text_origin_root(groups,j)==j && anchored[dependency_root(parents,j)]) arguments[j]=true;
+        }
         for (Instruction *op=i->first;op;op=op->next) {
             if (op->op!=VIEW || !op->a || !scalar_list_type(instruction_type(op->imm)) || op->contract) continue;
             if (groups[text_origin_root(groups,op->a)].result) op->native_slice_call_source=true;
@@ -8101,16 +8121,40 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         borrowed[root]=true;
         groups[root].defined=true;
     }
-    // Initially admit returned snapshots only from typed read-only
-    // parameters. Other borrowed-argument views retain their existing
-    // selection until their complete lifetime proof is integrated.
-    if (borrowed)
+    // The selected typed argument graph proves each ordinary subview
+    // and copy in a parameter's component is read-only for the call.
+    // Closing this relation does not merge their physical slice homes:
+    // each still has its own pointer/count, anchored in the caller.
+    if (borrowed) {
+        bool candidate=false;
+        for (Instruction *op=fn->first;op;op=op->next)
+            candidate |= op->native_slice_result || op->native_slice_argument_copy;
+        if (!candidate) return false;
+        int *parents=allocate((size_t)fn->slots*sizeof(*parents));
+        for (Instruction *op=fn->first;op;op=op->next)
+            if (borrowed_list_view(fn,op))
+                link_dependency(parents,text_origin_root(groups,op->a),text_origin_root(groups,op->dst));
+        bool *anchored=allocate((size_t)fn->slots);
+        for (int j=1;j<fn->slots;++j)
+            if (borrowed[j]) anchored[dependency_root(parents,j)]=true;
+        for (int j=1;j<fn->slots;++j)
+            if (text_origin_root(groups,j)==j && anchored[dependency_root(parents,j)]) borrowed[j]=true;
         for (Instruction *op=fn->first;op;op=op->next)
             if (op->op==VIEW && borrowed[text_origin_root(groups,op->a)] &&
-                !op->native_slice_result && !op->native_slice_argument_copy) return false;
+                !op->native_slice_result && !op->native_slice_argument_copy && !borrowed_list_view(fn,op)) return false;
+    }
     bool valid = true;
     CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget, slices_only, scalar_pins);
     if (!valid) return false;
+    if (borrowed && slices)
+        for (int j=1;j<fn->slots;++j)
+            if (borrowed[j] && slices[j].view) {
+                if (slices[j].required_copy) return false;
+                // Ending a temporary span in the callee does not end the
+                // caller-owned allocation. The argument proof excludes
+                // writes and escapes of this entire borrowed component.
+                slices[j].copy=false;
+            }
     if (slices_only && slices) {
         // Couple only representation choices, never physical ownership.
         // A dependency component validates all connected extension

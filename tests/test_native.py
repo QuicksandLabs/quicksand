@@ -4256,6 +4256,62 @@ run(5)
         self.assertNotIn(b"<rt_view_packed>",listing)
         self.assertNotIn(b"<rt_copy_packed>",listing)
 
+    def test_native_nested_borrowed_ranges_have_one_independent_owner(self):
+        self.source("""
+noinline tail(list(int) values,int start,int end) { return values[start:end][1:] }
+run(int n) {
+    values=[i for i in 1..n]
+    saved=tail(values,1,n)
+    values[2]=77
+    saved[0]=99
+    print(saved,values)
+    match tail(values,-1,n) { ok(v) => print(v) panic(e) => print(e) }
+}
+run(5)
+""")
+        self.assertEqual(self.command("run").stdout,b"[99, 4, 5] [1, 2, 77, 4, 5]\nOutOfBounds\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline tail, typed argument frame ABI, packed list arguments, packed list result",report)
+        self.assertIn(b"16-byte statically selected borrowed scalar snapshot",report)
+        self.assertIn(b"16-byte statically selected independent scalar snapshot",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_borrowed_words>",listing)
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.source("""
+noinline check(list(int) values,int start,int end) {
+    window=values[start:end][1:]
+    window.reverse()
+    window[0]=99
+    print(values,window)
+}
+check([1,2,3,4,5],1,5)
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 2, 3, 4, 5] [99, 4, 3]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline check, typed argument frame ABI, packed list arguments",report)
+        self.assertIn(b"16-byte statically selected borrowed scalar snapshot",report)
+        self.assertIn(b"16-byte statically selected independent scalar snapshot",report)
+        self.source("""
+noinline tail(list(int) a,list(int) b,bool flag) {
+    window=a[:]
+    if flag { window=b[:] }
+    return window[1:]
+}
+run(int n) {
+    a=[n,n+1,n+2]
+    b=[n+10,n+11,n+12]
+    x=tail(a,b,false)
+    y=tail(a,b,true)
+    a[1]=77
+    b[1]=99
+    print(x,y,a,b)
+}
+run(3)
+""")
+        self.assertEqual(self.command("run").stdout,b"[4, 5] [14, 15] [3, 77, 5] [13, 99, 15]\n")
+
     def test_native_returned_scalar_range_abi_rejection_reselects_arguments(self):
         source="""
 noinline escape(list(int) values) { return values[1:] }
