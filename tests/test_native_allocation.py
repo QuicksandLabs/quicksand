@@ -108,6 +108,30 @@ check(int n) {{
                 ]))
             with self.subTest(ty=ty):
                 self.output(code, "\n".join(expected) + "\n")
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_snapshot_unique_span>",listing)
+                for name in (b"rt_view_packed",b"rt_view_slice",b"rt_copy_packed",b"rt_drop_slice"):
+                    self.assertNotIn(b"<"+name+b">",listing)
+
+    def test_inlined_slice_storage_is_counted_in_static_heap_bound(self):
+        source="""
+inline make(int n) {
+    return [n,n+1,n+2,n+3]
+}
+noinline work(int n) heap(64,static) {
+    xs=make(n)
+    part=xs[1:]
+    part[0]=99
+    print(xs,part)
+}
+work(5)
+"""
+        self.output(source,"[5, 6, 7, 8] [99, 7, 8]\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.source(source.replace("heap(64,static)","heap(32,static)"))
+        self.assertIn(b"heap bound of 64 bytes",self.command("build",status=1).stderr)
 
     def test_checked_local_reuse_and_exception_edges(self):
         program = """
@@ -254,6 +278,9 @@ print(total)
         first = sum(x * y + x + y for x in xs if x != -6 and x <= 23 for y in ys if y != 9 and y <= x + 12)
         second = first - sum(x - y for x in xs[:] for y in ys[:])
         self.output(text, f"{first}\n{second}\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        for name in (b"rt_view_packed",b"rt_move_view_packed",b"rt_view_slice",b"rt_snapshot_unique_span"):
+            self.assertNotIn(b"<"+name+b">",listing)
 
     def test_saved_register_reuse_with_disjoint_loops_and_aliases(self):
         rng = random.Random(34417)

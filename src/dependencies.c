@@ -109,6 +109,15 @@ void solve_graph(Program *p) {
                 if (op->reasons & (1u << E_MEMORY)) uses_heap = true;
             }
         }
+        // Native expansion can select an owning scalar window at its
+        // formation. Account for that actual allocation in the effect
+        // graph, even if no original source instruction owned the view.
+        if (i->lowered && i->lowered->body.has_scalar_slices)
+            for (Instruction *op=i->lowered->body.first;op;op=op->next)
+                if (op->slice_plan==SLICE_COPY) {
+                    direct|=direct_effect(op);
+                    if (!op->inactive && i->reachable && (op->reasons & (1u<<E_MEMORY))) uses_heap=true;
+                }
         if (i->reachable && i->allocator_mode) {
             if (p->allocator_mode && !is(p->allocator_mode, i->allocator_mode->text))
                 error(i->allocator_mode, "conflicting lwmalloc threading settings");

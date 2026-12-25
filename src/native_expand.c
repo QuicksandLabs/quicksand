@@ -8,7 +8,7 @@ typedef struct {
     Lowering *output;
     CoverPlan *coverage;
     unsigned work, depth;
-    bool pins;
+    bool pins, scalar_owner_transfers;
     int checkpoints[MAX_DEPTH + 1];
 } Expansion;
 
@@ -18,7 +18,7 @@ typedef struct Invocation {
     Instance *source;
     Instruction **code;
     int *managed;
-    int arguments, offset, destination, checkpoint;
+    int arguments, offset, destination, checkpoint, moved_result;
     Label *success, *failure, *resume, *repeat;
     bool inactive;
 } Invocation;
@@ -117,10 +117,11 @@ static void transfer(Invocation *call, Instruction *site, Type type, int dst, in
     }
 }
 
-static void release_slots(Invocation *call, Instruction *site) {
+static void release_slots(Invocation *call, Instruction *site, bool success) {
     if (!call->managed) return;
     for (int j = 1; j < call->source->slots; ++j)
-        if (call->managed[j]) insert(call, site, DROP, NULL)->dst = remap_slot(call, NULL, j);
+        if (call->managed[j] && (!success || j!=call->moved_result))
+            insert(call, site, DROP, NULL)->dst = remap_slot(call, NULL, j);
 }
 
 static void expand_region(Invocation *call, Region *region);
@@ -180,11 +181,11 @@ static void expand_call(Invocation *outer, Instruction *op) {
     if (call.failure) {
         insert(&call, op, LABEL, call.failure);
         if (call.checkpoint) insert(&call, op, UNWIND_DUTIES, NULL)->dst = call.checkpoint;
-        release_slots(&call, op);
+        release_slots(&call, op, false);
         insert(&call, op, PROPAGATE, call.resume);
     }
     if (call.success) insert(&call, op, LABEL, call.success);
-    release_slots(&call, op);
+    release_slots(&call, op, true);
     --e->depth;
 }
 
@@ -536,6 +537,23 @@ static void expand_region(Invocation *call, Region *region) {
         } else if (inline_call(&op)) expand_call(call, &op);
         else if (op.op == FINISH && call->parent) {
             if (op.a) transfer(call, &op, op.imm, call->destination, op.a);
+            // A scalar-list local returned from an inline frame dies on
+            // this edge. Express the transfer with an adjacent destruction
+            // so the normal native owner-move proof can remove the
+            // redundant retain/release pair. Failure edges still drop all
+            // locals; multiple distinct return slots retain common cleanup.
+            Type result=instruction_type(op.imm), item=element(result);
+            bool flat=(result&LIST) && list_depth(result)==1 &&
+                (integer(item)||floating(item)||unqualified(item)==BOOL);
+            Instance *source=call->source;
+            bool move=call->expansion->scalar_owner_transfers && flat &&
+                call->destination && call->managed && original->a>source->arguments &&
+                call->managed[original->a] && !source->resources && !source->needs_cleanup &&
+                !source->pointers && !source->receiver_result && !call->checkpoint;
+            if (move) insert(call,&op,DROP,NULL)->dst=op.a;
+            if (!move || (call->moved_result && call->moved_result!=original->a))
+                call->moved_result=-1;
+            else call->moved_result=original->a;
             if (original->next || call->managed || call->checkpoint) {
                 if (!call->success) call->success = allocate(sizeof(Label));
                 insert(call, &op, JUMP, call->success)->imm = 1;
@@ -609,11 +627,23 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_list_unique_result = instance->typed_list_unique_result;
     body->typed_table_result = instance->typed_table_result;
     body->profile = instance->profile;
-    Expansion e = {.output = output};
+    Expansion e = {.output = output,
+        .scalar_owner_transfers = program->arch==ARCH_AMD64 && !program->coverage && !program->testing};
     if (program->coverage) e.coverage = cover_plan(program->coverage, instance);
     Invocation call = {.source = instance, .expansion = &e, .managed = managed_slots(instance)};
     expand_body(&call, instance->first);
     if (e.pins) output->count = lower_pins(body);
+    if (select_expanded_scalar_slices(program,body)) {
+        for (Instruction *op=body->first;op;op=op->next)
+            if (op->slice_plan==SLICE_COPY) {
+                instance->reason_mask|=op->reasons & ~op->handled;
+                if (!instance->allocation) instance->allocation=op->token;
+            }
+        body->ordinal=instance->ordinal;
+        body->allocation=instance->allocation;
+    }
+    output->count=0;
+    for (Instruction *op=body->first;op;op=op->next) ++output->count;
     assign_storage(body, program);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
         (body->arrays || body->typed_list_arguments))

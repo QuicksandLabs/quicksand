@@ -1871,6 +1871,27 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17-(2+i%2))], [j%7 for j in range(i%8+2,i%8+18-(2+i%2))])])}\n".encode()),
+        "native-inline-scalar-snapshot": Case(f"""
+inline build(int n) {{ return [i for i in 1..n] }}
+noinline scan(int n) {{
+    xs=build(n)
+    a=xs[1:]
+    b=xs[:]
+    a[0]=99
+    b[-1]=77
+    print(xs[1],a[0],a.len(),a[-1],b[-1],xs[-1])
+}}
+scan({max(3, loops)})
+""", f"2 99 {max(3,loops)-1} {max(3,loops)} 77 {max(3,loops)}\n".encode()),
+        "native-unrolled-scalar-snapshot": Case(f"""
+scan(int n) {{
+    xs=[i for i in 1..n]
+    int64 total=0
+    unroll(4) for item in xs[1:] {{ total+=(int64)item }}
+    print(total,xs.len())
+}}
+scan({loops})
+""", f"{loops*(loops+1)//2-1} {loops}\n".encode()),
         "native-scalar-self-range-move": Case(f"""
 scan(int n) {{
     values=[i for i in 1..64]

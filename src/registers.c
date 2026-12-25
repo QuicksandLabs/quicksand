@@ -8048,6 +8048,41 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
     return true;
 }
 
+static void clear_snapshot_plan(Instance *i);
+
+/* Inline expansion and unrolling expose real local owner groups that
+ * are not visible at the original call sites. Re-run the same static
+ * slice analysis on that final instruction graph before frame layout.
+ * Leave pointer/resource/pinned bodies to their dedicated analyses. */
+bool select_expanded_scalar_slices(Program *p, Instance *body) {
+    if (!snapshot_platform(p) || body->pin_slots || body->pointers ||
+        body->resources || body->needs_cleanup) return false;
+    bool any=false;
+    for (Instruction *op=body->first;op;op=op->next) {
+        if (op->op==VIEW && scalar_list_type(instruction_type(op->imm))) any=true;
+        if (op->pins || op->resource || op->op==PIN || op->op==UNPIN ||
+            op->op==POINTER_VIEW || op->op==POINTER_GET || op->op==POINTER_SET ||
+            op->op==ACQUIRE || op->op==ENTER_SCOPE || op->op==EXIT_SCOPE ||
+            op->op==SCHED_OPEN || op->op==GROUP_ENTER || op->op==OPEN_NODES ||
+            op->op==IF_TAG || op->op==IF_REASON) return false;
+    }
+    if (!any) return false;
+    if (!cell_sources_stable(body,true,p->proof_budget)) {
+        clear_snapshot_plan(body);
+        return false;
+    }
+    bool changed=false;
+    for (Instruction *op=body->first;op;op=op->next) {
+        if (op->slice_plan==SLICE_COPY) {
+            op->reasons|=1u<<E_MEMORY;
+            body->reason_mask|=op->reasons & ~op->handled;
+        }
+        changed|=op->slice_plan!=SLICE_LEGACY;
+    }
+    body->has_scalar_slices=changed;
+    return changed;
+}
+
 static bool pointer_packet_type(Type type) {
     return pointer_type(type) || borrowed_record(type);
 }

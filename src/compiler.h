@@ -1207,6 +1207,7 @@ void select_native_unique_list_results(Program *program);
 void prepare_native_product_results(Program *program);
 void select_native_product_results(Program *program);
 void select_native_cells(Program *program);
+bool select_expanded_scalar_slices(Program *program, Instance *body);
 void select_accounted_frames(Program *program);
 void select_static_stack_guards(Program *program);
 bool frame_register_candidates(Program *program);

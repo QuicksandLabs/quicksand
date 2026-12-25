@@ -896,6 +896,15 @@ static Token *walk(Proof *p, Instruction *op) {
 static Token *measure(Instance *i, HeapBound *bounds, Workspace *space) {
     for (Resource *r = i->resources; r; r = r->next)
         if (r->cleanup && r->cleanup->allocation) return r->name;
+    // Native expanded slice owners may allocate earlier than their
+    // original source instructions. Measure the exact selected graph,
+    // not an unexpanded approximation that misses those allocations.
+    if (i->lowered && i->lowered->body.has_scalar_slices) {
+        Instance *body=&i->lowered->body;
+        body->ordinal=i->ordinal;
+        body->allocation=i->allocation;
+        i=body;
+    }
     size_t labels = 0, positions = 1;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == LABEL) ++labels;
