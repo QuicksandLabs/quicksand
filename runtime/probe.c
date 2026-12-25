@@ -1,18 +1,15 @@
 #include "swiss.h"
 #include "swiss_groups.h"
 
-static inline uint64_t text_word(Value key, size_t width, size_t position, size_t count) {
-    if (key.stride == (int64_t)width && count == 8) {
+static inline uint64_t text_word(const unsigned char *data,size_t position,size_t count) {
+    if (!count) return 0;
+    if (count==8) {
         uint64_t word;
-        __builtin_memcpy(&word, data(key) + position, 8);
+        __builtin_memcpy(&word,data+position,8);
         return word;
     }
-    uint64_t result = 0;
-    for (size_t i = 0; i < count; ++i) {
-        size_t at = position + i;
-        const unsigned char *p = data(key) + (int64_t)(at / width) * key.stride;
-        result |= (uint64_t)p[at % width] << (8 * i);
-    }
+    uint64_t result=0;
+    for (size_t i=0;i<count;++i) result|=(uint64_t)data[position+i]<<(8*i);
     return result;
 }
 
@@ -21,14 +18,14 @@ static uint64_t text_hash(Value key, size_t width, uint64_t seed) {
     uint64_t result = mix(length, seed);
     size_t pos = 0;
     while (length - pos >= 16) {
-        uint64_t a = text_word(key, width, pos, 8);
-        uint64_t b = text_word(key, width, pos + 8, 8);
+        uint64_t a = text_word(data(key), pos, 8);
+        uint64_t b = text_word(data(key), pos + 8, 8);
         result = fold_product(a ^ result, b ^ seed);
         pos += 16;
     }
     size_t tail = length - pos;
-    uint64_t a = text_word(key, width, pos, tail < 8 ? tail : 8);
-    uint64_t b = tail < 8 ? 0 : text_word(key, width, length - 8, 8);
+    uint64_t a = text_word(data(key), pos, tail < 8 ? tail : 8);
+    uint64_t b = tail < 8 ? 0 : text_word(data(key), length - 8, 8);
     return mix(fold_product(a ^ result, b ^ UINT64_C(0x8ebc6af09c88c6e3)), seed);
 }
 

@@ -38,7 +38,7 @@ static bool add(Writer *w, Value text) {
     }
     size_t limit = w->out ? w->capacity : MAX_LENGTH;
     if ((size_t)text.length > limit - w->length) return false;
-    if (w->out) copy_elements(w->out + w->length, text, 1);
+    if (w->out) move_bytes(w->out+w->length,data(text),(size_t)text.length);
     w->length += text.length;
     return true;
 }

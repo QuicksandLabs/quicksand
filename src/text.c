@@ -31,10 +31,10 @@ static char *fold_buffer(Check *s, Token *t, size_t n) {
 char *encoded_literal(Check *s, Token *t, Type type, uint64_t *length) {
     if (!wide_string(type)) return t->text;
     const unsigned char *input = (const unsigned char *)t->text;
-    size_t count = to_utf16(NULL, input, t->length, 1);
+    size_t count = to_utf16(NULL,input,t->length);
     if (count == SIZE_MAX) error(t, "literal is not valid utf16");
     char *data = fold_buffer(s, t, count * 2);
-    *length = to_utf16((unsigned char *)data, input, t->length, 1);
+    *length = to_utf16((unsigned char *)data,input,t->length);
     return data;
 }
 
@@ -52,10 +52,10 @@ Ref transcode(Check *s, Token *t, Ref v, Type type) {
         const unsigned char *p = (const unsigned char *)v.text->text;
         size_t n = v.text->imm;
         constant_work(s, t, n * text_width(v.type));
-        size_t length = wide ? to_utf16(NULL, p, n, 1) : from_utf16(NULL, p, n, ascii);
+        size_t length = wide ? to_utf16(NULL,p,n) : from_utf16(NULL, p, n, ascii);
         if (length != SIZE_MAX) {
             char *data = fold_buffer(s, t, length * text_width(type));
-            if (wide) to_utf16((unsigned char *)data, p, n, 1);
+            if (wide) to_utf16((unsigned char *)data,p,n);
             else from_utf16((unsigned char *)data, p, n, ascii);
             return text_value(s, t, type, data, length);
         }

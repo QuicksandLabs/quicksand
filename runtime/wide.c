@@ -11,11 +11,11 @@ int rt_transcode(State *s, Value *dst, Value *src, Value *unused, Type type) {
     bool wide = wide_string(type);
     bool ascii = unqualified(type) == ASCII;
     size_t n = (size_t)src->length;
-    size_t length = wide ? to_utf16(NULL, data(*src), n, src->stride) : from_utf16(NULL, data(*src), n, ascii);
+    size_t length = wide ? to_utf16(NULL,data(*src),n) : from_utf16(NULL, data(*src), n, ascii);
     if (length == SIZE_MAX) return failure(s, E_ENCODING);
     Value out = {0};
     if (allocate_value(s, &out, length, type)) return ERROR;
-    if (wide) to_utf16(data(out), data(*src), n, src->stride);
+    if (wide) to_utf16(data(out),data(*src),n);
     else from_utf16(data(out), data(*src), n, ascii);
     out.length = (int64_t)length;
     replace(dst, out);
@@ -28,7 +28,7 @@ static inline __attribute__((always_inline)) int transcode_native_selected(State
     if (n > MAX_LENGTH) return failure(s, E_MEMORY);
     bool wide = wide_string(type);
     bool ascii = unqualified(type) == ASCII;
-    size_t length = wide ? to_utf16(NULL, src, n, 1) : from_utf16(NULL, src, n, ascii);
+    size_t length = wide ? to_utf16(NULL,src,n) : from_utf16(NULL, src, n, ascii);
     if (length == SIZE_MAX) return failure(s, E_ENCODING);
     size_t bytes;
     if (!checked_text_storage(length, wide ? 2 : 1, &bytes)) return failure(s, E_MEMORY);
@@ -37,7 +37,7 @@ static inline __attribute__((always_inline)) int transcode_native_selected(State
     unsigned char *out = fresh->data + TEXT_PREFIX;
     __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
     if (wide) {
-        to_utf16(out, src, n, 1);
+        to_utf16(out,src,n);
         store_unit16(out + length * 2, 0);
     } else {
         from_utf16(out, src, n, ascii);
@@ -61,7 +61,7 @@ int rt_extend16(State *s, Value *dst, Value *src, Value *suffix) {
     if (!suffix->length) return OK;
     size_t length = (size_t)dst->length + (size_t)suffix->length;
     if (!reserve_units(s, dst, length, MAX_LENGTH, 2)) return failure(s, E_MEMORY);
-    copy_elements(data(*dst) + dst->length * 2, *suffix, 2);
+    move_bytes(data(*dst)+(size_t)dst->length*2,data(*suffix),(size_t)suffix->length*2);
     dst->length = (int64_t)length;
     terminate_units(*dst, 2);
     return OK;

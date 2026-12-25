@@ -266,19 +266,18 @@ static void managed_deep_copy(State *s, bool flat) {
 
 static void wide_views(State *s) {
     Type type = table_layout(UTF16, U8, true);
-    uint16_t text[256], interleaved[512], reverse[256];
-    for (unsigned i = 0; i < 256; ++i)
-        text[i] = interleaved[i * 2] = reverse[255 - i] = (uint16_t)(i * 251u);
+    uint16_t text[256],shifted[257],alternate[258];
+    for (unsigned i=0;i<256;++i)
+        text[i]=shifted[i+1]=alternate[i+2]=(uint16_t)(i*251u);
     Value v = {0};
     for (unsigned n = 0; n < 256; ++n) {
         Value key = bytes(text, n), value = number(n);
         key.stride = 2;
         assert(rt_table_put(s, &v, &key, &value, type, rt_probe16) == OK);
-        Value sparse = bytes(interleaved, n), backward = bytes(reverse + 255, n), result = {0};
-        sparse.stride = 4;
-        backward.stride = -2;
-        assert(rt_table_get(s, &result, &v, &sparse, 0, rt_probe8) == OK && result.bits == n);
-        assert(rt_table_get(s, &result, &v, &backward, 0, rt_probe16) == OK && result.bits == n);
+        Value shifted_key=bytes(shifted+1,n),other=bytes(alternate+2,n),result={0};
+        shifted_key.stride=other.stride=2;
+        assert(rt_table_get(s,&result,&v,&shifted_key,0,rt_probe8)==OK && result.bits==n);
+        assert(rt_table_get(s,&result,&v,&other,0,rt_probe16)==OK && result.bits==n);
     }
     verify_layout(v);
     release(v);
@@ -286,18 +285,15 @@ static void wide_views(State *s) {
 
 static void text_views(State *s) {
     Type type = table_layout(STR, U8, false);
-    unsigned char text[256], interleaved[512], reverse[256];
-    for (unsigned i = 0; i < 256; ++i) text[i] = interleaved[i * 2] = reverse[255 - i] = (unsigned char)i;
+    unsigned char text[256],shifted[257],alternate[258];
+    for (unsigned i=0;i<256;++i) text[i]=shifted[i+1]=alternate[i+2]=(unsigned char)i;
     Value v = {0};
     for (unsigned n = 0; n < 256; ++n) {
         Value key = bytes(text, n), value = number(n);
         assert(rt_table_put(s, &v, &key, &value, type, rt_probe16) == OK);
-        Value double_stride = bytes(interleaved, n), backward = bytes(reverse + 255, n);
-        double_stride.stride = 2;
-        backward.stride = -1;
-        Value result = {0};
-        assert(rt_table_get(s, &result, &v, &double_stride, 0, rt_probe8) == OK && result.bits == n);
-        assert(rt_table_get(s, &result, &v, &backward, 0, rt_probe16) == OK && result.bits == n);
+        Value shifted_key=bytes(shifted+1,n),other=bytes(alternate+2,n),result={0};
+        assert(rt_table_get(s,&result,&v,&shifted_key,0,rt_probe8)==OK && result.bits==n);
+        assert(rt_table_get(s,&result,&v,&other,0,rt_probe16)==OK && result.bits==n);
     }
     verify_layout(v);
     release(v);

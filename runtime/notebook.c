@@ -56,14 +56,7 @@ static bool display_text(Display *out, Value v, bool wide) {
     size_t width = wide ? 2 : 1;
     for (int64_t j = 0; j < v.length;) {
         size_t left = (size_t)(v.length - j);
-        const unsigned char *p = data(v) + j * v.stride;
-        unsigned char buffer[4];
-        if (v.stride != (int64_t)width) {
-            if (left > sizeof(buffer) / width) left = sizeof(buffer) / width;
-            for (size_t i = 0; i < left; ++i)
-                move_bytes(buffer + i * width, p + (int64_t)i * v.stride, width);
-            p = buffer;
-        }
+        const unsigned char *p = data(v) + (size_t)j * width;
         uint32_t u;
         size_t n = wide ? decode_utf16(p, left, &u) : decode_utf8(p, left, &u);
         if (!escaped(out, n ? u : 0xfffd)) return false;

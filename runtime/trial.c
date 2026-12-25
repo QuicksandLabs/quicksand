@@ -208,7 +208,7 @@ static void trial_output(Trial *trial, unsigned site, Value text) {
     if (trial->request.command == TRIAL_CONFIRM) {
         mismatch = trial->output + count > trial->expected_output;
         for (unsigned j = 0; !mismatch && j < count; ++j) mismatch = output[j] != unit(text, j);
-    } else if (count) copy_elements(output, text, 1);
+    } else if (count) move_bytes(output,data(text),count);
     trial->output += count;
     trial_observe(trial, OBS_OUTPUT, site, ((uint64_t)count << 1) | mismatch);
 }

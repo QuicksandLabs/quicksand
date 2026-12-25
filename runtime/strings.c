@@ -5,7 +5,7 @@
 #include <emmintrin.h>
 
 static void transfer(unsigned char *out, Value text) {
-    copy_elements(out, text, 1);
+    move_bytes(out,data(text),(size_t)text.length);
 }
 
 /* Callers establish exclusive access, either statically or at the remaining
@@ -33,7 +33,7 @@ static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length
 
 bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width) {
     Allocation *old = text->owner;
-    bool exclusive = old && exclusive_owner(old) && text->stride == (int64_t)width &&
+    bool exclusive = old && exclusive_owner(old) &&
                      data(*text) == old->data + TEXT_PREFIX &&
                      ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
     bool reused;
@@ -41,7 +41,7 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
     if (!fresh) return false;
     if (!reused) {
         fresh->references = 1;
-        copy_elements(fresh->data + TEXT_PREFIX, *text, width);
+        move_bytes(fresh->data+TEXT_PREFIX,data(*text),(size_t)text->length*width);
         release(*text);
     }
     text->owner = fresh;
@@ -120,7 +120,7 @@ int rt_text_join(State *s, Value *dst, Value *items, Value *prefix, unsigned inf
     } else if (allocate_value(s, &out, n, width == 2 ? UTF16 : STR)) return ERROR;
     unsigned char *p = data(out) + start * width;
     for (unsigned i = 0; i < count; ++i) {
-        copy_elements(p, items[i], width);
+        move_bytes(p,data(items[i]),(size_t)items[i].length*width);
         p += items[i].length * width;
     }
     out.length = (int64_t)n;
@@ -150,7 +150,7 @@ int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned typ
         out = *dst;
     } else {
         if (allocate_value(s, &out, length, width == 2 ? UTF16 : STR)) return ERROR;
-        copy_elements(data(out), *text, width);
+        move_bytes(data(out),data(*text),(size_t)text->length*width);
     }
     while (filled < length) {
         size_t n = length - filled < filled ? length - filled : filled;
@@ -164,8 +164,8 @@ int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned typ
     return OK;
 }
 
-static Value substring(Value v, int64_t start, int64_t length) {
-    if (length) v.bits = (uintptr_t)(data(v) + start * v.stride);
+static Value substring(Value v,int64_t start,int64_t length,unsigned width) {
+    if (length) v.bits=(uintptr_t)(data(v)+(size_t)start*width);
     v.length = length;
     return v;
 }
@@ -205,7 +205,7 @@ int rt_count(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
 }
 
 static bool append_slice(State *s, Value *out, Value source, int64_t start, int64_t length, Type list) {
-    Value part = substring(source, start, length);
+    Value part=substring(source,start,length,text_width(element(list)));
     if (!rt_append(s, out, &part, NULL, list)) return true;
     release(*out);
     return false;
@@ -268,11 +268,11 @@ static int join(State *s, Value *dst, Value parts, Value sep, Type type) {
     if (allocate_value(s, &out, length, type)) return ERROR;
     for (int64_t i = 0; i < parts.length; ++i) {
         if (i) {
-            copy_elements(data(out) + out.length * width, sep, width);
+            move_bytes(data(out)+(size_t)out.length*width,data(sep),(size_t)sep.length*width);
             out.length += sep.length;
         }
         Value part = *item(parts, i);
-        copy_elements(data(out) + out.length * width, part, width);
+        move_bytes(data(out)+(size_t)out.length*width,data(part),(size_t)part.length*width);
         out.length += part.length;
     }
     replace(dst, out);
@@ -569,7 +569,7 @@ int name(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
     (void)arg; \
     if (!contiguous_text_value(*v,width)) return failure(s,E_DENIED); \
     TrimWindow window=trim(span_of(*v),info & 255); \
-    replace(dst,retain(substring(*v,window.start,window.end-window.start))); \
+    replace(dst,retain(substring(*v,window.start,window.end-window.start,width))); \
     return OK; \
 }
 LEGACY_STRIP(rt_strip,1,trim_default_byte)
@@ -582,6 +582,6 @@ int rt_strip_set(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     unsigned width=text_width(type);
     if (!contiguous_text_value(*v,width) || !contiguous_text_value(*arg,width)) return failure(s,E_DENIED);
     TrimWindow window=trim_set(span_of(*v),span_of(*arg),type,info & 255);
-    replace(dst,retain(substring(*v,window.start,window.end-window.start)));
+    replace(dst,retain(substring(*v,window.start,window.end-window.start,width)));
     return OK;
 }

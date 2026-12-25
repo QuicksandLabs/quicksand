@@ -67,19 +67,12 @@ static inline size_t decode_utf16(const unsigned char *p, size_t left, uint32_t 
     return 2;
 }
 
-static inline size_t to_utf16(unsigned char *out, const unsigned char *p, size_t length, int64_t stride) {
+static inline size_t to_utf16(unsigned char *out,const unsigned char *p,size_t length) {
     size_t units = 0;
     for (size_t offset = 0; offset < length;) {
         uint32_t scalar;
         size_t left = length - offset;
-        const unsigned char *at = p + (int64_t)offset * stride;
-        unsigned char bytes[4];
-        if (stride != 1) {
-            if (left > sizeof(bytes)) left = sizeof(bytes);
-            for (size_t j = 0; j < left; ++j) bytes[j] = at[(int64_t)j * stride];
-            at = bytes;
-        }
-        size_t n = decode_utf8(at, left, &scalar);
+        size_t n=decode_utf8(p+offset,left,&scalar);
         if (!n) return SIZE_MAX;
         offset += n;
         units += encode_utf16(out ? out + units * 2 : NULL, scalar);

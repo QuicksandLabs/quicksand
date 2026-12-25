@@ -2375,7 +2375,6 @@ static void stack_packs(State *s) {
         assert(storage[64 * width] == 0xa5 && !s->heap);
         Value view = packed;
         view.bits += 16 * width;
-        view.stride *= -2;
         view.length = 8;
         Value inputs[] = {cells[3], view, cells[2], view};
         info = (UINT64_C(18) << 32) | (4 << 8) | t | LIST;
@@ -2383,7 +2382,7 @@ static void stack_packs(State *s) {
         assert(!rt_stack_args(s, &mixed, inputs, other, info, 10));
         assert(!mixed.owner && mixed.length == 18 && mixed.stride == packed.stride && !s->heap);
         for (int i = 0; i < 18; ++i) {
-            int index = i % 9 ? 18 - (i % 9) * 2 : i ? 2 : 3;
+            int index = i % 9 ? 15 + i % 9 : i ? 2 : 3;
             assert(list_value(mixed, i, t).bits == cells[index].bits);
         }
         assert(other[18 * width] == 0xa5);
@@ -2462,9 +2461,7 @@ static void fixed_arrays(State *s) {
     assert(rt_array(s, &result, &input, storage, info, NULL) == PANIC);
     assert(!result.owner && s->problem == P_INDEX);
     rt_catch(s, NULL);
-    input.bits += 5;
-    input.length = 3;
-    input.stride = -2;
+    input=literal("fdb");
     assert(!rt_array(s, &result, &input, storage, info, NULL));
     assert(!memcmp(data(result), "fdb", 4) && result.length == 4);
     info = (UINT64_C(4) << 32) | (ARRAY_COPY << 8) | LIST | U8 | PACK_OWNED;
@@ -2950,54 +2947,27 @@ static void packed_lists(State *s) {
     }
 }
 
-static int64_t reference_clamp(int64_t x, int64_t length, bool reverse) {
-    if (x < 0) return reverse ? -1 : 0;
-    if (x >= length) return length - reverse;
-    return x;
-}
-
-static bool reference_boundary(Value text, int64_t pos) {
-    return pos == 0 || pos == text.length || (unit(text, pos) & 192) != 128;
-}
-
-static bool reference_boundary16(Value text, int64_t pos) {
-    return pos == 0 || pos == text.length || unit_kind(read_unit16(data(text) + pos * 2)) != LOW_SURROGATE;
-}
-
-enum { REFERENCE_REL_STEP = 1 << 12 };
-
-static int reference_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags) {
-    int64_t len = base->length;
-    int64_t lo = bounds[0], hi = bounds[1], step = bounds[2];
-    if (step == 0 || (step < 0 && !(flags & REFERENCE_REL_STEP))) return failure(s, P_INDEX);
-    if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
-        return failure(s, P_INDEX);
-    bool reverse = step < 0;
-    if ((unqualified(flags & 255) == UTF8 || wide_string(flags & 255)) && step != 1)
-        return failure(s, P_INDEX);
-    if (flags & RELATIVE) lo += len;
-    if (flags & REL_END) hi += len;
-    lo = flags & OMIT_START ? (reverse ? len - 1 : 0) : reference_clamp(lo, len, reverse);
-    hi = flags & OMIT_END ? (reverse ? -1 : len) : reference_clamp(hi, len, reverse);
-    if (unqualified(flags & 255) == UTF8 && (!reference_boundary(*base, lo) || !reference_boundary(*base, hi)))
-        return failure(s, E_ENCODING);
-    if (wide_string(flags & 255) && (!reference_boundary16(*base, lo) || !reference_boundary16(*base, hi)))
-        return failure(s, E_ENCODING);
-    int64_t span = reverse ? lo - hi : hi - lo;
-    uint64_t magnitude = reverse ? -(uint64_t)step : (uint64_t)step;
-    int64_t size = span <= 0 ? 0 : 1 + (int64_t)((uint64_t)(span - 1) / magnitude);
-    Value v = retain(*base);
-    if ((flags & 255) == LIST && borrowed_rows(v)) {
-        int64_t first = first_row(v), distance = row_step(v);
-        if (size) first += lo * distance;
-        if (size > 1) distance *= step;
-        v.stride = row_cursor(first, distance);
-    } else {
-        if (size) v.bits = (uintptr_t)(data(v) + lo * v.stride);
-        if (size > 1) v.stride *= step;
+/* Independent oracle for the language's contiguous two-bound range.
+ * Reversal is an explicit operation, not a hidden slice step. */
+static int64_t reference_bound(int64_t x,int64_t length,bool relative) {
+    if (relative) {
+        if (x>=0) return length;
+        if (x < -length) return 0;
+        return length+x;
     }
-    v.length = size;
-    replace(dst, v);
+    if (x<0) return 0;
+    return x>=length?length:x;
+}
+
+static int reference_contiguous_view(State *s,Value *dst,Value *base,const int64_t *bounds,unsigned flags) {
+    int64_t len=base->length,lo=bounds[0],hi=bounds[1];
+    if ((lo<0 && !(flags&RELATIVE)) || (hi<0 && !(flags&REL_END))) return failure(s,P_INDEX);
+    lo=flags&OMIT_START?0:reference_bound(lo,len,(flags&RELATIVE)!=0);
+    hi=flags&OMIT_END?len:reference_bound(hi,len,(flags&REL_END)!=0);
+    Value v=retain(*base);
+    v.length=hi>lo?hi-lo:0;
+    if (v.length) v.bits=(uintptr_t)(data(v)+lo*element_bytes(element(instruction_type(flags))));
+    replace(dst,v);
     return OK;
 }
 
@@ -3157,10 +3127,10 @@ static void contiguous_nested_slices(void) {
         static const int64_t starts[] = {0, 1, 2, 5, 10, 11, 12};
         for (size_t k = 0; k < sizeof(starts) / sizeof(*starts); ++k) {
             unsigned flags = type | OMIT_END;
-            const int64_t bounds[] = {starts[k], 0, 1};
+            const int64_t bounds[] = {starts[k], 0};
             PackedSlice typed = {0}, nested = {0};
             Value old = {0}, old_nested = {0};
-            int expected = reference_view_words(&ref, &old, &generic, bounds, flags);
+            int expected = reference_contiguous_view(&ref, &old, &generic, bounds, flags);
             assert(rt_view_packed(&s, &typed, &root, bounds, flags) == expected);
             if (expected) {
                 assert(s.problem == ref.problem && !typed.allocation);
@@ -3170,10 +3140,10 @@ static void contiguous_nested_slices(void) {
             }
             assert(typed.length == (uint32_t)old.length);
             assert(typed.offset == (uint32_t)(data(old) - data(generic)));
-            const int64_t reverse[] = {0, 0, 1};
+            const int64_t full[] = {0, 0};
             unsigned rev = type | OMIT_START | OMIT_END;
-            assert(!reference_view_words(&ref, &old_nested, &old, reverse, rev));
-            assert(!rt_move_view_slice(&s, &nested, &typed, reverse, rev));
+            assert(!reference_contiguous_view(&ref, &old_nested, &old, full, rev));
+            assert(!rt_move_view_slice(&s, &nested, &typed, full, rev));
             assert(!typed.allocation && nested.allocation == root.allocation);
             assert(nested.length == (uint32_t)old_nested.length);
             for (uint32_t j = 0; j < nested.length; ++j)
@@ -3272,9 +3242,9 @@ static void compact_slice_mutations(void) {
             assert(!rt_push_packed(&s, &root, bits, type));
             assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
         }
-        const int64_t bounds[] = {3, 15, 1};
+        const int64_t bounds[] = {3, 15};
         assert(!rt_view_packed(&s, &slice, &root, bounds, type));
-        assert(!reference_view_words(&ref, &old, &generic, bounds, type));
+        assert(!reference_contiguous_view(&ref, &old, &generic, bounds, type));
         assert(!rt_clone_slice(&s, &clone, &slice, type));
         assert(!duplicate(&ref, &old_clone, old, (size_t)old.length, type));
         assert(clone.offset == 0 && clone.length == slice.length && clone.allocation != slice.allocation);
@@ -3303,9 +3273,9 @@ static void compact_slice_mutations(void) {
             assert(scalar_cell_bits(clone.allocation->data + j * width, item) == list_value(old_clone, j, item).bits);
         PackedSlice lone = {0};
         Value old_lone = {0};
-        const int64_t tail[] = {1, 6, 1};
+        const int64_t tail[] = {1, 6};
         assert(!rt_view_slice(&s, &lone, &slice, tail, type));
-        assert(!reference_view_words(&ref, &old_lone, &old, tail, type));
+        assert(!reference_contiguous_view(&ref, &old_lone, &old, tail, type));
         rt_drop_slice(&slice);
         release(old);
         old = (Value){0};
@@ -3355,11 +3325,11 @@ static void scalar_list_compare(void) {
         }
         PackedSlice left = {0};
         PackedSlice right = {0}, blank = {0};
-        const int64_t ab[] = {1, 10, 1}, bb[] = {2, 0, 1};
+        const int64_t ab[] = {1, 10}, bb[] = {2, 0};
         assert(!rt_view_packed(&s, &left, &first, ab, type));
-        assert(!reference_view_words(&ref, &u, &a, ab, type));
+        assert(!reference_contiguous_view(&ref, &u, &a, ab, type));
         assert(!rt_view_packed(&s, &right, &second, bb, type | OMIT_END));
-        assert(!reference_view_words(&ref, &v, &b, bb, type | OMIT_END));
+        assert(!reference_contiguous_view(&ref, &v, &b, bb, type | OMIT_END));
 #define CHECK_COMPARISONS(name) do { \
     for (Operator op = EQ; op <= GE; ++op) { \
         assert(rt_compare_pp_##name(&s, &first, &second, op) == relation(op, compare_value(type, a, b))); \
@@ -3431,11 +3401,11 @@ static void scalar_list_extend_sort(void) {
         assert(!memcmp(packed_data(&list), data(old), list.length * width));
         PackedSlice view = {0};
         PackedSlice slice = {0};
-        const int64_t reversed[] = {2, 0, 1}, contiguous[] = {1, 20, 1};
-        assert(!rt_view_packed(&s, &view, &list, reversed, type | OMIT_END));
-        assert(!reference_view_words(&ref, &old_view, &old, reversed, type | OMIT_END));
+        const int64_t suffix[] = {2, 0}, contiguous[] = {1, 20};
+        assert(!rt_view_packed(&s, &view, &list, suffix, type | OMIT_END));
+        assert(!reference_contiguous_view(&ref, &old_view, &old, suffix, type | OMIT_END));
         assert(!rt_view_packed(&s, &slice, &list, contiguous, type));
-        assert(!reference_view_words(&ref, &old_slice, &old, contiguous, type));
+        assert(!reference_contiguous_view(&ref, &old_slice, &old, contiguous, type));
         Allocation *allocation = view.allocation;
         uint32_t length = view.length, offset = view.offset;
         s.limit = s.heap;
@@ -3512,9 +3482,9 @@ static void scalar_list_mutations(void) {
         assert(reference_count(root.allocation)==1);
         s.limit=MAX_HEAP;
         PackedSlice view = {0};
-        const int64_t bounds[] = {2, 0, 1};
+        const int64_t bounds[] = {2, 0};
         assert(!rt_view_packed(&s, &view, &root, bounds, type | OMIT_END));
-        assert(!reference_view_words(&ref, &old, &generic, bounds, type | OMIT_END));
+        assert(!reference_contiguous_view(&ref, &old, &generic, bounds, type | OMIT_END));
         Allocation *owner = view.allocation;
         uint32_t length = view.length, offset = view.offset;
         s.limit = s.heap;
@@ -4534,11 +4504,10 @@ static void text_growth(State *s) {
     assert(!memcmp(data(text) + shared.length, data(shared), (size_t)shared.length));
     assert(!data(shared)[shared.length] && !data(text)[text.length]);
     release(text);
-    shared.bits += shared.length - 1;
+    shared.bits += shared.length - 3;
     shared.length = 3;
-    shared.stride = -1;
     assert(rt_text_repeat(s, &shared, &shared, &count, I32) == OK);
-    assert(shared.length == 15 && !memcmp(data(shared), "zyxzyxzyxzyxzyx", 16));
+    assert(shared.length == 15 && !memcmp(data(shared), "xyzxyzxyzxyzxyz", 16));
     assert(managed_count(shared.owner) == 15);
     release(shared);
     assert(!s->heap);
@@ -4587,8 +4556,8 @@ static void unicode_scalars(void) {
         size_t m = encode_utf16(wide + 1, u);
         assert(n == 1u + (u >= 128) + (u >= 2048) + (u >= 65536));
         assert(m == 1u + (u >= 65536));
-        assert(to_utf16(NULL, narrow + 1, n, 1) == m);
-        assert(to_utf16(copy + 1, narrow + 1, n, 1) == m && !memcmp(copy, wide, sizeof(wide)));
+        assert(to_utf16(NULL,narrow+1,n) == m);
+        assert(to_utf16(copy+1,narrow+1,n) == m && !memcmp(copy, wide, sizeof(wide)));
         assert(from_utf16(NULL, wide + 1, m, true) == (u < 128 ? 1 : SIZE_MAX));
         assert(from_utf16(copy + 1, wide + 1, m, false) == n && !memcmp(copy + 1, narrow + 1, n));
         uint32_t point;
@@ -4863,8 +4832,8 @@ static void stacked_rows(State *s, unsigned block) {
     uint64_t info = (UINT64_C(9) << 32) | (9 << 8) | LIST;
     assert(!rt_stack_rows(s, &packed, fields, storage, info, 0));
     assert(borrowed_rows(packed) && packed.length == 9 && storage[row_payload(layout, 9)] == 0xa5);
-    assert(!reference_view_words(s, &slice, &packed, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REFERENCE_REL_STEP));
-    assert(borrowed_rows(slice) && slice.length == 5 && first_row(slice) == 8 && row_step(slice) == -2);
+    assert(!rt_view_words(s, &slice, &packed, (int64_t[]){2, 7}, LIST));
+    assert(borrowed_rows(slice) && slice.length == 5 && first_row(slice) == 2);
     Value inputs[9];
     memcpy(inputs, fields + 4, 4 * sizeof(Value));
     inputs[4] = slice;
@@ -4886,7 +4855,7 @@ static void stacked_rows(State *s, unsigned block) {
     Value result[4] = {0};
     for (unsigned j = 0; j < 7; ++j) {
         Value index = number(j);
-        unsigned expected = j == 0 ? 1 : j == 6 ? 3 : 10 - 2 * j;
+        unsigned expected = j == 0 ? 1 : j == 6 ? 3 : j + 1;
         assert(!rt_rows_get(s, result, &mixed, &index, 0));
         assert(result[0].bits == expected && result[1].bits == 9 - expected);
         assert(real_bits(result[2].bits) == expected + 0.25 && !memcmp(data(result[3]), "ok", 3));
@@ -4944,8 +4913,8 @@ static void record_lists(State *s, unsigned block, bool reordered) {
         replace(out + 3, number(0));
     }
     Value view = {0}, copy = {0};
-    assert(!reference_view_words(s, &view, &list, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REFERENCE_REL_STEP));
-    assert(view.length == N / 2 && view.stride == -2 && view.owner == list.owner);
+    assert(!rt_view_words(s, &view, &list, (int64_t[]){1, N / 2 + 1}, LIST));
+    assert(view.length == N / 2 && view.stride == 1 && view.owner == list.owner);
     s->limit = s->heap;
     Value current = view, first = number(0), last = number((uint64_t)-1);
     assert(rt_rows_set(s, &view, row, &last, RELATIVE) == ERROR && s->problem == E_MEMORY);
@@ -4956,9 +4925,9 @@ static void record_lists(State *s, unsigned block, bool reordered) {
     assert(!rt_rows_reverse(s, &view) && view.owner != list.owner);
     assert(row[3].owner->references == 2 * N + 1);
     assert(!rt_rows_get(s, out, &view, &first, 2 * ROW_COLUMN));
-    assert(signed_bits(out[0].bits) == -1 && real_bits(out[1].bits) == 1.25);
+    assert(signed_bits(out[0].bits) == -N / 2 && real_bits(out[1].bits) == N / 2 + 0.25);
     assert(!rt_rows_get(s, out, &copy, &last, RELATIVE | 2 * ROW_COLUMN));
-    assert(signed_bits(out[0].bits) == -1);
+    assert(signed_bits(out[0].bits) == -N / 2);
     Value index = number(17), change[] = {number(42), number(bits_real(-0.75))};
     assert(!rt_rows_set(s, &view, change, &index, 2 * ROW_COLUMN));
     assert(!rt_rows_insert(s, &view, row, &index, 0));
@@ -4971,7 +4940,7 @@ static void record_lists(State *s, unsigned block, bool reordered) {
     assert(!rt_rows_extend(s, &view, &copy));
     assert(view.length == 3 * N / 2 - 2);
     assert(!rt_rows_remove(s, out, &view, NULL, ROW_LAST));
-    assert(signed_bits(out[1].bits) == -1);
+    assert(signed_bits(out[1].bits) == -N / 2);
     replace(out + 3, number(0));
     rt_rows_clear(s, &view);
     rt_rows_clear(s, &copy);

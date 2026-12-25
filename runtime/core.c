@@ -170,26 +170,18 @@ int allocate_value(State *s, Value *dst, size_t length, Type type) {
     return OK;
 }
 
-void copy_elements(unsigned char *dst, Value source, size_t width) {
-    if (source.stride == (int64_t)width)
-        move_bytes(dst, data(source), (size_t)source.length * width);
-    else {
-        for (int64_t i = 0; i < source.length; ++i)
-            move_bytes(dst + (size_t)i * width, data(source) + i * source.stride, width);
-    }
-}
-
 int duplicate(State *s, Value *dst, Value source, size_t capacity, Type list) {
     Value fresh = {0};
     if (capacity < (size_t)source.length) capacity = (size_t)source.length;
     if (allocate_value(s, &fresh, capacity, list)) return ERROR;
     fresh.length = source.length;
-    copy_elements(data(fresh), source, (size_t)fresh.stride);
-    if (fresh.owner && fresh.stride == sizeof(Value)) {
+    size_t width=(list&LIST)?element_bytes(element(list)):text_width(list);
+    move_bytes(data(fresh),data(source),(size_t)source.length*width);
+    if (fresh.owner && width==sizeof(Value)) {
         set_managed_count(fresh.owner, (size_t)fresh.length);
         Allocation *original = source.owner;
         if (original && dst->owner == original && exclusive_owner(original) &&
-            source.stride == sizeof(Value) && data(source) == original->data + MANAGED_PREFIX &&
+            data(source) == original->data + MANAGED_PREFIX &&
             managed_count(original) == (size_t)source.length) {
             set_managed_count(original, 0);
         } else {
@@ -550,18 +542,6 @@ int rt_math(State *s, Value *dst, Value *a, Value *b, unsigned info) {
 }
 
 bool write_all(int fd, Value text) {
-    if (text.stride != 1) {
-        unsigned char buffer[256];
-        int64_t pos = 0;
-        while (pos < text.length) {
-            int64_t n = text.length - pos;
-            if (n > 256) n = 256;
-            for (int64_t i = 0; i < n; ++i) buffer[i] = unit(text, pos + i);
-            if (!write_all(fd, bytes(buffer, n))) return false;
-            pos += n;
-        }
-        return true;
-    }
     return !text.length || rt_output_zf(fd, data(text), (size_t)text.length) > 0;
 }
 

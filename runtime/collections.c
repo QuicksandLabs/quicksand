@@ -6,17 +6,14 @@
 int compare_value(Type t, Value a, Value b) {
     if (!sequence(t)) return compare_numbers(t, a.bits, b.bits);
     int64_t common = a.length < b.length ? a.length : b.length;
-    if (byte_string(t) && a.stride == 1 && b.stride == 1) {
+    if (byte_string(t)) {
         int result = compare_bytes(data(a), data(b), (size_t)common);
         if (result) return result;
         return (a.length > b.length) - (a.length < b.length);
     }
     for (int64_t i = 0; i < common; ++i) {
         if (wide_string(t)) {
-            uint16_t x = read_unit16(data(a) + i * a.stride), y = read_unit16(data(b) + i * b.stride);
-            if (x != y) return x < y ? -1 : 1;
-        } else if (byte_string(t)) {
-            unsigned char x = unit(a, i), y = unit(b, i);
+            uint16_t x = read_unit16(data(a) + i * 2), y = read_unit16(data(b) + i * 2);
             if (x != y) return x < y ? -1 : 1;
         } else {
             int result = compare_value(element(t), list_value(a, i, element(t)), list_value(b, i, element(t)));
@@ -69,7 +66,7 @@ int unique(State *s, Value *v, size_t extra, Type type) {
     size_t size = element_bytes(element(type));
     size_t prefix = size == sizeof(Value) ? MANAGED_PREFIX : 0;
     Allocation *p = v->owner;
-    bool exclusive = p && exclusive_owner(p) && v->stride == (int64_t)size &&
+    bool exclusive = p && exclusive_owner(p) &&
                      data(*v) == p->data + prefix && (!prefix || managed_count(p) == length);
     if (exclusive && needed * size + prefix <= payload_bytes(p)) return OK;
     if (!needed) return OK;
@@ -89,9 +86,9 @@ int unique(State *s, Value *v, size_t extra, Type type) {
     return duplicate(s, v, *v, capacity, type);
 }
 
-static void resized(Value *v, int64_t length) {
+static void resized(Value *v, int64_t length, Type type) {
     v->length = length;
-    if (v->stride == sizeof(Value)) set_managed_count(v->owner, (size_t)length);
+    if (element_bytes(element(type)) == sizeof(Value)) set_managed_count(v->owner, (size_t)length);
 }
 
 int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type) {
@@ -99,7 +96,7 @@ int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type) {
     Value value = *v;
     if (unique(s, dst, 1, type)) return ERROR;
     store_element(dst, dst->length, value, element(type));
-    resized(dst, dst->length + 1);
+    resized(dst, dst->length + 1,type);
     return OK;
 }
 
@@ -113,11 +110,12 @@ int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type) {
     int64_t count = src->length;
     if (!count) return OK;
     if (unique(s, dst, (size_t)count, type)) return ERROR;
-    copy_elements(data(*dst) + dst->length * dst->stride, *src, (size_t)dst->stride);
-    if (dst->stride == sizeof(Value)) {
+    size_t width=element_bytes(element(type));
+    move_bytes(data(*dst)+(size_t)dst->length*width,data(*src),(size_t)count*width);
+    if (width == sizeof(Value)) {
         for (int64_t i = 0; i < count; ++i) retain(*item(*dst, dst->length + i));
     }
-    resized(dst, dst->length + count);
+    resized(dst, dst->length + count,type);
     return OK;
 }
 
@@ -137,7 +135,7 @@ int rt_pop(State *s, Value *dst, Value *v, Value *unused, unsigned type) {
         return OK;
     }
     if (unique(s, v, 0, type)) return ERROR;
-    resized(v, v->length - 1);
+    resized(v, v->length - 1,type);
     replace(dst, list_value(*v, v->length, element(type)));
     return OK;
 }
@@ -194,7 +192,7 @@ int rt_view_at(State *s, Value *dst, Value *base, Value *index, unsigned flags) 
     int64_t pos = offset(*base, *index, flags);
     if (pos < 0 || pos >= base->length) return failure(s, P_INDEX);
     DynamicView view;
-    __builtin_memcpy(&view, data(*base) + pos * base->stride, sizeof(view));
+    __builtin_memcpy(&view, data(*base) + (size_t)pos * sizeof(DynamicView), sizeof(view));
     replace(dst, (Value){.bits = view.receiver, .length = view.table});
     return OK;
 }
@@ -203,7 +201,7 @@ static int view_room(State *s, Value *list, size_t extra) {
     size_t length = (size_t)list->length, needed = length + extra;
     if (needed > MAX_HEAP / sizeof(DynamicView)) return failure(s, E_MEMORY);
     Allocation *p = list->owner;
-    if (p && exclusive_owner(p) && list->stride == sizeof(DynamicView) && data(*list) == p->data &&
+    if (p && exclusive_owner(p) && data(*list) == p->data &&
         needed * sizeof(DynamicView) <= payload_bytes(p))
         return OK;
     size_t capacity = extra && needed < 2 * length ? 2 * length : needed;
@@ -214,7 +212,7 @@ static int view_room(State *s, Value *list, size_t extra) {
     if (!storage) return failure(s, E_MEMORY);
     Value fresh = {.bits = (uintptr_t)storage->data, .owner = storage, .length = list->length,
                    .stride = sizeof(DynamicView)};
-    copy_elements(storage->data, *list, sizeof(DynamicView));
+    move_bytes(storage->data,data(*list),length*sizeof(DynamicView));
     replace(list, fresh);
     return OK;
 }
@@ -249,10 +247,11 @@ int rt_insert(State *s, Value *base, Value *index, Value *value, unsigned flags)
     Type type = instruction_type(flags);
     Value input = *value;
     if (unique(s, base, 1, type)) return ERROR;
-    unsigned char *start = data(*base) + pos * base->stride;
-    __builtin_memmove(start + base->stride, start, (size_t)((base->length - pos) * base->stride));
+    size_t width=element_bytes(element(type));
+    unsigned char *start=data(*base)+(size_t)pos*width;
+    __builtin_memmove(start+width,start,(size_t)(base->length-pos)*width);
     store_element(base, pos, input, element(type));
-    resized(base, base->length + 1);
+    resized(base, base->length + 1,type);
     return OK;
 }
 
@@ -262,9 +261,10 @@ int rt_remove(State *s, Value *dst, Value *base, Value *index, unsigned flags) {
     Type type = instruction_type(flags);
     if (unique(s, base, 0, type)) return ERROR;
     Value removed = list_value(*base, pos, element(type));
-    resized(base, base->length - 1);
-    unsigned char *start = data(*base) + pos * base->stride;
-    __builtin_memmove(start, start + base->stride, (size_t)((base->length - pos) * base->stride));
+    resized(base, base->length - 1,type);
+    size_t width=element_bytes(element(type));
+    unsigned char *start=data(*base)+(size_t)pos*width;
+    __builtin_memmove(start,start+width,(size_t)(base->length-pos)*width);
     replace(dst, removed);
     return OK;
 }
@@ -318,8 +318,9 @@ int rt_stream_bits(State *s, Value *base, uint64_t value, uint64_t index, unsign
     Type type = instruction_type(flags);
     if (!stream_type(type)) return failure(s, P_CAST);
     if (unique(s, base, 0, type)) return ERROR;
-    unsigned char *p = data(*base) + pos * base->stride;
-    if (base->stride == 8) {
+    size_t width=element_bytes(element(type));
+    unsigned char *p=data(*base)+(size_t)pos*width;
+    if (width==8) {
         __asm__ volatile("movnti %1, (%0)\n\tsfence" : : "r"(p), "r"(value) : "memory");
     } else {
         uint32_t bits = (uint32_t)value;
@@ -343,7 +344,7 @@ int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flag
     Type type = unqualified(flags & 255);
     unsigned char byte = (unsigned char)value->bits;
     if (unit(*base, pos) == byte) return OK;
-    if ((type == ASCII && byte >= 128) || (type == UTF8 && !utf8_edit_span(data(*base), base->length, base->stride, pos, byte)))
+    if ((type == ASCII && byte >= 128) || (type == UTF8 && !utf8_edit_span(data(*base),base->length,pos,byte)))
         return failure(s, E_ENCODING);
     if (!reserve_text(s, base, (size_t)base->length, (size_t)base->length)) return failure(s, E_MEMORY);
     data(*base)[pos] = byte;
@@ -376,7 +377,7 @@ static inline __attribute__((always_inline)) int set_whole_byte(State *s, unsign
     unsigned char byte = (unsigned char)value;
     if (chars[pos] == byte) return OK;
     if ((type == ASCII && byte >= 128) ||
-        (type == UTF8 && !utf8_edit_span(chars, (int64_t)length, 1, pos, byte)))
+        (type == UTF8 && !utf8_edit_span(chars,(int64_t)length,pos,byte)))
         return failure(s, E_ENCODING);
     if (shared) {
         if (!reserve_whole_text(s, shared, length, length)) return failure(s, E_MEMORY);
@@ -446,11 +447,17 @@ int rt_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsi
         return failure(s, E_ENCODING);
     uint32_t count = end > first ? end - first : 0;
     Value v = retain(*base);
-    if ((flags & 255) == LIST && borrowed_rows(v)) {
-        int64_t row = first_row(v), distance = row_step(v);
-        if (count) row += (int64_t)first * distance;
-        v.stride = row_cursor(row, distance);
-    } else if (count) v.bits = (uintptr_t)(data(v) + (int64_t)first * v.stride);
+    Type type = instruction_type(flags);
+    if (type == LIST && borrowed_rows(v)) {
+        int64_t row=first_row(v);
+        if (count) row+=first;
+        v.stride=row_cursor(row);
+    } else if (count) {
+        // Owning row lists encode the first logical row as an offset.
+        // All other sequences have contiguous, statically typed cells.
+        size_t width = contiguous_view_width(type);
+        v.bits=(uintptr_t)(data(v)+(size_t)first*width);
+    }
     v.length = count;
     replace(dst, v);
     return OK;

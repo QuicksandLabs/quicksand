@@ -49,7 +49,7 @@ INVENTORY = (
      "Prove IR producer classification, call-edge completeness and borrowed lifetime end to end"),
     ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",
      "Sound invalidation and validated reuse relative to clean compilation"),
-    ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
+    ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses, contiguous stack-row cursor composition and nested managed-cell width checks, and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
     ("Runtime text, collections and I/O", "C and executable regression tests, native scalar Swiss table cell layout and bounded preflight capacity and static loan region control models, 400,000-operation differential checks; Lean output-buffer arithmetic and bounded C width-aware text allocation/terminator size and native transcode parity, bounded Unicode scalar encode/decode, scalar-preserving reversal/involution for two scalars, encoding-preserving unit edits for two scalars, and compile-time text view tag erasure preserving encoding width, taint and list depth, bounded C native text view list payload, source span and cell-offset bounds, Lean shared-owner reference ledger and bounded use of production reference-count helpers for list alias, transfer and escaped-view transitions, arbitrary UTF-8 prefix canonical validation, bounded two-scalar Unicode trim semantics and windows and case expansion arithmetic, span-fit, scalar cell decoding and contiguous slice-layout checks, owned byte-text nested window and reference transfer arithmetic, UTF-16 contiguous window and surrogate boundary model, native format packet and capacity checks, bounded backward-control-flow closure and forward definite-owner liveness for local text loans, contiguous borrowed-span pointer and length bounds, bounded contiguous quantity suffix comparison and symbolic 64-bit quotient rounding bounds and two-word contiguous byte/UTF-16 text-span search and nonoverlapping counts with code-unit width selected by the typed operation, shared case and trim kernels, wide affix byte bounds and checked nonoverlapping replacement lengths; Frama-C EVA on fourteen length boundary/failure cases, ACSL replacement-length contract with WP pending; contiguous scalar-cell index, count and extrema and mutation index/span bounds, extension span model, bounded lexicographic contiguous scalar comparison",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
@@ -84,6 +84,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/risc.c"]
         yield [*checked, "tests/verification/heap.c"]
         yield [*checked, "tests/verification/rows.c"]
+        yield [*checked, "--multi-property", "tests/verification/contiguous_row_cursor.c"]
         yield [*checked, "tests/verification/frames.c"]
         for remove in range(4):
             yield [*checked, "-D", f"DUTY_REMOVE={remove}", "tests/verification/duty_chain.c"]

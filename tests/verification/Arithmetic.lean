@@ -775,7 +775,7 @@ theorem builtinDiagnosticsRequiresNoProducer (outside generic staticHeader owned
   cases outside <;> cases generic <;> cases staticHeader <;> cases ownedHeader <;> simp_all [builtinDiagnosticsOnly]
 
 -- A header-only image may have static or owned native string producers,
--- but neither external state nor the general strided-view producer.
+-- but neither external state nor the generic Value-backed view producer.
 theorem headerDiagnosticsRequiresNoView (outside generic : Bool)
     (only : !(outside || generic) = true) : outside = false ∧ generic = false := by
   cases outside <;> cases generic <;> simp_all

@@ -4,7 +4,7 @@ typedef struct {
     const RowLayout *layout;
     unsigned char *data;
     size_t capacity;
-    int64_t first, step;
+    int64_t first;
 } Rows;
 
 typedef struct {
@@ -26,24 +26,23 @@ static const RowLayout *layout_of(Value list) {
 }
 
 static Rows storage(Allocation *p, const RowLayout *layout) {
-    return (Rows){layout, p->data + MANAGED_PREFIX, stored_capacity(p), 0, 1};
+    return (Rows){layout, p->data + MANAGED_PREFIX, stored_capacity(p), 0};
 }
 
 static Rows rows(Value list) {
     if (borrowed_rows(list)) {
         StackRows header = stack_rows(list);
-        return (Rows){header.layout, data(list) + MANAGED_PREFIX, header.capacity, first_row(list), row_step(list)};
+        return (Rows){header.layout, data(list) + MANAGED_PREFIX, header.capacity, first_row(list)};
     }
     Rows view = storage(list.owner, managed_layout(list.owner));
     view.first = data(list) - view.data;
-    view.step = list.stride;
     return view;
 }
 
 static inline unsigned char *column_at(const Rows *view, int64_t index, unsigned field) {
     const RowLayout *layout = view->layout;
     const RowColumn *column = layout->columns + field;
-    size_t row = (size_t)(view->first + index * view->step);
+    size_t row = (size_t)(view->first + index);
     size_t block = layout->block;
     if (!block) return view->data + view->capacity * column->offset + row * column->width;
     size_t lane = row & (block - 1);
@@ -51,7 +50,7 @@ static inline unsigned char *column_at(const Rows *view, int64_t index, unsigned
 }
 
 static inline unsigned char *record_at(const Rows *view, int64_t index) {
-    size_t row = (size_t)(view->first + index * view->step);
+    size_t row = (size_t)(view->first + index);
     return view->data + row * view->layout->pitch;
 }
 
@@ -148,12 +147,12 @@ static void copy_cells(Rows out, int64_t start, Value source) {
     if (!count) return;
     Rows in = rows(source);
     const RowLayout *layout = out.layout;
-    if (layout->block == 1 && in.layout->block == 1 && in.step == 1) {
+    if (layout->block == 1 && in.layout->block == 1) {
         move_bytes(record_at(&out, start), record_at(&in, 0), (size_t)count * layout->pitch);
     } else {
         for (int k = 0; k < layout->count; ++k) {
             size_t width = layout->columns[k].width;
-            if (!layout->block && !in.layout->block && in.step == 1) {
+            if (!layout->block && !in.layout->block) {
                 move_bytes(column_at(&out, start, k), column_at(&in, 0, k), (size_t)count * width);
             } else {
                 for (int64_t j = 0; j < count; ++j)
@@ -192,7 +191,7 @@ static int ensure_rows(State *s, Value *v, size_t extra) {
     if (!needed) return OK;
     Allocation *p = v->owner;
     const RowLayout *layout = layout_of(*v);
-    bool exclusive = p && exclusive_owner(p) && v->stride == 1 &&
+    bool exclusive = p && exclusive_owner(p) &&
                      data(*v) == p->data + MANAGED_PREFIX && managed_count(p) == length;
     size_t old_capacity = exclusive ? stored_capacity(p) : 0;
     if (old_capacity >= needed) return OK;
@@ -285,11 +284,11 @@ static inline void write_row(const Rows *view, int64_t index, unsigned column, c
         if (leaf.shape) {
             if (string(leaf.type)) {
                 size_t width = text_width(leaf.type);
-                copy_elements(p + TEXT_PREFIX, src[j], width);
+                move_bytes(p+TEXT_PREFIX,data(src[j]),(size_t)src[j].length*width);
                 __builtin_memcpy(p, &src[j].length, TEXT_PREFIX);
                 size_t used = (size_t)src[j].length * width;
                 __builtin_memset(p + TEXT_PREFIX + used, 0, ((size_t)leaf.shape + 1) * width - used);
-            } else copy_elements(p, src[j], element_bytes(element(leaf.type)));
+            } else move_bytes(p,data(src[j]),(size_t)src[j].length*element_bytes(element(leaf.type)));
         } else if (view_leaf(leaf.type)) {
             RowView cell_view = {src[j].bits, src[j].length};
             __builtin_memcpy(p, &cell_view, sizeof(cell_view));
@@ -310,7 +309,7 @@ int rt_stack_rows(State *s, Value *dst, Value *inputs, unsigned char *storage, u
     if (!count || count > 64 || bytes > MAX_STACK) return failure(s, P_STACK);
     header.capacity = row_capacity(header.layout, bytes);
     __builtin_memcpy(storage, &header, sizeof(header));
-    Rows out = {header.layout, storage + MANAGED_PREFIX, header.capacity, 0, 1};
+    Rows out = {header.layout, storage + MANAGED_PREFIX, header.capacity, 0};
     int64_t length = 0;
     for (size_t j = 0; j < count; ++j) {
         if (spreads & (UINT64_C(1) << j)) {
@@ -325,7 +324,7 @@ int rt_stack_rows(State *s, Value *dst, Value *inputs, unsigned char *storage, u
             inputs += header.layout->slots;
         }
     }
-    replace(dst, (Value){.bits = (uintptr_t)storage, .length = length, .stride = row_cursor(0, 1)});
+    replace(dst, (Value){.bits = (uintptr_t)storage, .length = length, .stride = row_cursor(0)});
     return OK;
 }
 

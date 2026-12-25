@@ -4,7 +4,7 @@ from support import CompilerCase
 
 
 def encoded(value, padding):
-    prefix = "." * abs(padding)
+    prefix = "." * padding
     raw = prefix + value + "."
     return '"' + raw.replace("\0", "\\0") + '"' + f"[{len(prefix)}:-1]"
 
@@ -22,13 +22,13 @@ class SearchTests(CompilerCase):
             else:
                 needle = "".join(rng.choices(alphabet, k=rng.randint(1, 80)))
             replacement = "".join(rng.choices(alphabet, k=rng.randint(0, 11)))
-            stride = lambda: rng.choice([-2, -1, 1, 2])
+            padding = lambda: rng.choice([2, 1, 1, 2])
             limit = rng.randint(-1, 15)
             with self.subTest(trial=trial):
                 self.output(f"""
-text = {encoded(text, stride())}
-needle = {encoded(needle, stride())}
-replacement = {encoded(replacement, stride())}
+text = {encoded(text, padding())}
+needle = {encoded(needle, padding())}
+replacement = {encoded(replacement, padding())}
 print(text.index(needle) ?? -1, text.count(needle), needle in text)
 print(text.startswith(needle), text.endswith(needle), text < needle)
 print(text.split(needle, {limit}).join("|"))

@@ -7,7 +7,8 @@ static int clone_sequence(State *s, Value *dst, Value src, Type type) {
     Value fresh = {0};
     if (allocate_value(s, &fresh, (size_t)src.length, type)) return ERROR;
     fresh.length = src.length;
-    if (fresh.stride == sizeof(Value)) {
+    size_t width=(type&LIST)?element_bytes(element(type)):text_width(type);
+    if (width==sizeof(Value)) {
         Type element_type = element(type);
         for (int64_t i = 0; i < src.length; ++i) {
             Value entry = {0};
@@ -19,7 +20,7 @@ static int clone_sequence(State *s, Value *dst, Value src, Type type) {
             set_managed_count(fresh.owner, (size_t)i + 1);
         }
     } else {
-        if (src.length) copy_elements(data(fresh), src, (size_t)fresh.stride);
+        if (src.length) move_bytes(data(fresh),data(src),(size_t)src.length*width);
         if (!(type & LIST)) terminate_units(fresh, text_width(type));
     }
     replace(dst, fresh);

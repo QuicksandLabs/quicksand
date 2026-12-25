@@ -71,12 +71,12 @@ int rt_array(State *s, Value *dst, Value *source, unsigned char *storage, uint64
         }
     } else if (mode == ARRAY_TEXT) {
         v.length = source->length;
-        copy_elements(data(v), *source, text_width(type));
+        move_bytes(data(v),data(*source),(size_t)source->length*text_width(type));
         terminate_units(v, text_width(type));
     } else if (mode == ARRAY_CHARS || mode == ARRAY_ZERO) {
         v.length = (int64_t)count;
         size_t used = mode == ARRAY_CHARS ? (size_t)source->length : 0;
-        if (used) copy_elements(data(v), *source, 1);
+        if (used) move_bytes(data(v),data(*source),used);
         clear_units(data(v) + used, count * (size_t)v.stride - used, mode == ARRAY_ZERO && (info & PACK_LAZY));
     }
     replace(dst, v);

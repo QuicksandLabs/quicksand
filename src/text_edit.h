@@ -3,17 +3,17 @@
 
 #include "unicode.h"
 
-static inline bool utf8_edit_span(const unsigned char *data, int64_t length, int64_t stride,
+static inline bool utf8_edit_span(const unsigned char *data, int64_t length,
                                   int64_t pos, unsigned char byte) {
-    if (data[pos * stride] < 128) return byte < 128;
+    if (data[pos] < 128) return byte < 128;
     int64_t start = pos;
-    while (start > 0 && pos - start < 3 && (data[start * stride] & 192) == 128) --start;
+    while (start > 0 && pos - start < 3 && (data[start] & 192) == 128) --start;
     unsigned char scalar[4];
     size_t n = (size_t)(length - start);
     if (n > sizeof(scalar)) n = sizeof(scalar);
     size_t index = (size_t)(pos - start);
     if (index >= n) return false;
-    for (size_t i = 0; i < n; ++i) scalar[i] = data[(start + (int64_t)i) * stride];
+    for (size_t i = 0; i < n; ++i) scalar[i] = data[start+(int64_t)i];
     size_t original = scalar_width(scalar, n);
     scalar[index] = byte;
     return index < original && scalar_width(scalar, n) == original;

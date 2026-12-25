@@ -23,7 +23,7 @@ int main(void) {
 #else
     size_t a = encode_utf8(input, first), b = encode_utf8(input + a, second);
     __ESBMC_assume(position < a + b && replacement <= UINT8_MAX);
-    bool accepted = utf8_edit_span(input, (int64_t)(a + b), 1, position, (unsigned char)replacement);
+    bool accepted = utf8_edit_span(input,(int64_t)(a+b),position, (unsigned char)replacement);
     input[position] = (unsigned char)replacement;
     size_t new_a = decode_utf8(input, a + b, &decoded_first);
     size_t new_b = decode_utf8(input + a, b, &decoded_second);

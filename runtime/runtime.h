@@ -103,16 +103,20 @@ static inline bool borrowed_rows(Value v) {
     return !v.owner && v.stride > UINT32_MAX;
 }
 
-static inline int64_t row_cursor(int64_t first, int64_t step) {
-    return (first + 1) << 32 | (uint32_t)step;
+/* Stack row ranges need a logical first row and the existing marker.
+ * All subsequent rows are contiguous in the logical row order. */
+static inline int64_t row_cursor(int64_t first) {
+    return (int64_t)(((uint64_t)first + 1) << 32);
 }
 
 static inline int64_t first_row(Value v) {
-    return (v.stride >> 32) - 1;
+    return (int64_t)((uint64_t)v.stride >> 32) - 1;
 }
 
-static inline int64_t row_step(Value v) {
-    return (int32_t)v.stride;
+/* Bare LIST denotes a single row list. Nested row lists retain their
+ * list depth and contain ordinary managed cells, not logical row indices. */
+static inline size_t contiguous_view_width(Type type) {
+    return type == LIST ? 1 : element_bytes(element(type));
 }
 
 typedef struct NativeDiagnosticPlan NativeDiagnosticPlan;
@@ -363,11 +367,11 @@ static inline Value bytes(const void *p, int64_t len) {
 }
 
 static inline Value *item(Value v, int64_t i) {
-    return (Value *)(void *)(data(v) + i * v.stride);
+    return (Value *)(void *)data(v)+i;
 }
 
 static inline unsigned char unit(Value v, int64_t i) {
-    return data(v)[i * v.stride];
+    return data(v)[i];
 }
 
 #ifdef QS_THREADS
@@ -431,7 +435,7 @@ static inline Value load_cell(const unsigned char *p, Type type) {
 }
 
 static inline Value list_value(Value v, int64_t i, Type type) {
-    return load_cell(data(v) + i * v.stride, type);
+    return load_cell(data(v)+(size_t)i*element_bytes(type),type);
 }
 
 static inline void store_cell(unsigned char *p, Value value, Type type) {
@@ -453,7 +457,7 @@ static inline void store_cell(unsigned char *p, Value value, Type type) {
 }
 
 static inline void store_element(Value *dst, int64_t i, Value value, Type type) {
-    store_cell(data(*dst) + i * dst->stride, value, type);
+    store_cell(data(*dst)+(size_t)i*element_bytes(type),value,type);
 }
 
 static inline Value literal(const char *message) {
@@ -996,7 +1000,6 @@ int rt_unique_repeat_native(State *s, unsigned char **dst, const unsigned char *
                             size_t units, uint64_t times, unsigned info);
 int rt_move_repeat_native(State *s, unsigned char **dst, unsigned char **src,
                           uint64_t times, unsigned info);
-void copy_elements(unsigned char *dst, Value source, size_t width);
 int duplicate(State *s, Value *dst, Value source, size_t capacity, Type list);
 int compare_value(Type type, Value a, Value b);
 void reverse_elements(Value v);
