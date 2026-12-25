@@ -1871,6 +1871,16 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17-(2+i%2))], [j%7 for j in range(i%8+2,i%8+18-(2+i%2))])])}\n".encode()),
+        "native-borrowed-mixed-rest-slices": Case(f"""
+noinline combine(int ...xs) {{ return (int64)xs.sum() }}
+noinline measure(list(int) values,int seed) heap(0) {{
+    return combine(seed,...values[:3],...values[-1:],...values[:0],seed+1)
+}}
+values=[1,2,3,4,5]
+int64 total=0
+for i in 1..{loops} {{ total+=measure(values,i) }}
+print(total)
+""", f"{loops*(loops+1)+12*loops}\n".encode()),
         "native-scalar-alias-failure-diamond": Case(f"""
 noinline inspect(list(int) values,int missing) {{
     return (int64)values.sum()+missing

@@ -1527,6 +1527,18 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
             continue;
         }
         if (!a && !b) continue;
+        if (a && !b && op->op==STACK_ARGS && !op->contract && !(op->imm&PACK_OWNED) &&
+            op->spreads && scalar_list_type(instruction_type(op->imm))) {
+            // A bounded mixed rest pack copies its spread elements into
+            // the caller's own stack array. Reading a typed borrowed
+            // argument here neither transfers nor retains its owner.
+            unsigned count=stack_count(op->imm);
+            if (count>64 || op->a<=0 || op->a>=i->slots || count>(unsigned)(i->slots-op->a)) return false;
+            for (unsigned j=0;j<count;++j)
+                if (packed_argument_range(i,groups,op->a+(int)j,1) &&
+                    !(op->spreads & (UINT64_C(1)<<j))) return false;
+            continue;
+        }
         if (direct_argument_edge(op) && a && !b && op->callee->typed_list_arguments) {
             int count = instruction_input_slots(op);
             if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
@@ -3594,12 +3606,12 @@ static void borrowed_list_layout(Storage *slot, unsigned width) {
     slot->slice_width = width;
 }
 
-static void mark_borrowed_views(Instance *fn, Range *ranges) {
+static void mark_borrowed_list_origins(Instance *fn, Range *ranges) {
     if (!fn->typed_list_arguments) return;
-    bool views = false;
+    bool aliases = false;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (borrowed_list_view(fn, op)) views = true;
-    if (!views) return;
+        if (borrowed_list_view(fn,op) || borrowed_list_copy(fn,op)) aliases=true;
+    if (!aliases) return;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -3614,7 +3626,7 @@ static void mark_borrowed_views(Instance *fn, Range *ranges) {
 
 static void packed_list_homes(Instance *fn, Range *ranges) {
     unsigned view_count = 0, pairs = 0;
-    mark_borrowed_views(fn, ranges);
+    mark_borrowed_list_origins(fn, ranges);
     for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
     for (int j = 1; j <= fn->arguments; ++j) {
         if (!typed_list_argument(fn, j - 1)) continue;
@@ -3656,8 +3668,14 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             r->list_create = r->list_borrowed = true;
             mark_list_width(r, width);
             layout_root(ranges, op->dst);
-            for (unsigned j = 0; j < stack_count(op->imm); ++j)
-                pin_layout(ranges, op->a + (int)j, 1, true);
+            for (unsigned j = 0; j < stack_count(op->imm); ++j) {
+                int slot=op->a+(int)j;
+                if (j<64 && (op->spreads & (UINT64_C(1)<<j)) && ranges[slot].list_borrowed) {
+                    mark_list_width(&ranges[slot],width);
+                    layout_root(ranges,slot);
+                    ++pairs;
+                } else pin_layout(ranges,slot,1,true);
+            }
             continue;
         }
         if ((op->op == NEW_LIST || (op->op == TABLE_COLLECT && native_table_operation(fn->storage, op))) &&
@@ -3853,6 +3871,15 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         unsigned edge_count = 0, begin = 0, end = 0;
         for (Instruction *op = fn->first; op; op = op->next) {
             if (op->op == COPY && op->cell_read_alias) continue;
+            if (op->op==STACK_ARGS && op->spreads && !op->contract && !(op->imm&PACK_OWNED) &&
+                scalar_list(instruction_type(op->imm))) {
+                for (unsigned j=0;j<stack_count(op->imm) && j<64;++j) {
+                    int slot=op->a+(int)j;
+                    if ((op->spreads & (UINT64_C(1)<<j)) && ranges[slot].list_borrowed)
+                        link_dependency(parents,layout_root(ranges,op->dst),layout_root(ranges,slot));
+                }
+                continue;
+            }
             if (packed_comparison(op) && (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
                 (op->b > fn->arguments || typed_list_argument(fn, op->b - 1))) {
                 link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->b));

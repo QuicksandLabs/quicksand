@@ -254,7 +254,14 @@ sample(list(int) ys) heap(0) {
 }
 print(sample([1, 2, 3, 4]))
 """, '25\n')
-        self.assertIn(b"native pointer/count pack int", self.command("lower").stdout)
+        lower=self.command("lower").stdout
+        self.assertIn(b"native pointer/count pack int",lower)
+        self.assertIn(b"call sample, typed argument frame ABI, packed list arguments",lower)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_borrowed_contiguous32>",listing)
+        self.assertNotIn(b"<rt_view>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_stack_args>",listing)
 
     def test_native_mixed_scalar_spans_pack_in_order_for_each_width(self):
         for ty, val, first, last, expected in (
@@ -276,7 +283,10 @@ measure(list({ty}) values, {ty} first, {ty} last) {{
 list({ty}) values=[{val}]
 measure(values,{first},{last})
 """,expected+"\n")
-                self.assertIn(b"native pointer/count pack",self.command("lower").stdout)
+                lower=self.command("lower").stdout
+                self.assertIn(b"native pointer/count pack",lower)
+                self.assertIn(b"call measure, typed argument frame ABI, packed list arguments",lower)
+                self.assertEqual(lower.count(b"16-byte borrowed subview"),3)
 
     def test_unbounded_or_oversized_mixed_spread(self):
         prefix = "count(int ...xs) {return xs.len()}\n"

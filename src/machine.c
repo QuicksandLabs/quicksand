@@ -1209,6 +1209,8 @@ static void mixed_stack_arguments(Encoder *e, Instruction *op, Type type, unsign
             memory(e, 0x89, CX, base + 8);
             continue;
         }
+        if (!e->function->storage[slot].fixed_array && !e->function->storage[slot].packed)
+            fatal("native mixed rest spread is not a contiguous scalar span");
         sequence_length(e, CX, slot);
         if (overflow) {
             load_constant(e, AX, capacity);
