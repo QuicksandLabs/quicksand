@@ -4306,7 +4306,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         bool words = op->callee->parallel_word_packet;
         unsigned inputs = (unsigned)call_inputs(op);
         unsigned count = words ? (unsigned)parallel_packet_words(op) : inputs;
-        unsigned reserve = words ? (unsigned)typed_argument_bytes(count + (op->dst != 0)) : 0;
+        unsigned reserve = words ? (unsigned)typed_argument_bytes(count + parallel_output_words(op)) : 0;
         if (words) {
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->pins)
                 fatal("invalid native parallel arguments");
@@ -4327,7 +4327,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     address_bytes(e, SP, AX, offset);
                 }
             }
-            if (op->dst) {
+            if (op->callee->parallel_output_packet) {
+                Storage output = e->function->storage[op->dst];
+                if (!output.fixed_array && (!output.unique_owner || output.borrowed_list || output.slice_home))
+                    fatal("native parallel output lost its statically unique owner");
+                borrowed_span_words(e, op->dst, element_bytes(element(instruction_type(op->imm))));
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, count * WHOLE_SLOT_SIZE);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, DX, (count + 1) * WHOLE_SLOT_SIZE);
+            } else if (op->dst) {
                 load_scalar(e, AX, op->dst);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, count * WHOLE_SLOT_SIZE);
@@ -4353,9 +4362,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x49, 0xb9);
         word(e, (unsigned)op->imm);
         word(e, (unsigned)(op->imm >> 32));
-        invoke_helper(e, op, words ? rt_thread_parallel_words : rt_thread_parallel);
+        invoke_helper(e, op, op->callee->parallel_output_packet ? rt_thread_parallel_output_words :
+                           words ? rt_thread_parallel_words : rt_thread_parallel);
         if (words) {
-            if (op->dst) {
+            if (op->dst && !op->callee->parallel_output_packet) {
                 Label *failed = allocate(sizeof(Label));
                 encode(e, 0x85, 0xc0);
                 branch(e, 0x85, failed);

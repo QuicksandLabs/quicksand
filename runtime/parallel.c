@@ -26,7 +26,7 @@ typedef struct {
 typedef struct {
     Job job;
     WordEntry kernel;
-    const uint64_t *args;
+    const uint64_t *args, *output;
 } WordJob;
 
 struct Lane {
@@ -103,12 +103,15 @@ static void execute_values(State *s, Lane *lane) {
     }
 }
 
-static void execute_words(State *s, Lane *lane) {
+static inline __attribute__((always_inline)) void execute_word_job(State *s, Lane *lane, bool output) {
     Job *job = lane->job;
     WordJob *words = (WordJob *)job;
     uint64_t args[PAR_WORD_ARGUMENTS];
     for (unsigned i = 2; i < job->inputs; ++i) args[i] = words->args[i];
-    if (job->type) args[job->inputs] = 0;
+    if (output) {
+        args[job->inputs] = words->output[0];
+        args[job->inputs + 1] = words->output[1];
+    } else if (job->type) args[job->inputs] = 0;
     lane->failed = UINT64_MAX;
     for (uint64_t part = lane->begin;;) {
         if (job->adaptive) part = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
@@ -120,9 +123,17 @@ static void execute_words(State *s, Lane *lane) {
             lane_failure(s, lane, part);
             break;
         }
-        if (job->type) lane->results[part - lane->begin] = result;
+        if (!output && job->type) lane->results[part - lane->begin] = result;
         ++part;
     }
+}
+
+static void execute_words(State *s, Lane *lane) {
+    execute_word_job(s, lane, false);
+}
+
+static void execute_output_words(State *s, Lane *lane) {
+    execute_word_job(s, lane, true);
 }
 
 static int parallel_worker(State *s, uint64_t *output, const uint64_t *input) {
@@ -322,17 +333,19 @@ int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t lay
     return status;
 }
 
-int rt_thread_parallel_words(State *s, uint64_t *dst, const uint64_t *args, WordEntry fn,
-                             uint64_t layout, uint64_t plan) {
+static inline __attribute__((always_inline)) int parallel_words(State *s, uint64_t *dst,
+                    const uint64_t *args, WordEntry fn, uint64_t layout, uint64_t plan, bool output) {
     if (!s->spawn || !s->join || s->region || s->request || s->authority) return failure(s, E_DENIED);
     unsigned flags = parallel_flags(plan);
     Type type = plan & 255, counter = (plan >> 8) & 255;
     bool reduce = flags & PAR_REDUCE;
     unsigned inputs = (unsigned)layout;
     size_t stack = layout >> 32;
-    if (!integer(counter) || !parallel_word_packet_inputs(inputs, reduce) || !stack || stack > MAX_STACK ||
-        (reduce && (!dst || !(integer(type) || floating(type)) || ((plan >> 24) & 255) != ADD ||
-                    (flags & PAR_ADAPTIVE))) || (!reduce && type)) return failure(s, E_DENIED);
+    if (!integer(counter) || !parallel_word_packet_inputs(inputs, output ? 2 : (unsigned)reduce) || !stack || stack > MAX_STACK ||
+        (output ? (reduce || !(type & LIST) || !dst || (dst[1] && !dst[0]) || list_depth(type) != 1 ||
+                    !(integer(element(type)) || floating(element(type)) || unqualified(element(type)) == BOOL)) :
+                  (reduce ? (!dst || !(integer(type) || floating(type)) || ((plan >> 24) & 255) != ADD ||
+                             (flags & PAR_ADAPTIVE)) : type != 0))) return failure(s, E_DENIED);
     uint64_t first = args[0], last = args[1];
     int order = compare_numbers(counter, first, last);
     bool exclusive = flags & PAR_EXCLUSIVE;
@@ -340,13 +353,24 @@ int rt_thread_parallel_words(State *s, uint64_t *dst, const uint64_t *args, Word
     uint64_t length = last - first + !exclusive;
     if (!length || length > INT64_MAX) return failure(s, P_OVERFLOW);
     if (!s->parallel && make_pool(s)) return (int)s->tag;
-    WordJob words = {.job = {.execute = execute_words, .first = first, .length = length,
+    WordJob words = {.job = {.execute = output ? execute_output_words : execute_words, .first = first, .length = length,
                             .type = type, .inputs = inputs, .adaptive = (flags & PAR_ADAPTIVE) != 0},
-                    .kernel = fn, .args = args};
-    uint64_t sum = reduce ? *dst : 0;
-    int status = dispatch_job(s, s->parallel, &words.job, 0, stack, plan, reduce ? &sum : NULL);
-    if (!status && reduce) *dst = sum;
+                    .kernel = fn, .args = args, .output = output ? dst : NULL};
+    uint64_t sum = !output && reduce ? *dst : 0;
+    int status = dispatch_job(s, s->parallel, &words.job, output ? dst[0] : 0, stack, plan, !output && reduce ? &sum : NULL);
+    if (!output && !status && reduce) *dst = sum;
     return status;
+}
+
+
+int rt_thread_parallel_words(State *s, uint64_t *dst, const uint64_t *args, WordEntry fn,
+                             uint64_t layout, uint64_t plan) {
+    return parallel_words(s, dst, args, fn, layout, plan, false);
+}
+
+int rt_thread_parallel_output_words(State *s, uint64_t *dst, const uint64_t *args, WordEntry fn,
+                                    uint64_t layout, uint64_t plan) {
+    return parallel_words(s, dst, args, fn, layout, plan, true);
 }
 
 #endif

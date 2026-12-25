@@ -800,7 +800,7 @@ struct Instance {
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
-    bool directives, thread_entry, parallel_word_packet, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_text_unique_result, typed_list_result, typed_list_unique_result, typed_list_borrowed_result, typed_piece_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, typed_register_span_result, task_word_packet, task_reason_values, task_reason_owned;
+    bool directives, thread_entry, parallel_word_packet, parallel_output_packet, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_text_unique_result, typed_list_result, typed_list_unique_result, typed_list_borrowed_result, typed_piece_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, typed_register_span_result, task_word_packet, task_reason_values, task_reason_owned;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
@@ -1075,6 +1075,10 @@ static inline size_t parallel_packet_words(Instruction *op) {
     return typed_argument_packet_word(typed_pair_arguments(op->callee), (size_t)call_inputs(op));
 }
 
+static inline unsigned parallel_output_words(Instruction *op) {
+    return !op->dst ? 0 : (op->imm & LIST) ? 2 : 1;
+}
+
 static inline int call_outputs(Instruction *op) {
     if (op->op == PAR_FOR) return op->dst != 0;
     return op->op == THREAD_START || op->op == TASK_SPAWN ? 1 : op->callee->results;
@@ -1216,6 +1220,8 @@ bool native_table_call_candidates(Program *program);
 void select_native_table_calls(Program *program);
 void select_native_list_take_calls(Program *program);
 void select_native_rest_borrow_results(Program *program);
+bool native_parallel_output_candidates(Program *program);
+void select_native_parallel_outputs(Program *program);
 bool native_thread_span_candidates(Program *program);
 void select_native_thread_spans(Program *program);
 bool native_unique_text_result_candidates(Program *program);

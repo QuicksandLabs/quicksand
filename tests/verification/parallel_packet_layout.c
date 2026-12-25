@@ -6,14 +6,14 @@ extern uint64_t nondet_uint64_t(void);
 
 static void paired_captures(void) {
     unsigned logical = nondet_unsigned() & 127;
-    bool reduce = (nondet_unsigned() & 1) != 0;
-    if (logical < 2 || logical > (unsigned)PAR_ARGUMENTS - (unsigned)reduce) return;
+    unsigned outputs = nondet_unsigned() & 3;
+    if (outputs > 2 || logical < 2 || logical > (unsigned)PAR_ARGUMENTS - (outputs != 0)) return;
     uint64_t pairs = nondet_uint64_t() & ~UINT64_C(3);
     size_t words = typed_argument_packet_word(pairs, logical);
     assert(words >= logical);
     assert(words <= 2u * logical - 2);
-    assert(parallel_word_packet_inputs((unsigned)words, reduce));
-    assert(words + (unsigned)reduce <= PAR_WORD_ARGUMENTS);
+    assert(parallel_word_packet_inputs((unsigned)words, outputs));
+    assert(words + outputs <= PAR_WORD_ARGUMENTS);
     unsigned field = nondet_unsigned() & 63;
     if (field < logical) {
         size_t offset = typed_argument_packet_word(pairs, field);
@@ -26,13 +26,13 @@ static void paired_captures(void) {
 int main(void) {
     paired_captures();
     unsigned inputs = nondet_unsigned();
-    bool reduce = (nondet_unsigned() & 1) != 0;
-    bool valid = parallel_word_packet_inputs(inputs, reduce);
+    unsigned outputs = nondet_unsigned();
+    bool valid = parallel_word_packet_inputs(inputs, outputs);
     if (valid) {
-        assert(inputs >= 2);
-        assert(inputs + (unsigned)reduce <= PAR_WORD_ARGUMENTS);
-        if (reduce) assert(inputs < PAR_WORD_ARGUMENTS);
-    } else assert(inputs < 2 || inputs > (unsigned)PAR_WORD_ARGUMENTS - (unsigned)reduce);
+        assert(inputs >= 2 && outputs <= 2);
+        assert(inputs + outputs <= PAR_WORD_ARGUMENTS);
+        if (outputs) assert(inputs < PAR_WORD_ARGUMENTS);
+    } else assert(outputs > 2 || inputs < 2 || inputs > (unsigned)PAR_WORD_ARGUMENTS - outputs);
 
     /* Bounded chunks: arbitrary nonzero extent and grain through 128,
        arbitrary alignment bias in a grain, every possible chunk. */

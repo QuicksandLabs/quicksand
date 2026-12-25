@@ -230,7 +230,7 @@ print(work(-20,20,2),work(3,2,7),work(1,32,3),average(200))
         expected=b"10 10 1594 10050.5\n"
         for text in (source,source+"""
 int x[9000]
-par for i in 0..8999 {x[i]=i}
+par for first_touch i in 0..8999 {x[i]=i}
 print(x[8999],work(1,10,3))
 """,source):
             self.source(text)
@@ -279,6 +279,51 @@ print(reduce_pair([1,2],[3,4],1))
                 self.assertIn(b"<rt_thread_parallel_words>",listing)
                 for generic in (b"<rt_thread_parallel>",b"<rt_view_words>",b"<rt_clone>"):
                     self.assertNotIn(generic,listing)
+
+    def test_native_disjoint_parallel_output_spans(self):
+        source="""
+noinline work(int n,int factor) {
+    a=[0 for i in 1..n]
+    par for (i=0;i<a.len();i++) {a[i]=i*factor}
+    return a.sum()
+}
+int xs[12000]
+par for i in 0..11999 {xs[i]=i*2}
+print(xs[0],xs[-1],xs.sum(),work(12000,2))
+"""
+        expected=b"0 23998 143988000 143988000\n"
+        for flags in (("--no-cache",),(),("--numa","--no-cache")):
+            self.source(source)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"native disjoint output span"),2)
+        self.assertIn(b"descriptor-free frame",report)
+        self.assertEqual(report,self.command("lower","--no-cache").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_thread_parallel_output_words>",listing)
+        self.assertNotIn(b"<rt_thread_parallel>",listing)
+        self.assertNotIn(b"<rt_parallel_unique>",listing)
+        self.output("""
+noinline work(int n,bool bad) {
+    a=[0 for i in 1..n]
+    par for det(grain=64) (i=0;i<a.len();i++) {
+        if bad && i==33 {assert false}
+        a[i]=i
+    }
+    return a.sum()
+}
+match work(9001,true) {panic(e)=>print(e)}
+print(work(9001,false))
+""","AssertionFailed\n40504500\n")
+        self.assertIn(b"native disjoint output span",self.command("lower").stdout)
+
+    def test_parallel_output_preserves_live_scalar_snapshot(self):
+        self.output("""
+a=[1 for i in 0..9000]
+before=a[:]
+par for i in 0..9000 {a[i]=2}
+print(before[0],a[0],before[-1],a[-1])
+""","1 2 1 2\n")
 
     def test_invalid_headers_and_dependencies(self):
         examples = [
@@ -417,7 +462,8 @@ par for (i=0; i<x.len(); i++) { x[i]=i+1 }
 print(x[1024])
 """)
                 asm = self.command("build", f"--target=v{cpu}", "--asm").stdout
-                self.assertIn(b"rt_thread_parallel:", asm)
+                self.assertIn(b"rt_thread_parallel_output_words:", asm)
+                self.assertNotIn(b"rt_thread_parallel:", asm)
                 self.assertNotIn(b"cpuid", asm)
                 self.assertNotIn(b"xgetbv", asm)
                 self.assertNotIn(b"rt_set:", asm)

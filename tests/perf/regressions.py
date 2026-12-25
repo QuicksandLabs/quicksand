@@ -3230,6 +3230,11 @@ list(int) xs=[0 for i in 0..{size+4095}]
 par for i in 0..{size+4095} {{xs[i]=i}}
 print(xs[0],xs[-1])
 """,f"0 {size+4095}\n".encode()),
+        "native-parallel-fixed-output": Case(f"""
+int xs[{4096+min(size,65536)}]
+par for i in 0..{4095+min(size,65536)} {{xs[i]=i%17}}
+print(xs[0],xs[-1],xs.sum())
+""",f"0 {(4095+min(size,65536))%17} {((4096+min(size,65536))//17)*136+sum(range((4096+min(size,65536))%17))}\n".encode()),
         "parallel-mixed-scalar-array": Case(f"""
 noinline work(int n,int factor) {{
     int64 total=10

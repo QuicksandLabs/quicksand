@@ -333,6 +333,12 @@ static bool parallel_read_argument_edge(Instruction *op) {
     return true;
 }
 
+/* Writable parallel output never shares the ordinary read-only
+ * argument graph. A separate closed owner proof selects this edge. */
+static bool parallel_output_edge(Instruction *op) {
+    return op->op == PAR_FOR && (op->imm & LIST) && op->callee->parallel_output_packet;
+}
+
 static bool borrowed_argument_edge(Instruction *op) {
     return direct_argument_edge(op) || parallel_read_argument_edge(op);
 }
@@ -1740,6 +1746,8 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool b = packed_argument_range(i, groups, op->b, other);
         if (packed_argument_range(i, groups, op->c, third)) return false;
+        if (op->op == PAR_STORE && i->parallel_output_packet && i->function->parallel &&
+            op->dst == i->arguments && candidate_list_slot(i, op->dst) && !a && !b) continue;
         if (packed_argument_range(i, groups, op->dst, instruction_output_slots(op))) {
             if (!groups || (!borrowed_list_copy(i, op) && !borrowed_list_view(i, op)) || !a || b) return false;
             groups[op->dst].defined = true;
@@ -3714,7 +3722,7 @@ static void list_layout(Range *ranges, Instruction *op, uint64_t weight) {
         return;
     }
     if (op->op == SORT || op->op == REVERSE || op->op == SET || op->op == PAR_STORE ||
-        op->op == EXTEND || op->op == INSERT || op->op == PAR_UNIQUE) return;
+        op->op == EXTEND || op->op == INSERT || op->op == PAR_UNIQUE || parallel_output_edge(op)) return;
     if (op->op == INVOKE || thread_edge(op) || op->op == OPEN_VIEW || op->op == DB_READ || op->op == DB_OPEN) {
         int outputs = op->op == INVOKE || thread_edge(op) ? call_outputs(op) :
                       op->op == OPEN_VIEW ? value_slots(op->imm) : (int)op->imm;
@@ -4186,6 +4194,19 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             mark_list_width(&ranges[op->a], width);
             mark_list_width(&ranges[op->dst], width);
             if (op->dst <= fn->arguments) ranges[op->dst].snapshot_length = true;
+            continue;
+        }
+        if (parallel_output_edge(op)) {
+            mark_list_width(&ranges[op->dst], width);
+            layout_root(ranges, op->dst);
+            for (int j = 0; j < call_inputs(op); ++j) pin_layout(ranges, op->a + j, 1, true);
+            continue;
+        }
+        if (op->op == PAR_STORE && fn->parallel_output_packet && candidate_list_slot(fn, op->dst)) {
+            mark_list_width(&ranges[op->dst], width);
+            layout_root(ranges, op->dst);
+            pin_layout(ranges, op->a, 1, true);
+            pin_layout(ranges, op->b, 1, true);
             continue;
         }
         if ((op->op == INVOKE || parallel_read_argument_edge(op) ||
@@ -5536,6 +5557,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (((op->op == NEW_LIST || (op->op == TABLE_COLLECT && native_table_operation(fn->storage, op))) &&
              scalar_list(instruction_type(op->imm))) ||
             (op->op == VIEW && op->slice_plan) ||
+            (parallel_output_edge(op)) ||
             ((op->op == INVOKE || parallel_read_argument_edge(op)) &&
              (op->callee->typed_list_arguments || op->callee->typed_list_result || op->callee->typed_product_lists)) ||
             (op->op == THREAD_START && native_thread_span_packet(op->callee))) packed_lists = true;
@@ -5840,13 +5862,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
                 if (op->op == SCHED_OPEN) touch(&ranges[op->a], pc, block, weight, false);
             } else if (op->op == PAR_FOR && op->callee->parallel_word_packet) {
-                unsigned outgoing = (unsigned)typed_argument_bytes(parallel_packet_words(op) + (op->dst != 0));
+                unsigned outgoing = (unsigned)typed_argument_bytes(parallel_packet_words(op) + parallel_output_words(op));
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
                 for (int j = 0; j < call_inputs(op); ++j) {
                     if (typed_list_argument(op->callee, j)) ranges[op->a + j].pinned = true;
                     else touch(&ranges[op->a + j], pc, block, weight, false);
                 }
-                if (op->dst) {
+                if (parallel_output_edge(op)) ranges[op->dst].pinned = true;
+                else if (op->dst) {
                     touch(&ranges[op->dst], pc, block, weight, false);
                     touch(&ranges[op->dst], pc, block + 1, weight, true);
                 }
@@ -7191,7 +7214,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, b
     }
     bool *mutated = NULL, *shared_payload = NULL;
     for (Instruction *op = fn->first; op; op = op->next)
-        if ((op->op == SET || op->op == REVERSE || op->op == SORT) && op->dst > fn->arguments) {
+        if ((op->op == SET || op->op == REVERSE || op->op == SORT || parallel_output_edge(op)) && op->dst > fn->arguments) {
             if (!mutated) mutated = allocate((size_t)fn->slots);
             mutated[text_origin_root(groups, op->dst)] = true;
         }
@@ -7249,7 +7272,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, b
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool origin_definition = fixed_array_origin(fn, op);
         bool drop = op->op == DROP && !op->target && !op->reasons && !op->pins;
-        bool write = ((op->op == SET && op->native) || op->op==REVERSE || op->op==SORT) && !op->contract &&
+        bool write = ((op->op == SET && op->native) || op->op==REVERSE || op->op==SORT || parallel_output_edge(op)) && !op->contract &&
                      !path_indices(op) && !op->c && scalar_list_type(instruction_type(op->imm));
         if (write && shared_payload && shared_payload[text_origin_root(groups, op->dst)]) write = false;
         int searched = packed_search_list(op);
@@ -7760,7 +7783,7 @@ static void outgoing_frames(Instance *fn) {
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0)) +
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
         else if (op->op == PAR_FOR && op->callee->parallel_word_packet)
-            bytes = (unsigned)typed_argument_bytes(parallel_packet_words(op) + (op->dst != 0));
+            bytes = (unsigned)typed_argument_bytes(parallel_packet_words(op) + parallel_output_words(op));
         else if (op->op == THREAD_START)
             bytes = (op->callee->thread_word_packet ? (unsigned)typed_argument_bytes(thread_packet_words(op->callee)) : 0) +
                     (op->b ? THREAD_OPTIONS_BYTES : 0) +
@@ -8390,7 +8413,7 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
         }
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int changed = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND || row_mutation(op->op)) changed = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND || row_mutation(op->op) || (op->op == PAR_FOR && (op->imm & LIST))) changed = op->dst;
         if (op->op == ROW_REMOVE) changed = op->a;
         bool slice_write = changed && snapshot_operand_root(groups, fn->slots, changed) == destination;
         bool source_write = changed && snapshot_operand_root(groups, fn->slots, changed) == source;
@@ -8571,7 +8594,7 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, const bool 
     for (Instruction *op = fn->first; op; previous = op, op = op->next) {
         ++pc;
         int changed = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND) changed = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND || (op->op == PAR_FOR && (op->imm & LIST))) changed = op->dst;
         if (op->op == NEW_LIST || op->op == ARRAY_STORAGE) changed = op->dst;
         if (cell_source_copy(op)) {
             if (live[op->dst]) changed = op->dst;
@@ -9448,7 +9471,7 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
             continue;
         }
         int mutated = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND) mutated = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND || parallel_output_edge(op)) mutated = op->dst;
         if (mutated && local_packed_owner(fn->storage[mutated])) {
             PackedLoan *loan = &loans[mutated];
             if (loan->alias || !loan->born || loan->end) loans[mutated].blocked = true;
@@ -9474,7 +9497,7 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
         int mutated = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND) mutated = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND || parallel_output_edge(op)) mutated = op->dst;
         if (!mutated || !local_packed_owner(fn->storage[mutated])) continue;
         PackedLoan *owner = &loans[mutated];
         if (packed_loan_mutation_conflicts(owner->first_loan, owner->last_loan, pc))
@@ -9587,7 +9610,7 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
         if (nested_store && native_nested_list_home(fn->storage[op->dst]) &&
             local_packed_owner(fn->storage[nested_store])) continue;
         bool mutation = plain && !op->c && ((op->native && (op->op == APPEND || op->op == SET)) ||
-                        packed_mutation_list(op));
+                        packed_mutation_list(op) || parallel_output_edge(op));
         bool extension = packed_extension(op) && dst &&
             (a || fn->storage[op->a].borrowed_list || fn->storage[op->a].fixed_array);
         if ((read && !dst) || mutation || extension) continue;
@@ -13046,6 +13069,84 @@ static Storage *native_list_result_layout(Instance *i, Program *fixed_program) {
     unique_scalar_list_homes(i, ranges, true);
     i->storage = old;
     return layout;
+}
+
+static uint64_t parallel_output_signature(Instance *i) {
+    Function *f = i->function;
+    if (!f->parallel || i->typed_arguments || i->arguments != f->count || i->arguments < 3 ||
+        i->arguments > MAX_ARGS || i->results != 1 || i->result != VOID ||
+        i->resources || i->needs_cleanup || i->pointers || i->directives || i->pin_slots ||
+        i->arrays || i->has_handlers || i->recursive || i->compact_call || i->tail_slots ||
+        i->tail_loop || i->profile || i->exported || i->external_variant || i->entry_dispatch ||
+        i->thread_entry || typed_outcome_body(i) || !scalar_list_type(i->args[i->arguments - 1]) ||
+        parameter_shape(i, i->arguments - 1)) return 0;
+    for (int j = 0; j + 1 < i->arguments; ++j)
+        if (!abi_scalar(i->args[j])) return 0;
+    return UINT64_C(1) << (i->arguments - 1);
+}
+
+bool native_parallel_output_candidates(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->testing || p->coverage || p->library ||
+        p->contexts || p->cpu_regions || p->has_tasks) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == PAR_FOR && (op->imm & LIST) && parallel_output_signature(op->callee)) return true;
+    return false;
+}
+
+void select_native_parallel_outputs(Program *p) {
+    if (!native_parallel_output_candidates(p)) return;
+    enum { OUTPUT_SEEN = 1, OUTPUT_BLOCKED = 2 };
+    for (Instance *from = p->instances; from; from = from->next)
+        for (Instruction *op = from->first; op; op = op->next) {
+            if (op->op != PAR_FOR || !(op->imm & LIST)) continue;
+            Instance *i = op->callee;
+            uint64_t output = parallel_output_signature(i);
+            if (!output) continue;
+            i->typed_arguments = i->parallel_word_packet = i->parallel_output_packet = true;
+            i->typed_list_arguments = output;
+            if (!read_packed_arguments(i, NULL)) {
+                i->typed_arguments = i->parallel_word_packet = i->parallel_output_packet = false;
+                i->typed_list_arguments = 0;
+            }
+        }
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->parallel_output_packet)
+                i->compact_visit = 0;
+        for (Instance *i = p->instances; i; i = i->next) {
+            Storage *layout = NULL;
+            bool inspected = false;
+            for (Instruction *op = i->first; op; op = op->next) {
+                for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *target = target_at(op, j);
+                    if (!target->parallel_output_packet) continue;
+                    if (!parallel_output_edge(op) || op->pins || op->dispatch || op->resource ||
+                        op->dst <= i->arguments || op->dst >= i->slots) {
+                        target->compact_visit |= OUTPUT_BLOCKED;
+                        continue;
+                    }
+                    if (!inspected) {
+                        layout = native_list_result_layout(i, p);
+                        inspected = true;
+                    }
+                    target->compact_visit |= OUTPUT_SEEN;
+                    if (!layout || (!layout[op->dst].fixed_array && !unique_list_result_home(layout, op->dst)))
+                        target->compact_visit |= OUTPUT_BLOCKED;
+                }
+            }
+            if (inspected) reset_argument_storage(i);
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->parallel_output_packet) continue;
+            if (i->compact_visit == OUTPUT_SEEN && pass < 7) continue;
+            i->typed_arguments = i->parallel_word_packet = i->parallel_output_packet = false;
+            i->typed_list_arguments = 0;
+            changed = true;
+        }
+        if (!changed) return;
+    }
 }
 
 static Storage *unique_list_result_layout(Instance *i) {

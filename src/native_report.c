@@ -164,6 +164,7 @@ static const char *instruction(Program *p, Instruction *op) {
     case PAR_FOR: {
         unsigned flags = parallel_flags(op->imm);
         const char *packet = !op->callee->parallel_word_packet ? "" :
+                             op->callee->parallel_output_packet ? ", native disjoint output span" :
                              op->callee->typed_list_arguments ? ", native scalar span packet" : ", native scalar word packet";
         if (flags & PAR_ADAPTIVE) return format("parallel counted loop, adaptive grain%s", packet);
         return format("parallel counted loop, %sgrain %u%s%s%s",

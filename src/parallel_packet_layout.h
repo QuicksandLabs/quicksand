@@ -3,12 +3,13 @@
 
 #include "parallel.h"
 
-/* The launch packet excludes the reduction accumulator. Every worker
- * receives its own zero-initialized accumulator in the next word. */
+/* The launch packet excludes the output. Every reduction worker
+ * receives its own zero accumulator in one extra word; disjoint list
+ * writers receive the caller's mutable pointer/count in two words. */
 enum { PAR_WORD_ARGUMENTS = 2 * PAR_ARGUMENTS };
 
-static inline bool parallel_word_packet_inputs(unsigned inputs, bool reduce) {
-    return inputs >= 2 && inputs <= (unsigned)PAR_WORD_ARGUMENTS - (unsigned)reduce;
+static inline bool parallel_word_packet_inputs(unsigned inputs, unsigned outputs) {
+    return outputs <= 2 && inputs >= 2 && inputs <= (unsigned)PAR_WORD_ARGUMENTS - outputs;
 }
 
 /* The partition chooses span > bias and ceil((length + bias) / span)
