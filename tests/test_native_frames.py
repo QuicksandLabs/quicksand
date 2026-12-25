@@ -612,7 +612,7 @@ edit(list(int) xs) { xs[0] += 2; return xs[0] }
 grow(list(int) xs) { xs.append(7); return xs.len() }
 box(list(int) xs) { return xs }
 xs = [5]
-print(bounded(xs), edit(xs), grow(xs), box(xs), xs)
+print(bounded(xs), edit(copy(xs)), grow(copy(xs)), box(xs), xs)
 """, "5 7 2 [5] [5]\n")
         bounded = self.code("bounded")
         self.assertIn("<rt_reserve>", bounded)

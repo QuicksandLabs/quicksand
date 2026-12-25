@@ -88,6 +88,52 @@ mutate(xs)
 print(xs)
 ""","[3, 9]\n[1, 2]\n")
 
+    def test_mutating_scalar_value_parameter_requires_explicit_copy_of_live_owner(self):
+        source="""noinline int err(OutOfMemory) mutate(list(int) values) {
+    values.append(9)
+    return values.len()
+}
+noinline int err(OutOfMemory) relay(list(int) values) { return mutate(values) }
+"""
+        for function in ("mutate", "relay"):
+            self.reject(source+f"xs=[1,2]\nprint({function}(xs),xs)\n",
+                        "requires copy(argument)")
+            self.output(source+f"xs=[1,2]\nprint({function}(copy(xs)),xs)\n",
+                        "3 [1, 2]\n")
+            self.output(source+f"xs=[1,2]\nprint({function}(xs))\n","3\n")
+        self.output(source.replace("mutate(list(int)", "mutate(copy list(int)")+
+                    "xs=[1,2]\nprint(mutate(xs),xs)\n","3 [1, 2]\n")
+        self.output("""noinline int read(list(int) values) { return values.len() }
+xs=[1,2]
+print(read(xs),xs)
+""", "2 [1, 2]\n")
+
+    def test_mutating_scalar_result_does_not_hide_typed_failure_loan(self):
+        source="""
+dataclass Rejected { int code }
+noinline int err(Rejected | OutOfMemory) edit(list(int) values, int fail) {
+    values.append(9)
+    if fail != 0 { return err(Rejected(7)) }
+    return values.len()
+}
+noinline int err(Rejected | OutOfMemory) relay(list(int) values, int fail) {
+    return edit(values,fail)
+}
+run(int fail) {
+    values=[1,2]
+    match relay(values,fail) {
+        err(Rejected e) => print(e.code,values)
+        err(OutOfMemory e) => print(e)
+        ok(n) => print(n)
+    }
+}
+run(1)
+run(0)
+"""
+        self.reject(source,"requires copy(argument)")
+        self.output(source.replace("relay(values,fail)", "relay(copy(values),fail)"),
+                    "7 [1, 2]\n3\n")
+
     def test_mutating_void_forwarder_preserves_field_on_typed_error(self):
         source="""
 dataclass Rejected { int code }

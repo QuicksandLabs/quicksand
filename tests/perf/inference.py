@@ -225,7 +225,7 @@ def callable_contract_workloads(scale):
     direct = ("generic T,U\napply(T x, fn(T) -> U panic f) { return f(x) }\n"
               "int panic shift(int x,int by=3) { return x+by }\n" + "\n".join(calls))
     nested = ("generic T\nchain(list(fn(T) -> T panic) fs, fn(T) -> T panic last, T x) {\n"
-              "mut list(fn(T) -> T panic) stages=fs; stages.append(last); mut v=x; "
+              "mut list(fn(T) -> T panic) stages=[]; for f in fs { stages.append(f) }; stages.append(last); mut v=x; "
               "for f in stages { v=f(v) }; return v }\n"
               "inc(int n) { return n+1 }\nflip(bool b) { return !b }\n"
               "let list(fn(int) -> int panic) ints=[inc]\n"

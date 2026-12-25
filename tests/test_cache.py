@@ -77,6 +77,25 @@ main() {
         self.assertEqual(self.command("run","-j4").stdout,b"[1, 2, 9]\n[1, 2]\n")
         self.assertEqual(self.command("run","--no-cache","-j1").stdout,b"[1, 2, 9]\n[1, 2]\n")
 
+    def test_mutating_scalar_callee_requires_copy_on_cached_caller(self):
+        template="""
+noinline int err(OutOfMemory) edit(list(int) xs) { %s return xs.len() }
+noinline int err(OutOfMemory) relay(list(int) xs) { return edit(xs) }
+main() {
+    values=[1,2]
+    print(relay(%s),values)
+}
+"""
+        self.source(template % ("","values"))
+        self.assertEqual(self.command("run","-j4").stdout,b"2 [1, 2]\n")
+        self.source(template % ("xs.append(9);","values"))
+        cached=self.command("check","-j4",status=1).stderr
+        self.assertIn(b"requires copy(argument)",cached)
+        self.assertEqual(self.command("check","--no-cache","-j1",status=1).stderr,cached)
+        self.source(template % ("xs.append(9);","copy(values)"))
+        self.assertEqual(self.command("run","-j4").stdout,b"3 [1, 2]\n")
+        self.assertEqual(self.command("run","--no-cache","-j1").stdout,b"3 [1, 2]\n")
+
     def test_persistent_record_owner_alias_check_survives_cache(self):
         template="""
 struct Box { list(int) data }

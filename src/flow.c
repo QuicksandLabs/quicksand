@@ -13,6 +13,7 @@
 #include "sample_layout.h"
 #include "trial.h"
 #include "context.h"
+#include "unit.h"
 #include <string.h>
 
 typedef struct {
@@ -850,8 +851,9 @@ void infer_table_result_loans(Program *program) {
     } while (changed);
 }
 
-/* A void value-call that edits an owning dynamic list needs an owner,
- * not a shared read-only borrow. Unlike x=f(x), it cannot write the
+/* A call with an independent scalar or void result that edits an owning
+ * dynamic list needs an owner, not a shared read-only borrow. Unlike
+ * x=f(x), it cannot write the
  * changed value into a caller result. A live original must be copied
  * explicitly (either in the argument or in the parameter declaration).
  * These summaries are derived from checked instructions, including
@@ -897,6 +899,11 @@ static ValueOwnerBody **value_owner_entry(ValueOwnerSummaries *summaries, Instan
 
 static ValueOwnerBody *value_owner_summary(ValueOwnerSummaries *summaries, Instance *fn) {
     return fn ? *value_owner_entry(summaries, fn) : NULL;
+}
+
+static bool independent_owner_call_result(Instance *fn) {
+    Type result = unit_storage(fn->result);
+    return result == VOID || integer(result) || floating(result) || unqualified(result) == BOOL;
 }
 
 static bool dynamic_owner_parameter(Instance *fn, unsigned j) {
@@ -1281,7 +1288,7 @@ static void check_dynamic_owner_alias_mutations(Program *program) {
 
 void check_mutating_value_calls(Program *program) {
     check_dynamic_owner_alias_mutations(program);
-    /* First compute the mutation summary for closed ordinary void
+    /* First compute the mutation summary for closed ordinary scalar/void
      * functions, including direct forwarding and recursion. Other
      * result/call shapes retain their existing checker until their
      * result-slot and alias proofs are complete. */
@@ -1292,7 +1299,7 @@ void check_mutating_value_calls(Program *program) {
     ValueOwnerLabel *saved = NULL;
     bool any = false;
     for (Instance *fn = program->instances; fn; fn = fn->next) {
-        if (!fn->first || fn->result != VOID || fn->receiver_result ||
+        if (!fn->first || !independent_owner_call_result(fn) || fn->receiver_result ||
             fn->function->receiver || fn->function->captures || fn->function->parallel) continue;
         bool candidates = false;
         for (int j = 0; j < fn->function->count; ++j)
@@ -1301,7 +1308,7 @@ void check_mutating_value_calls(Program *program) {
         bool mutating = false;
         for (Instruction *op = fn->first; op; op = op->next)
             if (list_owner_mutation(op) || (op->op == INVOKE && !op->dispatch && op->callee &&
-                op->callee->result == VOID)) { mutating = true; break; }
+                independent_owner_call_result(op->callee))) { mutating = true; break; }
         if (!mutating) continue;
         ValueOwnerBody *body = allocate(sizeof(*body));
         *body = (ValueOwnerBody){fn, value_owner_graph(fn, &saved), 0};
