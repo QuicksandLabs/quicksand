@@ -2420,11 +2420,18 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case ARRAY: {
         unsigned item = type_variable(s->solver, n->token);
+        bool spread = false;
         for (Node *value = n->a; value; value = value->next) {
+            spread |= value->kind == SPREAD;
             unsigned actual = expression_type(s, scope, value, depth + 1);
             type_require_subtype(s->solver, actual, item, value->token);
         }
-        if (n->a) type_effect_add(s->solver, scope->effects, 0, true);
+        // Evaluating each element already contributes its own effect
+        // row. Ordinary list storage contributes only allocation
+        // failure, not an unknown nominal outcome. A spread may invoke
+        // a still-unresolved generator or iteration operation.
+        if (n->a) type_effect_open(s->solver, scope->effects,
+                                  spread ? ~0u : (1u << E_MEMORY));
         return type_list_shape(s->solver, item, n->token);
     }
     case TABLE_LITERAL:

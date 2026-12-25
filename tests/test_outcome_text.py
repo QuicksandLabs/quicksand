@@ -620,6 +620,7 @@ match relay(n) {
         self.assertIn(b"\nrt_catch_native_static_header:", listing)
         self.assertIn(b"\nrt_native_outcome_take_text:", listing)
         self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.command("build", "--require-algebraic-result")
         self.identical_builds()
         self.source(source.split("n=read_int(stdin)")[0] + """test "all" {
     match relay(-1) { err(Bad b)=>assert b.why=="fixed panic" err(_)=>assert false ok(_)=>assert false }
