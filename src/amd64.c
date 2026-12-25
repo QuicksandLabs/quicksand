@@ -4614,7 +4614,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (worker->thread_word_packet) {
-            uint64_t pairs = native_thread_span_packet(worker) ? typed_pair_arguments(worker) : 0;
+            uint64_t pairs = thread_launch_pair_arguments(worker);
             for (int j = 0; j < worker->arguments; ++j) {
                 unsigned offset = (unsigned)typed_argument_packet_word(pairs, (size_t)j) * WHOLE_SLOT_SIZE;
                 if (typed_list_argument(worker, j)) {
@@ -4672,7 +4672,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned argument_layout = (unsigned)words;
         if (native_thread_span_packet(worker)) {
             unsigned j = (unsigned)__builtin_ctzll(worker->typed_list_arguments);
-            unsigned index = (unsigned)typed_argument_packet_word(typed_pair_arguments(worker), j);
+            unsigned index = (unsigned)typed_argument_packet_word(thread_launch_pair_arguments(worker), j);
             argument_layout = thread_span_launch_layout((unsigned)words, index, typed_list_width(worker, (int)j));
         }
         word(e, argument_layout | (worker_packet_results(worker) << 16) |
@@ -4683,7 +4683,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x4c, 0x8d);
             address_bytes(e, SP, 9, arguments);
         } else encode(e, 0x45, 0x31, 0xc9);
-        if (native_thread_span_packet(worker))
+        if (worker->typed_list_take_arguments)
+            helper(e, rt_thread_start_taken_span_words);
+        else if (native_thread_span_packet(worker))
             helper(e, e->typed_thread_results ? rt_thread_start_typed_span_words : rt_thread_start_span_words);
         else encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
         adjust_frame(e, reserve, false);

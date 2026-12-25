@@ -941,8 +941,8 @@ void analyze(Program *program) {
         }
         select_native_list_take_calls(program);
         select_native_rest_borrow_results(program);
-        if (thread_spans) select_native_thread_spans(program);
         if (thread_lists) select_native_thread_list_results(program);
+        if (thread_spans) select_native_thread_spans(program);
         if (parallel_outputs) select_native_parallel_outputs(program);
         if (owned_tasks) select_native_owned_worker_packets(program);
         if (program->has_native_task_outcomes) {

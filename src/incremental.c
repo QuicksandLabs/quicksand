@@ -998,6 +998,18 @@ bool restore_checks(Program *p, Instance *i) {
     return false;
 }
 
+static size_t layout_proof_index(const Instruction *op, size_t capacity) {
+    uintptr_t key = (uintptr_t)op;
+    return ((key >> 4) ^ (key >> 17)) & (capacity - 1);
+}
+
+static LayoutDischarge *layout_proof(LayoutDischarge **table, size_t capacity, Instruction *op) {
+    if (!capacity) return NULL;
+    size_t j = layout_proof_index(op, capacity);
+    while (table[j] && table[j]->instruction != op) j = (j + 1) & (capacity - 1);
+    return table[j];
+}
+
 void save_checks(Program *p, Instance *i) {
     if (!p->incremental || !p->incremental->simple || !eligible(i) || !portable(i->result)) return;
     size_t count = 0;
@@ -1011,12 +1023,32 @@ void save_checks(Program *p, Instance *i) {
         if (vector_op(op) && !valid_vector(op, i->slots, p->cpu)) return;
         if (op->op == ARRAY_STORAGE && !valid_array(i, op, i->slots, i->arguments)) return;
     }
+    // Preserve checked reasons independently of the storage ABI.
+    // Native unique stores and edits discharged allocation failures
+    // after flow; another caller may require the generic representation.
+    size_t proofs = 0, capacity = 0;
+    unsigned checked_reasons = i->reason_mask;
+    for (LayoutDischarge *d = i->layout_discharges; d; d = d->next) {
+        ++proofs;
+        checked_reasons |= d->reasons & ~d->instruction->handled;
+    }
+    LayoutDischarge **table = NULL;
+    if (proofs) {
+        capacity = 2;
+        while (capacity < 2 * proofs) capacity *= 2;
+        table = allocate(capacity * sizeof(*table));
+        for (LayoutDischarge *d = i->layout_discharges; d; d = d->next) {
+            size_t j = layout_proof_index(d->instruction, capacity);
+            while (table[j] && table[j]->instruction != d->instruction) j = (j + 1) & (capacity - 1);
+            table[j] = d;
+        }
+    }
     Buffer b = {0};
     put_number(&b, i->result);
     put_number(&b, i->slots);
     put_number(&b, i->arguments);
     put_number(&b, i->results);
-    put_number(&b, i->reason_mask);
+    put_number(&b, checked_reasons);
     put_number(&b, i->compact_raw_safe);
     write_access(&b, i, i->text_access);
     put_number(&b, i->result_text_view);
@@ -1050,11 +1082,14 @@ void save_checks(Program *p, Instance *i) {
         else put_number(&b, op->imm | ((uint64_t)op->form << 16));
         if (op->form == CONSTANT_DIVISOR) put_number(&b, op->divisor);
         if (op->op == IF_TRUE || op->op == IF_FALSE) put_number(&b, op->direction);
+        LayoutDischarge *proof = layout_proof(table, capacity, op);
+        unsigned reasons = op->reasons | (proof ? proof->reasons : 0);
+        Label *target = op->target ? op->target : proof ? proof->target : NULL;
         put_number(&b, op->handled);
-        put_number(&b, op->reasons);
+        put_number(&b, reasons);
         put_number(&b, op->required);
-        if (op->op == INVOKE || (op->reasons & PANIC_MASK)) put_number(&b, op->discarded);
-        put_number(&b, op->target ? op->target->position : 0);
+        if (op->op == INVOKE || (reasons & PANIC_MASK)) put_number(&b, op->discarded);
+        put_number(&b, target ? target->position : 0);
         if (op->op == TEXT || op->op == TEXT16) {
             unsigned width = op->op == TEXT16 ? 2 : 1;
             if (op->imm > MAX_SOURCE / width) return;

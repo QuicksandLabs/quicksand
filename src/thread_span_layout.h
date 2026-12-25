@@ -32,6 +32,17 @@ static inline bool thread_span_launch_decode(unsigned layout, ThreadSpanLayout *
     return true;
 }
 
+/* A taken scalar-list parameter receives one pointer to its private
+ * two-word owner home. All other argument words retain their order;
+ * the second launch word of the span is replaced by that owner. */
+static inline unsigned thread_span_taken_count(ThreadSpanLayout span) {
+    return span.count - 1;
+}
+
+static inline unsigned thread_span_taken_source(ThreadSpanLayout span, unsigned worker_index) {
+    return worker_index + (worker_index > span.index);
+}
+
 static inline bool thread_span_payload_size(size_t packet, uint64_t length, unsigned width, size_t *extra) {
     if ((width != 1 && width != 2 && width != 4 && width != 8) ||
         packet > MAX_HEAP || length > MAX_LENGTH || length > (MAX_HEAP - packet) / width) return false;

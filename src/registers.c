@@ -7245,6 +7245,14 @@ static bool fixed_read_interval(Instance *fn, TextOrigin *groups, Instruction *c
     return true;
 }
 
+static void remember_layout_discharge(Instance *fn, Instruction *op, Program *program) {
+    unsigned reasons = op->reasons & (1u << E_MEMORY);
+    if (!reasons || !program->incremental || fn->restored) return;
+    LayoutDischarge *proof = allocate(sizeof(*proof));
+    *proof = (LayoutDischarge){fn->layout_discharges, op, op->target, reasons};
+    fn->layout_discharges = proof;
+}
+
 static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, bool dry) {
     if (!fn->arrays || ((fn->resources || fn->needs_cleanup) && !thread_span_source_frame(fn)) ||
         (fn->pointers && !fn->native_cell_pointers) || fn->directives || fn->tail_slots || fn->tail_loop ||
@@ -7410,6 +7418,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, b
             // Native unique fixed payloads need no ownership copy. The
             // scalar sort may try scratch but falls back on reservation
             // failure, so neither operation propagates an allocation error.
+            remember_layout_discharge(fn, op, program);
             removed |= (op->reasons & (1u<<E_MEMORY))!=0;
             op->discharged |= op->reasons & (1u<<E_MEMORY);
             op->reasons &= ~(1u<<E_MEMORY);
@@ -14198,9 +14207,10 @@ static Instruction *local_span_consumer_view(Instance *i, Instruction *pack, int
 
 static uint64_t thread_span_signature(Instance *i) {
     Function *f = i->function;
+    bool list_result = scalar_list_type(i->result);
     if ((f->rest && (f->rest > f->count || f->params[f->rest - 1].rest != TYPED_REST)) ||
         i->arguments != f->count || i->arguments > MAX_ARGS || i->results != 1 ||
-        !(abi_scalar(i->result) || i->result == VOID || i->result == NEVER) ||
+        !(abi_scalar(i->result) || i->result == VOID || i->result == NEVER || list_result) ||
         i->typed_arguments || i->resources || i->needs_cleanup || i->pointers || i->arrays ||
         i->has_handlers || i->directives || i->pin_slots || i->recursive || i->tail_slots || i->tail_loop ||
         i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
@@ -14218,7 +14228,8 @@ static uint64_t thread_span_signature(Instance *i) {
         if (op->op == INVOKE || op->op == THREAD_START || op->op == TASK_SPAWN ||
             op->pins || op->resource || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN)
             return 0;
-        if (op->op == FINISH && op->a && (!direct(op) || op->split_result)) return 0;
+        if (op->op == FINISH && op->a &&
+            (op->split_result || (list_result ? !scalar_list_type((Type)op->imm) : !direct(op)))) return 0;
     }
     return list;
 }
@@ -14432,9 +14443,35 @@ void select_native_thread_spans(Program *p) {
             if (!span) continue;
             i->typed_arguments = i->thread_word_packet = true;
             i->typed_list_arguments = span;
-            if (!read_packed_arguments(i, NULL)) {
+            bool valid = false;
+            if (scalar_list_type(i->result)) {
+                i->typed_list_result = i->typed_list_unique_result = true;
+                // First try the ordinary read-only workspace span: an
+                // independent freshly constructed result does not need
+                // a heap allocation for its input. Only when that body
+                // proof fails try the native taken owner ABI.
+                bool borrowed = read_packed_arguments(i, NULL);
+                for (unsigned mode = borrowed ? 0 : 1; mode < 2 && !valid; ++mode) {
+                    // On the taking path the caller's formation-time
+                    // span is copied once, into the child's allocator.
+                    // Its worker may move that owner to the result.
+                    i->typed_list_take_arguments = mode ? span : 0;
+                    Storage *layout = native_list_result_layout(i, p);
+                    valid = layout && (!mode || unique_list_result_home(layout, (int)__builtin_ctzll(span) + 1));
+                    bool returned = false;
+                    for (Instruction *ret = i->first; ret; ret = ret->next)
+                        if (ret->op == FINISH && ret->a) {
+                            returned = true;
+                            valid &= unique_list_result_home(layout, ret->a);
+                        }
+                    valid &= returned;
+                    reset_argument_storage(i);
+                }
+            } else valid = read_packed_arguments(i, NULL);
+            if (!valid) {
                 i->typed_arguments = i->thread_word_packet = false;
-                i->typed_list_arguments = 0;
+                i->typed_list_arguments = i->typed_list_take_arguments = 0;
+                i->typed_list_result = i->typed_list_unique_result = false;
             }
         }
     for (unsigned pass = 0; pass < 8; ++pass) {
@@ -14445,10 +14482,21 @@ void select_native_thread_spans(Program *p) {
             if (native_thread_span_packet(i)) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
             bool inspect = false, caller_borrow = false;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && native_thread_span_packet(r->cleanup))
+                    r->cleanup->compact_visit |= THREAD_REST_BLOCKED;
             for (Instruction *op = i->first; op; op = op->next) {
                 // A group exit awaits its already-started workers;
                 // it is not another entry into their argument ABI.
-                if (op->op == THREAD_JOIN || op->op == GROUP_EXIT) continue;
+                if (op->op == THREAD_JOIN) {
+                    if (native_thread_span_packet(op->callee) && native_thread_list_result(op->callee)) {
+                        if (op->pins || op->resource || op->dispatch || sim_threads(i))
+                            op->callee->compact_visit |= THREAD_REST_BLOCKED;
+                        else if (op->dst) inspect = true;
+                    }
+                    continue;
+                }
+                if (op->op == GROUP_EXIT) continue;
                 if (op->op == THREAD_START && native_thread_span_packet(op->callee)) {
                     Instance *worker = op->callee;
                     worker->compact_visit |= THREAD_REST_SEEN;
@@ -14571,6 +14619,10 @@ void select_native_thread_spans(Program *p) {
                         (layout[plan->view->a].fixed_array || rest_borrow_home(layout, plan->view->a))))))
                     plan->worker->compact_visit |= THREAD_REST_BLOCKED;
             for (Instruction *op = i->first; op; op = op->next) {
+                if (op->op == THREAD_JOIN && native_thread_span_packet(op->callee) &&
+                    native_thread_list_result(op->callee) && op->dst &&
+                    !unique_list_result_home(layout, op->dst))
+                    op->callee->compact_visit |= THREAD_REST_BLOCKED;
                 if (op->op != THREAD_START || !native_thread_span_packet(op->callee)) continue;
                 if (!op->callee->function->rest) {
                     bool valid = false;
@@ -14603,7 +14655,8 @@ void select_native_thread_spans(Program *p) {
         for (Instance *i = p->instances; i; i = i->next) {
             if (!native_thread_span_packet(i) || (i->compact_visit == THREAD_REST_SEEN && pass < 7)) continue;
             i->typed_arguments = i->thread_word_packet = false;
-            i->typed_list_arguments = 0;
+            i->typed_list_arguments = i->typed_list_take_arguments = 0;
+            i->typed_list_result = i->typed_list_unique_result = false;
             changed = true;
         }
         if (changed)
@@ -15578,6 +15631,7 @@ void assign_storage(Instance *fn, Program *program) {
                 scalar_list_type(instruction_type(op->imm))) {
                 Storage home = fn->storage[op->dst];
                 if (home.fixed_array || (home.list_home && home.unique_owner && !home.borrowed_list && !home.slice_home)) {
+                    remember_layout_discharge(fn, op, program);
                     removed |= (op->reasons & (1u << E_MEMORY)) != 0;
                     op->discharged |= op->reasons & (1u << E_MEMORY);
                     op->reasons &= ~(1u << E_MEMORY);
@@ -15610,6 +15664,7 @@ void assign_storage(Instance *fn, Program *program) {
         for (Instruction *op = fn->first; op; op = op->next) {
             if (native_text_edit(fn, op) && fn->storage[op->dst].text_home == TEXT_HOME_OWNED &&
                 fn->storage[op->dst].unique_owner) {
+                remember_layout_discharge(fn, op, program);
                 removed |= (op->reasons & (1u << E_MEMORY)) != 0;
                 op->discharged |= op->reasons & (1u << E_MEMORY);
                 op->reasons &= ~(1u << E_MEMORY);

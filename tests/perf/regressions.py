@@ -3289,6 +3289,35 @@ list(int) xs=[0 for i in 0..{size+4095}]
 par for i in 0..{size+4095} {{xs[i]=i}}
 print(work({size},3),xs[-1])
 """,f"{10+3*size*(size+1)//2} {size+4095}\n".encode()),
+        "native-thread-taken-slice-result": Case(f"""
+noinline worker(int prefix,list(int) xs,int suffix) {{
+    xs[0]+=prefix
+    xs[-1]+=suffix
+    return xs
+}}
+a=[i%17 for i in 0..{size-1}]
+int64 total=0
+for i in 1..{min(64,loops)} {{
+    t=thread.start(worker,3,a[:],7)
+    xs=join(t)
+    total+=xs.len()+xs[0]+xs[-1]
+}}
+print(total,a[0])
+""",f"{min(64,loops)*(size+3+7+(size-1)%17)} 0\n".encode()),
+        "native-thread-taken-rest-result": Case(f"""
+noinline worker(int ...xs) {{return xs}}
+noinline read_list(list(int) ys) {{
+    int64 total=0
+    for i in 1..{min(64,loops)} {{
+        t=thread.start(worker,i,...ys[:2],i+3)
+        xs=join(t)
+        total+=xs[0]+xs[-1]+xs.len()
+    }}
+    return total
+}}
+a=[7,8,9]
+print(read_list(a),a[0])
+""",f"{sum(2*i+7 for i in range(1,min(64,loops)+1))} 7\n".encode()),
         "native-thread-owned-list-result": Case(f"""
 noinline worker(int n) {{return [i%17 for i in 0..n-1]}}
 int64 total=0

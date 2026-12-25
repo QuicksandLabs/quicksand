@@ -1,10 +1,14 @@
 #include "pages.h"
 #include "swiss.h"
+#include "thread_span_layout.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 #include <sched.h>
+
+void rt_catch(State *, Value *);
 
 enum { WORKERS = 8, BLOCKS = 32768, COPIES = 20000 };
 
@@ -185,10 +189,76 @@ static void handoff(void) {
     assert(!root.mapped && !root.team_mapped);
 }
 
+/* A compiler-shaped entry consumes the staging owner by address after
+ * frame entry. Prefix and suffix words bracket the original launch
+ * pair, exercising normalization at a non-terminal argument position. */
+static int take_span_worker(State *s, uint64_t *out, const uint64_t *args) {
+    if (!args[0]) return failure(s, E_MEMORY); // frame entry did not take
+    PackedList *stage = (PackedList *)(uintptr_t)args[1];
+    PackedList owner = {0};
+    rt_move_unique_packed(&owner, stage);
+    if (owner.length) {
+        uint32_t first;
+        memcpy(&first, owner.allocation->data, sizeof(first));
+        first += (uint32_t)(args[0] + args[2]);
+        memcpy(owner.allocation->data, &first, sizeof(first));
+    }
+    rt_move_unique_packed((PackedList *)(void *)out, &owner);
+    return OK;
+}
+
+static void taken_thread_span(void) {
+    State root = {.limit = MAX_HEAP};
+    uint32_t data[] = {10, 20, 30};
+    uint64_t args[] = {2, (uintptr_t)data, 3, 7};
+    ThreadResultEntry descriptor = {.entry = take_span_worker, .transfer = rt_thread_transfer_unique_list};
+    ThreadEntry entry = {.typed = &descriptor};
+    uint64_t layout = (UINT64_C(256) * 1024 << 32) | TASK_WORDS | TASK_STATE |
+                      (2u << 16) | thread_span_launch_layout(4, 1, 4);
+    uint64_t handle = 0;
+    root.limit = 0;
+    assert(rt_thread_start_taken_span_words(&root, &handle, args, entry, layout, NULL) == ERROR);
+    assert(root.problem == E_MEMORY && !handle && !root.heap && !root.thread_bytes);
+    rt_catch(&root, NULL);
+    root.limit = MAX_HEAP;
+#ifndef QS_ASAN
+    // Linux raw clone uses its own stack, outside ASan's pthread stack
+    // instrumentation. Generated-language tests cover that launch ABI;
+    // the normal C team test also exercises adoption and discard.
+    PackedList result = {0};
+    assert(!rt_thread_start_taken_span_words(&root, &handle, args, entry, layout, NULL));
+    data[0] = 1000;
+    assert(!rt_thread_join_typed_words(&root, &result, &handle));
+    uint32_t first;
+    memcpy(&first, result.allocation->data, sizeof(first));
+    assert(first == 19 && result.length == 3 && !handle && !root.thread_bytes);
+    rt_drop_unique_packed(&result);
+    assert(!root.heap);
+    args[0] = 0;
+    assert(!rt_thread_start_taken_span_words(&root, &handle, args, entry, layout, NULL));
+    assert(rt_thread_join_typed_words(&root, &result, &handle) == ERROR);
+    assert(root.problem == E_MEMORY && !result.allocation && !root.heap && !root.thread_bytes);
+    rt_catch(&root, NULL);
+    args[0] = 2;
+    assert(!rt_thread_start_taken_span_words(&root, &handle, args, entry, layout, NULL));
+    root.limit = 0;
+    assert(rt_thread_join_typed_words(&root, &result, &handle) == ERROR);
+    assert(root.problem == E_MEMORY && !result.allocation && !root.heap && !root.thread_bytes);
+    rt_catch(&root, NULL);
+    root.limit = MAX_HEAP;
+    assert(!rt_thread_start_taken_span_words(&root, &handle, args, entry, layout, NULL));
+    assert(!rt_thread_join_typed_words(&root, NULL, &handle));
+    assert(!root.heap && !root.thread_bytes);
+#endif
+    shutdown_heap(&root);
+    assert(!root.mapped && !root.team_mapped);
+}
+
 void parallel_tests(void);
 
 void thread_heap_tests(void) {
     parallel_tests();
     handoff();
+    taken_thread_span();
     concurrent_release();
 }

@@ -463,6 +463,16 @@ struct Instruction {
     Instruction *next;
 };
 
+/* Checked IR is cached independently of the caller-selected storage
+ * representation. Keep the original fallible edge for native layout
+ * discharges outside the emitted instruction's executable state. */
+typedef struct LayoutDischarge {
+    struct LayoutDischarge *next;
+    Instruction *instruction;
+    Label *target;
+    unsigned reasons;
+} LayoutDischarge;
+
 static inline bool pending_format(const Instruction *op) {
     return op->op == TEXT_FORMAT && !(op->imm >> 16) && op->scratch;
 }
@@ -828,6 +838,7 @@ struct Instance {
     struct RangeAnalysis *ranges;
     Token *allocation, *allocator_mode;
     Instruction *first, *last;
+    LayoutDischarge *layout_discharges;
     size_t address, wrapper, stack_bound, fold_work;
     Instance *next;
     struct Lowering *lowered;
@@ -895,9 +906,12 @@ static inline bool native_thread_span_packet(const Instance *i) {
     return i->thread_word_packet && i->typed_list_arguments;
 }
 
+static inline uint64_t thread_launch_pair_arguments(Instance *i) {
+    return native_thread_span_packet(i) ? typed_pair_arguments(i) | i->typed_list_take_arguments : 0;
+}
+
 static inline size_t thread_packet_words(Instance *i) {
-    return typed_argument_packet_word(native_thread_span_packet(i) ? typed_pair_arguments(i) : 0,
-                                      (size_t)i->arguments);
+    return typed_argument_packet_word(thread_launch_pair_arguments(i), (size_t)i->arguments);
 }
 
 static inline bool typed_list_argument(Instance *i, int index) {

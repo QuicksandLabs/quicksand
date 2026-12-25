@@ -180,6 +180,7 @@ int rt_thread_join_words(State *, void *, uint64_t *) __attribute__((visibility(
 int rt_thread_start_typed(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_thread_start_typed_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_thread_start_span_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
+int rt_thread_start_taken_span_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_thread_start_typed_span_words(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_thread_join_typed(State *, void *, uint64_t *);
 int rt_thread_join_typed_words(State *, void *, uint64_t *);

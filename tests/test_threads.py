@@ -414,6 +414,82 @@ print(total)
         self.assertEqual(self.command("run","--no-cache").stdout,b"2562080\n")
         self.assertIn(b"native unique scalar list result",self.command("lower").stdout)
 
+    def test_native_taken_thread_rest_and_slice_results(self):
+        source="""
+noinline worker(int prefix,int ...xs) {
+    if xs.len()>0 {xs[0]+=prefix}
+    return xs
+}
+a=thread.start(worker,10,1,2,3)
+b=thread.start(worker,20,7,8)
+c=thread.start(worker,30)
+print(join(a),join(b),join(c))
+"""
+        expected=b"[11, 2, 3] [27, 8] []\n"
+        for text,suffix,native in (
+            (source,b"",True),
+            (source+"\nprint(worker(2,3))",b"[5]\n",False),
+            (source,b"",True)):
+            self.source(text)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+suffix)
+            self.assertEqual(self.command("run").stdout,expected+suffix)
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"scalar rest span copied into worker-owned list"),3 if native else 0)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if native:
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"rt_thread_start_taken_span_words:",listing)
+                for generic in (b"<rt_stack_args>",b"<rt_clone>",b"<rt_drop>",b"<rt_move_packed>"):
+                    self.assertNotIn(generic,listing)
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        self.source("""
+noinline worker(int prefix,list(int) xs,int suffix) {
+    xs[0]+=prefix
+    xs[-1]+=suffix
+    return xs
+}
+a=[1,2,3,4,5]
+t=thread.start(worker,10,a[1:4],20)
+a[2]=90
+print(join(t),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[12, 3, 24] [1, 2, 90, 4, 5]\n")
+        self.assertIn(b"scalar slice span copied into worker-owned list",self.command("lower").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        for generic in (b"<rt_view_words>",b"<rt_drop>",b"<rt_clone>"):
+            self.assertNotIn(generic,listing)
+        self.source("""
+noinline worker(int ...xs){return xs}
+noinline run_one(list(int) ys,int n) {
+    t=thread.start(worker,3,...ys[:3],7)
+    moved=t
+    return join(moved)[n]
+}
+print(run_one([5,6,7,8],3))
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"7\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"scalar rest span copied into worker-owned list",report)
+        self.assertIn(b"typed argument frame ABI, packed list arguments",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>"):
+            self.assertNotIn(generic,listing)
+
+    def test_native_readonly_thread_span_with_fresh_list_result(self):
+        self.source("""
+noinline worker(int prefix,list(int) xs,int suffix) {
+    return [x+prefix+suffix for x in xs]
+}
+a=[1,2,3,4,5]
+t=thread.start(worker,10,a[1:4],20)
+a[2]=90
+print(join(t),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[32, 33, 34] [1, 2, 90, 4, 5]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"scalar slice span copied into worker workspace, native unique scalar list result",report)
+        self.assertNotIn(b"worker-owned list",report)
+
     def test_native_unique_thread_scalar_list_discard_and_panic(self):
         self.source("""
 noinline worker(int n) {return [i*2 for i in 0..n]}

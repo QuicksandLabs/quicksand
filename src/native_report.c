@@ -498,7 +498,9 @@ void native_report(Program *p, Instance *i) {
         if (i->storage && op->op == THREAD_JOIN && i->storage[op->a].raw_handle)
             name = op->callee->thread_word_packet ? "join OS thread, native handle, native word packet" : "join OS thread, native handle";
         if (op->op == THREAD_START && native_thread_span_packet(op->callee))
-            name = format("%s, scalar %s span copied into worker workspace", name,
+            name = format(op->callee->typed_list_take_arguments ?
+                          "%s, scalar %s span copied into worker-owned list" :
+                          "%s, scalar %s span copied into worker workspace", name,
                           op->callee->function->rest ? "rest" : "slice");
         if ((op->op == THREAD_START || op->op == THREAD_JOIN) && op->callee->thread_word_packet &&
             op->callee->typed_text_unique_result)
