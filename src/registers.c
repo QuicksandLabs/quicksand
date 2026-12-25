@@ -2417,16 +2417,21 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
     Function *f = i->function;
     bool native_duties = i->diagnostic_stride || i->diagnostic_scope_stride;
     for (Resource *r = i->resources; r; r = r->next)
-        if (!r->record->task && (r->record->worker || !r->record->destroyers ||
-                                r->record->callable || r->destroyer_input))
+        if (!r->record->task &&
+            !(r->record->worker && thread_native_diagnostics(r->record->worker)) &&
+            (!r->record->destroyers || r->record->worker || r->record->callable || r->destroyer_input))
             native_duties = false;
     bool text_result = allow_text && whole_text_return(i);
     bool self_loop = i->tail_loop && typed_outcome_body(i) && !worker_text_mask(i) &&
                      !text_result && !i->tail_slots;
     bool siblings = i->tail_outcomes && !worker_text_mask(i) && !text_result;
+    // Each spawned recursive worker owns an independently guarded frame.
+    // Native diagnostic boundaries already carry the full failure packet.
+    bool recursive_words = typed_outcome_body(i) && !worker_text_mask(i) && !text_result &&
+                           !i->tail_loop && !i->tail_slots;
     if (owning && (!text_result || worker_text_mask(i))) return false;
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
-        i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || ((i->recursive || i->tail_loop) && !self_loop && !siblings) ||
+        i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || ((i->recursive || i->tail_loop) && !self_loop && !siblings && !recursive_words) ||
         (i->tail_slots && !siblings) || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
         (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result) ||
@@ -6111,7 +6116,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
             } else if (op->op == FINISH && fn->typed_piece_result && op->a) {
                 ranges[op->a].pinned = true;
-            } else if (whole_owner && op->op == FINISH && fn->typed_text_result && op->a) {
+            } else if ((whole_owner || (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->a])) &&
+                       op->op == FINISH && fn->typed_text_result && op->a) {
                 ranges[op->a].text_use = true;
             } else if (whole_text && (op->op == VIEW || text_trim_shape(op))) {
                 if (ranges[op->dst].text_view) {
@@ -6332,7 +6338,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     slot->text_home = TEXT_HOME_STATIC;
                 link_layout(ranges, op->dst, op->a);
                 copied_text = true;
-            } else if ((whole_owner || (fn->outcome_text_slots && fn->outcome_text_slots[op->dst])) &&
+            } else if ((whole_owner || (fn->outcome_text_slots && fn->outcome_text_slots[op->dst]) ||
+                        (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->dst])) &&
                        op->dst > fn->arguments && native_format_words(op)) {
                 Range *r = &ranges[op->dst];
                 bool fixed = op->imm >> 16;
@@ -13424,7 +13431,8 @@ bool native_owned_worker_candidates(Program *p) {
 
 static bool owned_worker_result_edge(Instruction *op) {
     return ((op->op == TASK_AWAIT && op->callee->task_word_packet) ||
-            (op->op == THREAD_JOIN && op->callee->thread_word_packet)) && op->callee->typed_text_unique_result;
+            (op->op == THREAD_JOIN && op->callee->thread_word_packet) ||
+            (direct_argument_edge(op) && op->callee->worker_text_return)) && op->callee->typed_text_unique_result;
 }
 
 static bool owned_worker_result_homes(Instance *i) {
@@ -13440,6 +13448,49 @@ static bool owned_worker_result_homes(Instance *i) {
             text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = i->first; op; op = op->next)
         if (op->dst && owned_worker_result_edge(op)) text_origin_mark(groups, op->dst);
+    // Formatting a worker's unique result produces another unique
+    // string, independent of the observed input. Close that ownership
+    // graph across local moves and native text-format definitions.
+    bool changed;
+    size_t budget = 50000000;
+    do {
+        changed = false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (!budget--) error(op->token, "native worker text layout proof limit reached");
+            if (!op->dst || !native_format_words(op) || (op->imm >> 16) ||
+                text_origin_marked(groups, op->dst)) continue;
+            bool input = false;
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                input |= byte_string((unsigned char)op->text[j]) &&
+                         text_origin_marked(groups, op->a + (int)j);
+            if (input) {
+                text_origin_mark(groups, op->dst);
+                changed = true;
+            }
+        }
+    } while (changed);
+    bool returned = false, closed_return = true;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == FINISH && op->a) {
+            returned |= text_origin_marked(groups, op->a);
+            closed_return &= text_origin_marked(groups, op->a);
+        }
+    if (returned) {
+        bool scalar = !i->pointers && !i->receiver_result && !i->recursive && !i->tail_slots && !i->tail_loop &&
+            !i->exported && !i->external_variant && !i->entry_dispatch && !i->thread_entry &&
+            i->function->inlining != INLINE_CALL && !i->function->receiver &&
+            i->results == 1 && string(i->result) && !text_view_type(i->result) &&
+            !i->outcome_register && i->arguments == i->function->count &&
+            !i->typed_text_arguments && !i->typed_list_arguments && !i->task_word_packet && !i->thread_word_packet;
+        for (int j = 0; scalar && j < i->arguments; ++j) scalar &= abi_scalar(i->args[j]);
+        if (!scalar || !closed_return || (i->typed_text_result && !i->worker_text_return)) return false;
+        if (!i->worker_text_return) {
+            i->worker_return_prior_arguments = i->typed_arguments;
+            i->worker_text_return = true;
+            i->typed_arguments = i->typed_text_unique_result = true;
+            i->typed_text_result = TEXT_HOME_OWNED;
+        }
+    }
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int output = instruction_output_slots(op), input = instruction_input_slots(op);
@@ -13459,7 +13510,15 @@ static bool owned_worker_result_homes(Instance *i) {
             groups[op->dst].defined = true;
             continue;
         }
-        if (!dst && a && !b && !c && (op->op == LENGTH || native_trial_text_read(op) || (op->op == PRINT && string((Type)op->imm)))) continue;
+        if (dst && a && !b && !c && native_format_words(op) && !(op->imm >> 16)) {
+            bool valid = true;
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                if (text_argument_member(groups, op->a + (int)j) &&
+                    !byte_string((unsigned char)op->text[j])) valid = false;
+            if (valid) { groups[op->dst].defined = true; continue; }
+        }
+        if (!dst && a && !b && !c && (op->op == LENGTH || native_trial_text_read(op) ||
+            (op->op == FINISH && i->worker_text_return) || (op->op == PRINT && string((Type)op->imm)))) continue;
         fixed_block_range(groups, i->slots, op->dst, output);
         fixed_block_range(groups, i->slots, op->a, input);
         fixed_block_range(groups, i->slots, op->b, bn);
@@ -13534,7 +13593,28 @@ void select_native_owned_worker_packets(Program *p) {
                     }
                 valid = origins && returned;
             }
-            if (valid) valid = owned_worker_result_homes(i);
+        }
+        unsigned rounds = 0, chosen = 0;
+        do {
+            unsigned previous = chosen;
+            chosen = 0;
+            for (Instance *i = p->instances; i && valid; i = i->next) {
+                valid = owned_worker_result_homes(i);
+                chosen += i->worker_text_return;
+            }
+            if (!valid || chosen == previous) break;
+            if (++rounds > (unsigned)p->instance_count) fatal("native worker-result graph did not stabilize");
+        } while (true);
+        // A derived direct result uses the same fixed ABI at every
+        // entry. An unverified dynamic/foreign/resource invocation
+        // cannot coexist with it.
+        for (Instance *i = p->instances; i && valid; i = i->next) {
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && r->cleanup->worker_text_return) valid = false;
+            for (Instruction *op = i->first; op && valid; op = op->next)
+                for (size_t j = 0; j < target_count(op); ++j)
+                    if (target_at(op, j)->worker_text_return &&
+                        (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op))) valid = false;
         }
     }
     if (!valid) {
@@ -13543,6 +13623,11 @@ void select_native_owned_worker_packets(Program *p) {
                 i->task_word_packet = i->thread_word_packet = i->typed_arguments = i->typed_text_unique_result = false;
                 i->typed_text_result = TEXT_HOME_VALUE;
                 i->whole_text_plan = NULL;
+            }
+            if (i->worker_text_return) {
+                i->typed_arguments = i->worker_return_prior_arguments;
+                i->typed_text_result = TEXT_HOME_VALUE;
+                i->typed_text_unique_result = i->worker_text_return = false;
             }
             i->worker_owned_text_slots = NULL;
             i->compact_visit = 0;

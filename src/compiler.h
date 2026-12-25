@@ -841,6 +841,7 @@ struct Instance {
     int *whole_text_borrows;
     struct WholeTextLoanPlan *whole_text_plan;
     bool *worker_owned_text_slots;
+    bool worker_text_return, worker_return_prior_arguments;
     uint8_t *outcome_text_slots, *outcome_list_slots, *outcome_header_slots;
     bool *native_reason_span_slots, *native_unique_text_slots;
     uint16_t *pin_slots;
