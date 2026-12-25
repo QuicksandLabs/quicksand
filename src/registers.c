@@ -4187,7 +4187,6 @@ static bool plan_text_owner_drop(Instance *fn, int owner, const MultiTextLoan *l
     if (!iteration && rewind[generation.write] >= loan->first) return false;
     int pc = 0, destruction = 0;
     int endpoint = iteration ? loan->last : text_loan_closing_position(loan->last, rewind[loan->last]);
-    if (!loan->pieces && endpoint != loan->last) return false;
     // A list used in a loop keeps the original storage live through
     // the backedge. Permit only its immediately adjacent exit labels,
     // not an arbitrary forward extension through unrelated work.

@@ -2193,6 +2193,23 @@ consume(" ","hé ")
         self.assertEqual(self.command("run").stdout,
                          "hé| hé !\n hé !\n".encode())
 
+    def test_borrowed_window_keeps_one_owner_across_loop(self):
+        self.source("""noinline decorate(str text) {return "["+text+"]"}
+consume() {
+    n=read_int(stdin)
+    text="x"+str(n)+"y"
+    window=text[1:3]
+    wrap int total=0
+    for i in 1..10 {total+=(wrap int)decorate(window).len()}
+    print(total & 2147483647)
+}
+consume()
+""")
+        self.assertEqual(self.command("run",stdin=b"42\n").stdout,b"40\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span>",listing)
+        self.assertNotIn(b"<rt_drop_slice>",listing)
+
     def test_independent_subviews_use_separate_owner_generations(self):
         source = """noinline inspect(str a,str b) {
     mut growable(str) text=a+b
