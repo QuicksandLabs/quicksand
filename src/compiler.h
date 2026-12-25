@@ -451,7 +451,7 @@ struct Instruction {
     bool narrow : 1, owned_text_elements : 1, native_cell : 1, cell_read_alias : 1, owned_element_read : 1, tuple_stage : 1;
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
     uint8_t form, cell_type, slice_plan, row_slice_plan;
-    bool native_owner_move, native_product_forward;
+    bool native_owner_move, native_product_forward, native_slice_result;
     union {
         int region_boundary;
         unsigned scratch;
@@ -1208,6 +1208,9 @@ void prepare_native_product_results(Program *program);
 void select_native_product_results(Program *program);
 void select_native_cells(Program *program);
 bool select_expanded_scalar_slices(Program *program, Instance *body);
+bool native_scalar_slice_result_candidates(Program *program);
+void prepare_native_scalar_slice_results(Program *program);
+bool reject_unproved_scalar_slice_results(Program *program);
 void select_accounted_frames(Program *program);
 void select_static_stack_guards(Program *program);
 bool frame_register_candidates(Program *program);

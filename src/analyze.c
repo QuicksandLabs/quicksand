@@ -868,7 +868,8 @@ void analyze(Program *program) {
     prepare_reason_spans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     bool piece_results = native_piece_result_candidates(program);
-    bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program) || program->has_native_diagnostics;
+    bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program) ||
+                               native_scalar_slice_result_candidates(program) || program->has_native_diagnostics;
     if (!post_flow_arguments) select_typed_arguments(program);
     bool cells = projected_cell_candidates(program);
     bool tables = native_table_call_candidates(program);
@@ -908,6 +909,7 @@ void analyze(Program *program) {
             // closed ABI components after flow, before frame layout, once.
             if (piece_results) prepare_native_piece_results(program);
             prepare_native_product_results(program);
+            prepare_native_scalar_slice_results(program);
             select_typed_arguments(program);
             if (piece_results) select_native_piece_results(program);
             select_native_product_results(program);
@@ -920,6 +922,16 @@ void analyze(Program *program) {
         if (tables) select_native_table_calls(program);
         if (text_results) select_native_unique_text_results(program);
         if (list_results) select_native_unique_list_results(program);
+        // A returned scalar range may use the native packet only when the
+        // closed unique-owner proof succeeds at every call edge. Reject
+        // the provisional producer and recompute connected ABIs if not.
+        while (reject_unproved_scalar_slice_results(program)) {
+            select_typed_arguments(program);
+            if (projected_cell_candidates(program)) select_native_cells(program);
+            if (native_table_call_candidates(program)) select_native_table_calls(program);
+            if (native_unique_text_result_candidates(program)) select_native_unique_text_results(program);
+            if (native_unique_list_result_candidates(program)) select_native_unique_list_results(program);
+        }
         if (owned_tasks) select_native_owned_worker_packets(program);
         if (program->has_native_task_outcomes) {
             for (Instance *i = program->instances; i; i = i->next)

@@ -4165,6 +4165,35 @@ run(3)
         self.assertIn(b"noinline make, typed argument frame ABI, packed list result", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"OutOfMemory [7, 8]\n")
 
+    def test_scalar_returned_range_is_a_unique_native_result(self):
+        self.source("""
+noinline cut(int n) {
+    xs=[n,n+1,n+2,n+3]
+    return xs[1:]
+}
+noinline relay(int n) { return cut(n) }
+noinline choose(bool flag) {
+    xs=[1,2,3,4]
+    if flag { return xs[1:] }
+    return xs
+}
+a=relay(10)
+a.append(99)
+b=choose(true)
+c=choose(false)
+b[0]=77
+print(a,b,c)
+""")
+        self.assertEqual(self.command("run").stdout,b"[11, 12, 13, 99] [77, 3, 4] [1, 2, 3, 4]\n")
+        lower=self.command("lower").stdout
+        for name in (b"cut",b"relay",b"choose"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, packed list result",lower)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_copy_packed>",listing)
+
     def test_packed_list_result_view_uses_generic_fallback(self):
         self.source("""
 noinline make(int n) { return [n,n+1,n+2] }
