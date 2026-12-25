@@ -4,8 +4,10 @@
 extern unsigned nondet_unsigned(void);
 
 int main(void) {
-    unsigned block_choices[]={0,1,4};
-    unsigned block=block_choices[nondet_unsigned()%3];
+#ifndef HEADER_ROW_BLOCK
+#define HEADER_ROW_BLOCK 1
+#endif
+    unsigned block=HEADER_ROW_BLOCK;
     unsigned span=block ? block : 1;
     _Alignas(RowLayout) unsigned char data[sizeof(RowLayout)+3*sizeof(RowColumn)+3*sizeof(RowLeaf)]={0};
     RowLayout *layout=(RowLayout *)(void *)data;
@@ -28,9 +30,12 @@ int main(void) {
     unsigned a=nondet_unsigned()%length,b=nondet_unsigned()%length;
     unsigned x=nondet_unsigned()%3,y=nondet_unsigned()%3;
     size_t left=plain_row_column(layout,capacity,a,x),right=plain_row_column(layout,capacity,b,y);
-    assert(left+layout->columns[x].width<=bytes && right+layout->columns[y].width<=bytes);
+    assert(layout->columns[x].width<=bytes && left<=bytes-layout->columns[x].width);
+    assert(layout->columns[y].width<=bytes && right<=bytes-layout->columns[y].width);
     assert(!(left%layout->columns[x].alignment) && !(right%layout->columns[y].alignment));
-    if (a!=b || x!=y)
-        assert(left+layout->columns[x].width<=right || right+layout->columns[y].width<=left);
+    if (a!=b || x!=y) {
+        if (left<right) assert(layout->columns[x].width<=right-left);
+        else assert(layout->columns[y].width<=left-right);
+    }
     return 0;
 }

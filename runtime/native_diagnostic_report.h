@@ -115,7 +115,7 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         #endif
         #if QS_DIAGNOSTIC_LISTS
         #if QS_DIAGNOSTIC_ROW_LISTS
-        if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST && f.type == UNKNOWN) {
+        if ((f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST || f.drop_kind == NATIVE_DIAGNOSTIC_DROP_HEADER_ROWS) && f.type == UNKNOWN) {
             PackedList list = native_outcome_list_field(packet, f.offset);
             native_diagnostic_piece(out, "[", 1);
             native_diagnostic_piece(out, text, decimal(text, list.length, false));

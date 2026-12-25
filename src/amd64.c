@@ -202,6 +202,8 @@ static unsigned runtime_closure(const RuntimeImage *image, const Encoder *e, con
 }
 
 static unsigned native_outcome_release_helper(Program *p, bool native_only) {
+    if (p->has_native_owned_row_outcomes)
+        return native_only ? rt_release_reason_header_rows_native_only : rt_release_reason_owned_header_rows_native;
     if (p->has_native_pattern_outcomes) {
         if (p->has_native_nested_outcomes)
             return native_only ? rt_release_reason_nested_pattern_header_native_only : rt_release_reason_owned_nested_pattern_header_native;
@@ -1440,7 +1442,12 @@ static void move_outcome_fields_mask(Encoder *e, Type type, int slot, unsigned r
                 context(e);
                 address(e, SI, slot);
                 load_constant(e, DX, relative);
-                if (headers && !home.header_list_static && home.header_literal) {
+                if (native_outcome_row_list(type) && native_row_owns_headers(native_row_layout(home))) {
+                    row_literal_data(e,home.row_layout);
+                    move_scalar(e,CX,DX,false);
+                    load_constant(e,DX,relative);
+                    helper(e,rt_native_outcome_take_header_rows);
+                } else if (headers && !home.header_list_static && home.header_literal) {
                     load_constant(e,CX,home.header_literal-1);
                     helper(e,rt_native_outcome_take_header_list_except);
                 } else helper(e, headers && !home.header_list_static ? rt_native_outcome_take_header_list :
@@ -2400,7 +2407,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         row_literal_data(e, e->function->storage[op->dst].row_layout);
         move_scalar(e, CX, DX, false);
         address(e, DX, op->a);
-        invoke_helper(e, op, op->op == ROW_CLONE ? rt_clone_unique_rows : rt_extend_unique_rows);
+        bool owned_headers=native_row_owns_headers(native_row_layout(e->function->storage[op->dst]));
+        invoke_helper(e, op, op->op == ROW_CLONE ? (owned_headers ? rt_clone_native_header_rows : rt_clone_unique_rows) : rt_extend_unique_rows);
         if (op->reasons) check(e, op->target);
         return;
     }
@@ -2411,9 +2419,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned reserve = op->op == ROW_APPEND ? (unsigned)typed_argument_bytes((unsigned)row_slots(op, 1)) : 0;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native row argument packet");
+        bool owned_headers=native_row_owns_headers(layout);
         if (op->op == ROW_CLEAR) {
             address(e, DI, op->dst);
-            invoke_helper(e, op, rt_drop_unique_packed);
+            if (owned_headers) {
+                row_literal_data(e,raw);
+                move_scalar(e,SI,DX,false);
+            }
+            invoke_helper(e, op, owned_headers ? rt_drop_native_header_rows : rt_drop_unique_packed);
             return;
         }
         adjust_frame(e, reserve, true);
@@ -2430,7 +2443,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         row_literal_data(e, raw);
         if (op->op == ROW_NEW) {
             load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, rt_new_unique_rows);
+            invoke_helper(e, op, owned_headers ? rt_new_native_header_rows : rt_new_unique_rows);
         } else if (op->op == ROW_APPEND) {
             encode(e, 0x48, 0x89, 0xe1);
             invoke_helper(e, op, rt_push_unique_rows);
@@ -2438,6 +2451,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         if (op->reasons) check(e, op->target);
+        if (op->op==ROW_APPEND && owned_headers) {
+            for (unsigned j=0;j<layout->slots;++j) {
+                int slot=op->a+(int)j;
+                if (!string(op->contract->flat[j])) continue;
+                Storage source=e->function->storage[slot];
+                if (source.text_home!=TEXT_HOME_OWNED) continue;
+                if (!source.unique_owner || !(row_leaves(layout)[j].shape & NATIVE_ROW_HEADER_OWNER))
+                    fatal("native row append lacks its unique header transfer");
+                load_constant(e,AX,0);
+                store_scalar(e,slot,AX);
+            }
+        }
         return;
     }
     if (native_nested_list_home(e->function->storage[op->dst]) && op->op != CATCH) {
@@ -2871,7 +2896,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == DROP && e->function->storage[op->dst].list_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, e->function->storage[op->dst].unique_owner ? rt_drop_unique_packed : rt_drop_packed);
+        Storage home=e->function->storage[op->dst];
+        bool headers=e->function->row_plan && unique_row_home(e->function->row_plan[op->dst]) &&
+            native_row_owns_headers(native_row_layout(e->function->row_plan[op->dst]));
+        if (headers) {
+            row_literal_data(e,home.row_layout);
+            move_scalar(e,SI,DX,false);
+        }
+        invoke_helper(e, op, headers ? rt_drop_native_header_rows : home.unique_owner ? rt_drop_unique_packed : rt_drop_packed);
         return;
     }
     if (op->op == COPY && (e->function->storage[op->dst].list_home || e->function->storage[op->a].list_home)) {
@@ -2883,7 +2915,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->a);
         if (destination.unique_owner != source.unique_owner || (destination.unique_owner && !transfer && op->a != op->dst && !op->inactive))
             fatal("unique scalar list copy must transfer ownership");
-        invoke_helper(e, op, destination.unique_owner ? rt_move_unique_packed : (transfer ? rt_move_packed : rt_copy_packed));
+        bool headers=e->function->row_plan && unique_row_home(e->function->row_plan[op->dst]) &&
+            native_row_owns_headers(native_row_layout(e->function->row_plan[op->dst]));
+        if (headers) row_literal_data(e,destination.row_layout);
+        invoke_helper(e, op, headers ? rt_move_native_header_rows :
+                             destination.unique_owner ? rt_move_unique_packed : (transfer ? rt_move_packed : rt_copy_packed));
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
         return;
@@ -5895,9 +5931,29 @@ static void function(Encoder *e, Instance *i) {
         }
         if (i->unique_packed_slots) {
             unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots, i->packed_slots + i->view_list_slots);
-            frame_access(e, 0x8d, DI, offset);
-            load_constant(e, SI, i->unique_packed_slots);
-            helper(e, rt_release_unique_packed_frame);
+            bool owned_rows=false;
+            if (i->row_plan) for (int j=i->arguments+1;j<i->slots;++j)
+                owned_rows |= unique_row_home(i->row_plan[j]) && native_row_owns_headers(native_row_layout(i->row_plan[j]));
+            if (!owned_rows) {
+                frame_access(e, 0x8d, DI, offset);
+                load_constant(e, SI, i->unique_packed_slots);
+                helper(e, rt_release_unique_packed_frame);
+            } else {
+                unsigned end=offset+2*WHOLE_SLOT_SIZE*i->unique_packed_slots;
+                for (int j=1;j<i->slots;++j) {
+                    Storage home=i->storage[j];
+                    bool grouped=(home.list_home && home.unique_owner) || (home.view_list_home && home.view_list_unique) ||
+                        (home.header_list_home && home.header_list_static && !home.header_list_alias);
+                    if (!grouped || home.offset<offset || home.offset>=end ||
+                        native_table_owns_text(home) || native_nested_list_home(home)) continue;
+                    address(e,DI,j);
+                    if (unique_row_home(i->row_plan[j]) && native_row_owns_headers(native_row_layout(i->row_plan[j]))) {
+                        row_literal_data(e,i->row_plan[j].row_layout);
+                        move_scalar(e,SI,DX,false);
+                        helper(e,rt_drop_native_header_rows);
+                    } else helper(e,rt_drop_unique_packed);
+                }
+            }
             context(e);
         }
         if (i->header_list_slots) {
@@ -6364,6 +6420,7 @@ typedef struct {
     Type type;
     unsigned offset;
     uint8_t drop_kind;
+    const RowLayout *row_layout;
 } RootField;
 
 static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset, int logical,
@@ -6375,6 +6432,13 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
                 nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST :
                 (native_header_list_type(type) && native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED) ?
                     NATIVE_DIAGNOSTIC_DROP_HEADER_LIST : NATIVE_DIAGNOSTIC_DROP_LIST};
+        if (native_outcome_row_list(type)) {
+            const RowLayout *layout=(const RowLayout *)record(element(type))->outcome_row_layout;
+            if (native_row_owns_headers(layout)) {
+                field.row_layout=layout;
+                field.drop_kind=NATIVE_DIAGNOSTIC_DROP_HEADER_ROWS;
+            }
+        }
         if (native_header_list_type(type)) {
             unsigned literal=native_outcome_header_literal(nominal,logical);
             if (literal) field.drop_kind=NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE+literal-1;
@@ -6493,6 +6557,11 @@ static Buffer native_outcome_plan_for(Instance *i, bool active, Type physical_ty
                 .name_length = (uint16_t)length, .type = (uint8_t)((string(source[k].type) || native_header_list_type(source[k].type)) ?
                 unqualified(source[k].type) : unqualified(source[k].type) & ~WRAP), .drop_kind = source[k].drop_kind};
             append(&blob, source[k].name, length);
+            if (source[k].row_layout) {
+                const RowLayout *layout=source[k].row_layout;
+                padding(&blob,_Alignof(RowLayout));
+                append(&blob,layout,row_layout_size(layout->count,layout->slots));
+            }
         }
         padding(&blob, _Alignof(NativeDiagnosticField));
         entry->fields_offset = (uint32_t)blob.size;

@@ -570,6 +570,7 @@ unsigned rt_native_outcome_variant(const State *);
 int rt_native_diagnostics_transfer(State *, const NativeDiagnosticTarget *);
 void rt_native_outcome_take_text(State *, unsigned char **, unsigned);
 void rt_native_outcome_take_list(State *, PackedList *, unsigned);
+void rt_native_outcome_take_header_rows(State *, PackedList *, unsigned, const RowLayout *);
 void rt_native_outcome_take_nested_list(State *, PackedList *, unsigned);
 void rt_native_outcome_take_header_list(State *, PackedList *, unsigned);
 void rt_native_outcome_take_header_list_except(State *, PackedList *, unsigned, unsigned);
@@ -637,6 +638,8 @@ void rt_release_reason_pattern_header_native_only(const ReasonPayload *);
 void rt_release_reason_owned_pattern_header_native(const ReasonPayload *);
 void rt_release_reason_nested_pattern_header_native_only(const ReasonPayload *);
 void rt_release_reason_owned_nested_pattern_header_native(const ReasonPayload *);
+void rt_release_reason_header_rows_native_only(const ReasonPayload *);
+void rt_release_reason_owned_header_rows_native(const ReasonPayload *);
 #define release_reason_payload rt_release_reason_payload
 static inline void replace_reason_payload(ReasonPayload *slot, ReasonPayload reason) {
     release_reason_payload(slot);
@@ -927,6 +930,12 @@ int rt_write_unique_row(State *, PackedList *, const uint64_t *, uint64_t, const
 int rt_insert_unique_row(State *, PackedList *, const uint64_t *, uint64_t, const RowLayout *, unsigned);
 int rt_remove_unique_row(State *, uint64_t *, PackedList *, uint64_t, const RowLayout *, unsigned);
 int rt_clone_unique_rows(State *, PackedList *, const PackedList *, const RowLayout *);
+void release_native_header_rows(PackedList, const RowLayout *);
+void rt_drop_native_header_rows(PackedList *, const RowLayout *);
+void rt_move_native_header_rows(PackedList *, PackedList *, const RowLayout *);
+int rt_new_native_header_rows(State *, PackedList *, const RowLayout *, size_t);
+int rt_clone_native_header_rows(State *, PackedList *, const PackedList *, const RowLayout *);
+
 int rt_extend_unique_rows(State *, PackedList *, const PackedList *, const RowLayout *, const RowLayout *);
 int rt_new_unique_order(State *, PackedList *, const PackedList *, unsigned);
 int rt_sort_unique_rows(State *, PackedList *, PackedList *, const RowLayout *);

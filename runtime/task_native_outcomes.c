@@ -52,6 +52,13 @@ void rt_native_outcome_take_list(State *s, PackedList *out, unsigned offset) {
     *out = list;
 }
 
+void rt_native_outcome_take_header_rows(State *s,PackedList *out,unsigned offset,const RowLayout *layout) {
+    PackedList rows;
+    if (!take_native_outcome_list_field(s->reason,offset,&rows)) __builtin_trap();
+    release_native_header_rows(*out,layout);
+    *out=rows;
+}
+
 void rt_native_outcome_take_nested_list(State *s, PackedList *out, unsigned offset) {
     PackedList list;
     if (!take_native_outcome_list_field(s->reason, offset, &list)) __builtin_trap();

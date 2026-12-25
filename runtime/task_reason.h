@@ -137,9 +137,16 @@ static inline void drop_native_text_fields(ReasonPayload reason, void (*drop)(un
     }
 }
 
-static inline __attribute__((always_inline)) void drop_native_outcome_fields_pattern(ReasonPayload reason, void (*drop_text)(unsigned char *),
+static inline const RowLayout *native_diagnostic_row_layout(const unsigned char *base,NativeDiagnosticField field) {
+    size_t offset=(size_t)field.name_offset+field.name_length;
+    offset=(offset+_Alignof(RowLayout)-1)&~(size_t)(_Alignof(RowLayout)-1);
+    return (const RowLayout *)(const void *)(base+offset);
+}
+
+static inline __attribute__((always_inline)) void drop_native_outcome_fields_all(ReasonPayload reason, void (*drop_text)(unsigned char *),
                                                void (*drop_list)(PackedList), void (*drop_nested)(PackedList),
-                                               void (*drop_headers)(PackedList), void (*drop_pattern)(PackedList,unsigned)) {
+                                               void (*drop_headers)(PackedList), void (*drop_pattern)(PackedList,unsigned),
+                                               void (*drop_rows)(PackedList,const RowLayout *)) {
     const NativeDiagnosticPacket *packet = native_reason_packet(reason);
     const NativeDiagnosticAlternative *item = packet->alternative;
     const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
@@ -158,8 +165,16 @@ static inline __attribute__((always_inline)) void drop_native_outcome_fields_pat
                    f.drop_kind < NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_END) {
             drop_pattern(native_outcome_list_field(packet,f.offset),
                          f.drop_kind-NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE);
+        } else if (drop_rows && f.drop_kind==NATIVE_DIAGNOSTIC_DROP_HEADER_ROWS) {
+            drop_rows(native_outcome_list_field(packet,f.offset),native_diagnostic_row_layout(base,f));
         }
     }
+}
+
+static inline __attribute__((always_inline)) void drop_native_outcome_fields_pattern(ReasonPayload reason, void (*drop_text)(unsigned char *),
+                                               void (*drop_list)(PackedList), void (*drop_nested)(PackedList),
+                                               void (*drop_headers)(PackedList), void (*drop_pattern)(PackedList,unsigned)) {
+    drop_native_outcome_fields_all(reason,drop_text,drop_list,drop_nested,drop_headers,drop_pattern,NULL);
 }
 
 static inline __attribute__((always_inline)) void drop_native_outcome_fields_ex(ReasonPayload reason, void (*drop_text)(unsigned char *),

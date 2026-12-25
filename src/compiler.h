@@ -869,6 +869,7 @@ struct Instance {
     bool *worker_owned_text_slots, *worker_borrowed_text_slots;
     bool worker_text_return, worker_return_prior_arguments;
     uint8_t *outcome_text_slots, *outcome_list_slots, *outcome_header_slots;
+    bool *row_header_borrows;
     bool *native_reason_span_slots, *native_unique_text_slots;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, nested_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
@@ -1119,7 +1120,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_row_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_native_pattern_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_row_outcomes, has_native_owned_row_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_native_pattern_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     bool has_typed_failures; // some err or panic can carry a record
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset, native_root_stack_extra;

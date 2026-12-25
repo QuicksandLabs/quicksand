@@ -5159,6 +5159,56 @@ static void unique_static_header_rows(State *s, unsigned block) {
     assert(!s->heap);
 }
 
+static void unique_owned_header_rows(State *s,unsigned block) {
+    _Alignas(RowLayout) unsigned char metadata[sizeof(RowLayout)+3*sizeof(RowColumn)+3*sizeof(RowLeaf)]={0};
+    RowLayout *layout=(RowLayout *)(void *)metadata;
+    unsigned span=block ? block : 1;
+    *layout=(RowLayout){.block=block,.pitch=72*span,.count=3,.slots=3,.quantum=8,.managed=2};
+    layout->columns[0]=(RowColumn){0,4,0,1,4};
+    layout->columns[1]=(RowColumn){8*span,32,1,1,8};
+    layout->columns[2]=(RowColumn){40*span,32,2,1,8};
+    RowLeaf *leaves=(RowLeaf *)(void *)(layout->columns+3);
+    leaves[0]=(RowLeaf){I32,0,0,0};
+    leaves[1]=(RowLeaf){STR,1,0,0};
+    leaves[2]=(RowLeaf){UTF16,2,0,0};
+    assert(native_header_row_repack(layout));
+    leaves[1].shape=NATIVE_ROW_HEADER_OWNER|2u;
+    leaves[2].shape=NATIVE_ROW_HEADER_OWNER|NATIVE_ROW_HEADER_WIDE;
+    _Alignas(uint64_t) static const unsigned char literal[TEXT_PREFIX+2]={1,0,0,0,0,0,0,0,'z',0};
+    unsigned char raw[]={'x'}, wide[]={0x2b,0x4e};
+    PackedList rows={0},clone={0};
+    assert(!rt_new_native_header_rows(s,&rows,layout,1));
+    for (unsigned j=0;j<3;++j) {
+        unsigned char *a=NULL,*b=NULL;
+        if (j!=1) assert(!rt_unique_clone_native_text(s,&a,raw,1));
+        else a=(unsigned char *)(uintptr_t)literal;
+        assert(!rt_unique_clone_native_text16(s,&b,wide,1));
+        assert(!rt_push_unique_rows(s,&rows,layout,(uint64_t[]){j,(uintptr_t)a,(uintptr_t)b}));
+    }
+    assert(!rt_clone_native_header_rows(s,&clone,&rows,layout));
+    for (unsigned j=0;j<3;++j) {
+        uint64_t a[3],b[3];
+        assert(!rt_read_unique_row(s,a,&rows,j,layout,0) && !rt_read_unique_row(s,b,&clone,j,layout,0));
+        assert(a[0]==j && b[0]==j);
+        assert((a[1]==b[1])==(j==1) && a[2]!=b[2]);
+        assert(!memcmp((void *)(uintptr_t)a[1],(void *)(uintptr_t)b[1],TEXT_PREFIX+1));
+        assert(!memcmp((void *)(uintptr_t)a[2],(void *)(uintptr_t)b[2],TEXT_PREFIX+2));
+    }
+    Allocation *before=clone.allocation;
+    size_t used=s->heap;
+    s->limit=used;
+    assert(rt_clone_native_header_rows(s,&clone,&rows,layout)==ERROR && clone.allocation==before && s->heap==used);
+    rt_catch_discard(s);
+    s->limit=used+allocated_bytes(rows.allocation);
+    assert(rt_clone_native_header_rows(s,&clone,&rows,layout)==ERROR && clone.allocation==before && s->heap==used);
+    rt_catch_discard(s);
+    s->limit=MAX_HEAP;
+    rt_move_native_header_rows(&clone,&rows,layout);
+    assert(!rows.allocation && !rows.length && clone.length==3);
+    rt_drop_native_header_rows(&clone,layout);
+    assert(!clone.allocation && !s->heap);
+}
+
 static RowLayout *sample_layout(unsigned block) {
     RowLayout *layout = calloc(1, row_layout_size(3, 4));
     assert(layout);
@@ -5581,6 +5631,9 @@ int main(void) {
     unique_static_header_rows(&s, 1);
     unique_static_header_rows(&s, 0);
     unique_static_header_rows(&s, 4);
+    unique_owned_header_rows(&s, 1);
+    unique_owned_header_rows(&s, 0);
+    unique_owned_header_rows(&s, 4);
     packed_list_layout(&s);
     scalar_list_search();
     scalar_list_mutations();

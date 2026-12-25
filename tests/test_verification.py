@@ -547,9 +547,11 @@ class Verification(unittest.TestCase):
             self.assertIn("--unsigned-overflow-check", row_cursor[0])
             self.assertIn("--multi-property", row_cursor[0])
             native_header_rows = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/native_header_rows.c"]
-            self.assertEqual(len(native_header_rows), 1)
-            self.assertIn("--unsigned-overflow-check", native_header_rows[0])
-            self.assertIn("--multi-property", native_header_rows[0])
+            self.assertEqual(len(native_header_rows), 3)
+            for block, cmd in zip((0,1,4),native_header_rows):
+                self.assertIn(f"HEADER_ROW_BLOCK={block}",cmd)
+                self.assertIn("--unsigned-overflow-check",cmd)
+                self.assertEqual(cmd[cmd.index("--unwind")+1],"4")
             header_patterns = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/header_list_pattern.c"]
             self.assertEqual(len(header_patterns), 2)
             self.assertIn("HEADER_PATTERN_MOVE=0",header_patterns[0])

@@ -25,12 +25,26 @@ typedef struct {
 enum { ROW_LAST = 1 << 14, ROW_COLUMN = 1 << 16, ROW_CAPACITY_OFFSET = sizeof(uint32_t) };
 enum { ROW_DEFAULT, ROW_AOS, ROW_SOA, ROW_SIMD, ROW_LINE, ROW_BLOCK };
 
+/* These bits belong exclusively to immutable native row-layout metadata.
+ * No instance, row or cell contains an ownership discriminator. */
+#define NATIVE_ROW_HEADER_OWNER UINT32_C(0x80000000)
+#define NATIVE_ROW_HEADER_WIDE UINT32_C(0x40000000)
+#define NATIVE_ROW_HEADER_LITERAL_MASK UINT32_C(0x3fffffff)
+
 static inline size_t row_layout_size(unsigned count, unsigned slots) {
     return sizeof(RowLayout) + count * sizeof(RowColumn) + slots * sizeof(RowLeaf);
 }
 
 static inline const RowLeaf *row_leaves(const RowLayout *layout) {
     return (const RowLeaf *)(const void *)(layout->columns + layout->count);
+}
+
+static inline bool native_row_owns_headers(const RowLayout *layout) {
+    if (!layout) return false;
+    const RowLeaf *leaves=row_leaves(layout);
+    for (unsigned j=0;j<layout->slots;++j)
+        if (leaves[j].shape & NATIVE_ROW_HEADER_OWNER) return true;
+    return false;
 }
 
 /* Convert a validated logical row layout to a physically packed native

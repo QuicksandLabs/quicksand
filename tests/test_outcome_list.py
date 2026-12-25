@@ -2,6 +2,54 @@ from test_outcome_text import OutcomeCase
 
 
 class OutcomeList(OutcomeCase):
+    def test_empty_lists_stay_usable(self):
+        self.source("""struct Part { int id; str name }
+struct Bad { list(Part) parts; list(int) xs; list(str) ts; int n }
+check(int n) {
+    list(Part) parts = []
+    list(int) xs = []
+    list(str) ts = []
+    if n > 3 { err(Bad(parts, xs, ts, n)) }
+    return n
+}
+n = read_int(stdin)
+match check(n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => {
+        print(b.parts.len(), b.xs, b.ts, b.n)
+        more = copy(b)
+        more.parts.append(Part(3, "x" + str(n)))
+        more.xs.append(4)
+        more.ts.append("t" + str(n))
+        print(more.parts[0].name, more.xs, more.ts, b.parts.len(), b.xs.len(), b.ts.len())
+    }
+    err(e) => print(e)
+}
+""")
+        self.outputs({1: "ok 1\n", 7: "0 [] [] 7\nx7 [4] [t7] 0 0 0\n"})
+
+    def test_failure_carries_every_list_kind(self):
+        self.source("""struct Part { int id; str name }
+struct Bad { int code; list(int) at; list(double) w; list(str) names; list(Part) parts; list(bool) set }
+int err(Bad | OutOfMemory) check(int n) {
+    names = ["a" + str(n), "lit"]
+    names.append("z" + str(n))
+    if n > 3 { err(Bad(n, [n, 2, 3], [0.5, 1.5], names, [Part(1, "p" + str(n)), Part(n, "q")], [true, false])) }
+    return n
+}
+n = read_int(stdin)
+match check(n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => {
+        print(b.code, b.at, b.w, b.names, b.at.len(), b.set)
+        for p in b.parts { print(p.id, p.name) }
+    }
+    err(e) => print(e)
+}
+""")
+        self.outputs({2: "ok 2\n", 7: "7 [7, 2, 3] [0.5, 1.5] [a7, lit, z7] 3 [true, false]\n1 p7\n7 q\n"})
+        self.identical_builds()
+
     def test_uncaught_failure_reports_its_lists(self):
         self.source("""struct Part { int id; str name }
 struct Bad { list(int) a; list(str) b; list(Part) c; list(list(int)) d; list(bool) e; list(double) f; str h }
@@ -75,6 +123,88 @@ match work(n) {
             self.assertNotIn(b"\nrt_rows_new:", listing)
             self.assertNotIn(b"\nrt_copy:", listing)
             self.identical_builds()
+
+    def test_owned_row_headers_move_clone_and_report_without_retaining(self):
+        source = """struct Part { int id; str name }
+struct Bad { list(Part) parts }
+noinline int err(Bad | OutOfMemory) panic work(int n) {
+    LAYOUT list(Part) rows=[Part(n,"x"+str(n)), Part(n+1,"literal")]
+    if n>0 { err(Bad(rows)) }
+    return n
+}
+n=read_int(stdin)
+match work(n) {
+    ok(v)=>print(v)
+    err(Bad b)=> {
+        more=copy(b)
+        for p in more.parts { print(p.id, p.name) }
+        print(b.parts[0].name)
+    }
+    err(e)=>print(e)
+}
+"""
+        for layout in ("aos","soa","aosoa(8)"):
+            self.source(source.replace("LAYOUT",layout))
+            self.outputs({0: "0\n", 7: "7 x7\n8 literal\nx7\n"})
+            listing=self.command("build","--asm","--no-cache").stdout
+            for helper in (b"rt_new_native_header_rows",b"rt_native_outcome_take_header_rows",b"rt_clone_native_header_rows"):
+                self.assertIn(b"\n"+helper+b":",listing)
+            for helper in (b"rt_copy",b"rt_rows_new",b"rt_rows_get"):
+                self.assertNotIn(b"\n"+helper+b":",listing)
+            self.identical_builds()
+        self.source(source[:source.index("n=read_int")].replace("LAYOUT","aos")+"print(work(read_int(stdin)))\n")
+        self.uncaught(7,"err at line 5: Bad {parts=[2 items]}\n")
+
+    def test_owned_header_rows_release_across_real_and_simulated_workers(self):
+        self.source("""#import <thread>
+struct Part { int id; str name }
+struct Bad { list(Part) parts }
+noinline int err(Bad | OutOfMemory) panic work(int n) {
+    list(Part) rows=[Part(n,"x"+str(n)),Part(n+1,"literal")]
+    if n>0 { err(Bad(rows)) }
+    return n
+}
+void err panic run(int n) {
+    t=thread.start(work,n)
+    match thread.join(t) {
+        ok(v)=>assert n==0 && v==0
+        err(Bad b)=> {
+            assert b.parts.len()==2
+            assert b.parts[0].name=="x7"
+            assert b.parts[1].name=="literal"
+        }
+        err(_)=>assert false
+    }
+}
+test "real" { run(0); run(7) }
+test "simulated" (sched=Sim(threads=2)) { run(0); run(7) }
+""")
+        result=self.command("test")
+        self.assertIn(b"PASS real",result.stdout)
+        self.assertIn(b"PASS simulated",result.stdout)
+
+    def test_owned_header_rows_reclaim_every_iteration(self):
+        self.source("""struct Part { int id; str name }
+struct Bad { list(Part) parts }
+noinline int err(Bad | OutOfMemory) panic work(int n) {
+    list(Part) rows=[Part(n,"x"+str(n)),Part(n+1,"literal")]
+    if n>0 { err(Bad(rows)) }
+    return n
+}
+long err panic run(int n) heap(32768) {
+    long total=0
+    for i in 0..n {
+        match work(7) {
+            ok(v)=>total+=v
+            err(Bad b)=>total+=b.parts[0].name.len()
+            err(e)=>panic(e)
+        }
+    }
+    return total
+}
+print(run(read_int(stdin)))
+""")
+        self.outputs({0:"2\n",100000:"200002\n"})
 
     def test_plain_record_failure_crosses_worker_boundary(self):
         self.source("""#import <thread>
