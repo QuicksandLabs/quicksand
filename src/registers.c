@@ -3781,12 +3781,16 @@ static bool packet_copy(Instance *fn, PacketUse *uses, int slot, Instruction *re
            !op->target && !op->reasons && !op->pins && !op->inactive;
 }
 
-static bool packet_owner_live(Instruction **chain, int count, Instruction *call, int owner, bool text) {
+static bool packet_owner_live(Instruction **chain, int count, Instruction *call, int owner, bool text, bool stack_packet) {
     unsigned remaining = 64;
     int next = count - 1;
     for (Instruction *op = chain[next]; op && remaining--; op = op->next) {
         if (op == call) return next < 0 && !packet_writes_slot(op->dst, instruction_output_slots(op), owner);
         if (next >= 0 && op == chain[next]) --next;
+        // Dropping a non-owning caller stack span ends only its binding,
+        // not the stack payload's proven call lifetime.
+        if (stack_packet && op->op == DROP && op->dst == owner &&
+            !op->target && !op->reasons && !op->resource && !op->pins) continue;
         // A scalar pop changes only the source
         // length, not its bytes or address. The already formed packet
         // has its own pointer/count and observes the original sequence.
@@ -3800,6 +3804,18 @@ static bool packet_owner_live(Instruction **chain, int count, Instruction *call,
         if (op->op != COPY && op->op != DROP && op->op != CONSTANT && !direct(op)) return false;
     }
     return false;
+}
+
+static bool private_stack_span_packet(Instance *fn, PacketUse *uses, Instruction *copy, Instruction *call,
+                                      int parameter, bool text) {
+    int root = copy->a;
+    if (text || call->callee->arguments != 1 || typed_fixed_argument(call->callee, parameter) ||
+        root <= fn->arguments || root >= fn->slots) return false;
+    PacketUse *source = uses + root;
+    Instruction *pack = source->writer;
+    return pack && pack->op == STACK_ARGS && pack->dst == root && !pack->contract && !pack->spreads &&
+           !(pack->imm & PACK_OWNED) && scalar_list_type(instruction_type(pack->imm)) &&
+           !source->repeated_write && !source->repeated_read && source->reader == copy;
 }
 
 static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bool text) {
@@ -3834,11 +3850,26 @@ static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bo
                 chain[count++] = reader = copy;
                 slot = copy->a;
             }
-            while (count && !packet_owner_live(chain, count, call, chain[count - 1]->a, span)) --count;
+            bool reuse = false;
+            while (count) {
+                int root = chain[count - 1]->a;
+                reuse = !ranges[root].list_projection &&
+                        private_stack_span_packet(fn, uses, chain[count - 1], call, j, span);
+                if (packet_owner_live(chain, count, call, root, span, reuse)) break;
+                --count;
+            }
             if (!count) continue;
+            int root = chain[count - 1]->a;
+            // The private stack span has the exact pointer/count layout.
+            // Its sole read is a closed call-staging chain, so all copies
+            // can share its two-word home. No owner is retained.
+            if (reuse) {
+                ranges[root].list_projection = true;
+                ranges[root].span_target = 0;
+            }
             for (int k = 0; k < count; ++k) {
                 Range *r = &ranges[chain[k]->dst];
-                r->span_target = k ? chain[0]->dst : 0;
+                r->span_target = reuse ? root : k ? chain[0]->dst : 0;
                 if (span) {
                     r->text_projection = r->pinned = true;
                     Storage *projected = &fn->storage[chain[k]->dst];

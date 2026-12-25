@@ -501,6 +501,10 @@ void native_report(Program *p, Instance *i) {
         if (op->op == STACK_ARGS && i->storage && i->storage[op->dst].borrowed_list)
             name = format("native pointer/count pack %s arguments on stack, at most %u elements",
                           type_string(element(stack_type(op))), (unsigned)(op->imm >> 32));
+        if (op->op == COPY && i->storage && i->storage[op->dst].borrowed_list &&
+            i->storage[op->a].borrowed_list && i->storage[op->dst].packed && i->storage[op->a].packed &&
+            !i->storage[op->dst].length_reg && i->storage[op->a].offset == i->storage[op->dst].offset)
+            name = "shared borrowed span home, no pointer/count copy";
         if (op->op == COPY && i->storage && native_table_home(i->storage[op->dst]) &&
             i->storage[op->dst].borrowed_list)
             name = "static table alias to owner slot, no runtime copy";

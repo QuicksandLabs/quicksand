@@ -589,6 +589,7 @@ exercise()
             report=self.command("lower",*flags).stdout
             self.assertEqual(report.count(b"native caller-borrowed list result"),2)
             self.assertEqual(report.count(b"native pointer/count pack"),2)
+            self.assertEqual(report.count(b"shared borrowed span home, no pointer/count copy"),2)
             listing=self.command("build","--asm","--no-cache",*flags).stdout
             for helper in (b"<rt_stack_args>",b"<rt_view_words>",b"<rt_clone>",b"<rt_copy_packed>",b"<rt_result>",b"<rt_enter>"):
                 self.assertNotIn(helper,listing)
