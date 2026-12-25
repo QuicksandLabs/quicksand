@@ -31,12 +31,14 @@ int rt_fail_code(State *s, Reason reason) {
 
 int main(void) {
     uint32_t input[2] = {nondet_unsigned(), nondet_unsigned()};
+    uint32_t first = input[0], second = input[1];
     Allocation *copy = (Allocation *)(void *)storage;
     copy->references = 41;
     previous.references = 17;
-    PackedList caller = {0}, callee = {0}, result = {&previous, 7};
+    PackedList caller = {0}, callee = {0}, relay = {0}, result = {&previous, 7};
     fail_copy = nondet_unsigned() % 2;
     bool entered = nondet_unsigned() % 2, success = nondet_unsigned() % 2, wanted = nondet_unsigned() % 2;
+    bool relayed = nondet_unsigned() % 2;
     int status = rt_clone_unique_span(NULL, &caller, (unsigned char *)input, 2, LIST | U32);
     assert(attempts == 1);
     if (fail_copy) {
@@ -44,6 +46,7 @@ int main(void) {
         assert(result.allocation == &previous && result.length == 7);
         rt_drop_unique_packed(&result);
         assert(reclaimed[0] == 0 && reclaimed[1] == 1);
+        assert(input[0] == first && input[1] == second);
         return 0;
     }
     assert(status == OK && caller.allocation == copy && caller.length == 2);
@@ -57,11 +60,17 @@ int main(void) {
         caller.length = 0;
     }
     assert((caller.allocation != NULL) != (callee.allocation != NULL));
-    if (entered && success && wanted) rt_move_unique_packed(&result, &callee);
+    // A borrowed-argument relay owns only the explicit clone. A
+    // successful taking callee returns that owner, and the relay either
+    // moves it to the outer result or discharges it on a later failure
+    // or discard. The original input never enters an owning cell.
+    if (entered && success) rt_move_unique_packed(&relay, &callee);
+    if (entered && success && relayed && wanted) rt_move_unique_packed(&result, &relay);
+    rt_drop_unique_packed(&relay);
     rt_release_unique_packed_frame(&callee, 1);
     callee = (PackedList){0};
     rt_drop_unique_packed(&caller);
-    if (entered && success && wanted) {
+    if (entered && success && relayed && wanted) {
         assert(result.allocation == copy && result.length == 2);
         assert(reclaimed[0] == 0 && reclaimed[1] == 1);
     } else {
@@ -71,5 +80,6 @@ int main(void) {
     rt_drop_unique_packed(&result);
     assert(reclaimed[0] == 1 && reclaimed[1] == 1);
     assert(copy->references == 41 && previous.references == 17);
+    assert(input[0] == first && input[1] == second);
     return 0;
 }

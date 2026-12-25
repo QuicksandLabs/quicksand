@@ -1273,14 +1273,20 @@ static bool state_defines(Instruction *op, int slot) {
            op->op != COV_MATCH && join_slot_in(slot, op->dst, instruction_output_slots(op));
 }
 
-/* A print argument is a read, not an owning assignment. The parser
- * stages arguments before emitting the individual writes. A temporary
- * containing a scalar-list alias must not retain the backing allocation
- * merely because an earlier argument can fail. Elide that staging cell
- * when every use is a direct print and the original owner remains live.
+static bool scalar_alias_read(Instruction *op, int alias) {
+    return (op->op == PRINT || (op->op == CLONE && !op->contract && op->dst != alias)) &&
+        op->a == alias && !op->b && !op->c && instruction_input_slots(op) == 1 &&
+        native_outcome_scalar_list(instruction_type(op->imm));
+}
+
+/* A print argument or explicit snapshot source is a read, not an owning
+ * assignment. The parser stages arguments before emitting the reads. A
+ * temporary scalar-list alias need not retain the backing allocation
+ * merely because an earlier argument or a clone allocation can fail.
+ * Elide the staging cell when all uses read the statically live owner.
  * A straight-line formation/read interval cannot be entered by a jump;
  * failure may leave it early, but must never consume the empty alias. */
-static void collapse_scalar_print_aliases(Program *p, Instance *i) {
+static void collapse_scalar_read_aliases(Program *p, Instance *i) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || i->pointers ||
         i->pin_slots || i->resources || i->needs_cleanup || i->external_variant) return;
     size_t budget = 5000000;
@@ -1307,8 +1313,8 @@ static void collapse_scalar_print_aliases(Program *p, Instance *i) {
                 continue;
             }
             if (!state_reads(op, alias) && !state_defines(op, alias)) continue;
-            if (!formed || ended || op->op != PRINT || op->a != alias || op->b || op->c ||
-                instruction_input_slots(op) != 1 || !native_outcome_scalar_list(instruction_type(op->imm)) || op->pins || op->resource || op->inactive) {
+            if (!formed || ended || !scalar_alias_read(op, alias) ||
+                op->pins || op->resource || op->inactive) {
                 valid = false; break;
             }
             read = true;
@@ -1320,7 +1326,7 @@ static void collapse_scalar_print_aliases(Program *p, Instance *i) {
             --budget;
             if (op->op == LABEL || op->op == JUMP || op->op == IF_TAG || op->op == IF_REASON ||
                 op->op == IF_TRUE || op->op == IF_FALSE || op->op == IF_COMPARE || op->tail ||
-                (op->target && op->op != PRINT) || op->resource || op->pins || op->profile != copy->profile ||
+                (op->target && op->op != PRINT && !scalar_alias_read(op, alias)) || op->resource || op->pins || op->profile != copy->profile ||
                 state_reads(op, source) || state_defines(op, source) || (op->op == DROP && op->dst == source)) {
                 valid = false; break;
             }
@@ -1332,7 +1338,7 @@ static void collapse_scalar_print_aliases(Program *p, Instance *i) {
         for (Instruction **at = &i->first; *at;) {
             Instruction *op = *at;
             if (op->op == DROP && op->dst == alias) { *at = op->next; continue; }
-            if (op->op == PRINT && op->a == alias) op->a = source;
+            if (scalar_alias_read(op, alias)) op->a = source;
             last = op;
             at = &op->next;
         }
@@ -1988,7 +1994,7 @@ static void prepare_instance(Program *program, Instance *i) {
         split_native_text_joins(program, i);
         for (unsigned lane = 0; lane < 3 && specialize_text_owner_states(program, i); ++lane) {}
         check_flow(i);
-        collapse_scalar_print_aliases(program, i);
+        collapse_scalar_read_aliases(program, i);
         defer_scalar_list_aliases(program, i);
     }
     if (i->arrays) prepare_first_touch(i);

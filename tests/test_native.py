@@ -6724,7 +6724,7 @@ print(a,b)
                 self.command("build","--no-cache","-j1",*flags)
                 self.assertEqual((self.work/"main").read_bytes(),image)
                 if selected:
-                    self.assertIn(b"<rt_clone_unique_span>",listing)
+                    self.assertTrue(any(helper in listing for helper in (b"<rt_clone_unique_span>", b"<rt_clone_unique_packed>")))
                     self.assertIn(b"<rt_move_unique_packed>",listing)
                     for helper in (b"<rt_copy_packed>",b"<rt_set_packed>",b"<rt_push_packed>",b"<rt_enter>"):
                         self.assertNotIn(helper,listing)
@@ -6793,6 +6793,10 @@ run()
 """)
         self.assertEqual(self.command("run").stdout,b"[1, 2]\n")
         self.assertIn(b"private native list argument transfer",self.command("lower").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_clone_unique_packed:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        self.assertNotIn(b"\nrt_retain_reference:", listing)
         self.source("""
 noinline edit(copy list(int) xs) { xs[0]=99; return xs }
 noinline forward(list(int) xs) { return edit(xs) }
@@ -6800,7 +6804,46 @@ a=[1,2]
 print(edit(a),forward(a),a)
 """)
         self.assertEqual(self.command("run").stdout,b"[99, 2] [99, 2] [1, 2]\n")
-        self.assertNotIn(b"private native list argument transfer",self.command("lower").stdout)
+        lower = self.command("lower").stdout
+        self.assertIn(b"private native list argument transfer",lower)
+        self.assertIn(b"noinline forward, typed argument frame ABI, packed list arguments, packed list result, statically unique result owner",lower)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_clone_unique_span:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        self.assertNotIn(b"\nrt_clone:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+
+    def test_native_copy_parameter_relays_preserve_caller_owner_and_failure(self):
+        self.source("""noinline edit(copy list(int) xs) { xs[0]=99; return xs }
+noinline forward(list(int) xs) { return edit(xs) }
+noinline outer(list(int) xs) { return forward(xs) }
+noinline top(list(int) xs) { return outer(xs) }
+a=[1,2]
+print(edit(a),top(a),a)
+""")
+        expected = b"[99, 2] [99, 2] [1, 2]\n"
+        self.assertEqual(self.command("run", "--no-cache").stdout, expected)
+        self.assertEqual(self.command("run").stdout, expected)
+        lower = self.command("lower").stdout
+        for name in (b"forward", b"outer", b"top"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments, packed list result, statically unique result owner", lower)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        self.source("""noinline edit(copy list(int) xs) { xs[0]=99; return xs }
+noinline forward(list(int) xs) heap(16) { return edit(xs) }
+noinline forward_fail(list(int) xs) heap(0) { return edit(xs) }
+noinline run(int i) {
+    a=[i,i+1]
+    match forward_fail(a) { ok(v)=>print(v) err(e)=>print(e) }
+    match forward(a) { ok(v)=>print(v) err(e)=>print(e) }
+    print(a)
+}
+for i in 1..3 { run(i) }
+""")
+        self.assertEqual(self.command("run", "--no-cache").stdout,
+            b"OutOfMemory\n[99, 2]\n[1, 2]\nOutOfMemory\n[99, 3]\n[2, 3]\nOutOfMemory\n[99, 4]\n[3, 4]\n")
+        self.assertIn(b"private native list argument transfer", self.command("lower").stdout)
 
     def test_explicit_copy_from_borrowed_list_span_is_native_and_independent(self):
         source="""
@@ -7036,15 +7079,17 @@ noinline relay(list(int) values) { opaque(copy(values)); print(values) }
 relay([7,8])
 """, source):
             self.source(text)
-            rejected=text!=source
-            expected=b"6\n[3, 4, 5] 12\n[4, 5] 9\n"+(b"3\n[7, 8]\n" if rejected else b"")
+            with_relay=text!=source
+            expected=b"6\n[3, 4, 5] 12\n[4, 5] 9\n"+(b"3\n[7, 8]\n" if with_relay else b"")
             self.assertEqual(self.command("run").stdout,expected)
             report=self.command("lower").stdout
-            self.assertEqual(report.count(b"private native list argument transfer"),0 if rejected else 1)
-            self.assertEqual(report.count(b"16-byte statically selected borrowed scalar snapshot"),0 if rejected else 2)
+            self.assertEqual(report.count(b"private native list argument transfer"),2 if with_relay else 1)
+            self.assertEqual(report.count(b"16-byte statically selected borrowed scalar snapshot"),2)
             self.assertEqual(report,self.command("lower","--no-cache").stdout)
-            if not rejected:
-                listing=self.command("build","--asm","--no-cache").stdout
-                self.assertIn(b"<rt_clone_unique_packed>",listing)
-                self.assertNotIn(b"<rt_view_words>",listing)
-                self.assertNotIn(b"<rt_clone>",listing)
+            listing=self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_clone_unique_packed>",listing)
+            if with_relay:
+                self.assertIn(b"<rt_clone_unique_span>",listing)
+            self.assertNotIn(b"<rt_view_words>",listing)
+            self.assertNotIn(b"<rt_clone>",listing)
+            self.assertNotIn(b"<rt_copy_packed>",listing)

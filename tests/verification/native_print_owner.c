@@ -45,4 +45,33 @@ static void direct_print_observation(void) {
     assert(previous.references == 7 && source.references == 19 && discarded.references == 42);
 }
 
-int main(void) { direct_print_observation(); return 0; }
+/* An explicit clone observes the original owner directly, and either
+ * produces an independent fresh allocation or fails before publishing
+ * one. Use the actual native move and destructor for the result cells. */
+static void direct_clone_observation(void) {
+    Allocation source = {.references = 7}, fresh = {.references = 19}, previous = {.references = 42};
+    objects[0] = &source;
+    objects[1] = &fresh;
+    objects[2] = &previous;
+    for (unsigned j = 0; j < 3; ++j) reclaimed[j] = 0;
+    PackedList owner = {&source, 2}, result = {&previous, 1}, staged = {0};
+    bool allocated = (nondet_unsigned() & 1) != 0;
+    bool wanted = (nondet_unsigned() & 1) != 0;
+    if (allocated) {
+        // Allocation/copy is separately exercised by the C runtime and
+        // scalar snapshot proofs; this models the resulting owner.
+        staged = (PackedList){&fresh, owner.length};
+        if (wanted) rt_move_unique_packed(&result, &staged);
+        rt_drop_unique_packed(&staged);
+    } else reclaimed[1] = 1; /* no allocation to reclaim */
+    assert(owner.allocation == &source && owner.length == 2 && !reclaimed[0]);
+    assert(!staged.allocation);
+    if (allocated && wanted) assert(result.allocation == &fresh && result.length == 2);
+    else assert(result.allocation == &previous && result.length == 1);
+    rt_drop_unique_packed(&result);
+    rt_drop_unique_packed(&owner);
+    for (unsigned j = 0; j < 3; ++j) assert(reclaimed[j] == 1);
+    assert(source.references == 7 && fresh.references == 19 && previous.references == 42);
+}
+
+int main(void) { direct_print_observation(); direct_clone_observation(); return 0; }

@@ -1766,11 +1766,22 @@ static bool read_local_borrowed_clones(Instance *i, TextOrigin *borrowed) {
         if (op->op == CLONE && scalar_list_type((Type)op->imm) &&
             packed_argument_range(i, borrowed, op->a, 1))
             text_origin_mark(copies, op->dst);
-    for (Instruction *op = i->first; op; op = op->next)
-        if ((op->op == INVOKE || op->op == FINISH || op->op == THREAD_START || op->op == TASK_SPAWN) &&
-            (text_argument_range(copies, i->slots, op->a, instruction_input_slots(op)) ||
-             text_argument_range(copies, i->slots, op->dst, instruction_output_slots(op))))
-            return false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op != INVOKE && op->op != FINISH && op->op != THREAD_START && op->op != TASK_SPAWN) continue;
+        bool input = text_argument_range(copies, i->slots, op->a, instruction_input_slots(op));
+        bool output = text_argument_range(copies, i->slots, op->dst, instruction_output_slots(op));
+        if (!input && !output) continue;
+        if (input && !output && direct_argument_edge(op) && !op->pins && !op->resource && !inline_call(op) &&
+            op->callee->typed_list_take_arguments) {
+            bool closed = true;
+            for (int j = 0; j < instruction_input_slots(op); ++j)
+                if (text_argument_member(copies, op->a + j) && !typed_list_take_argument(op->callee, j)) closed = false;
+            if (closed) continue; // the taking call transaction proves the private generation
+        }
+        if (input && !output && op->op == FINISH && i->typed_list_unique_result && !op->split_result &&
+            instruction_input_slots(op) == 1) continue;
+        return false;
+    }
     // The dedicated typed-outcome proof has already validated these
     // independent owner homes; the argument proof checks their sources.
     if (i->outcome_list_slots) {
@@ -16027,6 +16038,40 @@ static Instruction *private_owner_packet(Instance *i, Instruction *call, int slo
     return origin;
 }
 
+/* Borrowed inputs may feed an explicit native clone and then a
+ * closed taking callee. The relay's representation is selected in
+ * the same transaction as that callee, not by forcing a generic
+ * result or treating the borrowed argument as a movable owner. */
+static uint64_t candidate_list_relay_signature(Program *p, Instance *i, const bool *relay) {
+    Function *f = i->function;
+    if (i == p->main || i->typed_arguments || i->typed_list_result || typed_product_result_mask(i) ||
+        i->arguments != f->count || i->arguments > MAX_ARGS || i->resources || i->needs_cleanup ||
+        i->pointers || i->has_handlers || i->directives || i->pin_slots || i->recursive ||
+        i->compact_call || i->scalar_locals || i->tail_slots || i->tail_loop || i->exported ||
+        i->external_variant || i->entry_dispatch || i->thread_entry || i->receiver_result ||
+        i->profile || f->receiver || f->captures || f->test || f->inlining == INLINE_CALL ||
+        typed_outcome_body(i)) return 0;
+    if (i->result != VOID && !abi_scalar(i->result) && !scalar_list_type(i->result)) return 0;
+    uint64_t borrow = 0;
+    for (int j = 0; j < f->count; ++j) {
+        if (abi_scalar(i->args[j])) continue;
+        if (f->params[j].copy || f->params[j].reference || f->params[j].rest || parameter_shape(i,j) ||
+            !scalar_list_type(i->args[j])) return 0;
+        borrow |= UINT64_C(1) << j;
+    }
+    if (!borrow) return 0;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (list_take_edge(op) || (direct_argument_edge(op) && relay[op->callee->ordinal])) return borrow;
+    return 0;
+}
+
+static bool list_relay_source_home(const Storage *layout, int slot) {
+    if (!layout) return false;
+    Storage home = layout[slot];
+    return (local_packed_owner(home) && home.unique_owner) ||
+           (home.list_home && home.borrowed_list && !home.slice_home) || home.fixed_array;
+}
+
 void select_native_list_take_calls(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
         p->has_tasks || p->threaded || p->contexts || p->cpu_regions) return;
@@ -16055,23 +16100,64 @@ void select_native_list_take_calls(Program *p) {
         any = true;
     }
     if (!any) return;
+    bool *relay = allocate((size_t)p->instance_count * sizeof(*relay));
+    uint8_t *relay_status = allocate((size_t)p->instance_count);
+    unsigned *ordinals = allocate((size_t)p->instance_count * sizeof(*ordinals));
+    unsigned n = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (n >= (unsigned)p->instance_count) fatal("invalid native list relay inventory");
+        ordinals[n] = i->ordinal;
+        i->ordinal = n++;
+    }
+    bool any_relay=false;
+    for (unsigned depth=0;depth<MAX_DEPTH;++depth) {
+        bool added=false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            uint64_t borrowed = candidate_list_relay_signature(p, i, relay);
+            if (!borrowed) continue;
+            relay[i->ordinal] = true;
+            i->typed_arguments = true;
+            i->typed_list_arguments = borrowed;
+            i->typed_list_result = i->typed_list_unique_result = scalar_list_type(i->result);
+            any_relay=added=true;
+        }
+        if (!added) break;
+    }
+    size_t call_edges=1;
+    if(any_relay) for(Instance *i=p->instances;i;i=i->next)
+        for(Instruction *op=i->first;op;op=op->next)
+            if(op->callee) ++call_edges;
     for (unsigned pass = 0; pass < 8; ++pass) {
+        memset(relay_status, 0, (size_t)p->instance_count);
+        // Every dependency recorded by the read proof is revalidated
+        // by the call-edge and candidate closure on the next pass.
+        ArgumentGraph relay_graph={0};
+        if(any_relay) {
+            relay_graph.layouts=allocate(2*(size_t)p->instance_count*sizeof(*relay_graph.layouts));
+            relay_graph.capacity=call_edges;
+            relay_graph.edges=allocate(call_edges*sizeof(*relay_graph.edges));
+            relay_graph.edge_count=1;
+        }
         TakeSlice *tentative = NULL;
         TakeReproof *reproved = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (i->typed_list_take_arguments) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
-            bool inspect = i->typed_list_take_arguments != 0;
+            bool inspect = i->typed_list_take_arguments != 0 || relay[i->ordinal];
             for (Instruction *op = i->first; op; op = op->next) {
                 if (list_take_edge(op)) inspect = true;
                 else for (size_t j = 0; j < target_count(op); ++j) {
                     Instance *target = target_at(op, j);
                     if (target->typed_list_take_arguments) target->compact_visit |= TAKE_BLOCKED;
+                    if (!relay[target->ordinal]) continue;
+                    if (direct_argument_edge(op) && !op->pins && !op->resource && !inline_call(op)) inspect = true;
+                    else relay_status[target->ordinal] |= TAKE_BLOCKED;
                 }
             }
-            for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && r->cleanup->typed_list_take_arguments)
-                    r->cleanup->compact_visit |= TAKE_BLOCKED;
+            for (Resource *r = i->resources; r; r = r->next) if (r->cleanup) {
+                if (r->cleanup->typed_list_take_arguments) r->cleanup->compact_visit |= TAKE_BLOCKED;
+                if (relay[r->cleanup->ordinal]) relay_status[r->cleanup->ordinal] |= TAKE_BLOCKED;
+            }
             if (!inspect) continue;
             // A range passed to a mutating parameter is an independent
             // list under the slice rules. Choose its native snapshot
@@ -16159,6 +16245,13 @@ void select_native_list_take_calls(Program *p) {
                             if (list_take_edge(op)) op->callee->compact_visit |= TAKE_BLOCKED;
                 }
             }
+            if (relay[i->ordinal]) {
+                bool valid = layout && read_packed_arguments(i, &relay_graph);
+                if (i->typed_list_result)
+                    for (Instruction *op = i->first; op; op = op->next)
+                        if (op->op == FINISH && op->a && !unique_list_result_home(layout,op->a)) valid = false;
+                if (!valid) relay_status[i->ordinal] |= TAKE_BLOCKED;
+            }
             if (i->typed_list_take_arguments) {
                 for (uint64_t bits = i->typed_list_take_arguments; bits; bits &= bits - 1)
                     if (!unique_list_result_home(layout, (int)__builtin_ctzll(bits) + 1))
@@ -16169,13 +16262,22 @@ void select_native_list_take_calls(Program *p) {
                             i->compact_visit |= TAKE_BLOCKED;
             }
             for (Instruction *op = i->first; op; op = op->next) {
+                if (direct_argument_edge(op) && relay[op->callee->ordinal] && !op->pins && !op->resource && !inline_call(op)) {
+                    Instance *callee = op->callee;
+                    relay_status[callee->ordinal] |= TAKE_SEEN;
+                    for (uint64_t bits = callee->typed_list_arguments; bits; bits &= bits - 1)
+                        if (!list_relay_source_home(layout,op->a+(int)__builtin_ctzll(bits)))
+                            relay_status[callee->ordinal] |= TAKE_BLOCKED;
+                    if (callee->typed_list_result && op->dst && !unique_list_result_home(layout,op->dst))
+                        relay_status[callee->ordinal] |= TAKE_BLOCKED;
+                }
                 if (!list_take_edge(op)) continue;
                 Instance *callee = op->callee;
                 callee->compact_visit |= TAKE_SEEN;
-                // Keep other pre-existing managed-argument ABI components
-                // out of this first closed ownership mode.
-                if (i->typed_list_arguments || i->typed_table_arguments || i->typed_text_arguments ||
-                    typed_product_result_mask(i) || i->typed_text_result || i->typed_list_result)
+                // Other managed ABI groups remain on their existing
+                // layouts unless their caller is proved in this relay transaction.
+                if (!relay[i->ordinal] && (i->typed_list_arguments || i->typed_table_arguments || i->typed_text_arguments ||
+                    typed_product_result_mask(i) || i->typed_text_result || i->typed_list_result))
                     callee->compact_visit |= TAKE_BLOCKED;
                 for (uint64_t bits = callee->typed_list_take_arguments; bits; bits &= bits - 1) {
                     int slot = op->a + (int)__builtin_ctzll(bits);
@@ -16191,6 +16293,12 @@ void select_native_list_take_calls(Program *p) {
         }
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
+            if (relay[i->ordinal] && (relay_status[i->ordinal] != TAKE_SEEN || pass >= 7)) {
+                relay[i->ordinal] = false;
+                i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = false;
+                i->typed_list_arguments = 0;
+                changed = true;
+            }
             if (!i->typed_list_take_arguments || (i->compact_visit == TAKE_SEEN && pass < 7)) continue;
             i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = false;
             i->typed_list_arguments = i->typed_list_take_arguments = 0;
@@ -16214,8 +16322,9 @@ void select_native_list_take_calls(Program *p) {
                 plan->caller->reason_mask |= plan->view->reasons & ~plan->view->handled;
             }
         }
-        if (!changed) return;
+        if (!changed) break;
     }
+    for (Instance *i=p->instances;i;i=i->next) i->ordinal=ordinals[i->ordinal];
 }
 
 /* A scalar rest packet lives in the caller's accounted frame, at a

@@ -66,6 +66,55 @@ int64 total=0
 for i in 1..n { total+=measure(values,i) }
 print(total)
 """, f"{loops*(loops+1)//2+35*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-branch-selected-list-owner": Case("""
+noinline pick(bool choose) {
+    a=[1,2]
+    b=a
+    if choose { b.append(3); return sum(b) }
+    else { return sum(a) }
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=pick(i%2==0) }
+print(total)
+""", f"{3*loops+3*(loops//2)}\n".encode(), f"{loops}\n".encode()),
+        "native-owned-copy-relay": Case("""
+noinline edit(copy list(int) xs) { xs[0]+=1; return xs }
+noinline relay(list(int) xs) { return edit(xs) }
+noinline top(list(int) xs) { return relay(xs) }
+noinline work(int i) {
+    a=[i,i+1]
+    b=top(a)
+    return b.sum()+a.sum()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=work(i) }
+print(total)
+""", f"{2*loops*(loops+1)+3*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-managed-sibling-tail-generations": Case("""
+struct Bad { str text; list(int) seen }
+noinline str err(Bad | OutOfMemory) panic left(list(int) xs,str s,int n) {
+    if n==0 { return err(Bad(s+"!",xs)) }
+    xs[0]+=1
+    become right(n-1,s+"",xs)
+}
+noinline str err(Bad | OutOfMemory) panic right(int n,str s,list(int) xs) {
+    if n==0 { return s+"?" }
+    xs[1]+=1
+    become left(xs,s+"",n-1)
+}
+show(int n) heap(128) {
+    match left([1,2],"s",n) {
+        ok(v)=>print("ok",v)
+        err(Bad b)=>print(b.text,b.seen)
+        err(_)=>print("other")
+    }
+}
+n=read_int(stdin)
+show(2*n)
+show(2*n+1)
+""", f"s! [{loops+1}, {loops+2}]\nok s?\n".encode(), f"{loops}\n".encode()),
         "native-fixed-rest-borrowed-result": Case("""
 noinline trim(int ...xs) { return xs[1:] }
 noinline iteration(int i) {
