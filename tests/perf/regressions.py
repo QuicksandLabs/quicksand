@@ -54,6 +54,18 @@ result=choose(a,b,flag)
 print(result.len())
 """
     return {
+        "native-copy-from-borrowed-argument": Case("""
+noinline measure(list(int) xs,int n) {
+    y=copy(xs)
+    y[0]=n
+    return y.sum()
+}
+n=read_int(stdin)
+values=[1,2,3,4,5,6,7,8]
+int64 total=0
+for i in 1..n { total+=measure(values,i) }
+print(total)
+""", f"{loops*(loops+1)//2+35*loops}\n".encode(), f"{loops}\n".encode()),
         "native-explicit-copy-parameter": Case("""
 noinline edit(copy list(int) xs,int n) {
     xs[0]=n

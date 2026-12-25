@@ -372,7 +372,7 @@ static const char *instruction(Program *p, Instruction *op) {
         return names[(op->imm >> 24) & 3];
     }
     case ITER_LOAD: return "cursor load";
-    case ITER_NEXT: return "advance cursor by stride";
+    case ITER_NEXT: return "advance cursor by static element width";
     case SET:
         if (op->imm & STREAM_STORE) return "movnti, sfence, copy on write";
         return op->native ? "indexed store, copy on write" : "rt_set";

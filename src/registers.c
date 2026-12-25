@@ -1632,10 +1632,44 @@ static bool packed_argument_range(Instance *i, TextOrigin *groups, int first, in
     return first <= i->arguments && packet_mask_has_range(i->typed_list_arguments, (unsigned)first, (unsigned)count);
 }
 
+static Storage *unique_list_result_layout(Instance *i);
+static bool unique_list_result_home(const Storage *layout, int slot);
+
+/* An explicit copy of a caller borrow has an independently owned native
+ * payload. Prove the new value's closed local use graph before accepting
+ * the borrowed parameter ABI; no generic consumer may require a Value
+ * for either of these homes. Interprocedural owned-copy edges are solved
+ * separately by the native transfer pass. */
+static bool read_local_borrowed_clones(Instance *i, TextOrigin *borrowed) {
+    TextOrigin *copies = allocate((size_t)i->slots * sizeof(*copies));
+    for (int j = 0; j < i->slots; ++j) copies[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (borrowed_list_copy(i, op)) text_origin_link(copies, op->a, op->dst);
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == CLONE && scalar_list_type((Type)op->imm) &&
+            packed_argument_range(i, borrowed, op->a, 1))
+            text_origin_mark(copies, op->dst);
+    for (Instruction *op = i->first; op; op = op->next)
+        if ((op->op == INVOKE || op->op == FINISH || op->op == THREAD_START || op->op == TASK_SPAWN) &&
+            (text_argument_range(copies, i->slots, op->a, instruction_input_slots(op)) ||
+             text_argument_range(copies, i->slots, op->dst, instruction_output_slots(op))))
+            return false;
+    Storage *layout = unique_list_result_layout(i);
+    if (!layout) return false;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == CLONE && scalar_list_type((Type)op->imm) &&
+            packed_argument_range(i, borrowed, op->a, 1) &&
+            (!(layout[op->a].borrowed_list || layout[op->a].fixed_array) ||
+             !unique_list_result_home(layout, op->dst))) return false;
+    for (int j = 1; j < i->slots; ++j)
+        if (text_argument_member(copies, j) && !layout[j].list_home) return false;
+    return true;
+}
+
 static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
     if (!i->typed_list_arguments) return true;
     if (i->resources || i->needs_cleanup || i->pointers || i->tail_loop || i->tail_slots) return false;
-    bool aliases = false;
+    bool aliases = false, clones = false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES) return false;
@@ -1678,6 +1712,11 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
         }
         if (a && !b && op->op==VIEW && (op->native_slice_result || op->native_slice_argument_copy) && op->slice_plan==SLICE_COPY &&
             instruction_input_slots(op)==1 && scalar_list_type(instruction_type(op->imm))) continue;
+        if (a && !b && op->op == CLONE && op->dst > i->arguments && !op->c &&
+            instruction_input_slots(op) == 1 && scalar_list_type((Type)op->imm)) {
+            clones = true;
+            continue;
+        }
         if (a && !b && op->op==STACK_ARGS && !op->contract && !(op->imm&PACK_OWNED) &&
             op->spreads && scalar_list_type(instruction_type(op->imm))) {
             // A bounded mixed rest pack copies its spread elements into
@@ -1705,7 +1744,7 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
     if (groups)
         for (int j = i->arguments + 1; j < i->slots; ++j)
             if (text_argument_member(groups, j) && !groups[j].defined) return false;
-    return true;
+    return !clones || read_local_borrowed_clones(i, groups);
 }
 
 static bool local_list_copy(Instance *i, Instruction *op) {
@@ -2633,6 +2672,10 @@ bool typed_argument_flow_candidates(Program *p) {
         if (i == p->main) continue;
         if (text_result_signature(i) && text_result_loan_arguments(i)) return true;
         if (product_text_mask(i) || product_list_mask(i)) return true;
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == CLONE && scalar_list_type((Type)op->imm))
+                for (int j = 0; j < i->function->count; ++j)
+                    if (scalar_list_type(i->args[j])) return true;
         bool text = false;
         for (int j = 0; j < i->function->count; ++j) {
             if (managed_packet_record(native_packet_record(i->args[j])) ||
@@ -3901,6 +3944,17 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             layout_root(ranges, op->a);
             continue;
         }
+        if (op->op == CLONE && numeric_list && ranges[op->a].list_borrowed &&
+            op->dst > fn->arguments && !op->b && !op->c) {
+            Range *r = &ranges[op->dst];
+            r->list_create = true;
+            mark_list_width(r, width);
+            mark_list_width(&ranges[op->a], width);
+            layout_root(ranges, op->dst);
+            layout_root(ranges, op->a);
+            ++pairs;
+            continue;
+        }
         if (((op->op == COPY && !op->target && !op->reasons) || op->op == CLONE) && numeric_list &&
             (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
             (op->dst > fn->arguments || (borrowed_list_copy(fn, op) &&
@@ -4076,6 +4130,10 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
                     if ((op->spreads & (UINT64_C(1)<<j)) && ranges[slot].list_borrowed)
                         link_dependency(parents,layout_root(ranges,op->dst),layout_root(ranges,slot));
                 }
+                continue;
+            }
+            if (op->op == CLONE && scalar_list((Type)op->imm) && ranges[op->a].list_borrowed) {
+                link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->dst));
                 continue;
             }
             if (packed_comparison(op) && (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
@@ -8427,10 +8485,13 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
     if (slices_only && slices) {
         // Couple only representation choices, never physical ownership.
         // A dependency component validates all connected extension
-        // operands in a single traversal even for long extension chains.
+        // and explicit clone operands, including their downstream users.
+        // Otherwise an unsupported clone consumer could strand a native
+        // slice producer with a generic physical home.
         int *parents=NULL;
         for (Instruction *op=fn->first;op;op=op->next) {
-            if (!packed_extension(op) || !scalar_list_type(instruction_type(op->imm))) continue;
+            bool clone = op->op == CLONE && !op->b && !op->c;
+            if ((!packed_extension(op) && !clone) || !scalar_list_type(instruction_type(op->imm))) continue;
             if (!parents) parents=allocate((size_t)fn->slots*sizeof(*parents));
             link_dependency(parents,text_origin_root(groups,op->a),text_origin_root(groups,op->dst));
         }
@@ -8978,7 +9039,7 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
             continue;
         }
         if ((op->op == NEW_LIST && dst && !op->c) || (op->native_fixed_owner && dst) ||
-            (op->op == CLONE && a && dst && !op->c) ||
+            (op->op == CLONE && (a || fn->storage[op->a].borrowed_list) && dst && !op->c) ||
             (unique_list_result_edge(op) && dst)) {
             if (loans[op->dst].born) {
                 loans[op->dst].blocked = true;
@@ -9107,7 +9168,7 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
         if (op->op == FINISH && a && fn->typed_list_unique_result) continue;
         if (op->op == VIEW && op->slice_plan == SLICE_BORROW && a && fn->storage[op->dst].borrowed_list) continue;
         if ((op->op == NEW_LIST && dst && !op->c) || (op->native_fixed_owner && dst) ||
-            (op->op == CLONE && a && dst && !op->c) ||
+            (op->op == CLONE && (a || fn->storage[op->a].borrowed_list) && dst && !op->c) ||
             (op->op == TABLE_COLLECT && dst && native_table_operation(fn->storage, op)) ||
             (op->op == VIEW && op->slice_plan == SLICE_COPY && dst)) {
             groups[op->dst].defined = groups[op->dst].whole = true;

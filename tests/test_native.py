@@ -6330,3 +6330,93 @@ print(edit(a),forward(a),a)
 """)
         self.assertEqual(self.command("run").stdout,b"[99, 2] [99, 2] [1, 2]\n")
         self.assertNotIn(b"private native list argument transfer",self.command("lower").stdout)
+
+    def test_explicit_copy_from_borrowed_list_span_is_native_and_independent(self):
+        source="""
+noinline read(list(int) xs,int n) {
+    y=copy(xs)
+    y[0]=n
+    y.append(n+1)
+    print(y)
+    return y.sum()
+}
+a=[1,2,3]
+print(read(a,9),a)
+print(read(a[1:],4),a)
+"""
+        expected=b"[9, 2, 3, 10]\n24 [1, 2, 3]\n[4, 3, 5]\n12 [1, 2, 3]\n"
+        for target in ("v1","v3"):
+            self.source(source)
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            lower=self.command("lower",*flags).stdout
+            self.assertIn(b"noinline read, typed argument frame ABI, packed list arguments",lower)
+            self.assertIn(b"native indexed store, statically unique owner",lower)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_clone_unique_span>",listing)
+            self.assertNotIn(b"<rt_view_words>",listing)
+            self.assertNotIn(b"<rt_copy_packed>",listing)
+            self.assertNotIn(b"<rt_set_packed>",listing)
+            self.assertNotIn(b"<rt_push_packed>",listing)
+
+    def test_borrowed_list_copy_failure_precedes_body_and_escape_stays_checked(self):
+        self.source("""
+noinline read(list(int) xs) heap(0) {
+    y=copy(xs)
+    print("copied")
+    return y.len()
+}
+list(int) empty=[]
+print(read(empty))
+match read([1,2]) { ok(v)=>print(v) err(e)=>print(e) }
+""")
+        self.assertEqual(self.command("run").stdout,b"copied\n0\nOutOfMemory\n")
+        self.assertIn(b"noinline read, typed argument frame ABI, packed list arguments",self.command("lower").stdout)
+        self.source("""
+noinline escape(list(int) xs) {
+    y=copy(xs)
+    y[0]=99
+    return y
+}
+a=[1,2,3]
+print(escape(a),a)
+""")
+        self.assertEqual(self.command("run").stdout,b"[99, 2, 3] [1, 2, 3]\n")
+        self.assertNotIn(b"noinline escape, typed argument frame ABI, packed list arguments",self.command("lower").stdout)
+
+    def test_native_borrowed_clone_preserves_boolean_width_and_branch_mutation(self):
+        self.source("""
+noinline changed(list(bool) xs,bool replace) {
+    y=copy(xs)
+    if y.len()>0 { y[0]=replace }
+    y.append(replace)
+    return y[0]
+}
+list(bool) a=[true,false]
+list(bool) empty=[]
+print(changed(a,false),changed(a[1:],true),changed(empty,true),a,empty)
+""")
+        self.assertEqual(self.command("run").stdout,b"false true true [true, false] []\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"noinline changed, typed argument frame ABI, packed list arguments"),3)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_clone_unique_span>",listing)
+        self.assertNotIn(b"<rt_copy_packed>",listing)
+
+    def test_slice_clone_into_non_native_mutating_parameter_stays_compilable(self):
+        self.source("""
+scan(copy list(int) xs, int needle) {
+    print(xs.index(needle) ?? -1, xs.count(needle), needle in xs, needle not in xs)
+    xs.append(0)
+}
+run(int n) {
+    values = [1, 99, 2, 99, 2, 99, 3]
+    scan(values[1:], 2)
+    scan(values[1:], 4)
+    print(values)
+}
+run(2)
+""")
+        expected=b"1 2 true false\n-1 0 false true\n[1, 99, 2, 99, 2, 99, 3]\n"
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,expected)
