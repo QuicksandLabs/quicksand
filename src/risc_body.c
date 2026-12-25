@@ -150,12 +150,8 @@ static void cursor(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 0, dst);
 }
 
-static void fixed_array_copy(Risc *e, RFunction *f, int dst, int src) {
-    RSlot out = f->slots[dst], in = f->slots[src];
+static void fixed_payload_copy(Risc *e, RFunction *f, RSlot out, int src) {
     unsigned width = element_bytes(element(out.array_type));
-    if (!out.array_count || out.array_count != in.array_count ||
-        out.array_type != in.array_type) fatal("incompatible fixed array homes");
-    if (out.array_root == in.array_root) return;
     if (out.array_count <= 4) {
         RRegister base = r_read(e, f, src, 0, RR_T1);
         for (unsigned j = 0; j < out.array_count; ++j) {
@@ -177,9 +173,15 @@ static void fixed_array_copy(Risc *e, RFunction *f, int dst, int src) {
     r_branch(e, RC_NE, RR_T2, RR_ZERO, loop);
 }
 
+static void fixed_array_copy(Risc *e, RFunction *f, int dst, int src) {
+    RSlot out = f->slots[dst], in = f->slots[src];
+    if (!out.array_count || out.array_count != in.array_count ||
+        out.array_type != in.array_type) fatal("incompatible fixed array homes");
+    if (out.array_root != in.array_root) fixed_payload_copy(e, f, out, src);
+}
+
 static void fixed_span_copy(Risc *e,RFunction *f,Instruction *op) {
     RSlot out=f->slots[op->dst],source=f->slots[op->a];
-    unsigned width=element_bytes(element(out.array_type));
     if (!out.array_count || source.span_type!=out.array_type)
         fatal("incompatible native fixed span copy");
     // Check the exact target extent before any destination byte is
@@ -189,24 +191,7 @@ static void fixed_span_copy(Risc *e,RFunction *f,Instruction *op) {
         r_load(e,RR_T2,out.array_count);
         r_branch(e,RC_NE,RR_T1,RR_T2,r_failure(e,op->token,P_INDEX));
     }
-    r_move(e,RR_T0,r_read(e,f,op->a,0,RR_T0));
-    if (out.array_count<=4) {
-        for (unsigned j=0;j<out.array_count;++j) {
-            r_memory(e,true,width,RR_T1,RR_T0,j*width);
-            r_memory(e,false,width,RR_T1,RR_SP,out.offset+j*width);
-        }
-        return;
-    }
-    r_step(e,RR_T1,RR_SP,(int)out.offset);
-    r_load(e,RR_T2,out.array_count);
-    Label *loop=r_label();
-    r_bind(e,loop);
-    r_memory(e,true,width,RR_T3,RR_T0,0);
-    r_memory(e,false,width,RR_T3,RR_T1,0);
-    r_step(e,RR_T0,RR_T0,(int)width);
-    r_step(e,RR_T1,RR_T1,(int)width);
-    r_step(e,RR_T2,RR_T2,-1);
-    r_branch(e,RC_NE,RR_T2,RR_ZERO,loop);
+    fixed_payload_copy(e,f,out,op->a);
 }
 
 static void fixed_array_storage(Risc *e, RFunction *f, Instruction *op) {
