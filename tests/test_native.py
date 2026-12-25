@@ -4055,8 +4055,52 @@ run(3)
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list result", report)
         self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_packed>", listing)
+        self.assertIn(b"<rt_move_unique_packed>", listing)
+        for name in (b"rt_copy_packed", b"rt_move_packed", b"rt_drop_packed"):
+            self.assertNotIn(b"<" + name + b">", listing)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 5, 9] [3, 4, 5] 12\n")
+
+    def test_statically_owned_staged_list_across_scalar_calls(self):
+        source="""
+noinline left(int bias,list(int) xs) { return xs.sum()+bias }
+noinline right(list(int) xs,int bias) { return xs.sum()+bias }
+noinline both(list(int) xs,int extra) { return xs.sum()+extra }
+run(int n) {
+    a=[n,n+1]
+    print(a,left(5,a))
+    b=[n+2,n+3]
+    print(b,right(b,7))
+    c=[n+4,n+5]
+    print(both(c,right(c,1)))
+}
+run(2)
+"""
+        self.source(source)
+        for profile in ("v1","v3"):
+            flags=("--target="+profile,)
+            self.assertEqual(self.command("run",*flags).stdout,b"[2, 3] 10\n[4, 5] 16\n27\n")
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_move_unique_packed>",listing)
+            for name in (b"rt_copy_packed",b"rt_move_packed",b"rt_drop_packed"):
+                self.assertNotIn(b"<"+name+b">",listing)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.output("""
+noinline change(copy list(int) xs) { xs[0]=99; return xs.sum() }
+noinline combine(list(int) xs,int total) { return xs.sum()+total }
+run(int n) {
+    xs=[n,n+1]
+    print(xs,change(xs),xs,combine(xs,change(xs)))
+}
+run(3)
+""", "[3, 4] 103 [3, 4] 110\n")
+        self.output("""
+noinline measure(list(int) values,int d) { return values[0]/d }
+noinline run(int d) { xs=[8,9]; print(xs,measure(xs,d)); return 1 }
+match run(0) { ok(v) => print("unexpected") panic(p) => print("failed") }
+run(2)
+""", "failed\n[8, 9] 4.0\n")
 
     def test_unique_static_piece_results_transfer_and_forward(self):
         self.source(r"""

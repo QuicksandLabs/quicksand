@@ -1351,6 +1351,170 @@ static void collapse_native_read_aliases(Program *p, Instance *i) {
     }
 }
 
+/* A staged read can outlive a chain of ordinary last-use transfers.
+ * In particular, an earlier print operand and a later scalar-returning
+ * call may consume the same list generation. The call must not mutate,
+ * escape or consume that argument; prove the actual body rather than
+ * relying on the absence of a copy annotation. */
+static bool linear_list_read(Instruction *op, int slot) {
+    if (native_alias_read(op, slot)) return true;
+    if (op->a != slot || op->b == slot || op->c == slot || op->dst == slot ||
+        !native_outcome_scalar_list(instruction_type(op->imm)) || op->contract || path_indices(op)) return false;
+    return op->op == GET || op->op == CHECK_INDEX || op->op == PREFETCH ||
+           op->op == REDUCE || op->op == FIND || op->op == COUNT;
+}
+
+static bool linear_list_read_call(Instruction *call, int slot, Type type, size_t *budget) {
+    if (call->op != INVOKE || !call->callee || call->dispatch || call->receiver || call->tail ||
+        call->pins || call->resource || call->target || call->inactive || !call->a) return false;
+    Instance *fn = call->callee;
+    Function *f = fn->function;
+    Type result = unqualified(fn->result);
+    int argument = slot - call->a;
+    if (fn->arguments != f->count || argument < 0 || argument >= f->count ||
+        fn->args[argument] != type || fn->pointers || fn->resources || fn->needs_cleanup ||
+        fn->has_handlers || fn->external_imports || fn->external_variant || fn->recursive ||
+        f->captures || f->receiver || f->parallel || f->params[argument].copy ||
+        f->params[argument].reference || f->params[argument].captured ||
+        f->params[argument].shape || f->params[argument].rest ||
+        !(integer(result) || floating(result) || result == BOOL || result == VOID) ||
+        !fn->first || fn->slots > 512) return false;
+    for (int j=0;j<f->count;++j) {
+        if (j == argument) continue;
+        Type other=unqualified(fn->args[j]);
+        if (!(integer(other) || floating(other) || other == BOOL) ||
+            f->params[j].reference || f->params[j].captured || f->params[j].rest || value_slots(other) != 1)
+            return false;
+    }
+    bool *aliases = allocate((size_t)fn->slots);
+    aliases[argument+1] = true;
+    bool changed;
+    do {
+        changed = false;
+        for (Instruction *op=fn->first;op;op=op->next) {
+            if (!*budget) return false;
+            --*budget;
+            if (op->op == COPY && (Type)op->imm == type &&
+                op->a > 0 && op->a < fn->slots && aliases[op->a] &&
+                op->dst > 0 && op->dst < fn->slots && !aliases[op->dst]) {
+                aliases[op->dst] = true;
+                changed = true;
+            }
+        }
+    } while (changed);
+    for (Instruction *op=fn->first;op;op=op->next) {
+        if ((size_t)fn->slots > *budget) return false;
+        *budget -= (size_t)fn->slots;
+        for (int j=1;j<fn->slots;++j) {
+            if (!aliases[j]) continue;
+            if ((op->op == DROP || op->op == END_BINDING || op->op == READ_BINDING) &&
+                (op->dst == j || op->a == j)) continue;
+            if (!state_reads(op,j) && !state_defines(op,j)) continue;
+            if (op->op == COPY && (Type)op->imm == type && !op->b && !op->c &&
+                !op->resource && !op->pins && !op->target && !op->reasons &&
+                op->a > 0 && op->a < fn->slots && aliases[op->a] &&
+                op->dst > 0 && op->dst < fn->slots && aliases[op->dst]) continue;
+            if (linear_list_read(op,j) && !state_defines(op,j)) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct { Instruction *read; int source; } DeferredListRead;
+
+/* Move the unique owner along its existing sole-transfer chain; do not
+ * also construct a retained earlier read. When the active owner dies,
+ * commit it to that earlier alias, which is still logically live. No
+ * owner data or selector is added at runtime. Normal and exceptional
+ * paths cannot enter the interval; failed operations propagate with one
+ * live owner in the same automatic cleanup frame. */
+static bool close_linear_list_transfer(Instance *i, Instruction **link, size_t *budget) {
+    Instruction *copy=*link;
+    if (copy->op != COPY || !native_outcome_scalar_list((Type)copy->imm) || copy->native ||
+        copy->target || copy->resource || copy->pins || copy->reasons || copy->inactive ||
+        copy->b || copy->c || copy->a <= i->arguments || copy->dst <= i->arguments ||
+        copy->a == copy->dst || !copy->next) return false;
+    Type type=(Type)copy->imm;
+    int alias=copy->dst, active=copy->a;
+    for (Instruction *op=i->first;op && op!=copy;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (state_reads(op,alias) || state_defines(op,alias) || (op->op == DROP && op->dst == alias))
+            return false;
+    }
+    DeferredListRead reads[64];
+    unsigned used=0, moves=0;
+    for (Instruction **at=&copy->next;*at;) {
+        Instruction *op=*at;
+        if (!*budget) return false;
+        --*budget;
+        if (op->target || op->inactive || op->resource || op->pins || op->tail ||
+            op->profile != copy->profile || op->op == LABEL || op->op == JUMP ||
+            op->op == IF_TAG || op->op == IF_REASON || op->op == IF_TRUE || op->op == IF_FALSE ||
+            op->op == IF_COMPARE || op->op == IF_CPU || op->op == FINISH ||
+            op->op == FAIL || op->op == PROPAGATE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == THREAD_START || op->op == TASK_SPAWN || op->op == TASK_AWAIT ||
+            op->op == PAR_FOR || op->op == GROUP_ENTER || op->op == SCHED_OPEN) return false;
+        // Other aliases of the generation may exist outside the pair.
+        // Do not cross any operation that could mutate such an alias.
+        switch (op->op) {
+        case COPY: case DROP: case CONSTANT: case TEXT: case TEXT16: case CONVERT:
+        case MATH: case COMPARE: case PRINT: case LENGTH: case CLONE:
+        case GET: case CHECK_INDEX: case PREFETCH: case REDUCE: case FIND: case COUNT:
+        case INVOKE: break;
+        default: return false;
+        }
+        if (op->op == INVOKE && !linear_list_read_call(op,active,type,budget)) return false;
+        if (op->op == DROP && op->dst == active) {
+            if (!moves || op->reasons) return false;
+            // The original alias now receives the existing owner and
+            // subsequent uses of it are unchanged.
+            Instruction *move=allocate(sizeof(*move));
+            *move=*copy;
+            move->a=active;
+            move->token=op->token;
+            move->next=op;
+            *at=move;
+            *link=copy->next;
+            for (unsigned j=0;j<used;++j) reads[j].read->a=reads[j].source;
+            return true;
+        }
+        if (op->op == COPY && (Type)op->imm == type && op->a == active &&
+            op->dst > i->arguments && op->dst != active && op->dst != alias &&
+            !op->b && !op->c && !op->native && !op->reasons &&
+            op->next && op->next->op == DROP && op->next->dst == active &&
+            !op->next->target && !op->next->pins && !op->next->resource && !op->next->reasons &&
+            !op->next->inactive && op->next->profile == copy->profile) {
+            active=op->dst;
+            ++moves;
+            at=&op->next->next;
+            continue;
+        }
+        if (state_reads(op,alias) || state_defines(op,alias) || (op->op == DROP && op->dst == alias)) {
+            if (used == 64 || !linear_list_read(op,alias) || state_defines(op,alias) ||
+                state_reads(op,active) || state_defines(op,active)) return false;
+            reads[used++] = (DeferredListRead){op,active};
+        } else if (state_reads(op,active) || state_defines(op,active)) {
+            if ((!linear_list_read(op,active) && op->op != INVOKE) ||
+                state_defines(op,active)) return false;
+        }
+        at=&op->next;
+    }
+    return false;
+}
+
+static void close_linear_list_transfers(Program *p, Instance *i) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || i->pointers ||
+        i->resources || i->needs_cleanup || i->pin_slots || i->external_variant || i->has_handlers ||
+        i->recursive) return;
+    size_t budget=250000;
+    for (Instruction **at=&i->first;*at && budget;) {
+        if (close_linear_list_transfer(i,at,&budget)) continue;
+        at=&(*at)->next;
+    }
+}
+
 /* A flattened concatenation reads a contiguous packet of headers.
  * Several fields may borrow the same original whole string. When the
  * last direct source read currently transfers the owner to a packet
@@ -2122,6 +2286,7 @@ static void prepare_instance(Program *program, Instance *i) {
         for (unsigned lane = 0; lane < 3 && specialize_text_owner_states(program, i); ++lane) {}
         check_flow(i);
         collapse_native_read_aliases(program, i);
+        close_linear_list_transfers(program, i);
         close_join_argument_loans(program, i);
         defer_native_owner_aliases(program, i);
     }

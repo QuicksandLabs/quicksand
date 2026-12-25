@@ -199,6 +199,8 @@ def commands(tool, large):
                "--multi-property", "--unwind", "6", "--quiet", "tests/verification/native_deferred_alias.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--multi-property", "--unwind", "6", "--quiet", "tests/verification/native_deferred_text.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--multi-property", "--unwind", "6", "--quiet", "tests/verification/native_linear_list_transfer.c"]
         for failure in (0, 1):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--multi-property", "--unwind", "10", "--quiet",

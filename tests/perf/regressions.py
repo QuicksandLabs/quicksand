@@ -93,6 +93,18 @@ int64 err panic run(int n) {
 }
 print(run(read_int(stdin)))
 """, f"{sum(3*len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-staged-list-read-calls": Case("""
+noinline measure(list(int) xs) { return xs.sum() }
+noinline combine(list(int) xs,int other) { return xs.sum()+other }
+noinline work(int i) {
+    values=[i,i+1]
+    return combine(values,measure(values))
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=work(i) }
+print(total)
+""", f"{2*loops*(loops+1)+2*loops}\n".encode(), f"{loops}\n".encode()),
         "native-owned-copy-relay": Case("""
 noinline edit(copy list(int) xs) { xs[0]+=1; return xs }
 noinline relay(list(int) xs) { return edit(xs) }
