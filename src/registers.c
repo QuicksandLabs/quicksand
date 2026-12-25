@@ -13350,7 +13350,13 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
 static void commit_whole_text_loan_plan(Instance *i) {
     struct WholeTextLoanPlan *plan = i->whole_text_plan;
     if (!plan) return;
-    i->whole_text_borrows = plan->anchors;
+    if (!i->whole_text_borrows) i->whole_text_borrows = plan->anchors;
+    else if (i->whole_text_borrows != plan->anchors)
+        for (int j = 1; j < i->slots; ++j) if (plan->anchors[j]) {
+            if (i->whole_text_borrows[j] && i->whole_text_borrows[j] != plan->anchors[j])
+                fatal("conflicting static whole-text loan anchors");
+            i->whole_text_borrows[j] = plan->anchors[j];
+        }
     TableLoanEnd *deferred = allocate((size_t)i->slots * sizeof(*deferred));
     size_t count = 0;
     for (Instruction *op = i->first; op; op = op->next) {
@@ -16376,6 +16382,7 @@ static bool private_outcome_text_packet(Instance *i, Instruction *call, int slot
         bool b = take_group_range(groups, i->slots, root, op->b, bn);
         bool c = take_group_range(groups, i->slots, root, op->c, cn);
         if (!dst && !a && !b && !c) continue;
+
         if (b || c || op->pins || op->resource) return false;
         if (op == call) {
             if (dst || !a || !producer || call_at) return false;
@@ -16438,6 +16445,7 @@ static void select_outcome_text_takes(Program *p) {
                 i->typed_text_take_arguments = 0;
                 break;
             }
+
         any |= i->typed_text_take_arguments != 0;
     }
     if (!any) return;
@@ -16477,11 +16485,25 @@ static void select_outcome_text_takes(Program *p) {
 }
 
 static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
+    bool *loans = NULL;
+    int *anchors = NULL;
+    TableLoanEnd *ends = NULL;
+    TableLoanIndex index = {0};
+    size_t instructions = 0, budget = 5000000, pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++instructions;
+        if (op->target && op->op != LABEL) ++index.branches;
+        if (op->op == COPY && string((Type)op->imm)) ++index.copies;
+    }
+    // Expanded bodies require a remapped loan anchor; do not infer one
+    // here until the expansion can carry that proof along.
+    bool can_loan = !i->directives && i->function->inlining != INLINE_CALL;
     for (int j = 1; j <= i->arguments; ++j)
         if (text_origin_marked(groups, j) && (i->outcome_text_slots[j] == OUTCOME_TEXT_STATIC ||
             (j <= 64 && (i->typed_text_take_arguments & (UINT64_C(1) << (j-1))))))
             groups[j].defined = true;
     for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int output = instruction_output_slots(op), input = instruction_input_slots(op);
         int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
@@ -16502,10 +16524,19 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
                 } else if (text_origin_marked(groups, base + j)) groups[base + j].blocked = true;
             continue;
         }
-        if (op->op == COPY && dst && a && !b && !c && string((Type)op->imm) &&
-            (i->outcome_text_slots[op->dst] == OUTCOME_TEXT_STATIC || packed_owner_transfer(op))) {
-            groups[op->dst].defined = true;
-            continue;
+        if (op->op == COPY && dst && a && !b && !c && string((Type)op->imm)) {
+            bool valid = i->outcome_text_slots[op->dst] == OUTCOME_TEXT_STATIC;
+            if (!valid && loans && loans[op->dst]) valid = true;
+            if (!valid && (!loans || !loans[op->a]) && packed_owner_transfer(op)) valid = true;
+            if (!valid && can_loan && i->outcome_text_slots[op->dst] == OUTCOME_TEXT_OWNED) {
+                if (!loans) {
+                    loans = allocate((size_t)i->slots * sizeof(*loans));
+                    anchors = allocate((size_t)i->slots * sizeof(*anchors));
+                    ends = allocate((size_t)i->slots * sizeof(*ends));
+                }
+                valid = native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget, true);
+            }
+            if (valid) { groups[op->dst].defined = true; continue; }
         }
         if (dst && output == 1 && (outcome_text_producer(i, op) ||
             (i->outcome_text_slots[op->dst] == OUTCOME_TEXT_STATIC &&
@@ -16520,6 +16551,9 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
                     !byte_string((unsigned char)op->text[j])) valid = false;
             if (valid) continue;
         }
+        // An explicit independent clone reads the caught owner but
+        // neither aliases it nor transfers its lifetime to the new value.
+        if (!dst && a && !b && !c && text_clone_shape(op)) continue;
         if (!dst && !c && input == 1) {
             if ((a || b) && text_predicate_shape(i, op)) continue;
             if (a && !b && (op->op == LENGTH || text_read_shape(op) || native_trial_text_read(op) ||
@@ -16537,6 +16571,17 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
              !(j <= 64 && (i->typed_text_take_arguments & (UINT64_C(1) << (j-1))))) ||
             !text_origin_whole(groups, j))
             unsupported(i->function->name, "typed outcome string field lacks a statically proven lifetime");
+    }
+    if (anchors) {
+        bool any = false;
+        for (int j = i->arguments + 1; j < i->slots; ++j) any |= anchors[j] != 0;
+        if (any) {
+            struct WholeTextLoanPlan *plan = allocate(sizeof(*plan));
+            *plan = (struct WholeTextLoanPlan){anchors, ends};
+            i->whole_text_plan = plan;
+            commit_whole_text_loan_plan(i);
+            i->whole_text_plan = NULL;
+        }
     }
 }
 
@@ -17075,7 +17120,8 @@ void assign_storage(Instance *fn, Program *program) {
         unique_view_list_homes(fn);
     }
     if (program->arch == ARCH_AMD64 && ((!program->coverage && !program->testing) ||
-        (sim_text && (fn->typed_text_unique_result || fn->worker_owned_text_slots)))) {
+        (sim_text && (fn->typed_text_unique_result || fn->worker_owned_text_slots)) ||
+        (fn->outcome_text_slots && fn->whole_text_borrows))) {
         whole_text_borrow_homes(fn);
         unique_whole_text_homes(fn, program->proof_budget);
         unsigned kept = 0;
@@ -17121,6 +17167,12 @@ void assign_storage(Instance *fn, Program *program) {
             if (fn->outcome_text_slots[j]) {
                 bool owned = fn->outcome_text_slots[j] == OUTCOME_TEXT_OWNED;
                 unsigned home = fn->storage[j].text_home;
+                if (owned && fn->whole_text_borrows && fn->whole_text_borrows[j]) {
+                    if (home != TEXT_HOME_BORROWED_HEADER)
+                        fatal("typed outcome local loan escaped its native header");
+                    fn->storage[j].unique_owner = false;
+                    continue;
+                }
                 if (owned ? home != TEXT_HOME_OWNED : home != TEXT_HOME_LITERAL && home != TEXT_HOME_STATIC)
                     unsupported(fn->function->name, "typed outcome string field without native header storage");
                 if (owned) fn->storage[j].unique_owner = true;

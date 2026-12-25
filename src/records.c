@@ -498,6 +498,33 @@ static void clone_fields(Check *s, Token *t, Ref v) {
     }
 }
 
+// Plain products can be cloned leaf by leaf directly into their final
+// slots. Do not create a shallow owning intermediate before cloning text.
+// Tagged products still need the active-variant-aware clone below.
+static bool direct_product_clone(Record *r) {
+    if (!r || r->tag_type || r->capability || r->generator || r->task ||
+        r->view_of || r->callable || r->packed || r->worker || r->destroyers ||
+        r->quantity || r->constrained || r->invariants || vector_type(r->type)) return false;
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        if (f.merged || f.shape) return false;
+        Record *child = record(f.type);
+        if (child ? !direct_product_clone(child) :
+            !(string(f.type) || integer(f.type) || floating(f.type) || unqualified(f.type) == BOOL)) return false;
+    }
+    return true;
+}
+
+static void clone_product_into(Check *s, Token *t, Ref dst, Ref src) {
+    Record *r = record(src.type);
+    if (r) {
+        for (int j = 0; j < r->count; ++j)
+            clone_product_into(s, t, field_ref(dst, r->fields[j]), field_ref(src, r->fields[j]));
+    } else if (string(src.type)) {
+        fallible(s, emit(s, t, CLONE, dst.slot, src.slot, 0, src.type), ERROR);
+    } else emit(s, t, COPY, dst.slot, src.slot, 0, src.type);
+}
+
 Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && input.shape) {
         Ref copy = fixed_copy(s, name, input, input.shape);
@@ -536,6 +563,12 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
         return result;
     }
     int dst = slots(s, name, value_slots(input.type));
+    if (clone && !input.merged && direct_product_clone(record(input.type))) {
+        Ref result = input;
+        result.slot = dst;
+        clone_product_into(s, name, result, input);
+        return result;
+    }
     emit(s, name, COPY, dst, input.slot, 0, input.type);
     if (input.merged && record(input.type) && record(input.type)->tag_type) {
         Ref tag = variant_key(s, name, input);

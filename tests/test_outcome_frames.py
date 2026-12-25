@@ -64,6 +64,80 @@ match use(n) { ok(v) => print("ok", v) err(Bad b) => print(b.code, b.why) err(e)
 
 
 
+    def test_panicking_cleanup_replaces_an_error(self):
+        body = self.transaction.replace("CLEANUP", "100 / (id - 5)")
+        self.source(body + """use(int n) {
+    t = Tx(n, "t" + str(n))
+    if n > 3 { err(Bad(n, "x" + str(n))) }
+    commit(t)
+    return n
+}
+n = read_int(stdin)
+match use(n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => print(b.code, b.why)
+    err(e) => print(e)
+    panic(p) => print("panic", p)
+}
+use(n)
+""")
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                result = self.command("run", "--target=" + target, stdin=b"7\n", status=1)
+                self.assertEqual(result.stdout, b"rollback 50.0 t7\n7 x7\nrollback 50.0 t7\n")
+                self.assertEqual(result.stderr, b"err at line 13: Bad {code=7, why=x7}\n")
+                result = self.command("run", "--target=" + target, stdin=b"5\n", status=1)
+                self.assertEqual(result.stdout, b"panic DivisionByZero\n")
+                self.assertEqual(result.stderr, b"panic at line 9: DivisionByZero\nsecondary err at line 13: Bad {code=5, why=x5}\n")
+
+    def test_panicking_cleanup_keeps_a_panic_and_names_scalar_errors(self):
+        body = self.transaction.replace("CLEANUP", "100 / (id - 5)")
+        self.source(body + """use(int n) {
+    t = Tx(n, "t")
+    if n > 3 { panic(Bad(n, "x" + str(n))) }
+    commit(t)
+    return n
+}
+use(read_int(stdin))
+""")
+        result = self.command("run", stdin=b"5\n", status=1)
+        self.assertEqual(result.stderr, b"panic at line 13: Bad {code=5, why=x5}\n"
+                                        b"secondary panic at line 9: DivisionByZero\n")
+        self.source("""struct Small { int code }
+struct Other { int code }
+linear(commit, fail=rollback) struct Tx { int id }
+commit(Tx t) { id = destruct t; print("commit", id) }
+rollback(Tx t) { id = destruct t; match print(100 / (id - 5)) { err(_) => {} } }
+use(int n) {
+    t = Tx(n)
+    if n == 1 { err(Small(n)) }
+    if n == 5 { err(Other(n)) }
+    commit(t)
+    return n
+}
+use(read_int(stdin))
+""")
+        result = self.command("run", stdin=b"5\n", status=1)
+        self.assertEqual(result.stderr, b"panic at line 5: DivisionByZero\nsecondary err at line 9: Other {code=5}\n")
+
+    def test_failure_destroyer_can_raise_a_typed_panic(self):
+        self.source("""struct Bad { int code }
+linear(commit, fail=rollback) struct Tx { int id }
+commit(Tx t) { id = destruct t; print(id) }
+rollback(Tx t) {
+    id = destruct t
+    if id > 3 { panic(Bad(id)) }
+}
+use(int n) {
+    t = Tx(n)
+    if n > 3 { err(Bad(n)) }
+    commit(t)
+}
+use(read_int(stdin))
+""")
+        self.outputs({1: "1\n"})
+        self.uncaught(7, "panic at line 6: Bad {code=7}\nsecondary err at line 10: Bad {code=7}\n")
+
     def test_heap_stack_and_recursion_limits(self):
         self.source("""struct Bad { int code; str why }
 struct Small { int code }

@@ -175,3 +175,68 @@ test "plain" { assert down(-3) == -3 }
         result = self.command("test", status=1)
         self.assertEqual(result.stdout, b"FAIL typed\nFAIL deep\nPASS plain\n")
         self.assertEqual(result.stderr, b"err at line 3: Deep {n=0, text=bottom}\npanic at line 5: StackOverflow\n")
+
+    def test_payload_does_not_share_later_edits(self):
+        source = """struct Gone { str name; int n }
+int err(Gone) look(Gone g) {
+    if g.n > 3 { err(g) }
+    return g.n
+}
+n = read_int(stdin)
+g = Gone("name" + str(n), n)
+match look(copy(g)) {
+    ok(v) => print("ok", v)
+    err(Gone caught) => {
+        g.name += "!"
+        print(caught.name, g.name)
+        edited = copy(caught)
+        edited.name += "?"
+        print(caught.name, edited.name, g.name)
+    }
+}
+print(g.name)
+"""
+        self.source(source)
+        self.outputs({1: "ok 1\nname1\n", 7: "name7 name7!\nname7 name7? name7!\nname7!\n"})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_unique_clone_native_text:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.identical_builds()
+        # Changing the original while its borrowed outcome is live may
+        # not silently create an independent copy.
+        self.source(source.replace("look(copy(g))", "look(g)"))
+        self.command("build", status=1)
+
+    def test_wrapping_and_rethrowing_move_the_text(self):
+        self.source("""struct Gone { str name }
+struct Worse { str name; Gone inner; int depth }
+int err(Gone | OutOfMemory) take(int n) {
+    if n > 3 { err(Gone("g" + str(n))) }
+    return n
+}
+int err(Worse | OutOfMemory) wrap(int n) {
+    match take(n) {
+        ok(v) => return v
+        err(Gone g) => err(Worse("w" + g.name, g, n))
+    }
+}
+int err(OutOfMemory | Worse) again(int n) {
+    match wrap(n) {
+        ok(v) => return v
+        err(Worse w) => err(w)
+    }
+}
+n = read_int(stdin)
+match again(n) {
+    ok(v) => print(v)
+    err(Worse w) => print(w, w.inner.name.len())
+    err(e) => print(e)
+}
+""")
+        self.outputs({2: "2\n", 7: "Worse(name=wg7, inner=Gone(name=g7), depth=7) 2\n"})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.identical_builds()
