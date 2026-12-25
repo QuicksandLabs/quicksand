@@ -4507,8 +4507,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             location(e, op->token);
             address(e, SI, op->dst);
             if (simulated) {
-                load_constant(e, CX, op->trial->ordinal);
-                load_constant(e, 8, op->trial->slot);
+                unsigned diagnostic_reg = op->trial ? 9 : CX;
+                if (op->trial) {
+                    load_constant(e, CX, op->trial->ordinal);
+                    load_constant(e, 8, op->trial->slot);
+                }
                 if (e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES) {
                     if (op->group->diagnostic_stride) {
                         unsigned offset = op->group->diagnostic_offset + 4 * op->group->diagnostic_stride;
@@ -4516,8 +4519,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                         frame_access(e, 0x89, AX, offset);
                         load_constant(e, AX, op->group->diagnostic_stride);
                         frame_access(e, 0x89, AX, offset + 8);
-                        frame_access(e, 0x8d, 9, offset);
-                    } else load_constant(e, 9, 0);
+                        frame_access(e, 0x8d, diagnostic_reg, offset);
+                    } else load_constant(e, diagnostic_reg, 0);
                 }
             } else {
                 load_constant(e, CX, (unsigned)op->imm);
@@ -4528,7 +4531,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 }
             }
             invoke_helper(e, op, simulated ? (e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES ?
-                          rt_sim_open_native_outcomes : rt_sim_open) : task->open);
+                          (op->trial ? rt_sim_open_native_outcomes : rt_sim_enter_native_outcomes) :
+                          (op->trial ? rt_sim_open : rt_sim_enter)) : task->open);
         } else {
             location(e, op->token);
             runtime_context(e, op);
@@ -4716,7 +4720,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_bytes(words) : 0;
         unsigned descriptor = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
         unsigned reserve = descriptor + (native_thread_owned_result(worker) ? THREAD_RESULT_ENTRY_BYTES : 0);
-        if (reserve > e->function->call_stack_bytes || e->temporary_stack || (worker->thread_word_packet && op->pins))
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native thread arguments");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
@@ -4825,7 +4829,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned results = worker_packet_results(op->callee);
         unsigned reserve = words && op->dst ? (unsigned)typed_argument_packet_bytes(0, results) : 0;
         if (words) {
-            if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->pins)
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack)
                 fatal("invalid native thread result");
             adjust_frame(e, reserve, true);
             e->temporary_stack = reserve;
@@ -4838,6 +4842,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         } else address(e, SI, op->dst);
         address(e, DX, op->a);
         encode(e, 0xff, 0x57, THREAD_JOIN_OFFSET);
+        if (op->pins) preserve_pins(e, op->pins, true);
         if (reserve) {
             if (op->callee->typed_text_result == TEXT_HOME_STATIC &&
                 e->function->storage[op->dst].text_home != TEXT_HOME_STATIC)
@@ -4857,7 +4862,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         }
-        if (op->pins) preserve_pins(e, op->pins, true);
         check(e, op->target);
         return;
     }

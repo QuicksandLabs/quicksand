@@ -4,6 +4,7 @@
 #define rt_sim_sleep rt_sim_native_sleep
 #define rt_sim_open rt_sim_open_native_outcomes
 #define rt_sim_close rt_sim_close_native_outcomes
+#define rt_sim_enter rt_sim_enter_native_outcomes
 #define rt_sim_spawn_words_raw rt_sim_spawn_native_words_raw
 #define rt_sim_spawn_typed_words_raw rt_sim_spawn_native_owned_words_raw
 #define rt_sim_await_packet_raw rt_sim_await_native_packet_raw

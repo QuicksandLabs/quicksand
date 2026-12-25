@@ -307,7 +307,7 @@ void trial_validate(Program *p) {
         TrialSite *draws = NULL;
         unsigned count = 0, pins = 0, choices = 0;
         for (Instruction *op = i->first; op; op = op->next) {
-            if (op->op != TRIAL && !(op->op == SCHED_OPEN && sim_threads(i))) continue;
+            if (op->op != TRIAL && !(op->op == SCHED_OPEN && op->trial)) continue;
             TrialSite *site = op->trial;
             if (++count > TRIAL_DRAWS) error(op->token, "too many test operations");
             if (trial_choice(site->action)) {

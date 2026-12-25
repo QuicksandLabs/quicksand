@@ -23,6 +23,16 @@ enum {
 };
 
 typedef struct SimTask SimTask;
+typedef struct SimScope SimScope;
+
+struct SimScope {
+    SimTask *first, *last;
+    SimScope *outer;
+#ifdef QS_SIM_NATIVE_OUTCOMES
+    unsigned char *diagnostics;
+    size_t diagnostic_stride;
+#endif
+};
 
 typedef ThreadEntry SimEntry;
 
@@ -47,11 +57,10 @@ struct SimTask {
     SimEntry entry;
 #ifdef QS_SIM_NATIVE_OUTCOMES
     const NativeDiagnosticPlan *outcome;
-    unsigned char *diagnostics;
-    size_t diagnostic_stride;
 #endif
     SimTask *parent, *waiting;
-    SimTask *first, *last, *before, *after;
+    SimTask *before, *after;
+    SimScope *owner, *scope, body;
     WorkBudget *lent;
     Activation context;
 #ifdef QS_ASAN
@@ -106,11 +115,11 @@ static void sim_load(State *s, Activation *context) {
 
 static int sim_await_object(State *s, void *out, SimTask *task SIM_TARGET_PARAM);
 
-static void sim_drain(State *s, SimTask *task) {
-    while (task->first) {
-        SimTask *child = task->first;
+static void sim_drain(State *s, SimScope *scope) {
+    while (scope->first) {
+        SimTask *child = scope->first;
 #ifdef QS_SIM_NATIVE_OUTCOMES
-        NativeDiagnosticTarget destination = native_diagnostic_target(task->diagnostics, task->diagnostic_stride,
+        NativeDiagnosticTarget destination = native_diagnostic_target(scope->diagnostics, scope->diagnostic_stride,
                                                                        s->reason, s->secondary.reason);
 #define SIM_DRAIN_TARGET , &destination
 #else
@@ -286,7 +295,7 @@ static _Noreturn void sim_run(Simulation *pool) {
         task->entry.value(s, arguments + task->arguments, arguments);
     }
 #endif
-    sim_drain(s, task);
+    sim_drain(s, &task->body);
     sim_pause(pool, task, SIM_DONE);
     if (task->parent->waiting == task) sim_ready(pool, task->parent);
     pool->retired = task;
@@ -325,20 +334,29 @@ static void sim_finish_budget(State *s, WorkBudget *budget) {
     Simulation *pool = s->simulation;
     if (!pool) return;
     SimTask *parent = pool->current;
-    for (SimTask *task = parent->first; task; task = task->after) {
-        if (task->lent != budget) continue;
-        if (task->phase != SIM_DONE) {
-            sim_pause(pool, parent, SIM_WAITING);
-            parent->waiting = task;
-            rt_sim_point(s, UINT32_MAX - 2);
-            parent->waiting = NULL;
+    for (SimScope *scope = parent->scope; scope; scope = scope->outer)
+        for (SimTask *task = scope->first; task; task = task->after) {
+            if (task->lent != budget) continue;
+            if (task->phase != SIM_DONE) {
+                sim_pause(pool, parent, SIM_WAITING);
+                parent->waiting = task;
+                rt_sim_point(s, UINT32_MAX - 2);
+                parent->waiting = NULL;
+            }
+            task->lent = NULL;
         }
-        task->lent = NULL;
-    }
 }
 
-static int finish_simulation(State *s, Simulation *pool) {
-    sim_drain(s, &pool->root);
+static int finish_sim_scope(State *s, SimScope *scope) {
+    Simulation *pool = s->simulation;
+    if (!pool || pool->current->scope != scope) __builtin_trap();
+    sim_drain(s, scope);
+    if (scope->outer) {
+        pool->current->scope = scope->outer;
+        reclaim_local(allocation_of_payload(scope));
+        return (int)s->tag;
+    }
+    if (scope != &pool->root.body) __builtin_trap();
     s->finish_budget_tasks = pool->outer_budget_tasks;
     s->simulation = NULL;
     if (pool->queues) reclaim_local(pool->queues);
@@ -348,7 +366,7 @@ static int finish_simulation(State *s, Simulation *pool) {
 
 static int sim_close(State *s, void *out, void *opaque) {
     (void)out;
-    return finish_simulation(s, (Simulation *)(void *)opaque);
+    return finish_sim_scope(s, (SimScope *)opaque);
 }
 
 int rt_sim_open(State *s, Duty *node, uint64_t count, uint64_t schema, unsigned slot
@@ -368,26 +386,50 @@ int rt_sim_open(State *s, Duty *node, uint64_t count, uint64_t schema, unsigned 
                          .outer_budget_tasks = s->finish_budget_tasks};
 #ifdef QS_SIM_NATIVE_OUTCOMES
     if (diagnostics) {
-        pool->root.diagnostics = diagnostics->data;
-        pool->root.diagnostic_stride = diagnostics->stride;
+        pool->root.body.diagnostics = diagnostics->data;
+        pool->root.body.diagnostic_stride = diagnostics->stride;
     }
 #endif
+    pool->root.scope = &pool->root.body;
     sim_ready(pool, &pool->root);
     s->simulation = pool;
     s->finish_budget_tasks = sim_finish_budget;
-    rt_track(s, node, pool, sim_close);
+    rt_track(s, node, pool->root.scope, sim_close);
+    return OK;
+}
+
+int rt_sim_enter(State *s, Duty *node, uint64_t count
+#ifdef QS_SIM_NATIVE_OUTCOMES
+                , const NativeDiagnosticScope *diagnostics
+#endif
+                ) {
+    Simulation *pool = s->simulation;
+    if (!pool || !count || count > THREAD_CORES || s->region || s->authority || s->request)
+        return failure(s, E_DENIED);
+    Allocation *storage = acquire_unique(s, sizeof(SimScope));
+    if (!storage) return failure(s, E_MEMORY);
+    SimScope *scope = (SimScope *)(void *)storage->data;
+    *scope = (SimScope){.outer = pool->current->scope};
+#ifdef QS_SIM_NATIVE_OUTCOMES
+    if (diagnostics) {
+        scope->diagnostics = diagnostics->data;
+        scope->diagnostic_stride = diagnostics->stride;
+    }
+#endif
+    pool->current->scope = scope;
+    rt_track(s, node, scope, sim_close);
     return OK;
 }
 
 int rt_sim_close(State *s, Duty *node) {
-    Simulation *pool = node->payload;
+    SimScope *scope = node->payload;
     rt_consume(s, node);
-    return finish_simulation(s, pool);
+    return finish_sim_scope(s, scope);
 }
 
 static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *handle, const void *args, SimEntry entry,
                                                               unsigned layout, unsigned stack, bool words,
-                                                              bool typed SIM_OUTCOME_PARAM) {
+                                                              bool typed, bool thread SIM_OUTCOME_PARAM) {
     Simulation *pool = s->simulation;
     unsigned count = task_argument_count(layout), results = words ? task_result_count(layout, true) : (layout & ~TASK_STATE) >> 16;
     TaskResultTransfer transfer = NULL;
@@ -415,15 +457,16 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
     if (!storage) return failure(s, E_MEMORY);
     SimTask *task = (SimTask *)(void *)storage->data;
     SimTask *parent = pool->current;
+    SimScope *owner = thread ? &parent->body : parent->scope;
     *task = (SimTask){.parent = parent, .entry = entry, .arguments = count, .results = results, .words = words, .typed = typed,
-                      .before = parent->last, .lent = s->budget};
+                      .before = owner->last, .owner = owner, .scope = &task->body, .lent = s->budget};
 #ifdef QS_SIM_NATIVE_OUTCOMES
     task->outcome = outcome;
     if (outcome) {
         unsigned char *packet = sim_native_payload(task);
         if (native_bytes) __builtin_memset(packet, 0, native_bytes);
-        task->diagnostics = packet + task_primary_bytes(outcome) + diagnostic_stride(outcome->secondary_bytes);
-        task->diagnostic_stride = diagnostic_stride(outcome->scope_bytes);
+        task->body.diagnostics = packet + task_primary_bytes(outcome) + diagnostic_stride(outcome->secondary_bytes);
+        task->body.diagnostic_stride = diagnostic_stride(outcome->scope_bytes);
     }
 #endif
     task->context = (Activation){.limit = s->limit, .budget = s->budget, .placement = s->placement,
@@ -452,9 +495,9 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
         for (unsigned j = 0; j < results; ++j) values[count + j] = (Value){0};
     }
 #endif
-    if (parent->last) parent->last->after = task;
-    else parent->first = task;
-    parent->last = task;
+    if (owner->last) owner->last->after = task;
+    else owner->first = task;
+    owner->last = task;
     ++pool->active;
     sim_ready(pool, task);
     *handle = (uintptr_t)task;
@@ -464,24 +507,24 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
 
 #ifndef QS_SIM_NATIVE_OUTCOMES
 int rt_sim_spawn_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
-    return sim_spawn(s, handle, args, (SimEntry){.value = entry}, layout, stack, false, false);
+    return sim_spawn(s, handle, args, (SimEntry){.value = entry}, layout, stack, false, false, false);
 }
 #endif
 
 int rt_sim_spawn_words_raw(State *s, uint64_t *handle, const uint64_t *args, WordEntry entry, unsigned layout, unsigned stack) {
-    return sim_spawn(s, handle, args, (SimEntry){.word = entry}, layout, stack, true, false SIM_DEFAULT_OUTCOME);
+    return sim_spawn(s, handle, args, (SimEntry){.word = entry}, layout, stack, true, false, false SIM_DEFAULT_OUTCOME);
 }
 
 int rt_sim_spawn_typed_words_raw(State *s, uint64_t *handle, const uint64_t *args,
                                  const ThreadResultEntry *entry, unsigned layout, unsigned stack) {
-    return sim_spawn(s, handle, args, (SimEntry){.typed = entry}, layout, stack, true, true SIM_DEFAULT_OUTCOME);
+    return sim_spawn(s, handle, args, (SimEntry){.typed = entry}, layout, stack, true, true, false SIM_DEFAULT_OUTCOME);
 }
 
 #ifdef QS_SIM_NATIVE_OUTCOMES
 int rt_sim_spawn_native_outcome_raw(State *s, uint64_t *handle, const uint64_t *args,
                                     const NativeDiagnosticEntry *entry, unsigned layout, unsigned stack) {
     if (!entry || !entry->plan || !entry->entry) return failure(s, E_DENIED);
-    return sim_spawn(s, handle, args, (SimEntry){.word = (WordEntry)entry->entry}, layout, stack, true, false, entry->plan);
+    return sim_spawn(s, handle, args, (SimEntry){.word = (WordEntry)entry->entry}, layout, stack, true, false, false, entry->plan);
 }
 #endif
 
@@ -495,9 +538,9 @@ static int sim_await_object(State *s, void *out, SimTask *task SIM_TARGET_PARAM)
         parent->waiting = NULL;
     }
     if (task->before) task->before->after = task->after;
-    else parent->first = task->after;
+    else task->owner->first = task->after;
     if (task->after) task->after->before = task->before;
-    else parent->last = task->before;
+    else task->owner->last = task->before;
     Diagnostic error = task->context.error;
 #ifndef QS_SIM_NATIVE_OUTCOMES
     if (task->words)
@@ -608,7 +651,7 @@ int rt_sim_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
     bool words = ((unsigned)layout & TASK_WORDS) != 0;
     bool typed = words && ((unsigned)layout & TASK_STATE);
-    return sim_spawn(s, handle, args, entry, (unsigned)layout & ~TASK_WORDS, (unsigned)limit, words, typed SIM_DEFAULT_OUTCOME);
+    return sim_spawn(s, handle, args, entry, (unsigned)layout & ~TASK_WORDS, (unsigned)limit, words, typed, true SIM_DEFAULT_OUTCOME);
 }
 
 int rt_sim_join(State *s, void *out, uint64_t *handle) {

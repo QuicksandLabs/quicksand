@@ -31,6 +31,7 @@ void rt_sim_native_point(State *, unsigned);
 void rt_sim_native_sleep(State *, unsigned, uint64_t);
 int rt_sim_open_native_outcomes(State *, Duty *, uint64_t, uint64_t, unsigned, const NativeDiagnosticScope *);
 int rt_sim_close_native_outcomes(State *, Duty *);
+int rt_sim_enter_native_outcomes(State *, Duty *, uint64_t, const NativeDiagnosticScope *);
 int rt_sim_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, const NativeDiagnosticEntry *, unsigned, unsigned);
 int rt_sim_await_native_outcome_raw(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *, unsigned);
 int rt_sim_spawn_native_words_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, unsigned);
@@ -42,6 +43,7 @@ int rt_sim_native_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t
 int rt_sim_native_join(State *, void *, uint64_t *);
 int rt_sim_open(State *s, Duty *node, uint64_t count, uint64_t schema, unsigned slot);
 int rt_sim_close(State *s, Duty *node);
+int rt_sim_enter(State *, Duty *, uint64_t);
 int rt_sim_spawn_raw(State *, uint64_t *, Value *, Entry, unsigned, unsigned);
 int rt_sim_await_raw(State *, Value *, uint64_t *);
 int rt_sim_spawn_words_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, unsigned);

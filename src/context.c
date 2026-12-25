@@ -930,13 +930,14 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     Binding *b = selected(s->context, SCHED_SLOT);
     if (!b) return;
     Binding *local = scope->bindings;
-    while (local && local != b) local = local->next;
+    while (local && local != b && !(b->simulated_threads && local->kind == SCHED_SLOT && !local->target))
+        local = local->next;
     if (!local) return;
-    Token *site = b->slot;
+    Token *site = local->slot;
     if (s->program->library) unsupported(site, "scheduler in a C library");
     if (restricted_task(s))
         error(site, "a scheduler cannot cross a scoped allocator, authority or work budget");
-    if (!count.type) count = constant(s, site, I32, b->simulated_threads ? b->simulated_threads : 1);
+    if (!count.type) count = constant(s, site, I32, local->simulated_threads ? local->simulated_threads : 1);
     if (count.known && (!count.bits || count.bits > THREAD_CORES))
         error(site, "scheduler threads must be between 1 and %u", THREAD_CORES);
     int slot = slots(s, site, 2);
@@ -951,7 +952,7 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     b->runtime |= stack != 0;
     Instruction *op = emit(s, site, SCHED_OPEN, slot, count.slot, slot + 1, stack);
     op->group = group;
-    if (b->simulated_threads) {
+    if (local->simulated_threads) {
         op->trial = allocate(sizeof(TrialSite));
         *op->trial = (TrialSite){.name = s->instance->function->name, .owner = s->instance, .type = U64,
                                  .action = DRAW_SCHEDULE, .dynamic = true};
