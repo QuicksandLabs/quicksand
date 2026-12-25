@@ -12690,14 +12690,15 @@ static bool take_group_range(TextOrigin *groups, int slots, int root, int first,
  * the moved generation must be its scheduled empty destruction.
  * No edge from outside the producer/call interval may jump past fresh
  * initialization, including re-entry after a successful move. */
-static bool private_owner_packet(Instance *i, Instruction *call, int slot) {
-    if (slot <= i->arguments || slot >= i->slots) return false;
+static Instruction *private_owner_packet(Instance *i, Instruction *call, int slot) {
+    if (slot <= i->arguments || slot >= i->slots) return NULL;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
         if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
     int root = text_origin_root(groups, slot);
     size_t producer = 0, call_at = 0, pc = 0;
+    Instruction *origin = NULL;
     for (Instruction *op = i->first; op; op = op->next) {
         ++pc;
         if (op->op == LABEL) op->target->position = pc;
@@ -12710,47 +12711,56 @@ static bool private_owner_packet(Instance *i, Instruction *call, int slot) {
         bool b = take_group_range(groups, i->slots, root, op->b, bn);
         bool c = take_group_range(groups, i->slots, root, op->c, cn);
         if (!dst && !a && !b && !c) continue;
-        if (b || c || op->pins || op->resource) return false;
+        if (b || c || op->pins || op->resource) return NULL;
         if (op == call) {
-            if (dst || !a || !producer || call_at) return false;
+            if (dst || !a || !producer || call_at) return NULL;
             for (int j = 0; j < instruction_input_slots(op); ++j)
-                if (op->a + j != slot && text_origin_root(groups, op->a + j) == root) return false;
+                if (op->a + j != slot && text_origin_root(groups, op->a + j) == root) return NULL;
             call_at = pc;
             continue;
         }
-        if (call_at) return false;
+        if (call_at) return NULL;
         bool fresh = unique_list_result_edge(op) ||
                      ((op->op == CLONE || op->op == NEW_LIST || op->native_fixed_owner ||
-                       (op->op == VIEW && op->slice_plan == SLICE_COPY)) &&
+                       (op->op == VIEW && !op->contract &&
+                        (op->slice_plan == SLICE_COPY ||
+                         (op->slice_plan == SLICE_LEGACY && !op->scratch &&
+                          !op->native_slice_result && !op->native_slice_argument_copy)))) &&
                       scalar_list_type(instruction_type(op->imm)));
         if (fresh && dst && !a) {
-            if (producer) return false;
+            if (producer) return NULL;
             producer = pc;
+            origin = op;
             continue;
         }
-        if (!producer) return false;
+        if (!producer) return NULL;
         if (cell_source_copy(op) && dst && a && packed_owner_transfer(op)) continue;
         if (list_preserving_mutation(op) && dst && !a) continue;
         if ((op->op == POP || op->op == REMOVE) && a && !dst &&
             scalar_list_type(instruction_type(op->imm))) continue;
         if (a && !dst && list_read_operation(op, op->a)) continue;
-        return false;
+        return NULL;
     }
-    if (!producer || !call_at) return false;
+    if (!producer || !call_at) return NULL;
     pc = 0;
     for (Instruction *op = i->first; op; op = op->next) {
         ++pc;
         if (op->target && op->op != LABEL &&
             op->target->position > producer && op->target->position <= call_at &&
-            (pc <= producer || pc >= call_at)) return false;
+            (pc <= producer || pc >= call_at)) return NULL;
     }
-    return true;
+    return origin;
 }
 
 void select_native_list_take_calls(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
         p->has_tasks || p->threaded || p->contexts || p->cpu_regions) return;
     enum { TAKE_SEEN = 1, TAKE_BLOCKED = 2 };
+    typedef struct TakeSlice {
+        struct TakeSlice *next;
+        Instruction *view;
+        Instance *caller, *callee;
+    } TakeSlice;
     bool any = false;
     for (Instance *i = p->instances; i; i = i->next) {
         uint64_t take = candidate_list_take_signature(p, i);
@@ -12762,6 +12772,7 @@ void select_native_list_take_calls(Program *p) {
     }
     if (!any) return;
     for (unsigned pass = 0; pass < 8; ++pass) {
+        TakeSlice *tentative = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (i->typed_list_take_arguments) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
@@ -12777,7 +12788,49 @@ void select_native_list_take_calls(Program *p) {
                 if (r->cleanup && r->cleanup->typed_list_take_arguments)
                     r->cleanup->compact_visit |= TAKE_BLOCKED;
             if (!inspect) continue;
+            // A range passed to a mutating parameter is an independent
+            // list under the slice rules. Choose its native snapshot
+            // at formation, but only provisionally: no plan survives
+            // rejection of any call edge of the taking instance.
+            TakeSlice *earlier = tentative;
+            for (Instruction *op = i->has_scalar_slices ? i->first : NULL; op; op = op->next) {
+                if (!list_take_edge(op)) continue;
+                Instance *callee = op->callee;
+                bool writes = false;
+                for (int j = 0; j < callee->function->count; ++j)
+                    if (typed_list_take_argument(callee, j))
+                        for (Instruction *body = callee->first; body; body = body->next)
+                            if ((body->dst == j + 1 || body->a == j + 1) &&
+                                (list_preserving_mutation(body) || body->op == POP || body->op == REMOVE))
+                                writes = true;
+                if (!writes) continue;
+                for (uint64_t bits = callee->typed_list_take_arguments; bits; bits &= bits - 1) {
+                    int slot = op->a + (int)__builtin_ctzll(bits);
+                    Instruction *view = private_owner_packet(i, op, slot);
+                    if (!view || view->op != VIEW || view->slice_plan != SLICE_LEGACY) continue;
+                    TakeSlice *plan = allocate(sizeof(*plan));
+                    *plan = (TakeSlice){.next = tentative, .view = view, .caller = i, .callee = callee};
+                    tentative = plan;
+                    view->slice_plan = SLICE_COPY;
+                }
+            }
             Storage *layout = unique_list_result_layout(i);
+            if (tentative != earlier) {
+                bool valid = layout != NULL;
+                // Check all selected ranges, including earlier plans,
+                // so a speculative copy cannot strand another span.
+                for (Instruction *op = i->first; op && valid; op = op->next) {
+                    if (op->op != VIEW || !op->slice_plan) continue;
+                    Storage source = layout[op->a], destination = layout[op->dst];
+                    valid = source.list_home && source.packed && !source.slice_home &&
+                            (source.unique_owner || source.borrowed_list) &&
+                            (op->slice_plan == SLICE_COPY ? unique_list_result_home(layout, op->dst) :
+                             destination.list_home && destination.borrowed_list);
+                }
+                if (!valid)
+                    for (TakeSlice *plan = tentative; plan != earlier; plan = plan->next)
+                        plan->callee->compact_visit |= TAKE_BLOCKED;
+            }
             if (i->typed_list_take_arguments) {
                 for (uint64_t bits = i->typed_list_take_arguments; bits; bits &= bits - 1)
                     if (!unique_list_result_home(layout, (int)__builtin_ctzll(bits) + 1))
@@ -12798,7 +12851,9 @@ void select_native_list_take_calls(Program *p) {
                     callee->compact_visit |= TAKE_BLOCKED;
                 for (uint64_t bits = callee->typed_list_take_arguments; bits; bits &= bits - 1) {
                     int slot = op->a + (int)__builtin_ctzll(bits);
-                    if (!unique_list_result_home(layout, slot) || !private_owner_packet(i, op, slot))
+                    Instruction *origin = private_owner_packet(i, op, slot);
+                    if (!unique_list_result_home(layout, slot) || !origin ||
+                        (origin->op == VIEW && origin->slice_plan != SLICE_COPY))
                         callee->compact_visit |= TAKE_BLOCKED;
                 }
                 if (callee->typed_list_result && op->dst && !unique_list_result_home(layout, op->dst))
@@ -12812,6 +12867,13 @@ void select_native_list_take_calls(Program *p) {
             i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = false;
             i->typed_list_arguments = i->typed_list_take_arguments = 0;
             changed = true;
+        }
+        for (TakeSlice *plan = tentative; plan; plan = plan->next) {
+            if (changed) plan->view->slice_plan = SLICE_LEGACY;
+            else {
+                plan->view->reasons |= 1u << E_MEMORY;
+                plan->caller->reason_mask |= plan->view->reasons & ~plan->view->handled;
+            }
         }
         if (!changed) return;
     }

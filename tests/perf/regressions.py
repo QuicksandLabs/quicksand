@@ -66,6 +66,22 @@ int64 total=0
 for i in 1..n { total+=measure(values,i) }
 print(total)
 """, f"{loops*(loops+1)//2+35*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-mutating-slice-parameter": Case("""
+noinline edit(list(int) xs,int n) {
+    xs[0]=n
+    xs.append(n+1)
+    return xs
+}
+noinline iteration(int i) {
+    a=[i,i+1,i+2,i+3]
+    b=edit(a[1:3],i+4)
+    return a[0]+b[0]+b[-1]+b.len()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=iteration(i) }
+print(total)
+""", f"{3*loops*(loops+1)//2+12*loops}\n".encode(), f"{loops}\n".encode()),
         "native-last-use-list-parameter": Case("""
 noinline edit(list(int) xs,int n) {
     xs[0]=n

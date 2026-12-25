@@ -6458,3 +6458,69 @@ print(edit([4,5],7))
             report=self.command("lower").stdout
             self.assertEqual(report,self.command("lower","--no-cache").stdout)
             self.assertEqual(report.count(b"private native list argument transfer"),0 if live else 2)
+
+    def test_mutating_scalar_slice_argument_gets_native_independent_owner(self):
+        self.source("""
+scan(list(int) xs, int needle) {
+    print(xs.index(needle) ?? -1, xs.count(needle), needle in xs, needle not in xs)
+    xs.append(0)
+}
+run(int n) {
+    values = [1, 99, 2, 99, 2, 99, 3]
+    scan(values[1:], 2)
+    scan(values[1:], 4)
+}
+run(2)
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"1 2 true false\n-1 0 false true\n")
+            report=self.command("lower",*flags).stdout
+            self.assertEqual(report.count(b"private native list argument transfer"),2)
+            self.assertIn(b"16-byte statically selected independent scalar snapshot",report)
+            self.assertIn(b"move dead scalar owner into independent range, no allocation",report)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_snapshot_unique_span>",b"<rt_take_unique_range>"):
+                self.assertIn(helper,listing)
+            for helper in (b"<rt_view_words>",b"<rt_copy_packed>",b"<rt_set_packed>",b"<rt_push_packed>",b"<rt_enter>"):
+                self.assertNotIn(helper,listing)
+
+    def test_mutating_slice_argument_mode_rolls_back_for_live_named_source(self):
+        source="""
+noinline edit(list(int) xs,int replacement) {
+    xs[0]=replacement
+    xs.append(replacement+1)
+    return xs
+}
+a=[1,2,3,4,5]
+b=edit(a[1:4],99)
+print(a,b)
+c=edit(a[2:],7)
+print(c)
+"""
+        fallback=source.replace("c=edit(a[2:],7)","c=edit(a,7)").replace("print(c)","print(a,c)")
+        for text in (source,fallback,source):
+            self.source(text)
+            native=text==source
+            expected=b"[1, 2, 3, 4, 5] [99, 3, 4, 100]\n"+(b"[7, 4, 5, 8]\n" if native else b"[1, 2, 3, 4, 5] [7, 2, 3, 4, 5, 8]\n")
+            self.assertEqual(self.command("run").stdout,expected)
+            report=self.command("lower").stdout
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            self.assertEqual(report.count(b"private native list argument transfer"),2 if native else 0)
+
+    def test_inferred_mutating_slice_copy_fails_before_entering_callee(self):
+        self.source("""
+noinline edit(list(int) xs) {
+    print("entered")
+    xs[0]=99
+    return xs
+}
+noinline sample() heap(32) {
+    a=[1,2,3,4,5]
+    b=edit(a[1:3])
+    return a[1]+b[0]
+}
+match sample() { ok(v)=>print(v) err(e)=>print(e) }
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\n")
+        self.assertIn(b"private native list argument transfer",self.command("lower").stdout)

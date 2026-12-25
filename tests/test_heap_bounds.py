@@ -302,3 +302,23 @@ print(repeated())
         self.assertIn(b"heap: at most 32 bytes",self.command("bounds").stdout)
         self.reject(source.replace("heap(32, static)","heap(31, static)"),
                     "heap bound of 32 bytes in 'repeated' exceeds heap(31, static)")
+
+    def test_mutating_slice_parameter_charges_copy_at_formation_not_in_callee(self):
+        source="""
+noinline edit(list(int) xs) heap(0, static) {
+    xs[0]=99
+    return xs
+}
+noinline probe() heap(48, static) {
+    a=[1,2,3,4,5]
+    b=edit(a[1:3])
+    return a[1]+b[0]
+}
+print(probe())
+"""
+        self.output(source,"101\n")
+        report=self.command("bounds").stdout
+        self.assertIn(b"heap: at most 48 bytes",report)
+        self.assertIn(b"static heap ceiling: 0 bytes",report)
+        self.reject(source.replace("heap(48, static)","heap(47, static)"),
+                    "heap bound of 48 bytes in 'probe' exceeds heap(47, static)")
