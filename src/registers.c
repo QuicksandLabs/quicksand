@@ -1838,7 +1838,7 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
                     return false;
             continue;
         }
-        if (a && !b && op->op==VIEW && (op->native_slice_result || op->native_slice_argument_copy) && op->slice_plan==SLICE_COPY &&
+        if (a && !b && op->op==VIEW && (op->native_slice_result || op->native_slice_argument_copy || op->native_outcome_list_owner) && op->slice_plan==SLICE_COPY &&
             instruction_input_slots(op)==1 && scalar_list_type(instruction_type(op->imm))) continue;
         if (a && !b && op->op == CLONE && op->dst > i->arguments && !op->c &&
             instruction_input_slots(op) == 1 && scalar_list_type((Type)op->imm)) {
@@ -9191,7 +9191,8 @@ static void forward_scalar_slice_aliases(Instance *fn, size_t budget) {
 static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget, bool scalar_pins, bool fixed_owner,
                                 bool stream_owners) {
     if (slices_only)
-        for (Instruction *op = fn->first; op; op = op->next) op->native_fixed_owner = false;
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (!op->native_outcome_list_owner) op->native_fixed_owner = false;
     bool found = false, row_cells = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (slices_only) {
@@ -9681,6 +9682,10 @@ static void clear_snapshot_plan(Instance *i) {
     unsigned kept = 0;
     bool removed = false;
     for (Instruction *op = i->first; op; op = op->next) {
+        if (op->native_outcome_list_owner) {
+            kept |= op->reasons & ~op->handled;
+            continue;
+        }
         if (op->slice_plan == SLICE_COPY) {
             removed |= (op->reasons & (1u << E_MEMORY)) != 0;
             op->reasons &= ~(1u << E_MEMORY);
@@ -9738,6 +9743,12 @@ void select_native_cells(Program *p) {
                 i->reason_mask |= op->reasons & ~op->handled;
             }
     }
+    for (Instance *i=p->instances;i;i=i->next)
+        for (Instruction *op=i->first;op;op=op->next)
+            if (op->native_outcome_list_owner) {
+                if (op->op==VIEW) op->slice_plan=SLICE_COPY;
+                else if (op->op==ARRAY_STORAGE) op->native_fixed_owner=true;
+            }
     if (aggregate_pointers) select_native_row_slices(p);
 }
 
@@ -9746,7 +9757,7 @@ bool reject_unproved_scalar_slice_results(Program *p) {
     for (Instance *i=p->instances;i;i=i->next) {
         bool fail=false, sources=false, argument_copies=false, product_copies=false, fixed_owners=false;
         for (Instruction *op=i->first;op;op=op->next) {
-            fixed_owners |= op->native_fixed_owner;
+            fixed_owners |= op->native_fixed_owner && !op->native_outcome_list_owner;
             if (op->native_slice_result) {
                 if (i->typed_product_lists) product_copies=true;
                 if ((!i->typed_product_lists && (!i->typed_list_result || !i->typed_list_unique_result)) ||
@@ -9764,7 +9775,7 @@ bool reject_unproved_scalar_slice_results(Program *p) {
         if ((argument_copies || product_copies || fixed_owners) && !fail) {
             Storage *layout=unique_list_result_layout(i);
             for (Instruction *op=i->first;op;op=op->next)
-                if ((op->native_fixed_owner || op->native_slice_argument_copy ||
+                if (((op->native_fixed_owner && !op->native_outcome_list_owner) || op->native_slice_argument_copy ||
                     (product_copies && op->native_slice_result)) &&
                     !unique_list_result_home(layout,op->dst)) fail=true;
             if (fixed_owners && !fail) {
@@ -18880,7 +18891,8 @@ static void outcome_list_homes(Instance *i) {
     }
     TextOrigin *dependencies = NULL;
     for (Instruction *op = i->first; op; op = op->next)
-        if ((op->op == CLONE && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c &&
+        if ((((op->op == CLONE && !op->b) || (op->op == VIEW && !op->contract && op->b)) &&
+             native_outcome_scalar_list(instruction_type(op->imm)) && !op->c &&
              !(borrowed && text_origin_marked(borrowed, op->a))) || packed_comparison(op)) {
             if (!dependencies) {
                 dependencies = allocate((size_t)i->slots * sizeof(*dependencies));
@@ -18957,6 +18969,23 @@ static void outcome_list_homes(Instance *i) {
         bool source_width = a && width && widths[text_origin_root(groups, op->a)] == width;
         if (!dst && a && b && !c && source_width && packed_comparison(op) &&
             widths[text_origin_root(groups, op->b)] == width) continue;
+        // Escaping contiguous ranges require an independent allocation.
+        // The source must be either a proven local native owner or a
+        // parameter whose native read-only ABI is validated separately.
+        if (op->op == VIEW && dst_width && !b && !c && !op->contract &&
+            (source_width || (!a && borrowed && text_origin_marked(borrowed, op->a)))) {
+            op->native_outcome_list_owner = true;
+            op->slice_plan = SLICE_COPY;
+            op->reasons |= 1u << E_MEMORY;
+            i->reason_mask |= op->reasons & ~op->handled;
+            groups[op->dst].defined = true;
+            continue;
+        }
+        if (dst_width && !a && !b && !c && heap_fixed_scalar(op)) {
+            op->native_outcome_list_owner = op->native_fixed_owner = true;
+            groups[op->dst].defined = true;
+            continue;
+        }
         if (op->op == CLONE && dst_width && !a && !b && !c && borrowed &&
             text_origin_marked(borrowed, op->a)) {
             groups[op->dst].defined = true;
@@ -19301,8 +19330,9 @@ void assign_storage(Instance *fn, Program *program) {
             }
         }
         int source = nested_list_store_operand(op);
-        if (op->op == CLONE && fn->outcome_list_slots && fn->outcome_list_slots[op->dst] &&
-            native_outcome_scalar_list((Type)op->imm)) {
+        if (((op->op == CLONE && fn->outcome_list_slots && fn->outcome_list_slots[op->dst]) ||
+             (op->op == VIEW && op->native_outcome_list_owner)) &&
+            native_outcome_scalar_list(instruction_type(op->imm))) {
             Storage span = fn->storage[op->a];
             if (!span.packed || !span.list_home || span.slice_home ||
                 !(span.unique_owner || span.borrowed_list || span.fixed_array))

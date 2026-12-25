@@ -468,6 +468,7 @@ struct Instruction {
     uint64_t outcome_local_loans; // compile-time borrowed fields of a locally caught FAIL
     bool native_static_reason; /* closed immortal diagnostic header */
     bool native_text_last_use; /* nonadjacent native ownership move after sole-use proof */
+    bool native_outcome_list_owner;
     bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed, native_thread_whole_span;
     union {
         int region_boundary;

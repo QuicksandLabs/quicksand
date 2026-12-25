@@ -2,6 +2,64 @@ from test_outcome_text import OutcomeCase
 
 
 class OutcomeList(OutcomeCase):
+    def test_escaping_scalar_ranges_and_fixed_arrays_use_native_owners(self):
+        source = """struct Bad { list(int) a; list(int) b }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(int) xs, int n) heap(4096) {
+    int four[4] = [n, 20, 30, 40]
+    if n > 3 { err(Bad(xs[1:], four)) }
+    return n
+}
+n = read_int(stdin)
+small = [1, 2, n]
+large = [1, 2]
+for j in 0..5000 { large.append(j) }
+for r in 0..2 {
+    match check(small, n) {
+        ok(v) => print("ok", v)
+        err(Bad b) => { small[1] = 50; print(b.a, b.b) }
+        err(e) => print(e)
+    }
+    match check(large, n) {
+        ok(v) => print("ok", v)
+        err(Bad b) => print(b.a.len())
+        err(e) => print(e)
+    }
+}
+"""
+        self.source(source)
+        self.outputs({1: "ok 1\nok 1\n" * 3,
+                      7: "[2, 7] [7, 20, 30, 40]\nOutOfMemory\n" +
+                         "[50, 7] [7, 20, 30, 40]\nOutOfMemory\n" * 2})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_snapshot_unique_span:", listing)
+        self.assertIn(b"\nrt_array_unique_packed:", listing)
+        self.assertNotIn(b"\nrt_view_words:", listing)
+        self.assertNotIn(b"\nrt_clone:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.identical_builds()
+        self.source(source.replace("Bad | OutOfMemory", "Bad"))
+        rejected = self.command("check", status=1)
+        self.assertIn(b"undeclared error type OutOfMemory", rejected.stderr)
+
+    def test_escaping_native_range_coverage_preserves_nominal_failure(self):
+        self.source("""struct Bad { list(int) a; list(int) b }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(int) xs, int n) {
+    int four[4] = [n, 20, 30, 40]
+    if n > 3 { err(Bad(xs[1:], four)) }
+    return n
+}
+test "native scalar outcome range" {
+    xs = [1,2,7]
+    match check(xs,7) {
+        ok(_) => assert(false)
+        err(Bad b) => { xs[1] = 50; assert(b.a[0] == 2); assert(b.b[0] == 7) }
+        _ => assert(false)
+    }
+}
+""")
+        self.assertIn(b"PASS native scalar outcome range", self.command("test").stdout)
+        self.assertIn(b"err.Bad 1 exercised", self.command("cover").stdout)
+
     def test_empty_lists_stay_usable(self):
         self.source("""struct Part { int id; str name }
 struct Bad { list(Part) parts; list(int) xs; list(str) ts; int n }

@@ -3861,7 +3861,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == VIEW && op->slice_plan) {
         Storage destination = e->function->storage[op->dst];
-        if (e->coverage || (op->slice_plan == SLICE_BORROW ? !destination.borrowed_list :
+        if ((e->coverage && !op->native_outcome_list_owner) || (op->slice_plan == SLICE_BORROW ? !destination.borrowed_list :
             !destination.list_home || !destination.unique_owner))
             fatal("static scalar snapshot escaped its native layout");
         unsigned width = element_bytes(element(instruction_type(op->imm)));
