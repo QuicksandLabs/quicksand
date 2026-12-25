@@ -124,6 +124,42 @@ static void self_grow_owner(void) {
     assert(objects[0]->references==17 && objects[1]->references==18);
 }
 
+/* The caller acquires the callee's header once. The independent
+ * clone may fail before publication; a subsequent growth may fail after
+ * publication. A scalar read-only call uses a borrowed copy of the
+ * header word, never a second owner. Exercise actual native moves and
+ * destruction; allocation success is abstracted and the concrete
+ * machine-register save/restore is covered by generated pin tests. */
+static void returned_owner_and_clone(void) {
+    _Alignas(Allocation) unsigned char storage[2][sizeof(Allocation) + 16] = {{0}};
+    for (unsigned j=0;j<2;++j) {
+        objects[j]=(Allocation *)(void *)storage[j];
+        objects[j]->references=31+j;
+        reclaimed[j]=0;
+    }
+    bool returned=(nondet_unsigned()&1)!=0;
+    bool cloned=returned && (nondet_unsigned()&1)!=0;
+    bool grew=cloned && (nondet_unsigned()&1)!=0;
+    unsigned char *callee=objects[0]->data,*caller=NULL,*copy=NULL;
+    if (returned) rt_move_unique_whole_text(&caller,&callee);
+    rt_drop_unique_whole_text(&callee);
+    assert(!callee && reclaimed[0]==!returned);
+    if (cloned) {
+        unsigned char *fresh=objects[1]->data;
+        rt_move_unique_whole_text(&copy,&fresh);
+        assert(!fresh && caller!=copy);
+    }
+    if (grew) {
+        const unsigned char *borrow=caller;
+        assert(borrow==objects[0]->data && copy==objects[1]->data);
+        assert(!reclaimed[0] && !reclaimed[1]);
+    }
+    rt_drop_unique_whole_text(&caller);
+    rt_drop_unique_whole_text(&copy);
+    assert(!caller && !copy && reclaimed[0]==1 && reclaimed[1]==cloned);
+    assert(objects[0]->references==31 && objects[1]->references==32);
+}
+
 int main(void) {
-    deferred_rebind(); repeated_join_loan(); delayed_view_observation(); self_grow_owner(); return 0;
+    deferred_rebind(); repeated_join_loan(); delayed_view_observation(); self_grow_owner(); returned_owner_and_clone(); return 0;
 }

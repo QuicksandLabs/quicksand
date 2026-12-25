@@ -161,6 +161,145 @@ print(check(12), check(-12))
         self.assertIn(b"<rt_snapshot_unique_span>",listing)
         self.assertNotIn(b"<rt_view_packed>",listing)
 
+    def test_unique_whole_text_calls_and_copies_under_scalar_pins(self):
+        program = """
+noinline make(str a,str b) {return a+":"+b}
+noinline relay(str a,str b) {return make(a,b)}
+noinline inspect(str value) {return value.len()}
+"""
+        # Every allocatable pin, including caller-saved argument registers
+        # and registers used by full native frame setup and teardown.
+        names = ("arg0", "arg4", "arg5", "temp0", "temp1", "ebp",
+                 "ebx", "saved1", "saved2", "saved3", "saved4")
+        for index, name in enumerate(names):
+            program += f"""
+noinline work{index}(int n) {{
+    {name} int keep=n
+    text=relay("ab","cd")
+    saved=copy(text)
+    text+="!"
+    print(text,saved,inspect(text),keep,sep="|")
+    release keep
+    return keep
+}}
+print(work{index}({index+23}))
+"""
+        self.source(program)
+        expected = "".join(f"ab:cd!|ab:cd|6|{i+23}\n{i+23}\n" for i in range(len(names))).encode()
+        for target in ("--target=v1", "--target=v3"):
+            self.assertEqual(self.command("run", target).stdout, expected)
+            report = self.command("lower", target).stdout
+            self.assertIn(b"whole-text result, statically unique result owner", report)
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for helper in (b"<rt_move_unique_whole_text>", b"<rt_unique_clone_native_text>",
+                           b"<rt_unique_extend_whole>", b"<rt_drop_unique_whole_text>"):
+                self.assertIn(helper, asm)
+            for helper in (b"<rt_copy_whole_text>", b"<rt_move_whole_text>", b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper, asm)
+            cold = (self.work / "main").read_bytes()
+            self.command("build", target)
+            self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_pinned_unique_string_owners_on_clone_and_growth_failure(self):
+        self.source("""
+noinline join(str a,str b) {return a+b}
+noinline work(bool big) {
+    temp0 int keep=23
+    saved3 int other=91
+    text=join("abcd","efgh")
+    saved=copy(text)
+    if big {text+="abcdefghijklmnopqrstuvwxyz0123456789"} else {text+="!"}
+    print(text,saved,keep,other,sep="|")
+    return keep+other
+}
+small() heap(32) {
+    match work(false) {ok(v)=>print(v);err(e)=>print(e)}
+}
+large() heap(64) {
+    match work(true) {ok(v)=>print(v);err(e)=>print(e)}
+    match work(false) {ok(v)=>print(v);err(e)=>print(e)}
+}
+small()
+large()
+""")
+        self.assertEqual(self.command("run").stdout,
+                         b"OutOfMemory\nOutOfMemory\nabcdefgh!|abcdefgh|23|91\n114\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"<rt_unique_clone_native_text>", b"<rt_unique_extend_whole>",
+                       b"<rt_drop_unique_whole_text>"):
+            self.assertIn(helper, asm)
+        for helper in (b"<rt_copy_whole_text>", b"<rt_move_whole_text>", b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper, asm)
+
+    def test_wide_unique_whole_text_calls_under_scalar_pins(self):
+        self.source("""
+noinline join(utf16 a,utf16 b) {return a+b}
+noinline relay(utf16 a,utf16 b) {return join(a,b)}
+noinline inspect(utf16 value) {return value.len()}
+noinline work(int n) {
+    temp1 int keep=n
+    text=relay(utf16("α"),utf16("𐐨"))
+    saved=copy(text)
+    text+=utf16("!")
+    print(text,saved,inspect(text),keep,sep="|")
+    return keep
+}
+print(work(23))
+""")
+        self.assertEqual(self.command("run").stdout, "α𐐨!|α𐐨|4|23\n23\n".encode())
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"<rt_unique_clone_native_text16>", b"<rt_unique_extend_whole16>",
+                       b"<rt_move_unique_whole_text>", b"<rt_drop_unique_whole_text>"):
+            self.assertIn(helper, asm)
+        for helper in (b"<rt_copy_whole_text>", b"<rt_move_whole_text>", b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper, asm)
+
+    def test_whole_text_alias_does_not_cross_unproved_pin_extent(self):
+        self.output("""
+noinline join(str a,str b) {return a+b}
+noinline inspect(str text) {return text.len()}
+noinline work(int n) {
+    temp0 int first=n
+    x=join("a","bc")
+    y=x
+    print(first,inspect(x))
+    release first
+    temp0 int second=n+1
+    print(inspect(y),second)
+    print(y,x)
+    release second
+    return first+second
+}
+print(work(7))
+""", "7 3\n3 8\nabc abc\n15\n")
+
+    def test_pinned_callees_forward_unique_whole_header(self):
+        self.source("""
+noinline make(str a,str b,int seed) {
+    temp1 int val=seed
+    text=a+b
+    text+=str(val)
+    return text
+}
+noinline relay(str a,str b,int seed) {
+    temp0 int saved=seed+1
+    return make(a,b,saved)
+}
+noinline work(int n) {
+    saved3 int marker=n*2
+    text=relay("a","b",n)
+    print(text,marker)
+}
+work(23)
+""")
+        self.assertEqual(self.command("run").stdout,b"ab24 46\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"statically unique result owner"),2)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_move_unique_whole_text>",asm)
+        for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
+
     def test_scopes_latches_and_nested_inline(self):
         self.output("""
 inline item(int x) {

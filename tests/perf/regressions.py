@@ -2407,6 +2407,22 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{(loops//32)*1024+(loops%32)*((loops%32)+2)} 64\n".encode()),
+        "native-pinned-whole-text-call": Case("""
+noinline join(str a,str b) {return a+b}
+noinline relay(str a,str b) {return join(a,b)}
+noinline work(int i) {
+    temp0 int keep=i
+    saved3 int other=i%7
+    text=relay("alpha","beta")
+    saved=copy(text)
+    text+="!"
+    return text.len()+saved.len()+keep+other
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(19+i+i%7 for i in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-pinned-scalar-snapshot-growth": Case(f"""
 scan(int n) {{
     values=[i for i in 1..64]

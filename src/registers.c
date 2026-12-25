@@ -8526,12 +8526,22 @@ static bool local_packed_owner(Storage slot) {
     return slot.list_home && !slot.borrowed_list && !slot.slice_home && slot.packed && !native_table_home(slot) && !native_nested_list_home(slot);
 }
 
-static bool packed_owner_transfer(Instruction *op) {
+static bool owner_transfer_shape(Instruction *op, bool text_pins) {
     Instruction *drop = op->next;
     return op->a == op->dst || (!op->native && drop && drop->op == DROP && drop->dst == op->a &&
            op->profile == drop->profile && !op->target && !drop->target && !op->reasons && !drop->reasons &&
            !op->inactive && !drop->inactive && owned_type(op->imm) &&
-           ((!op->pins && !drop->pins) || (scalar_list_type((Type)op->imm) && op->pins==drop->pins)));
+           ((!op->pins && !drop->pins) || ((scalar_list_type((Type)op->imm) || (text_pins && string((Type)op->imm))) && op->pins==drop->pins)));
+}
+
+static bool packed_owner_transfer(Instruction *op) {
+    return owner_transfer_shape(op, false);
+}
+
+/* Native whole-header moves preserve scalar register bindings, just as
+ * packed-list moves do. Do not extend this to generic Value copies. */
+static bool whole_owner_transfer(Instruction *op) {
+    return owner_transfer_shape(op, true);
 }
 
 /* Native element addresses are a closed representation choice. At this
@@ -13397,10 +13407,18 @@ static bool table_loan_live(const TableLoanMember *members, int slot, size_t pc)
  * incoming jumps past formation, and keep the owner live through the
  * last borrowed use. No alias packet is required at execution time. */
 static bool native_loan_read_call(Instruction *op, int slot, bool text) {
-    if (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op) ||
+    if (!direct_argument_edge(op) || (!text && op->pins) || op->resource || inline_call(op) ||
         slot < op->a || slot - op->a >= op->callee->arguments) return false;
     if (!text) return typed_table_argument(op->callee, slot - op->a);
     Instance *callee = op->callee;
+    if (typed_text_take_argument(callee, slot - op->a)) return false;
+    // A pinned scalar call uses the frame ABI and restores the exact pin
+    // mask. Restrict these newly admitted edges to nonescaping results;
+    // native_owner_read_loan independently checks unchanged pin extents.
+    if (op->pins)
+        return typed_text_argument(callee, slot - op->a) &&
+               (abi_scalar(callee->result) || callee->result == VOID || callee->result == NEVER);
+
     // The native result-span graph independently proved that this exact
     // packet remains live through every returned-view use. A borrowed
     // whole-header alias can therefore use that same closed packet loan;
@@ -13477,11 +13495,14 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                                    TableLoanIndex *index, size_t *budget, bool allow_defer) {
     int source = copy->a, alias = copy->dst;
     bool text = string((Type)copy->imm);
+    // Pins protect independent scalar cells. Moving a loan endpoint
+    // is safe only within one unchanged physical-register binding.
+    bool scalar_pins = text && fn->pin_slots;
     bool packed = scalar_list_type((Type)copy->imm);
     bool parameter = !text && !packed && source <= fn->arguments && typed_table_argument(fn, source - 1);
     if ((!parameter && (source <= fn->arguments || loans[source])) ||
         alias <= fn->arguments || alias == source ||
-        copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive) return false;
+        copy->target || copy->reasons || (copy->pins && !scalar_pins) || copy->resource || copy->inactive) return false;
     size_t slots = (size_t)fn->slots;
     size_t pc = 0, root_drop = 0;
     if (index->copies > 1) {
@@ -13554,19 +13575,19 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
         if (peer_open && op->op == COPY && op->a == source && pc >= root_drop) {
             size_t sibling_end = table_peer_end(fn, index, op->dst, 0);
             sibling = sibling_end && sibling_end < barrier;
-            if (!sibling && packed_owner_transfer(op)) peer_open = false;
+            if (!sibling && owner_transfer_shape(op, text)) peer_open = false;
         }
         if (op->op == COPY && op->a && op->dst != op->a &&
             (members[op->a].definition || (op->a == source && (pc < root_drop || sibling)))) {
             if (op->dst <= fn->arguments || op->dst == source || loans[op->dst] ||
                 members[op->dst].definition || op->imm != copy->imm || op->target ||
-                op->reasons || op->pins || op->resource || op->inactive) return false;
+                op->reasons || op->pins != copy->pins || op->resource || op->inactive) return false;
             members[op->dst] = (TableLoanMember){.definition = op, .born = pc};
             ids[count++] = op->dst;
         }
         if (op->op == DROP && op->dst && members[op->dst].definition) {
             TableLoanMember *member = members + op->dst;
-            if (op->target || op->reasons || op->pins || op->inactive) return false;
+            if (op->target || op->reasons || op->pins != copy->pins || op->inactive) return false;
             // A fallible expression may emit DROP on alternative edges.
             // The borrowed slot owns nothing on any edge. Its lexical
             // envelope includes all those endpoints, and the source
@@ -13683,7 +13704,7 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
             }
         }
         if (!inside) continue;
-        if (op->pins || op->resource || op->tail || op->op == PIN || op->op == UNPIN ||
+        if (op->pins != copy->pins || op->resource || op->tail || op->op == PIN || op->op == UNPIN ||
             inline_call(op) || (op->op == LABEL && loop_directive(op->target)) ||
             op->op == POINTER_SET || (op->callee && op->callee->pointers && op->callee->pointers->writes))
             return false;
@@ -13707,7 +13728,7 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
         }
         if (op->op == DROP && op->dst == source && !end.source_drop &&
             !op->target && !op->reasons && !op->inactive && op->profile == copy->profile &&
-            !(previous && previous->op == COPY && previous->a == source && packed_owner_transfer(previous) &&
+            !(previous && previous->op == COPY && previous->a == source && owner_transfer_shape(previous, text) &&
               members[previous->dst].definition != previous)) {
             end.source_drop = op;
             source_drop_pc = pc;
@@ -13738,7 +13759,7 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
         }
         if (writes || failure_move || (op->op == TABLE_REMOVE && op->a == source) ||
             (text && (repeat_last_use_shape(op) || validation_last_use_shape(op)) && op->a == source) ||
-            (op->op == COPY && op->a == source && packed_owner_transfer(op) &&
+            (op->op == COPY && op->a == source && owner_transfer_shape(op, text) &&
              members[op->dst].definition != op)) return false;
         if (end.source_drop && (op->a == source || op->b == source || op->c == source)) return false;
     }
@@ -13774,6 +13795,10 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
 static void unique_whole_text_homes(Instance *fn, size_t budget) {
     if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
         native_frame(fn) != FULL_FRAME) return;
+    // Explicit pins are scalar-only; no header owner may occupy one.
+    if (fn->pin_slots)
+        for (unsigned j = 0; j < PIN_COUNT; ++j)
+            if (fn->pin_slots[j] && local_whole_owner(fn, fn->pin_slots[j])) return;
     bool any = false;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) any |= local_whole_owner(fn, j);
     if (!any) return;
@@ -13786,9 +13811,9 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
         if (op->op == COPY && string((Type)op->imm)) {
             ++index.copies;
             needs_loans |= local_whole_owner(fn, op->a) && local_whole_owner(fn, op->dst) &&
-                           !packed_owner_transfer(op);
+                           !whole_owner_transfer(op);
         }
-        if (op->pins || op->resource || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+        if ((op->pins && !fn->pin_slots) || op->resource || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES) return;
     }
     bool *loans = needs_loans ? allocate((size_t)fn->slots * sizeof(*loans)) : NULL;
@@ -13812,7 +13837,7 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
             fn->storage[op->dst].text_home == TEXT_HOME_BORROWED_HEADER) continue;
         if (op->op == COPY && a && dst && string((Type)op->imm)) {
             groups[op->dst].defined = true;
-            if (!packed_owner_transfer(op) && (!loans ||
+            if (!whole_owner_transfer(op) && (!loans ||
                 (!loans[op->dst] && !native_owner_read_loan(fn, op, loans, anchors, ends,
                     instructions, pc, &index, &budget, false)))) groups[op->dst].blocked = true;
             continue;
@@ -14774,7 +14799,7 @@ bool native_unique_text_result_candidates(Program *p) {
 
 static bool unique_text_result_edge(Instruction *op) {
     return direct_argument_edge(op) && op->callee->typed_text_unique_result &&
-           !op->pins && !op->resource && !inline_call(op);
+           !op->resource && !inline_call(op);
 }
 
 struct WholeTextLoanPlan {
@@ -14794,7 +14819,7 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
         ++instructions;
         if (op->target && op->op != LABEL) ++index.branches;
         if (op->op == COPY && string((Type)op->imm)) ++index.copies;
-        if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN ||
+        if ((op->pins && !i->pin_slots) || op->tail || inline_call(op) ||
             ((!native_frame_input || i->typed_text_unique_result) && (op->resource || op->op == ACQUIRE ||
             op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == SCHED_OPEN ||
             op->op == GROUP_ENTER || op->op == OPEN_NODES)) ||
@@ -14837,7 +14862,7 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
         if (!dst && !a && !b && !c) continue;
         if (op->op == COPY && a && dst && !b && !c && string((Type)op->imm)) {
             groups[op->dst].defined = true;
-            if (!loans[op->dst] && !packed_owner_transfer(op) &&
+            if (!loans[op->dst] && !whole_owner_transfer(op) &&
                 !native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget, true))
                 fixed_block_range(groups, i->slots, op->dst, output);
             continue;
@@ -14859,6 +14884,9 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
             groups[op->dst].defined = true;
             continue;
         }
+        // Independent explicit clones read an owned header without
+        // making the new generation part of the returned owner's group.
+        if (!dst && a && !b && !c && text_clone_shape(op)) continue;
         if (whole_text_read(i, op) && !dst) continue;
         if (a && !dst && !b && !c && borrowed_views && text_view_shape(op) &&
             borrowed_views[op->dst]) continue;
@@ -14886,6 +14914,9 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
     text_origin_finish(groups, i->slots);
     for (int j = 1; j < i->slots; ++j)
         if (j <= i->arguments || kinds[j] != 2) groups[text_origin_root(groups, j)].blocked = true;
+    if (i->pin_slots)
+        for (unsigned j = 0; j < PIN_COUNT; ++j)
+            if (i->pin_slots[j] && text_origin_marked(groups, i->pin_slots[j])) return NULL;
     bool borrowed = false;
     for (int j = i->arguments + 1; j < i->slots; ++j) {
         if (!anchors[j] || !text_origin_whole(groups, j)) anchors[j] = 0;
