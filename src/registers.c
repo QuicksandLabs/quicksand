@@ -4208,8 +4208,8 @@ static bool plan_text_owner_drop(Instance *fn, int owner, const MultiTextLoan *l
         // Through a loop, a live list keeps the source borrowed even on
         // the final backedge. Do not delay ownership through early list
         // destruction; only a direct alias transfer preserves its loan.
-        if (endpoint > loan->last && drop && op->op == DROP && fn->storage[op->dst].view_list_home &&
-            pieces && pieces[op->dst] &&
+        if (endpoint > loan->last && drop && op->op == DROP && pieces && pieces[op->dst] &&
+            fn->storage[op->dst].view_list_home &&
             (!previous || !view_list_copy(fn, previous) || previous->a != op->dst ||
              previous->dst == op->dst || pieces[previous->dst] != pieces[op->dst])) return false;
         bool writes = op->dst && op->dst <= owner && owner - op->dst < instruction_output_slots(op);
@@ -7317,6 +7317,8 @@ static bool scalar_alias_read(Instruction *op, int slot) {
     if (op->op == INVOKE && op->callee && !op->dispatch && op->a && op->a <= slot &&
         slot-op->a < call_inputs(op)) return typed_list_argument(op->callee,slot-op->a);
     if (packed_search_list(op) == slot || (packed_reduction(op) && op->a == slot)) return true;
+    if (packed_comparison(op) && scalar_list_type(instruction_type(op->imm)) &&
+        (op->a == slot || op->b == slot)) return true;
     if (op->a != slot) return false;
     switch (op->op) {
     case LENGTH: case GET: case CHECK_INDEX: case PREFETCH:
@@ -7662,7 +7664,10 @@ static void refine_scalar_slice_loans(Instance *fn, TextOrigin *groups, CellSlic
     bool *aliases=allocate(n), *tree=allocate(n);
     int *definitions=allocate(n*sizeof(*definitions)), *formations=allocate(n*sizeof(*formations));
     bool *other_owner=allocate(n);
+    bool straight=true;
     for (Instruction *op=fn->first; op; op=op->next) {
+        if (op->target || op->op==LABEL || op->op==JUMP || op->op==IF_COMPARE ||
+            op->op==IF_TRUE || op->op==IF_FALSE || op->op==IF_TAG || op->op==IF_REASON) straight=false;
         if (op->op==DROP || op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
         int output=instruction_output_slots(op);
         for (int j=op->dst; j && j<fn->slots && j-op->dst<output; ++j) ++definitions[j];
@@ -7718,7 +7723,9 @@ static void refine_scalar_slice_loans(Instance *fn, TextOrigin *groups, CellSlic
             owner=op->dst;
             destruction=pc;
         }
-        if (!valid || (drop && definitions[owner]!=1)) continue;
+        // In an unbranched frame the latest definition dominates the
+        // view. Earlier generations cannot affect the scheduled drop.
+        if (!valid || (drop && definitions[owner]!=1 && !straight)) continue;
         for (int k=1;k<fn->slots;++k)
             if (tree[k] && snapshot_cfg_copy(fn,groups,k,anchor,slices[k].view,drop,remaining)) {
                 valid=false; break;
@@ -7871,6 +7878,17 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
             continue;
         }
         if (op->op == DROP && dst && !a && !b && !c) continue;
+        if (slices_only && !dst && !c && packed_comparison(op) &&
+            scalar_list_type(instruction_type(op->imm))) continue;
+        if (slices_only && direct_argument_edge(op) && op->callee->typed_arguments && !b && !c) {
+            // The native packet borrows a pointer/count from each scalar
+            // list. No callee owns, mutates, or retains that allocation.
+            if (dst) return false;
+            bool typed = true;
+            for (int j = 0; j < instruction_input_slots(op); ++j)
+                if (text_origin_marked(groups,op->a+j) && !typed_list_argument(op->callee,j)) typed=false;
+            if (typed) continue;
+        }
         if (!dst && !c && packed_search_list(op) && text_origin_marked(groups,packed_search_list(op))) continue;
         if (a && !dst && !b && !c) {
             switch (op->op) {

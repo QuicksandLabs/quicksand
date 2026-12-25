@@ -1,6 +1,6 @@
 // TARGETS: x86-64
-// CHECK: rt_view_packed
-// CHECK: rt_set_slice
+// CHECK: rt_snapshot_unique_span
+// CHECK: rt_clone_unique_packed
 scan(int n, int start) {
     values = [i for i in 1..n]
     selected = values[start:]

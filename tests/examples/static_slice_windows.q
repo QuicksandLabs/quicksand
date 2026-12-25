@@ -1,6 +1,6 @@
 // TARGETS: x86-64
-// CHECK: rt_move_view_packed
-// CHECK: rt_view_slice
+// CHECK: rt_view_borrowed_words
+// CHECK: rt_view_borrowed_words
 
 read_windows(int n) {
     readings = [i * 2 for i in 1..n]

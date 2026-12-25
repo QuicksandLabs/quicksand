@@ -3225,6 +3225,11 @@ run(1)
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
         self.assertEqual(self.command("run").stdout,
                          b"[1, 2, 3, 4, 5] 5 1 15\n[2, 3, 4] 3 1 9\n[3] 1 1 3\n[] 0 0 0\n[2, 3, 4] 3 1 9\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertIn(b"<rt_view_borrowed_words>", listing)
+        for name in (b"rt_view_packed", b"rt_move_view_packed", b"rt_view_slice", b"rt_drop_slice"):
+            self.assertNotIn(b"<" + name + b">", listing)
 
     def test_outgoing_list_packet_borrows_live_owner(self):
         self.source("""
@@ -4935,8 +4940,10 @@ scan(3)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for pair in ("pp", "pv", "vp", "vv"):
+            for pair in ("pp", "cc"):
                 self.assertIn(f"<rt_compare_{pair}_i32>".encode(), asm)
+            for pair in ("pv", "vp", "vv"):
+                self.assertNotIn(f"<rt_compare_{pair}_i32>".encode(), asm)
             self.assertNotIn(b"<rt_compare_numbers>", asm)
             if level < 4:
                 self.assertEqual(self.command("run", target).stdout, output)

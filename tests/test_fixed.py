@@ -288,8 +288,12 @@ print(local(1),local(2),fallback(1))
         self.assertEqual(self.command("run","--no-cache").stdout,expected)
         report=self.command("lower").stdout
         self.assertIn(b"direct fixed-array comparison",report)
-        self.assertEqual(report.count(b"descriptor-free frame"),2)
-        self.assertIn(b"<rt_compare_cc_i32>",self.command("build","--asm","--no-cache").stdout)
+        self.assertEqual(report.count(b"descriptor-free frame"),4)
+        self.assertIn(b"statically selected independent scalar snapshot",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_compare_cc_i32>",listing)
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
 
     def test_fixed_and_dynamic_borrowed_span_pair_comparisons(self):
         self.source("""
@@ -659,6 +663,8 @@ print(work())
         lower = self.command("lower").stdout
         self.assertIn(b"fixed list(int), 3 units, inline stack storage", lower)
         self.assertIn(b"indexed load  proved OutOfBounds", lower)
+        self.assertIn(b"statically selected borrowed scalar snapshot", lower)
+        self.assertNotIn(b"statically selected independent scalar snapshot", lower)
 
     def test_bounded_interpolation_into_fixed_strings(self):
         self.output("""

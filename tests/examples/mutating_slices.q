@@ -1,5 +1,5 @@
 // TARGETS: x86-64
-// CHECK: rt_set_slice
+// CHECK: rt_snapshot_unique_span
 
 window(int n) {
     values = [i for i in 1..n]
