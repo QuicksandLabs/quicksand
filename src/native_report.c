@@ -501,7 +501,7 @@ void native_report(Program *p, Instance *i) {
             name = format(op->callee->typed_list_take_arguments ?
                           "%s, scalar %s span copied into worker-owned list" :
                           "%s, scalar %s span copied into worker workspace", name,
-                          op->callee->function->rest ? "rest" : "slice");
+                          op->callee->function->rest ? "rest" : op->native_thread_whole_span ? "whole list" : "slice");
         if ((op->op == THREAD_START || op->op == THREAD_JOIN) && op->callee->thread_word_packet &&
             op->callee->typed_text_unique_result)
             name = format("%s, native unique text result", name);

@@ -4619,8 +4619,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 unsigned offset = (unsigned)typed_argument_packet_word(pairs, (size_t)j) * WHOLE_SLOT_SIZE;
                 if (typed_list_argument(worker, j)) {
                     Storage source = e->function->storage[op->a + j];
-                    if (!source.borrowed_list || !source.packed || source.slice_home)
-                        fatal("native thread rest argument lacks its caller span");
+                    if (!source.fixed_array && (!source.packed || !source.list_home || source.slice_home ||
+                        (!source.borrowed_list && !source.unique_owner)))
+                        fatal("native thread argument lacks its proven caller span");
                     borrowed_span_words(e, op->a + j, typed_list_width(worker, j));
                     encode(e, 0x48, 0x89);
                     address_bytes(e, SP, AX, offset);

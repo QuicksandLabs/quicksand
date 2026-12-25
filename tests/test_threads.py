@@ -475,6 +475,73 @@ print(run_one([5,6,7,8],3))
         for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>"):
             self.assertNotIn(generic,listing)
 
+    def test_native_thread_whole_list_inputs_and_fixed_stack_origin(self):
+        self.source("""
+noinline worker(list(int) xs){xs[0]+=10; return xs}
+a=[1,2,3,4,5]
+t=thread.start(worker,a)
+a[0]=99
+print(join(t),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[11, 2, 3, 4, 5] [99, 2, 3, 4, 5]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"scalar whole list span copied into worker-owned list",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_clone>",listing)
+        self.assertNotIn(b"<rt_drop>",listing)
+        source="""
+noinline worker(list(int) xs){return xs[1:]}
+noinline fork(int n) {
+    int a[4]=[n,n+1,n+2,n+3]
+    return thread.start(worker,a)
+}
+t=fork(7)
+u=fork(10)
+print(join(t),join(u))
+"""
+        expected=b"[8, 9, 10] [11, 12, 13]\n"
+        for text,suffix,native in (
+            (source,b"",True),
+            (source+"\nprint(worker([1,2,3]))",b"[2, 3]\n",False),
+            (source,b"",True)):
+            self.source(text)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+suffix)
+            self.assertEqual(self.command("run").stdout,expected+suffix)
+            report=self.command("lower").stdout
+            self.assertEqual(b"scalar whole list span copied into worker-owned list" in report,native)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if native:
+                self.assertIn(b"inline stack storage, packed stores, descriptor-free frame",report)
+                self.assertIn(b"move dead scalar owner into independent range, no allocation",report)
+                self.assertNotIn(b"escaping heap storage",report)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_view_words>",b"<rt_array_unique_packed>",b"<rt_array>"):
+                    self.assertNotIn(generic,listing)
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        self.source("""
+noinline worker(list(int) xs) {return xs.sum()}
+int a[4]=[1,2,3,4]
+x=thread.start(worker,a)
+a[0]=99
+y=thread.start(worker,a)
+a[0]=3
+print(join(x),join(y),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"10 108 [3, 2, 3, 4]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"scalar whole list span copied into worker workspace",report)
+        self.assertIn(b"inline stack storage",report)
+        self.assertNotIn(b"escaping heap storage",report)
+        # Evaluation of a later argument may change the original list
+        # before launch. Keep its already-formed earlier argument value.
+        self.source("""
+noinline worker(list(int) xs,int x) {return xs.len()*100+x}
+a=[1,2,3]
+t=thread.start(worker,a,a.pop())
+print(join(t),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"303 [1, 2]\n")
+
     def test_native_thread_returned_subrange_moves_dead_owner(self):
         source="""
 noinline worker(list(int) xs,int lo,int hi) {return xs[lo:hi]}
