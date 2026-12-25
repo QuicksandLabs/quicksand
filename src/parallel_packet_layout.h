@@ -1,0 +1,23 @@
+#ifndef QS_PARALLEL_PACKET_LAYOUT_H
+#define QS_PARALLEL_PACKET_LAYOUT_H
+
+#include "parallel.h"
+
+/* The launch packet excludes the reduction accumulator. Every worker
+ * receives its own zero-initialized accumulator in the next word. */
+static inline bool parallel_scalar_packet_inputs(unsigned inputs, bool reduce) {
+    return inputs >= 2 && inputs <= (unsigned)PAR_ARGUMENTS - (unsigned)reduce;
+}
+
+/* The partition chooses span > bias and ceil((length + bias) / span)
+ * chunks. This shared native/legacy extent uses only those relative
+ * positions; the caller adds the offset to its (possibly signed)
+ * machine-word counter using the counter's ordinary representation. */
+static inline uint64_t parallel_chunk_extent(uint64_t length, uint64_t span,
+                                             uint64_t bias, uint64_t part, uint64_t *offset) {
+    *offset = part ? part * span - bias : 0;
+    uint64_t size = part ? span : span - bias;
+    return size > length - *offset ? length - *offset : size;
+}
+
+#endif

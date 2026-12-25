@@ -585,6 +585,7 @@ int rt_task_await_word_typed_unique_text_raw(State *, unsigned char **, uint64_t
 
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);
+int rt_thread_parallel_words(State *s, uint64_t *dst, const uint64_t *args, WordEntry fn, uint64_t layout, uint64_t plan);
 bool publish_value(Value value);
 void *worker_map(State *s, size_t bytes);
 void worker_unmap(State *s, void *ptr, size_t bytes);

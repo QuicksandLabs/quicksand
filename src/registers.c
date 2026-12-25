@@ -3086,9 +3086,50 @@ static void select_typed_arguments_inner(Program *p) {
     select_plain_call_components(p);
 }
 
+/* Parallel kernels are private compiler-generated workers. When all
+ * captures and the result are scalar, every chunk can enter the same
+ * raw-word ABI as a scalar thread without constructing boxed values. */
+static void select_parallel_word_packets(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->library || p->testing || p->coverage ||
+        p->contexts || p->cpu_regions) return;
+    bool any = false;
+    for (Instance *i = p->instances; i && !any; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == PAR_FOR) { any = true; break; }
+    if (!any) return;
+    for (Instance *i = p->instances; i; i = i->next) i->parallel_word_packet = false;
+    for (Instance *caller = p->instances; caller; caller = caller->next)
+        for (Instruction *op = caller->first; op; op = op->next) {
+            if (op->op != PAR_FOR || op->dispatch || op->pins || op->resource) continue;
+            Instance *i = op->callee;
+            if (!i->function->parallel || i->compact_call || i->typed_plain_packet ||
+                i->typed_register_arguments || i->typed_register_result || typed_outcome_body(i) ||
+                i->arguments != i->function->count || i->results != 1 ||
+                !(abi_scalar(i->result) || i->result == VOID || i->result == NEVER) ||
+                !scalar_task_worker(i, false, false, false)) continue;
+            bool scalar = true;
+            for (int j = 0; j < i->arguments; ++j) scalar &= abi_scalar(i->args[j]);
+            i->parallel_word_packet = scalar;
+        }
+    for (Instance *i = p->instances; i; i = i->next) {
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup) r->cleanup->parallel_word_packet = false;
+        for (Instruction *op = i->first; op; op = op->next)
+            for (size_t j = 0; j < target_count(op); ++j)
+                if (op->op != PAR_FOR || op->pins || op->dispatch || op->resource)
+                    target_at(op, j)->parallel_word_packet = false;
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->parallel_word_packet) {
+            i->typed_arguments = true;
+            reset_argument_storage(i);
+        }
+}
+
 void select_typed_arguments(Program *p) {
     select_typed_arguments_inner(p);
     select_worker_word_packets(p);
+    select_parallel_word_packets(p);
 }
 
 /* Select a closed direct-call component. A whole-text field is a static
@@ -5768,6 +5809,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) {
                 ranges[op->dst].pinned = true;
                 if (op->op == SCHED_OPEN) touch(&ranges[op->a], pc, block, weight, false);
+            } else if (op->op == PAR_FOR && op->callee->parallel_word_packet) {
+                unsigned outgoing = (unsigned)typed_argument_bytes((size_t)call_inputs(op) + (op->dst != 0));
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+                for (int j = 0; j < call_inputs(op); ++j) touch(&ranges[op->a + j], pc, block, weight, false);
+                if (op->dst) {
+                    touch(&ranges[op->dst], pc, block, weight, false);
+                    touch(&ranges[op->dst], pc, block + 1, weight, true);
+                }
             } else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) || op->op == THREAD_START) {
                 bool words = op->op == TASK_SPAWN || op->callee->thread_word_packet;
                 unsigned outgoing = words ? (unsigned)typed_argument_bytes(op->op == THREAD_START ?
@@ -7677,6 +7726,8 @@ static void outgoing_frames(Instance *fn) {
         else if ((op->op == ROW_REMOVE || (op->op == ROW_GET && !op->native)) && native_row_home(fn->storage[op->a]))
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0)) +
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
+        else if (op->op == PAR_FOR && op->callee->parallel_word_packet)
+            bytes = (unsigned)typed_argument_bytes((size_t)call_inputs(op) + (op->dst != 0));
         else if (op->op == THREAD_START)
             bytes = (op->callee->thread_word_packet ? (unsigned)typed_argument_bytes(thread_packet_words(op->callee)) : 0) +
                     (op->b ? THREAD_OPTIONS_BYTES : 0) +

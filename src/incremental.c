@@ -1131,6 +1131,7 @@ static void instance_shape(Program *p, Instance *i) {
         }
     if (i->task_word_packet) hash_string(&h, "scalar-task-word-packet");
     if (i->thread_word_packet) hash_string(&h, "native-thread-word-packet");
+    if (i->parallel_word_packet) hash_string(&h, "native-parallel-word-packet");
     if (native_thread_span_packet(i)) hash_string(&h, "native-thread-rest-span-launch");
     if (i->typed_register_arguments) hash_string(&h, "typed-register-arguments");
     if (i->typed_register_arguments) hash_bytes(&h, &i->typed_register_arguments, sizeof(i->typed_register_arguments));
@@ -1288,6 +1289,8 @@ static void instance_key(Program *p, Instance *i) {
             hash_bytes(&h, &op->callee->stack_bound, sizeof(op->callee->stack_bound));
         if (op->op == THREAD_START && native_thread_span_packet(op->callee))
             hash_string(&h, p->typed_thread_results ? "native-typed-thread-span-launch" : "native-thread-span-launch");
+        if (op->op == PAR_FOR && op->callee->parallel_word_packet)
+            hash_string(&h, "native-parallel-word-call");
         hash_bytes(&h, &index, sizeof(index));
         hash_bytes(&h, &op->op, sizeof(op->op));
         hash_bytes(&h, &op->discharged, sizeof(op->discharged));

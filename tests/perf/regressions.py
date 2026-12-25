@@ -3207,6 +3207,29 @@ for i in 1..{min(64,loops)} {{
 }}
 print(total)
 """, f"{sum(10*i+123 for i in range(1,min(64,loops)+1))}\n".encode()),
+        "native-parallel-scalar-captures": Case(f"""
+noinline work(int n,int factor,int offset) {{
+    int64 total=10
+    par for det(grain=16) i in 1..n reduce(+) {{total+=(int64)i*factor+offset}}
+    return total
+}}
+print(work({size},3,5))
+""",f"{10+3*size*(size+1)//2+5*size}\n".encode()),
+        "parallel-array-captures": Case(f"""
+list(int) xs=[0 for i in 0..{size+4095}]
+par for i in 0..{size+4095} {{xs[i]=i}}
+print(xs[0],xs[-1])
+""",f"0 {size+4095}\n".encode()),
+        "parallel-mixed-scalar-array": Case(f"""
+noinline work(int n,int factor) {{
+    int64 total=10
+    par for det(grain=16) i in 1..n reduce(+) {{total+=(int64)i*factor}}
+    return total
+}}
+list(int) xs=[0 for i in 0..{size+4095}]
+par for i in 0..{size+4095} {{xs[i]=i}}
+print(work({size},3),xs[-1])
+""",f"{10+3*size*(size+1)//2} {size+4095}\n".encode()),
         "native-thread-rest-span": Case(f"""
 noinline worker(int prefix,int ...xs) {{return prefix+xs.sum()}}
 int64 total=0

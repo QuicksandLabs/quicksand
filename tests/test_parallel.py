@@ -213,6 +213,38 @@ par for i in 1..100 { assert(i>0) }
 print("ok")
 """, "ok\n")
 
+    def test_native_scalar_parallel_packets_and_pool_reuse(self):
+        source="""
+noinline work(int lo,int hi,int factor) {
+    int64 total=10
+    par for det(grain=3) i in lo..hi reduce(+) {total+=(int64)i*factor}
+    return total
+}
+noinline average(int n) {
+    double total=0.5
+    par for det(grain=2) i in 1..n reduce(+) {total+=(double)i*0.5}
+    return total
+}
+print(work(-20,20,2),work(3,2,7),work(1,32,3),average(200))
+"""
+        expected=b"10 10 1594 10050.5\n"
+        for text in (source,source+"""
+int x[9000]
+par for i in 0..8999 {x[i]=i}
+print(x[8999],work(1,10,3))
+""",source):
+            self.source(text)
+            mixed=text!=source
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+(b"8999 175\n" if mixed else b""))
+            self.assertEqual(self.command("run").stdout,expected+(b"8999 175\n" if mixed else b""))
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"native scalar word packet"),2)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            listing=self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_thread_parallel_words>",listing)
+            if mixed: self.assertIn(b"<rt_thread_parallel>",listing)
+            else: self.assertNotIn(b"<rt_thread_parallel>",listing)
+
     def test_invalid_headers_and_dependencies(self):
         examples = [
             ("par for i in [1,2,3] { assert i>0 }",

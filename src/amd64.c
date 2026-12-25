@@ -4303,9 +4303,36 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (!e->function->reachable || op->inactive) return;
         if (!e->threaded) fatal("parallel code needs a thread-capable image");
         location(e, op->token);
+        bool words = op->callee->parallel_word_packet;
+        unsigned count = (unsigned)call_inputs(op);
+        unsigned reserve = words ? (unsigned)typed_argument_bytes(count + (op->dst != 0)) : 0;
+        if (words) {
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->pins)
+                fatal("invalid native parallel arguments");
+            adjust_frame(e, reserve, true);
+            e->temporary_stack = reserve;
+            for (unsigned j = 0; j < count; ++j) {
+                load_scalar(e, AX, op->a + (int)j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, j * WHOLE_SLOT_SIZE);
+            }
+            if (op->dst) {
+                load_scalar(e, AX, op->dst);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, count * WHOLE_SLOT_SIZE);
+            }
+        }
         runtime_context(e, op);
-        address(e, SI, op->dst);
-        address(e, DX, op->a);
+        if (words) {
+            if (op->dst) {
+                encode(e, 0x48, 0x8d);
+                address_bytes(e, SP, SI, count * WHOLE_SLOT_SIZE);
+            } else load_constant(e, SI, 0);
+            encode(e, 0x48, 0x89, 0xe2);
+        } else {
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+        }
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = op->callee;
         size_t stack = op->callee->stack_bound;
@@ -4315,7 +4342,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x49, 0xb9);
         word(e, (unsigned)op->imm);
         word(e, (unsigned)(op->imm >> 32));
-        invoke_helper(e, op, rt_thread_parallel);
+        invoke_helper(e, op, words ? rt_thread_parallel_words : rt_thread_parallel);
+        if (words) {
+            if (op->dst) {
+                Label *failed = allocate(sizeof(Label));
+                encode(e, 0x85, 0xc0);
+                branch(e, 0x85, failed);
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, SP, AX, count * WHOLE_SLOT_SIZE);
+                store_scalar(e, op->dst, AX);
+                encode(e, 0x31, 0xc0);
+                mark(e, failed);
+            }
+            adjust_frame(e, reserve, false);
+            e->temporary_stack = 0;
+        }
         check(e, op->target);
         return;
     }

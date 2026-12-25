@@ -1,14 +1,15 @@
 #include "runtime.h"
-#include "parallel.h"
+#include "parallel_packet_layout.h"
 #include "task_layout.h"
 
 #ifdef QS_THREADS
 
 enum { IDLE, RUN, RETIRE, PARKED = 4, BATCH = 16 };
 
+typedef struct Lane Lane;
+
 typedef struct {
-    Entry kernel;
-    Value *args, output;
+    void (*execute)(State *, Lane *);
     uint64_t first, length, span, bias, chunks;
     Type type;
     unsigned inputs;
@@ -17,6 +18,18 @@ typedef struct {
 } Job;
 
 typedef struct {
+    Job job;
+    Entry kernel;
+    Value *args, output;
+} ValueJob;
+
+typedef struct {
+    Job job;
+    WordEntry kernel;
+    const uint64_t *args;
+} WordJob;
+
+struct Lane {
     _Alignas(PAR_ALIGNMENT) unsigned command;
     unsigned core;
     size_t stack;
@@ -25,7 +38,7 @@ typedef struct {
     uint64_t begin, end, failed;
     Diagnostic diagnostic;
     uint64_t results[BATCH];
-} Lane;
+};
 
 typedef struct ParallelPool {
     size_t bytes;
@@ -48,30 +61,40 @@ static void signal_lane(unsigned *word, unsigned value) {
         linux_call(202, (long)(uintptr_t)word, 129, 1, 0, 0, 0);
 }
 
-static void execute(State *s, Lane *lane) {
+static void lane_failure(State *s, Lane *lane, uint64_t part) {
+    lane->failed = part;
+    lane->diagnostic = (Diagnostic){s->tag, s->line, s->problem, false, s->reason};
+    s->tag = s->problem = 0;
+    s->reason = (ReasonPayload){0};
+    release_reason_payload(&s->secondary.reason);
+    s->secondary = (Diagnostic){0};
+}
+
+static uint64_t chunk_size(Job *job, uint64_t part, uint64_t *first) {
+    uint64_t offset;
+    uint64_t size = parallel_chunk_extent(job->length, job->span, job->bias, part, &offset);
+    *first = job->first + offset;
+    return size;
+}
+
+static void execute_values(State *s, Lane *lane) {
     Job *job = lane->job;
+    ValueJob *values = (ValueJob *)job;
     Value args[PAR_ARGUMENTS];
-    move_bytes((unsigned char *)args, (const unsigned char *)job->args, job->inputs * sizeof(Value));
+    move_bytes((unsigned char *)args, (const unsigned char *)values->args, job->inputs * sizeof(Value));
     for (unsigned i = 2; i < job->inputs; ++i) args[i].owner = NULL;
-    if (job->type) args[job->inputs] = job->output;
+    if (job->type) args[job->inputs] = values->output;
     lane->failed = UINT64_MAX;
     for (uint64_t part = lane->begin;;) {
         if (job->adaptive) part = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
         if (part >= lane->end) break;
-        uint64_t offset = part ? part * job->span - job->bias : 0;
-        uint64_t size = part ? job->span : job->span - job->bias;
-        if (size > job->length - offset) size = job->length - offset;
-        args[0] = number(job->first + offset);
-        args[1] = number(args[0].bits + size - 1);
+        uint64_t first, size = chunk_size(job, part, &first);
+        args[0] = number(first);
+        args[1] = number(first + size - 1);
         Value result = {0};
-        int status = job->kernel(s, &result, args);
+        int status = values->kernel(s, &result, args);
         if (status) {
-            lane->failed = part;
-            lane->diagnostic = (Diagnostic){s->tag, s->line, s->problem, false, s->reason};
-            s->tag = s->problem = 0;
-            s->reason = (ReasonPayload){0};
-            release_reason_payload(&s->secondary.reason);
-            s->secondary = (Diagnostic){0};
+            lane_failure(s, lane, part);
             release(result);
             break;
         }
@@ -80,11 +103,33 @@ static void execute(State *s, Lane *lane) {
     }
 }
 
+static void execute_words(State *s, Lane *lane) {
+    Job *job = lane->job;
+    WordJob *words = (WordJob *)job;
+    uint64_t args[PAR_ARGUMENTS];
+    for (unsigned i = 2; i < job->inputs; ++i) args[i] = words->args[i];
+    if (job->type) args[job->inputs] = 0;
+    lane->failed = UINT64_MAX;
+    for (uint64_t part = lane->begin;;) {
+        if (job->adaptive) part = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
+        if (part >= lane->end) break;
+        uint64_t size = chunk_size(job, part, &args[0]);
+        args[1] = args[0] + size - 1;
+        uint64_t result = 0;
+        if (words->kernel(s, &result, args)) {
+            lane_failure(s, lane, part);
+            break;
+        }
+        if (job->type) lane->results[part - lane->begin] = result;
+        ++part;
+    }
+}
+
 static int parallel_worker(State *s, uint64_t *output, const uint64_t *input) {
     (void)output;
     Lane *lane = (Lane *)(uintptr_t)*input;
     while (await_change(&lane->command, IDLE) == RUN) {
-        execute(s, lane);
+        lane->job->execute(s, lane);
         signal_lane(&lane->command, IDLE);
     }
     return OK;
@@ -204,7 +249,7 @@ static int collect(State *s, ParallelPool *pool, unsigned workers, Type type, Op
     return (int)s->tag;
 }
 
-static uint64_t partition(Job *job, Value *dst, uint64_t plan, unsigned capacity) {
+static uint64_t partition(Job *job, uint64_t address, uint64_t plan, unsigned capacity) {
     unsigned flags = parallel_flags(plan);
     uint64_t grain = parallel_grain(plan);
     uint64_t alignment = 1;
@@ -212,7 +257,7 @@ static uint64_t partition(Job *job, Value *dst, uint64_t plan, unsigned capacity
         uint64_t bytes = flags & PAR_FIRST_TOUCH ? STACK_GRANULE : PAR_ALIGNMENT;
         uint64_t width = element_bytes(element(job->type));
         alignment = bytes / width;
-        job->bias = (dst->bits / width + job->first) % alignment;
+        job->bias = (address / width + job->first) % alignment;
     }
     if (!grain) grain = PAR_DEFAULT_GRAIN;
     if (job->adaptive) {
@@ -224,6 +269,23 @@ static uint64_t partition(Job *job, Value *dst, uint64_t plan, unsigned capacity
     }
     job->span = divide_up(grain, alignment) * alignment;
     return divide_up(job->length + job->bias, job->span);
+}
+
+static int dispatch_job(State *s, ParallelPool *pool, Job *job, uint64_t address, size_t stack,
+                        uint64_t plan, uint64_t *sum) {
+    unsigned flags = parallel_flags(plan);
+    job->chunks = partition(job, address, plan, pool->capacity);
+    unsigned workers = job->chunks < pool->capacity ? (unsigned)job->chunks : pool->capacity;
+    if (prepare(s, workers, stack, (flags & PAR_FIRST_TOUCH) != 0)) return (int)s->tag;
+    Operator op = (plan >> 24) & 255;
+    for (uint64_t start = 0; start < job->chunks;) {
+        uint64_t count = job->chunks - start;
+        if (sum && count > workers * BATCH) count = workers * BATCH;
+        unsigned used = dispatch(pool, job, workers, start, start + count);
+        if (collect(s, pool, used, job->type, op, sum)) return (int)s->tag;
+        start += count;
+    }
+    return OK;
 }
 
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan) {
@@ -246,27 +308,45 @@ int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t lay
     if (!length || length > INT64_MAX) return failure(s, P_OVERFLOW);
     if (!s->parallel && make_pool(s)) return (int)s->tag;
     ParallelPool *pool = s->parallel;
-    Job job = {.kernel = fn, .args = args, .first = first, .length = length, .type = type,
-               .inputs = inputs, .adaptive = (flags & PAR_ADAPTIVE) != 0};
+    ValueJob values = {.job = {.execute = execute_values, .first = first, .length = length,
+                              .type = type, .inputs = inputs, .adaptive = (flags & PAR_ADAPTIVE) != 0},
+                       .kernel = fn, .args = args};
     if (type & LIST) {
         if (unique(s, dst, 0, type)) return (int)s->tag;
-        job.output = *dst;
-        job.output.owner = NULL;
+        values.output = *dst;
+        values.output.owner = NULL;
     }
-    job.chunks = partition(&job, dst, plan, pool->capacity);
-    unsigned workers = job.chunks < pool->capacity ? (unsigned)job.chunks : pool->capacity;
-    if (prepare(s, workers, stack, (flags & PAR_FIRST_TOUCH) != 0)) return (int)s->tag;
     uint64_t sum = reduce ? dst->bits : 0;
-    Operator op = (plan >> 24) & 255;
-    for (uint64_t start = 0; start < job.chunks;) {
-        uint64_t count = job.chunks - start;
-        if (reduce && count > workers * BATCH) count = workers * BATCH;
-        unsigned used = dispatch(pool, &job, workers, start, start + count);
-        if (collect(s, pool, used, type, op, reduce ? &sum : NULL)) return (int)s->tag;
-        start += count;
-    }
-    if (reduce) replace(dst, number(sum));
-    return OK;
+    int status = dispatch_job(s, pool, &values.job, type & LIST ? dst->bits : 0, stack, plan, reduce ? &sum : NULL);
+    if (!status && reduce) replace(dst, number(sum));
+    return status;
+}
+
+int rt_thread_parallel_words(State *s, uint64_t *dst, const uint64_t *args, WordEntry fn,
+                             uint64_t layout, uint64_t plan) {
+    if (!s->spawn || !s->join || s->region || s->request || s->authority) return failure(s, E_DENIED);
+    unsigned flags = parallel_flags(plan);
+    Type type = plan & 255, counter = (plan >> 8) & 255;
+    bool reduce = flags & PAR_REDUCE;
+    unsigned inputs = (unsigned)layout;
+    size_t stack = layout >> 32;
+    if (!integer(counter) || !parallel_scalar_packet_inputs(inputs, reduce) || !stack || stack > MAX_STACK ||
+        (reduce && (!dst || !(integer(type) || floating(type)) || ((plan >> 24) & 255) != ADD ||
+                    (flags & PAR_ADAPTIVE))) || (!reduce && type)) return failure(s, E_DENIED);
+    uint64_t first = args[0], last = args[1];
+    int order = compare_numbers(counter, first, last);
+    bool exclusive = flags & PAR_EXCLUSIVE;
+    if (order > 0 || (!order && exclusive)) return OK;
+    uint64_t length = last - first + !exclusive;
+    if (!length || length > INT64_MAX) return failure(s, P_OVERFLOW);
+    if (!s->parallel && make_pool(s)) return (int)s->tag;
+    WordJob words = {.job = {.execute = execute_words, .first = first, .length = length,
+                            .type = type, .inputs = inputs, .adaptive = (flags & PAR_ADAPTIVE) != 0},
+                    .kernel = fn, .args = args};
+    uint64_t sum = reduce ? *dst : 0;
+    int status = dispatch_job(s, s->parallel, &words.job, 0, stack, plan, reduce ? &sum : NULL);
+    if (!status && reduce) *dst = sum;
+    return status;
 }
 
 #endif

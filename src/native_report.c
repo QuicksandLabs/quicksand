@@ -163,11 +163,12 @@ static const char *instruction(Program *p, Instruction *op) {
     case THREAD_AVAILABLE: return "processor affinity and CPU quota";
     case PAR_FOR: {
         unsigned flags = parallel_flags(op->imm);
-        if (flags & PAR_ADAPTIVE) return "parallel counted loop, adaptive grain";
-        return format("parallel counted loop, %sgrain %u%s%s",
+        const char *packet = op->callee->parallel_word_packet ? ", native scalar word packet" : "";
+        if (flags & PAR_ADAPTIVE) return format("parallel counted loop, adaptive grain%s", packet);
+        return format("parallel counted loop, %sgrain %u%s%s%s",
                       flags & PAR_DETERMINISTIC ? "deterministic " : "",
                       parallel_grain(op->imm) ? parallel_grain(op->imm) : PAR_DEFAULT_GRAIN,
-                      flags & PAR_FIRST_TOUCH ? ", first touch" : "", flags & PAR_REDUCE ? ", reduce(+)" : "");
+                      flags & PAR_FIRST_TOUCH ? ", first touch" : "", flags & PAR_REDUCE ? ", reduce(+)" : "", packet);
     }
     case PAR_STORE: return "disjoint indexed store";
     case PAR_UNIQUE: return "prepare unique output";
