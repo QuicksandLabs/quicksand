@@ -179,6 +179,7 @@ struct Record {
     uint32_t *inline_sizes;
     struct OutcomeTextLayout *outcome_text;
     struct OutcomePhysicalLayout *outcome_physical;
+    const char *outcome_row_layout; /* shared, statically proved row packet layout */
     struct BorrowField *borrows;
     LinkPair *links;
     struct PoolLayout *pool;
@@ -676,8 +677,10 @@ static inline bool native_header_list_type(Type type) {
     return list_depth(type) == 1 && !pointer_type(type) && !table_type(type) && string(element(type)) && !text_view_type(element(type));
 }
 
+bool native_outcome_row_list(Type type);
+
 static inline bool native_outcome_list_payload(Type type) {
-    return native_outcome_scalar_list(type) || nested_scalar_list_type(type) || native_header_list_type(type);
+    return native_outcome_scalar_list(type) || nested_scalar_list_type(type) || native_header_list_type(type) || native_outcome_row_list(type);
 }
 
 /* A scalar mutation of a depth-two list is a direct operation on
@@ -1116,7 +1119,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_native_pattern_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_row_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_native_pattern_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     bool has_typed_failures; // some err or panic can carry a record
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset, native_root_stack_extra;

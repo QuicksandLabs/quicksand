@@ -4,6 +4,10 @@
 #include "task_reason.h"
 #include "unicode.h"
 
+#ifndef QS_DIAGNOSTIC_ROW_LISTS
+#define QS_DIAGNOSTIC_ROW_LISTS 0
+#endif
+
 #ifndef QS_DIAGNOSTIC_LISTS
 #define QS_DIAGNOSTIC_LISTS 1
 #endif
@@ -110,6 +114,15 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         }
         #endif
         #if QS_DIAGNOSTIC_LISTS
+        #if QS_DIAGNOSTIC_ROW_LISTS
+        if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST && f.type == UNKNOWN) {
+            PackedList list = native_outcome_list_field(packet, f.offset);
+            native_diagnostic_piece(out, "[", 1);
+            native_diagnostic_piece(out, text, decimal(text, list.length, false));
+            native_diagnostic_piece(out, list.length == 1 ? " item]" : " items]", list.length == 1 ? 6 : 7);
+            continue;
+        }
+        #endif
         if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST) {
             PackedList list = native_outcome_list_field(packet, f.offset);
             native_diagnostic_scalar_list(out, list, element(f.type));

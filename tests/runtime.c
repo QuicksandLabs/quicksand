@@ -5100,8 +5100,29 @@ static void unique_plain_rows(State *s, unsigned block) {
     assert(scalar_cell_bits(packed_data(&list) + plain_row_column(layout, capacity, 0, 0), I32) == 5999);
     rt_catch(s, NULL);
     s->limit = MAX_HEAP;
-    rt_drop_unique_packed(&list);
-    assert(!list.allocation && !list.length && !s->heap);
+
+    // The typed nominal failure transfers the same physical allocation
+    // regardless of the row's column policy. No repacking is necessary.
+    _Alignas(NativeDiagnosticPlan) unsigned char metadata[sizeof(NativeDiagnosticPlan) +
+        sizeof(NativeDiagnosticAlternative) + sizeof(NativeDiagnosticField)] = {0};
+    NativeDiagnosticPlan *plan = (NativeDiagnosticPlan *)(void *)metadata;
+    *plan = (NativeDiagnosticPlan){.payload_bytes=sizeof(PackedList), .count=1};
+    unsigned fields = sizeof(*plan) + sizeof(NativeDiagnosticAlternative);
+    plan->alternatives[0] = (NativeDiagnosticAlternative){.payload_type=256, .tag=OUTCOME_ERROR_TAG,
+        .fields=1, .fields_offset=fields, .plan_offset=sizeof(*plan), .payload_bytes=sizeof(list)};
+    *(NativeDiagnosticField *)(void *)(metadata+fields) =
+        (NativeDiagnosticField){.type=UNKNOWN, .drop_kind=NATIVE_DIAGNOSTIC_DROP_LIST};
+    _Alignas(NativeDiagnosticPacket) unsigned char packet[sizeof(NativeDiagnosticPacket)+sizeof(list)] = {0};
+    PackedList caught = {0};
+    assert(!rt_new_unique_rows(s, &caught, layout, 1));
+    assert(rt_native_outcome_publish(s, plan, OUTCOME_ERROR_TAG, (const unsigned char *)&list, packet)==ERROR);
+    list=(PackedList){0};
+    rt_native_outcome_take_list(s,&caught,0);
+    assert(caught.allocation==before && caught.length==capacity && s->heap==used);
+    assert(!rt_read_unique_row(s,out,&caught,0,layout,0) && out[0]==5999);
+    rt_catch_discard(s);
+    rt_drop_unique_packed(&caught);
+    assert(!caught.allocation && !caught.length && !s->heap);
     free(layout);
 }
 

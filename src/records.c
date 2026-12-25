@@ -314,6 +314,13 @@ bool plain_outcome_payload(Type type) {
     return true;
 }
 
+bool native_outcome_row_list(Type type) {
+    if (!(type & LIST) || list_depth(type) != 1 || pointer_type(type) || table_type(type)) return false;
+    Type item = element(type);
+    Record *r = record(item);
+    return r && !r->view_of && !r->borrows && !r->links && !r->pool && plain_outcome_payload(item);
+}
+
 bool native_outcome_payload_supported(Type type) {
     if (string(type) || native_outcome_list_payload(type) || plain_outcome_payload(type)) return true;
     Record *r = record(type);

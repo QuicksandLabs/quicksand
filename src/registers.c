@@ -11753,8 +11753,71 @@ static RowLoanEnd row_snapshot_anchor(Instance *fn, TextOrigin *groups, Instruct
     return plan;
 }
 
-static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget, bool allow_views) {
-    if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
+static bool old_outcome_generation_dead(Instance *, Instruction *, bool, int, size_t *);
+
+static bool same_plain_row_layout(const RowLayout *a, const RowLayout *b) {
+    return a && b && a->slots == b->slots && a->count == b->count &&
+           !memcmp(a,b,row_layout_size(a->count,a->slots));
+}
+
+static bool row_outcome_site(Instruction *op, Type *nominal, int *base) {
+    *nominal=typed_outcome_payload(op);
+    if (!*nominal || (op->op!=FAIL && (op->op!=CATCH || !op->dst))) return false;
+    *base=op->op==FAIL ? op->a : op->dst;
+    return *base!=0;
+}
+
+/* Collect physical layouts along typed nominal transfers before selecting
+ * frame storage. A rethrow need not locally construct the row allocation. */
+static bool collect_row_outcome_layouts(Instance *fn) {
+    bool any=false;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        Type type; int base;
+        if (!row_outcome_site(op,&type,&base)) continue;
+        Record *r=record(type);
+        for (int j=0;j<r->slots;++j) any |= native_outcome_row_list(r->flat[j]);
+    }
+    if (!any) return false;
+    size_t n=(size_t)fn->slots;
+    TextOrigin *groups=allocate(n*sizeof(*groups));
+    const RowLayout **layouts=allocate(n*sizeof(*layouts));
+    for (int j=0;j<fn->slots;++j) groups[j].parent=j;
+    for (Instruction *op=fn->first;op;op=op->next)
+        if (row_owner_copy(op) || op->op==ROW_CLONE) text_origin_link(groups,op->a,op->dst);
+    for (Instruction *op=fn->first;op;op=op->next) if (op->op==ROW_NEW) {
+        int root=text_origin_root(groups,op->dst);
+        const RowLayout *layout=(const RowLayout *)row_bytes(op);
+        if (!plain_row_layout(layout) || (layouts[root] && !same_plain_row_layout(layouts[root],layout))) {
+            groups[root].blocked=true;
+            continue;
+        }
+        layouts[root]=layout;
+    }
+    for (Instruction *op=fn->first;op;op=op->next) {
+        Type type; int base;
+        if (!row_outcome_site(op,&type,&base)) continue;
+        Record *r=record(type);
+        for (int j=0;j<r->slots;++j) {
+            if (!native_outcome_row_list(r->flat[j])) continue;
+            int root=text_origin_root(groups,base+j);
+            if (groups[root].blocked) unsupported(op->token,"typed row outcome has incompatible physical layouts");
+            if (!layouts[root]) continue;
+            Record *item=record(element(r->flat[j]));
+            if (item->outcome_row_layout && !same_plain_row_layout((const RowLayout *)item->outcome_row_layout,layouts[root]))
+                unsupported(op->token,"typed row outcome has incompatible physical layouts");
+            item->outcome_row_layout=(const char *)layouts[root];
+        }
+    }
+    return true;
+}
+
+static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget, bool allow_views, bool outcome) {
+    if (fn->resources) {
+        if (!outcome) return;
+        for (Resource *r=fn->resources;r;r=r->next)
+            if ((!r->record->task && !r->record->worker) || r->cleanup || r->destroyer_input) return;
+    }
+    if ((!outcome && fn->needs_cleanup) || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL) return;
     bool found = false;
     size_t instructions = 0, remaining = proof_budget;
@@ -11763,6 +11826,11 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
         if (op->op == PIN || op->op == UNPIN || inline_call(op) ||
             (op->op == LABEL && loop_directive(op->target))) return;
         found |= op->op == ROW_NEW && plain_row_layout((const RowLayout *)row_bytes(op));
+        Type type; int base;
+        if (outcome && row_outcome_site(op,&type,&base)) {
+            Record *r=record(type);
+            for (int j=0;j<r->slots;++j) found |= native_outcome_row_list(r->flat[j]);
+        }
     }
     if (!found) return;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
@@ -11782,6 +11850,19 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
                     memcmp(old, layout, row_layout_size(layout->count, layout->slots)))) return;
         layouts[root] = layout;
         groups[root].whole = true;
+    }
+    if (outcome) for (Instruction *op=fn->first;op;op=op->next) {
+        Type type; int base;
+        if (!row_outcome_site(op,&type,&base)) continue;
+        Record *r=record(type);
+        for (int j=0;j<r->slots;++j) {
+            if (!native_outcome_row_list(r->flat[j])) continue;
+            int root=text_origin_root(groups,base+j);
+            const RowLayout *layout=(const RowLayout *)record(element(r->flat[j]))->outcome_row_layout;
+            if (!plain_row_layout(layout) || (layouts[root] && !same_plain_row_layout(layouts[root],layout))) return;
+            layouts[root]=layout;
+            groups[root].whole=true;
+        }
     }
     Instruction **views = NULL;
     unsigned char *view_kind = NULL;
@@ -11833,6 +11914,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
         if (text_origin_marked(groups, j)) return;
     NativeOrder order = native_order_plan(fn, groups);
     for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
         bool dst = cell_group_range(groups, fn->slots, op->dst, instruction_output_slots(op));
         bool a = cell_group_range(groups, fn->slots, op->a, instruction_input_slots(op));
         int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
@@ -11842,6 +11924,16 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
                                  op->c && vector_op(op) ? vector_slots(op, 3) : 1);
         if (!dst && !a && !b && !c) continue;
         if (op->pins || op->resource || b || c || path_indices(op)) return;
+        Type nominal; int base;
+        if (outcome && row_outcome_site(op,&nominal,&base)) {
+            Record *r=record(nominal);
+            if ((op->op==FAIL && (!a || dst)) || (op->op==CATCH && (!dst || a))) return;
+            for (int j=0;j<r->slots;++j) if (text_origin_marked(groups,base+j)) {
+                if (!native_outcome_row_list(r->flat[j]) ||
+                    (op->op==FAIL && op->target && !old_outcome_generation_dead(fn,op,false,base+j,&remaining))) return;
+            }
+            continue;
+        }
         if (view_kind) {
             int dr = op->dst ? text_origin_root(groups, op->dst) : 0;
             int ar = op->a ? text_origin_root(groups, op->a) : 0;
@@ -11957,6 +12049,37 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
     }
 }
 
+static void select_native_row_outcomes(Program *p) {
+    if (p->arch!=ARCH_AMD64) return;
+    bool any=false;
+    for (Instance *i=p->instances;i;i=i->next) any |= collect_row_outcome_layouts(i);
+    if (!any) return;
+    for (Instance *i=p->instances;i;i=i->next) {
+        bool needed=false;
+        for (Instruction *op=i->first;op;op=op->next) {
+            Type nominal; int base;
+            if (!row_outcome_site(op,&nominal,&base)) continue;
+            Record *r=record(nominal);
+            for (int j=0;j<r->slots;++j) needed |= native_outcome_row_list(r->flat[j]);
+        }
+        if (!needed) continue;
+        Storage *plan=allocate((size_t)i->slots*sizeof(*plan));
+        Range *ranges=allocate((size_t)i->slots*sizeof(*ranges));
+        i->storage=plan;
+        unique_row_homes(i,ranges,p->proof_budget,false,true);
+        i->storage=NULL;
+        for (Instruction *op=i->first;op;op=op->next) {
+            Type nominal; int base;
+            if (!row_outcome_site(op,&nominal,&base)) continue;
+            Record *r=record(nominal);
+            for (int j=0;j<r->slots;++j)
+                if (native_outcome_row_list(r->flat[j]) && !unique_row_home(plan[base+j]))
+                    unsupported(op->token,"typed row outcome lacks a proven native unique row owner");
+        }
+        i->row_plan=plan;
+    }
+}
+
 static void select_native_row_slices(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->has_row_slices || i->restored || i->storage || i->resources ||
@@ -11964,7 +12087,7 @@ static void select_native_row_slices(Program *p) {
         Storage *plan = allocate((size_t)i->slots * sizeof(*plan));
         Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));
         i->storage = plan;
-        unique_row_homes(i, ranges, p->proof_budget, true);
+        unique_row_homes(i, ranges, p->proof_budget, true,false);
         i->storage = NULL;
         bool selected = false;
         for (Instruction *op = i->first; op; op = op->next) {
@@ -17760,6 +17883,7 @@ void select_native_outcome_text_modes(Program *program) {
                 if (!native_outcome_scalar_list(layout->record->flat[j]) || layout->modes[j] != OUTCOME_TEXT_STATIC)
                     program->has_owned_native_outcomes = true;
                 program->has_native_nested_outcomes |= nested_scalar_list_type(layout->record->flat[j]);
+                program->has_native_row_outcomes |= native_outcome_row_list(layout->record->flat[j]);
             }
     for (OutcomeTextProof *proof = headers; proof; proof = proof->next) {
         Instance *i = proof->instance;
@@ -18203,6 +18327,7 @@ static void outcome_list_homes(Instance *i) {
 
 void select_native_outcome_list_homes(Program *program) {
     if (!program->has_native_managed_outcomes) return;
+    select_native_row_outcomes(program);
     for (Instance *i = program->instances; i; i = i->next)
         i->outcome_list_result = outcome_list_success_signature(i);
     for (Instance *i = program->instances; i; i = i->next)
@@ -18276,7 +18401,7 @@ void assign_storage(Instance *fn, Program *program) {
                 ranges[j].pinned = ranges[j].length_mutated = true;
             }
     } else if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
-        unique_row_homes(fn, ranges, program->proof_budget, false);
+        unique_row_homes(fn, ranges, program->proof_budget, false,false);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
         unique_table_homes(fn, ranges, program->proof_budget, false);
         if (!header_lists) for (int j = fn->arguments + 1; j < fn->slots; ++j)

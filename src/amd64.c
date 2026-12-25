@@ -220,6 +220,7 @@ static unsigned native_outcome_release_helper(Program *p, bool native_only) {
 }
 
 static unsigned native_outcome_launch_helper(Program *p, bool detected) {
+    if (p->has_native_row_outcomes) return detected ? rt_typed_row_launch_detected : rt_typed_row_launch;
     if (p->has_native_header_outcomes)
         return p->has_native_nested_outcomes ?
             (detected ? rt_typed_collection_launch_detected : rt_typed_collection_launch) :
@@ -1423,7 +1424,8 @@ static void move_outcome_fields_mask(Encoder *e, Type type, int slot, unsigned r
             bool headers = native_header_list_type(type);
             if (headers ? !home.header_list_home || home.header_list_alias :
                 !home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home ||
-                (nested_scalar_list_type(type) != (native_nested_list_home(home) != UNKNOWN)))
+                (nested_scalar_list_type(type) != (native_nested_list_home(home) != UNKNOWN)) ||
+                (native_outcome_row_list(type) && !unique_row_home(home)))
                 fatal("typed outcome field lacks native unique list storage");
             if (mode == PAYLOAD_FROM_SLOTS) {
                 unsigned source = displacement(e, slot);
@@ -6365,7 +6367,7 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
                         const char *name, bool hidden, const uint8_t *physical_modes) {
     hidden |= (type & TAINT) != 0;
     if (native_outcome_list_payload(type)) {
-        RootField field = {.name = hidden ? "" : name, .type = type, .offset = offset,
+        RootField field = {.name = hidden ? "" : name, .type = native_outcome_row_list(type) ? UNKNOWN : type, .offset = offset,
                            .drop_kind = native_outcome_list_borrowed(nominal, logical) ? NATIVE_DIAGNOSTIC_DROP_NONE :
                 nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST :
                 (native_header_list_type(type) && native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED) ?

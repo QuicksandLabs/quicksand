@@ -2,6 +2,66 @@ from test_outcome_text import OutcomeCase
 
 
 class OutcomeList(OutcomeCase):
+    def test_plain_record_rows_use_native_outcome_packet(self):
+        source = """struct Part { int id; double weight }
+struct Bad { list(Part) parts }
+noinline int err(Bad | OutOfMemory) panic check(int n) {
+    list(Part) parts = [Part(n, 0.5), Part(n+1, 1.25)]
+    if n > 0 { err(Bad(parts)) }
+    return n
+}
+n = read_int(stdin)
+match check(n) {
+    ok(v) => print(v)
+    err(Bad b) => {
+        print(b.parts.len(), b.parts[0].id, b.parts[1].weight)
+        for x in b.parts { print(x.id, x.weight) }
+        more = copy(b)
+        more.parts.append(Part(9, 2.5))
+        print(b.parts.len(), more.parts.len(), more.parts[2].weight)
+    }
+    err(e) => print(e)
+}
+"""
+        self.source(source)
+        self.outputs({0: "0\n", 7: "2 7 1.25\n7 0.5\n8 1.25\n2 3 2.5\n"})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"rt_new_unique_rows", b"rt_push_unique_rows", b"rt_native_outcome_take_list"):
+            self.assertIn(b"\n" + helper + b":", listing)
+        for helper in (b"rt_copy", b"rt_rows_new", b"rt_rows_get"):
+            self.assertNotIn(b"\n" + helper + b":", listing)
+        self.identical_builds()
+        self.source(source[:source.index("n = read_int")] + "print(check(read_int(stdin)))\n")
+        self.uncaught(7, "err at line 5: Bad {parts=[2 items]}\n")
+
+    def test_plain_record_failure_crosses_worker_boundary(self):
+        self.source("""#import <thread>
+struct Part { int id; double weight }
+struct Bad { list(Part) parts }
+noinline int err(Bad | OutOfMemory) panic work(int n) {
+    list(Part) parts = [Part(n, 0.5), Part(n+1, 1.25)]
+    if n > 0 { err(Bad(parts)) }
+    return n
+}
+void err panic run(int n) {
+    t = thread.start(work,n)
+    match thread.join(t) {
+        ok(v) => assert n == 0 && v == 0
+        err(Bad b) => {
+            assert b.parts.len() == 2
+            assert b.parts[0].id == n
+            assert b.parts[1].weight == 1.25
+        }
+        err(_) => assert false
+    }
+}
+test "real" { run(0); run(7) }
+test "simulated" (sched=Sim(threads=2)) { run(0); run(7) }
+""")
+        result = self.command("test")
+        self.assertIn(b"PASS real", result.stdout)
+        self.assertIn(b"PASS simulated", result.stdout)
+
     def test_list_built_in_a_loop(self):
         self.source("""struct Bad { list(int) seen; int at }
 find(int n, int stop) {
