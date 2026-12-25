@@ -5707,6 +5707,8 @@ static void thread_rest_span_homes(Instance *fn, Range *ranges) {
         if (op->op == STACK_ARGS && fn->storage[op->dst].borrowed_list) op->native = true;
 }
 
+static bool fixed_outcome_text_shape(Instruction *op);
+
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text, bool eliminate_duties) {
     TextOrigin *worker_literals = whole_text ? selected_worker_literal_groups(fn) : NULL;
     bool vectors = false, text_views = false, text_pieces = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE || fn->typed_text_result == TEXT_HOME_SPAN;
@@ -6439,6 +6441,15 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned outgoing = (unsigned)typed_argument_bytes(native_format_words(op));
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
                 combined_text = true;
+            } else if (fn->outcome_text_slots && fn->outcome_text_slots[op->dst] &&
+                       fixed_outcome_text_shape(op) && (op->imm & PACK_OWNED)) {
+                Range *r = &ranges[op->dst];
+                r->text_use = r->text_owned = ranges[op->a].text_use = true;
+                unsigned width = (unsigned)text_width(stack_type(op));
+                text_slot_width(fn,ranges,op->dst,width);
+                text_slot_width(fn,ranges,op->a,width);
+                if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
+                else fn->storage[op->dst].text_home = TEXT_HOME_OWNED;
             } else if ((whole_owner || (fn->outcome_text_slots && fn->outcome_text_slots[op->dst])) &&
                        op->dst > fn->arguments && typed_scalar_format(op)) {
                 Range *r = &ranges[op->dst];
@@ -7213,11 +7224,11 @@ static bool static_failure_headers(Instance *i) {
 /* Built-in reason names and proven static custom headers both point
  * into immutable executable data. Inspect all producers rather than
  * trusting reason masks that may not include transitive calls yet. */
-static uint8_t reason_span_program_mode(Program *p) {
+static uint8_t reason_span_program_mode(Program *p, bool prospective) {
     // The closed managed-outcome graph may need no diagnostic buffer
     // when every field is borrowed or immortal. It still has native
     // reason semantics, and the same verified static legacy origins.
-    bool native = p->has_native_diagnostics || p->has_native_managed_outcomes;
+    bool native = p->has_native_diagnostics || p->has_native_managed_outcomes || (prospective && p->has_typed_failures);
     if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions ||
         (!native && (p->coverage || p->testing || p->trials ||
         p->contexts || p->has_context || p->has_tasks || p->threaded))) return REASON_SPANS_NONE;
@@ -7248,7 +7259,7 @@ static TextOrigin *static_reason_span_groups(Instance *fn, Program *p);
 
 void prepare_reason_spans(Program *p) {
     uint8_t previous=p->reason_span_mode;
-    p->reason_span_mode=reason_span_program_mode(p);
+    p->reason_span_mode=reason_span_program_mode(p,false);
     if (p->reason_span_mode == REASON_SPANS_NATIVE_HEADERS)
         for (Instance *i = p->instances; i; i = i->next) {
             TextOrigin *groups = static_reason_span_groups(i, p);
@@ -16418,10 +16429,18 @@ static uint64_t possible_outcome_text_arguments(Instance *i) {
     return mask;
 }
 
+static bool fixed_outcome_text_shape(Instruction *op) {
+    return op->op == ARRAY_STORAGE && array_mode(op->imm) == ARRAY_TEXT &&
+           string(stack_type(op)) && !text_view_type(stack_type(op)) &&
+           op->a > 0 && op->dst > 0 && op->a != op->dst && !op->b && !op->c &&
+           !op->contract && !op->pins && !op->resource;
+}
+
 static bool outcome_text_producer(Instance *i, Instruction *op) {
     if (!op->dst || op->dst == op->a || op->dst == op->b || op->dst == op->c || op->pins || op->resource)
         return false;
-    return typed_scalar_format(op) || (op->op == INPUT && !op->a && !op->b && !op->c) ||
+    return (fixed_outcome_text_shape(op) && (op->imm & PACK_OWNED)) ||
+           typed_scalar_format(op) || (op->op == INPUT && !op->a && !op->b && !op->c) ||
            (native_format_words(op) && !(op->imm >> 16)) || native_text_transform(i, op) ||
            (op->op == CONCAT && whole_text_operation(i, op)) ||
            native_repeat(i, op) ||
@@ -16467,7 +16486,9 @@ static TextOrigin *outcome_text_groups(Instance *i) {
             if (!op->dst || !text_origin_marked(groups, op->dst)) continue;
             unsigned parts = 0;
             int inputs[2] = {0};
-            if (op->op == CONCAT && whole_text_operation(i, op)) {
+            if (fixed_outcome_text_shape(op) && (op->imm & PACK_OWNED)) {
+                inputs[0] = op->a;
+            } else if (op->op == CONCAT && whole_text_operation(i, op)) {
                 inputs[0] = op->a;
                 inputs[1] = op->b;
             } else if (native_repeat(i, op) && op->dst != op->a) {
@@ -16567,13 +16588,27 @@ static bool outcome_payload_origin(Instance *i, TextOrigin *groups, int slot);
 bool discover_native_outcome_variants(Program *program) {
     if (program->arch != ARCH_AMD64 || !program->has_typed_failures) return false;
     prove_immortal_text_arguments(program);
+    bool static_reasons = reason_span_program_mode(program,true) == REASON_SPANS_NATIVE_HEADERS;
     bool grew = false;
     size_t budget = 50000000;
     for (Instance *i = program->instances; i; i = i->next) {
         uint64_t previous = i->typed_text_arguments;
         i->typed_text_arguments |= possible_outcome_text_arguments(i);
+        // This pass can rerun after discovering new call instances. Do
+        // not retain an earlier static-reason assumption if the graph
+        // has grown since the previous discovery round.
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == CATCH) op->native_static_reason = false;
         TextOrigin *groups = outcome_text_groups(i);
         if (!groups) { i->typed_text_arguments = previous; continue; }
+        // The existing closed reason graph proves that every legacy
+        // primary reason is immortal. A reason copied into a typed
+        // failure can therefore use the same static header, rather than
+        // introducing an allocation or a borrowed frame pointer.
+        if (static_reasons) for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == CATCH && op->dst && !typed_outcome_payload(op) &&
+                text_origin_marked(groups,op->dst) && outcome_payload_origin(i,groups,op->dst))
+                op->native_static_reason = true;
         if ((size_t)i->slots > budget) error(i->function->name, "physical outcome layout analysis limit reached");
         budget -= (size_t)i->slots;
         uint8_t *kinds = allocate((size_t)i->slots);
@@ -16598,9 +16633,10 @@ bool discover_native_outcome_variants(Program *program) {
                 int slot = op->dst+j;
                 if (!text_origin_marked(groups, slot)) continue;
                 unsigned mode = OUTCOME_TEXT_UNKNOWN;
-                if (output == 1 && (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons)
+                if (output == 1 && (op->op == TEXT || op->op == TEXT16 || op->native_static_reason) && !op->target && !op->reasons)
                     mode = OUTCOME_TEXT_STATIC;
                 else if (output == 1 && (outcome_text_producer(i, op) ||
+                         (fixed_outcome_text_shape(op) && outcome_payload_origin(i,groups,slot)) ||
                          (native_format_shape_words(op) && !(op->imm >> 16)))) mode = OUTCOME_TEXT_OWNED;
                 kinds[text_origin_root(groups, slot)] |= mode;
             }
@@ -16925,6 +16961,7 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
             if (valid) continue;
         }
         if (!dst && a && !b && !c && whole_join_parts(i, op) && !(op->imm & GROW_TEXT)) continue;
+        if (!dst && !c && (a || b) && op->op == CONCAT && whole_text_operation(i,op)) continue;
         // An explicit independent clone reads the caught owner but
         // neither aliases it nor transfers its lifetime to the new value.
         if (!dst && a && !b && !c && text_clone_shape(op)) continue;
@@ -18063,7 +18100,8 @@ void assign_storage(Instance *fn, Program *program) {
     if (program->arch == ARCH_AMD64 && (program->coverage || program->testing) && program->has_native_managed_outcomes) {
         managed_text |= fn->typed_text_arguments || fn->typed_text_result;
         for (Instruction *op = fn->first; op && !managed_text; op = op->next)
-            managed_text = text_result_call(op);
+            managed_text = text_result_call(op) ||
+                (program->reason_span_mode == REASON_SPANS_NATIVE_HEADERS && custom_reason_failure(op));
     }
     LoopWindow *loops;
     bool leaf = true, drops = false;

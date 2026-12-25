@@ -1189,6 +1189,29 @@ static void borrowed_text_spans(State *s) {
     for (size_t j = 0; j < 2 * length - 1; ++j) assert(whole_text_chars(out)[j] == 42);
     rt_drop_unique_whole_text(&out);
     assert(!s->heap);
+
+    for (unsigned width=1; width<=2; ++width) {
+        unsigned char units[8] = {'a',0,'b',0,'c',0,'d',0};
+        assert(rt_unique_fixed_text(s,&out,units,3,16,width)==OK);
+        assert(whole_text_length(out)==3 && !memcmp(whole_text_chars(out),units,3*width));
+        held=out;
+        used=s->heap;
+        whole_text_owner(out)->references=37;
+        assert(rt_unique_fixed_text(s,&out,units,3,2,width)==PANIC && s->problem==P_INDEX);
+        assert(out==held && s->heap==used && whole_text_owner(out)->references==37);
+        rt_catch(s,NULL);
+        *heap_limit(s)=used;
+        assert(rt_unique_fixed_text(s,&out,units,3,16,width)==ERROR && s->problem==E_MEMORY);
+        assert(out==held && s->heap==used && whole_text_owner(out)->references==37);
+        rt_catch(s,NULL);
+        *heap_limit(s)=limit;
+        assert(rt_unique_fixed_text(s,&out,whole_text_chars(out)+width,2,8,width)==OK);
+        assert(whole_text_length(out)==2 && !memcmp(whole_text_chars(out),units+width,2*width));
+        assert(whole_text_chars(out)[2*width]==0);
+        if (width==2) assert(whole_text_chars(out)[2*width+1]==0);
+        rt_drop_unique_whole_text(&out);
+        assert(!s->heap);
+    }
 }
 
 static void borrowed_text_slices(State *s) {

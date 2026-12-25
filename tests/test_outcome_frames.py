@@ -88,6 +88,7 @@ match use(n) { ok(v) => print("ok", v) err(Bad b) => print(b.code, b.why) err(e)
 """
         self.source(source)
         self.outputs({1: "finish 1\nok 1\n", 7: "undo in7\n7 x7\n"})
+        self.command("build", "--require-algebraic-result")
 
 
         self.source(source.replace('probe(int n) {', 'probe(int n) {\n    if n == 5 { err("fallback") }'))

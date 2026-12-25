@@ -2462,7 +2462,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned access = type_index_shape_many(s->solver, indices, count, result, false, false,
                                                 scope->effects, scope->function->module, n->token);
         type_require_subtype(s->solver, receiver, access, n->token);
-        type_effect_add(s->solver, scope->effects, 0, true);
+        // The receiver constraint determines the actual index effect.
+        // Keep the row open until it is solved, without preemptively
+        // introducing unknown nominal failures for builtin indexing.
+        type_effect_open(s->solver, scope->effects, 0);
         return result;
     }
     case CPU_DISPATCH:

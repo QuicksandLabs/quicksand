@@ -1084,31 +1084,50 @@ static bool solve_payload_bindings(TypeSolver *s) {
  * open. Do not infer a representation from an unknown field, operator,
  * store, function argument, or returned aggregate. */
 static bool payload_observation_only(const TypeSolver *s, TypeTermId id, TypeTermId result) {
-    if (id == result) return false;
-    const TypeSlot *slot = &s->nodes[id];
-    for (unsigned e = slot->outgoing; e; e = s->edges[e].next_out)
-        if (s->nodes[s->edges[e].upper].term.kind != PRINTABLE_SHAPE) return false;
+    // A match expression introduces only algebraic lower bounds on a
+    // nominal join variable. Follow those joins if the entire joined
+    // value is observed by print/format or discarded, not stored,
+    // returned, passed to an operation or used to select a layout.
+    // One representation-sensitive use of any reachable join rejects
+    // the observation proof, including a use on another branch.
+    bool *observed = allocate(s->node_count * sizeof(*observed));
+    TypeTermId *queue = allocate(s->node_count * sizeof(*queue));
+    size_t head = 0, tail = 0;
+    observed[id] = true;
+    queue[tail++] = id;
+    while (head < tail) {
+        TypeTermId at = queue[head++];
+        if (at == result) return false;
+        const TypeSlot *slot = &s->nodes[at];
+        for (unsigned e = slot->outgoing; e; e = s->edges[e].next_out) {
+            TypeTermId upper = s->edges[e].upper;
+            const TypeTerm *term = &s->nodes[upper].term;
+            if (term->kind == PRINTABLE_SHAPE || observed[upper]) continue;
+            if (term->kind != VARIABLE_SHAPE || !term->nominal_join) return false;
+            observed[upper] = true;
+            queue[tail++] = upper;
+        }
+    }
     for (const TypeOperation *op = s->operations; op; op = op->next) {
         /* Every permitted nominal failure record and legacy reason
-         * formats as whole str; concrete arm specialization checks
-         * printable fields and encoding before lowering the operation.
-         * This is an observation, not selection of a payload layout. */
-        if (op->left == id && op->formatting && !op->binary &&
+         * formats as whole str. Concrete arm specialization checks
+         * printable fields and encoding before lowering the operation. */
+        if (observed[op->left] && op->formatting && !op->binary &&
             (!op->cast_target || op->cast_target == STR)) continue;
-        if (op->left == id || (op->binary && op->right == id)) return false;
+        if (observed[op->left] || (op->binary && observed[op->right])) return false;
         for (unsigned j = 0; op->arguments && j < op->count; ++j)
-            if (op->arguments[j] == id) return false;
+            if (observed[op->arguments[j]]) return false;
     }
     for (const TypeStore *store = s->stores; store; store = store->next)
-        if (store->edge.lower == id || store->edge.upper == id) return false;
+        if (observed[store->edge.lower] || observed[store->edge.upper]) return false;
     for (const TypeValueRequirement *requirement = s->value_requirements; requirement; requirement = requirement->next)
-        if (requirement->value == id && requirement->kind != VALUE_DISCARDABLE &&
+        if (observed[requirement->value] && requirement->kind != VALUE_DISCARDABLE &&
             requirement->kind != VALUE_OBSERVABLE) return false;
     for (TypeTermId i = 0; i < s->node_count; ++i) {
         const TypeTerm *term = &s->nodes[i].term;
-        if (term->result == id) return false;
+        if (observed[term->result]) return false;
         for (unsigned j = 0; j < term->count; ++j)
-            if (type_arguments_of(term)[j] == id) return false;
+            if (observed[type_arguments_of(term)[j]]) return false;
     }
     return true;
 }
@@ -2788,6 +2807,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
                 table_type(layout) || view_list(layout) || pointer_type(layout)))
             error(site, "a borrowed element requires a flat list or array");
         index->indexed = index->integer_index = true;
+        type_reason_defer(s,effects,1u<<P_INDEX);
         TypeTermId item = receiver->kind == LIST_SHAPE ? receiver->result :
                           type_atom(s, element(layout) | (layout & TAINT), site);
         type_require_subtype(s, item, result, site);
@@ -2856,6 +2876,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
     }
     if (!member && (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {
         index->indexed = index->integer_index = true;
+        type_reason_defer(s,effects,1u<<P_INDEX);
         TypeTermId item = type_atom(s, element(receiver->atom), site);
         if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
         type_require_subtype(s, item, result, site);
@@ -2863,6 +2884,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
     }
     if (!member && !writable && receiver->kind == ATOM_SHAPE && view_list(receiver->atom)) {
         index->indexed = index->integer_index = true;
+        type_reason_defer(s,effects,1u<<P_INDEX);
         TypeTermId item = type_atom(s, element(receiver->atom), site);
         type_require_subtype(s, item, result, site);
         return true;
@@ -2879,6 +2901,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
             require_index_key(s, key, item, effects, site);
             type_require_subtype(s, type_boolean(), result, site);
         } else {
+            type_reason_defer(s,effects,1u<<P_INDEX);
             if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
             type_require_subtype(s, item, result, site);
         }

@@ -27,6 +27,55 @@ class OutcomeText(OutcomeCase):
 
 
 
+    def test_every_kind_of_text_becomes_an_independent_payload(self):
+        # The row is overwritten while the caught field is live. Make the
+        # independent text copy explicit in the failure branch.
+        source = """struct Row { int n; str[16] name }
+struct Gone { str name; int n }
+noinline int err(Gone | OutOfMemory) look(str name, int n) {
+    if n > 3 { err(Gone(copy(name), n)) }
+    return n
+}
+fixed(int n) {
+    str[16] text = "a,b,c"
+    if n > 3 { err(Gone(text, n)) }
+    return n
+}
+joined(int n) {
+    text = f"<{n}>"
+    if n > 3 { err(Gone(text, n)) }
+    return n
+}
+direct(int n) {
+    if n > 3 { err(Gone(f"[{n}]", n)) }
+    return n
+}
+caught(int n) {
+    xs = [1, 2, 3]
+    match xs[n] {
+        ok(v) => return v
+        panic(p) => err(Gone(p, n))
+    }
+}
+n = read_int(stdin)
+rows = [Row(1, "alpha"), Row(n, "beta")]
+match look(rows[1].name, n) {
+    ok(v) => print("ok", v)
+    err(Gone g) => {
+        rows = [Row(5, "other")]
+        print(g.name, g.n, rows[0].name)
+    }
+}
+print(match fixed(n) { ok(v) => str(v) err(Gone g) => g.name err(e) => e })
+print(match joined(n) { ok(v) => str(v) err(Gone g) => g.name err(e) => e })
+print(match direct(n) { ok(v) => str(v) err(Gone g) => g.name err(e) => e })
+print(match caught(n) { ok(v) => str(v) err(Gone g) => g.name + str(g.name.len()) err(e) => e })
+"""
+        self.source(source)
+        self.outputs({2: "ok 2\n2\n2\n2\n3\n", 7: "beta 7 other\na,b,c\n<7>\n[7]\nOutOfBounds11\n"})
+        self.command("build", "--require-algebraic-result")
+        self.identical_builds()
+
     def test_reordered_rows_and_both_result_forms_keep_ownership(self):
         self.source("""struct Gone { str name }
 struct Busy { int id; str owner; bool hard; str reason }
@@ -541,3 +590,67 @@ print(mixed(read_int(stdin)))
 """)
         self.assertIn(b"PASS all", self.command("test").stdout)
         self.assertIn(b"PASS all", self.command("cover").stdout)
+
+
+    def test_caught_static_reason_becomes_nominal_header(self):
+        source = """struct Bad { str why; int at }
+noinline get(int n) {
+    if n < 0 { panic("fixed panic") }
+    xs=[1,2,3]
+    return xs[n]
+}
+noinline probe(int n) {
+    if n == 9 { err(Bad(f"dynamic {n}",n)) }
+    match get(n) {
+        ok(v)=>return v
+        panic(p)=>err(Bad(p,n))
+    }
+}
+noinline relay(int n) { return probe(n) }
+n=read_int(stdin)
+match relay(n) {
+    ok(v)=>print("ok",v)
+    err(Bad b)=>print(b.why,b.at)
+    err(e)=>print(e)
+}
+"""
+        self.source(source)
+        self.outputs({-1:"fixed panic -1\n", 0:"ok 1\n", 7:"OutOfBounds 7\n", 9:"dynamic 9 9\n"})
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_catch_native_static_header:", listing)
+        self.assertIn(b"\nrt_native_outcome_take_text:", listing)
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.identical_builds()
+        self.source(source.split("n=read_int(stdin)")[0] + """test "all" {
+    match relay(-1) { err(Bad b)=>assert b.why=="fixed panic" err(_)=>assert false ok(_)=>assert false }
+    match relay(7) { err(Bad b)=>assert b.why=="OutOfBounds" err(_)=>assert false ok(_)=>assert false }
+    match relay(9) { err(Bad b)=>assert b.why=="dynamic 9" err(_)=>assert false ok(_)=>assert false }
+}
+""")
+        self.assertIn(b"PASS all", self.command("test").stdout)
+        self.assertIn(b"PASS all", self.command("cover").stdout)
+
+
+    def test_escaping_fixed_text_uses_native_capacity_and_bounds(self):
+        source = """struct Bad { utf16 name; int at }
+noinline int err(Bad | OutOfMemory | InvalidEncoding) panic(OutOfBounds) fixed(int n) {
+    utf16[8] name=utf16(f"né{n}")
+    if n>3 { err(Bad(name,n)) }
+    return n
+}
+n=read_int(stdin)
+match fixed(n) {
+    ok(v)=>print("ok",v)
+    err(Bad b)=>print(b.name,b.name.len(),b.at)
+    err(e)=>print(e)
+    panic(p)=>print(p)
+}
+"""
+        self.source(source)
+        self.outputs({2:"ok 2\n",7:"né7 3 7\n",123456789:"OutOfBounds\n"})
+        listing=self.command("build","--asm").stdout
+        self.assertIn(b"\nrt_unique_fixed_text:",listing)
+        self.assertNotIn(b"\nrt_array:",listing)
+        self.assertNotIn(b"\nrt_copy:",listing)
+        self.command("build","--require-algebraic-result")
+        self.identical_builds()

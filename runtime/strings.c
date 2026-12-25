@@ -514,6 +514,23 @@ int rt_clone_native_text16(State *s, unsigned char **dst, const unsigned char *d
 }
 
 
+int rt_unique_fixed_text(State *s, unsigned char **dst, const unsigned char *data, size_t length,
+                         unsigned capacity, unsigned width) {
+    size_t bytes;
+    if (!capacity || !checked_text_storage(capacity,width,&bytes)) return failure(s,P_STACK);
+    if (length > capacity) return failure(s,P_INDEX);
+    Allocation *fresh = acquire_unique(s,bytes);
+    if (!fresh) return failure(s,E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    move_bytes(out,data,length*width);
+    __builtin_memcpy(fresh->data,&length,TEXT_PREFIX);
+    if (width == 2) store_unit16(out + length*2,0);
+    else out[length] = 0;
+    release_unique_whole_text(*dst);
+    *dst = fresh->data;
+    return OK;
+}
+
 int rt_unique_clone_native_text(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
     return native_text_copy(s, dst, data, length, 1, true);
 }

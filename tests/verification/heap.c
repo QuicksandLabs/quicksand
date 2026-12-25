@@ -12,6 +12,13 @@ int main(void) {
         assert(text == TEXT_PREFIX + (length + 1) * width);
         assert(TEXT_PREFIX + length * width < text);
         assert(TEXT_PREFIX + length * width + width == text);
+        // Fixed-capacity native text reserves this complete header and
+        // capacity, even if the copied source has fewer code units.
+        size_t source = nondet_size_t();
+        if (length && source <= length) {
+            assert(source * width <= length * width);
+            assert(TEXT_PREFIX + source * width + width <= text);
+        }
     } else assert(text == 37);
     size_t payload = nondet_size_t();
     size_t prefix = nondet_size_t() ? LOCAL_DIRECT_PREFIX : TEAM_DIRECT_PREFIX;

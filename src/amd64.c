@@ -237,7 +237,8 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     if (live[image->helpers[rt_catch_static_header_span]] && !runtime_reason_static_headers_only(outside,generic,owned_header))
         fatal("native static reason span escaped immutable header image proof");
     bool native = program->has_native_diagnostics;
-    if (live[image->helpers[rt_catch_native_header_span]] &&
+    if ((live[image->helpers[rt_catch_native_header_span]] ||
+         live[image->helpers[rt_catch_native_static_header]]) &&
         ((!native && !program->has_native_managed_outcomes) || external || generic || owned_header))
         fatal("native diagnostic reason span escaped immutable header image proof");
     if (!native && !runtime_reason_headers_only(outside, generic)) return NULL;
@@ -2576,6 +2577,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         Storage child = e->function->storage[op->dst];
         if (!child.borrowed_list && !child.unique_owner) fatal("nested list read requires a static owner or borrow");
         machine_op(e, op);
+        return;
+    }
+    if (op->op == ARRAY_STORAGE && (op->imm & PACK_OWNED) && array_mode(op->imm) == ARRAY_TEXT &&
+        string(stack_type(op)) && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->dst].unique_owner) fatal("fixed text outcome lacks native owner");
+        location(e,op->token);
+        runtime_context(e,op);
+        address(e,SI,op->dst);
+        text_span_words(e,op->a,DX,CX);
+        load_constant(e,8,op->imm >> 32);
+        load_constant(e,9,text_width(stack_type(op)));
+        invoke_helper(e,op,rt_unique_fixed_text);
+        check(e,op->target);
         return;
     }
     if (e->function->storage[op->dst].header_list_home && op->op != CATCH) {

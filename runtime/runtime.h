@@ -1066,6 +1066,7 @@ int rt_validate_span(State *s, const unsigned char *data, size_t length, Type ty
 int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type);
 int rt_validate_span_auto(State *s, const unsigned char *data, size_t length, Type type);
 int rt_clone_native_text(State *, unsigned char **, const unsigned char *, size_t);
+int rt_unique_fixed_text(State *, unsigned char **, const unsigned char *, size_t, unsigned, unsigned);
 int rt_unique_clone_native_text(State *, unsigned char **, const unsigned char *, size_t);
 int rt_clone_native_text16(State *, unsigned char **, const unsigned char *, size_t);
 int rt_unique_clone_native_text16(State *, unsigned char **, const unsigned char *, size_t);
