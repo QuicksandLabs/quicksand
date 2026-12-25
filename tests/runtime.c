@@ -2797,6 +2797,51 @@ static void native_nested_snapshots(State *s) {
     assert(s->heap == baseline);
 }
 
+static void native_nested_scalar_paths(State *s) {
+    size_t baseline = s->heap, prior = *heap_limit(s);
+    PackedList outer = {0}, child = {0};
+    assert(!rt_push_unique_packed(s, &child, 11, LIST | U64));
+    assert(!rt_push_nested_list(s, &outer, &child));
+    assert(!rt_push_nested_list(s, &outer, &child));
+    unsigned long long type = LIST | U64 | (1ull << 32);
+    uint64_t args[] = {0, 99, 0};
+    assert(!rt_set_nested_scalar(s, &outer, args, type));
+    PackedList after;
+    memcpy(&after, outer.allocation->data, sizeof(after));
+    assert(nested_test_word(after) == 99);
+    args[1] = 77;
+    assert(!rt_stream_nested_scalar(s, &outer, args, type | STREAM_STORE));
+    assert(nested_test_word(after) == 77);
+    args[2] = 1;
+    assert(rt_set_nested_scalar(s, &outer, args, type) == PANIC);
+    rt_catch(s, NULL);
+    assert(nested_test_word(after) == 77);
+    args[0] = (uint64_t)-1;
+    args[1] = 55;
+    size_t used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_push_nested_scalar(s, &outer, args, type | (1ull << 40)) == ERROR);
+    memcpy(&child, outer.allocation->data + sizeof(child), sizeof(child));
+    assert(!child.allocation && !child.length && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(!rt_push_nested_scalar(s, &outer, args, type | (1ull << 40)));
+    memcpy(&child, outer.allocation->data + sizeof(child), sizeof(child));
+    assert(child.length == 1 && nested_test_word(child) == 55);
+    for (unsigned j = 0; j < 64; ++j) {
+        args[1] = j;
+        assert(!rt_push_nested_scalar(s, &outer, args, type | (1ull << 40)));
+    }
+    memcpy(&child, outer.allocation->data + sizeof(child), sizeof(child));
+    assert(child.length == 65);
+    uint64_t first, last;
+    memcpy(&first, child.allocation->data, sizeof(first));
+    memcpy(&last, child.allocation->data + 64 * sizeof(last), sizeof(last));
+    assert(first == 55 && last == 63);
+    rt_drop_nested_list(&outer);
+    assert(s->heap == baseline);
+}
+
 static void native_nested_lists(State *s) {
     size_t baseline = s->heap, prior = *heap_limit(s);
     PackedList outer = {0}, child = {0}, moved = {0};
@@ -5256,6 +5301,7 @@ int main(void) {
     native_header_insert(&s);
     native_nested_lists(&s);
     native_nested_snapshots(&s);
+    native_nested_scalar_paths(&s);
     native_nested_mutation(&s);
     unique_plain_rows(&s, 1);
     unique_plain_rows(&s, 0);

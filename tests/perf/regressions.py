@@ -3563,6 +3563,20 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)visit(i)}
 print(total)
 """,f"{sum(len(str(i+9))+len(str(i))+len(str(i+1)) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-scalar-path-mutation": Case(f"""
+noinline measure(int n) {{
+    xs=[[1,2],[3,4],[5]]
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs[1][0]=i & 7
+        xs[-1].append(i & 7)
+        total+=(tainted wrap int)xs[1][0]
+    }}
+    total+=(tainted wrap int)xs[-1].len()
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{sum(i&7 for i in range(1,loops+1))+loops+1}\n".encode()),
         "native-nested-scalar-list-snapshot": Case("""
 noinline measure(int n) {
     xs=[[n,n+1],[n+2,n+3],[n+4,n+5],[n+6,n+7]]

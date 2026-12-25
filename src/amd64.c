@@ -2334,6 +2334,29 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->reasons) check(e, op->target);
             return;
         }
+        if (nested_scalar_path(op)) {
+            if (e->temporary_stack || e->function->call_stack_bytes < 32)
+                fatal("invalid native nested scalar path packet");
+            adjust_frame(e, 32, true);
+            e->temporary_stack = 32;
+            int args[] = {op->c, op->a, op->b};
+            for (unsigned j = 0; j < 3; ++j) if (args[j]) {
+                load_scalar(e, AX, args[j]);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, j * WHOLE_SLOT_SIZE);
+            }
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            encode(e, 0x48, 0x89, 0xe2);
+            load_constant(e, CX, op->imm);
+            invoke_helper(e, op, op->op == SET ? (op->imm & STREAM_STORE ? rt_stream_nested_scalar :
+                          rt_set_nested_scalar) : rt_push_nested_scalar);
+            adjust_frame(e, 32, false);
+            e->temporary_stack = 0;
+            if (op->reasons) check(e, op->target);
+            return;
+        }
         int source = nested_list_store_operand(op);
         if (op->op == NEW_LIST || source) {
             location(e, op->token);

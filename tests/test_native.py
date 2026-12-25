@@ -1795,6 +1795,66 @@ broken(-1)
         self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
         self.assertIn(b"independent native nested-list snapshot",self.command("lower").stdout)
 
+    def test_native_nested_scalar_path_mutation(self):
+        self.source("""
+noinline mutate(int a,int b,int x) {
+    xs=[[1,2],[3,4],[5,6],[7,8]]
+    ys=xs[1:3]
+    ys[a][b]=x
+    ys[-1].append(x+1)
+    print(xs,ys)
+}
+mutate(0,1,19)
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            expected=b"[[1, 2], [3, 4], [5, 6], [7, 8]] [[3, 19], [5, 6, 20]]\n"
+            self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for native in (b"<rt_snapshot_nested_list>",b"<rt_set_nested_scalar>",b"<rt_push_nested_scalar>"):
+                self.assertIn(native,asm)
+            for generic in (b"<rt_list_path>",b"<rt_view_words>",b"<rt_drop>"):
+                self.assertNotIn(generic,asm)
+        for type in ("bool","int8","uint8","int16","uint16","int","uint32","int64","uint64","float","double"):
+            a,b,c,d,e,f = ("true","false","false","true","true","false") if type=="bool" else ("1","2","3","4","5","6")
+            self.source(f"""
+list(list({type})) xs=[[{a},{b}],[{c},{d}]]
+{type} v={e}
+xs[-1][0]=v
+xs[0].append({f})
+print(xs)
+""")
+            expected = (b"[[true, false, false], [true, true]]\n" if type=="bool" else
+                b"[[1.0, 2.0, 6.0], [5.0, 4.0]]\n" if type in ("float","double") else
+                b"[[1, 2, 6], [5, 4]]\n")
+            for target in ("v1","v3"):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+                asm=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_set_nested_scalar>",asm)
+                self.assertIn(b"<rt_push_nested_scalar>",asm)
+                self.assertNotIn(b"<rt_list_path>",asm)
+        self.source("""
+list(list(float)) xs=[[1.5,2.0],[3.0]]
+stream(xs[-1][-1],7.25)
+print(xs)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[[1.5, 2.0], [7.25]]\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_stream_nested_scalar>",asm)
+        self.assertIn(b"movnti",asm)
+        self.assertIn(b"sfence",asm)
+        self.assertNotIn(b"<rt_list_path>",asm)
+        for path in ("xs[-3][0]=4","xs[0][-3]=4","xs[2].append(4)"):
+            self.source(f"""
+xs=[[1,2],[3]]
+{path}
+print(xs)
+""")
+            self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+            self.assertNotIn(b"<rt_list_path>",self.command("build","--asm").stdout)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

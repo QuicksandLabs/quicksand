@@ -588,6 +588,9 @@ void native_report(Program *p, Instance *i) {
             name = "independent native nested-list snapshot";
         if (op->op == PRINT && i->storage && native_nested_list_home(i->storage[op->a]))
             name = "native nested scalar list print";
+        if (nested_scalar_path(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
+            name = op->op == SET ? (op->imm & STREAM_STORE ? "movnti, sfence through 1 native nested scalar cell" :
+                   "set native nested scalar cell") : "append native nested scalar cell";
         if (nested_list_store_operand(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
             name = op->op == SET ? "replace native nested scalar-list owner" :
                    op->op == INSERT ? "insert native nested scalar-list owner" : "transfer native nested scalar-list owner";

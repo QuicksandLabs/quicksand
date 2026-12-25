@@ -664,6 +664,15 @@ static inline bool native_outcome_list_payload(Type type) {
     return native_outcome_scalar_list(type) || nested_scalar_list_type(type) || native_header_list_type(type);
 }
 
+/* A scalar mutation of a depth-two list is a direct operation on
+ * the child cell, not a generic managed list-path projection. */
+static inline bool nested_scalar_path(const Instruction *op) {
+    return path_indices(op) == 1 && !op->contract && !op->resource &&
+           native_outcome_scalar_list(instruction_type(op->imm)) &&
+           op->dst && op->a &&
+           ((op->op == SET && op->b) || (op->op == APPEND && !op->b));
+}
+
 static inline int nested_list_store_operand(Instruction *op) {
     if (!nested_scalar_list_type(instruction_type(op->imm)) || op->c || path_indices(op)) return 0;
     if (op->op == APPEND && !op->b) return op->a;

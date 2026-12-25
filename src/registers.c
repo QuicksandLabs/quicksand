@@ -4115,6 +4115,12 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == KEEP_ALIVE && op->parallel_owner_slot) continue;
         Type type = instruction_type(op->imm);
+        if (nested_scalar_path(op) && native_nested_list_home(fn->storage[op->dst])) {
+            pin_layout(ranges, op->a, 1, true);
+            pin_layout(ranges, op->b, 1, true);
+            pin_layout(ranges, op->c, 1, true);
+            continue;
+        }
         int nested_store = nested_list_store_operand(op);
         if (nested_store && native_nested_list_home(fn->storage[op->dst])) {
             mark_list_width(&ranges[nested_store], element_bytes(element(element(type))));
@@ -6110,6 +6116,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                        native_nested_list_home(fn->storage[op->a])) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
                 if (op->b) touch(&ranges[op->b], pc, block, weight, false);
+            } else if (nested_scalar_path(op) && native_nested_list_home(fn->storage[op->dst])) {
+                ranges[op->dst].pinned = true;
+                touch(&ranges[op->a], pc, block, weight, false);
+                touch(&ranges[op->c], pc, block, weight, false);
+                if (op->b) touch(&ranges[op->b], pc, block, weight, false);
+                if (fn->call_stack_bytes < 32) fn->call_stack_bytes = 32;
             } else if (nested_list_store_operand(op) && native_nested_list_home(fn->storage[op->dst])) {
                 int source = nested_list_store_operand(op), index = op->op == INSERT ? op->a : op->b;
                 ranges[op->dst].pinned = ranges[source].pinned = true;
@@ -7856,6 +7868,7 @@ static void outgoing_frames(Instance *fn) {
         else if (op->op == VIEW && op->row_slice_plan)
             bytes = op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a]) ? 32 : 16;
         else if (op->op == VIEW && native_nested_list_home(fn->storage[op->dst])) bytes = 16;
+        else if (nested_scalar_path(op) && native_nested_list_home(fn->storage[op->dst])) bytes = 32;
         else if (op->op == VIEW && (fn->storage[op->dst].borrowed_list || op->slice_plan == SLICE_COPY ||
                                       text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 16;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
@@ -10574,7 +10587,10 @@ static bool nested_read_closed(Instance *fn, TextOrigin *groups, NestedItemUse *
         item->take = true;
         return item->last > item->born || nested_clean_drop(get->next, get->dst, get);
     }
-    if (item->last <= item->born) return false;
+    // Some nested mutations perform a checked projection before
+    // evaluating their RHS. The unused temporary simply validates
+    // the outer index; an immediate drop needs no ownership transfer.
+    if (item->last <= item->born) return nested_clean_drop(get->next, get->dst, get);
     bool take = nested_clean_drop(get->next, get->a, get) &&
                 nested_clean_drop(item->last_read->next, get->dst, item->last_read);
     int root = text_origin_root(groups, get->a), pc = item->born;
@@ -10759,6 +10775,16 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         }
         int source = nested_list_store_operand(op);
         if (source > fn->arguments && nested_fresh_chain(items, source, op)) continue;
+        if (nested_scalar_path(op) && op->dst > fn->arguments) {
+            int root = text_origin_root(groups, op->dst);
+            Type outer = instruction_type(op->imm) + LIST_LEVEL;
+            if (types[root] && types[root] != outer) groups[root].blocked = true;
+            types[root] = outer;
+            fixed_block_range(groups, fn->slots, op->a, 1);
+            fixed_block_range(groups, fn->slots, op->b, 1);
+            fixed_block_range(groups, fn->slots, op->c, 1);
+            continue;
+        }
         if (nested && op->op == REVERSE && !op->a && !op->b && !op->c) continue;
         bool read = op->op == LENGTH || op->op == CHECK_INDEX ||
                     (nested && op->op == PRINT && !(op->imm & END_PRINT)) ||

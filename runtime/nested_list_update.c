@@ -2,6 +2,63 @@
 #include "scalar_cell.h"
 #include "nested_list_cells.h"
 
+/* The outer home is statically unique; mutation of a child is
+ * selected only while no child loan from that home is live. The
+ * path packet contains scalar operands, never a managed descriptor.
+ * Validate every index before touching the selected child. */
+static inline __attribute__((always_inline)) NestedCell *nested_scalar_child(
+        PackedList *list, uint64_t index, uint64_t flags) {
+    uint32_t position;
+    if (!scalar_mutation_index((uint32_t)list->length, index,
+                               (flags >> 40) & 1, false, &position)) return NULL;
+    return nested_cells(*list) + position;
+}
+
+static inline __attribute__((always_inline)) unsigned char *nested_scalar_address(
+        PackedList *list, const uint64_t *args, uint64_t flags) {
+    NestedCell *cell = nested_scalar_child(list, args[0], flags);
+    uint32_t position;
+    if (!cell || !scalar_mutation_index((uint32_t)cell->length, args[2],
+                                        flags & RELATIVE, false, &position)) return NULL;
+    Type item = element(instruction_type(flags));
+    return cell->allocation->data + (size_t)position * element_bytes(item);
+}
+
+int rt_set_nested_scalar(State *s, PackedList *list, const uint64_t *args, uint64_t flags) {
+    unsigned char *address = nested_scalar_address(list, args, flags);
+    if (!address) return failure(s, P_INDEX);
+    store_scalar_cell(address, args[1], element(instruction_type(flags)));
+    return OK;
+}
+
+int rt_stream_nested_scalar(State *s, PackedList *list, const uint64_t *args, uint64_t flags) {
+    unsigned char *address = nested_scalar_address(list, args, flags);
+    if (!address) return failure(s, P_INDEX);
+    Type type = instruction_type(flags), item = element(type);
+    if (!stream_type(type)) return failure(s, P_CAST);
+    uint64_t value = args[1];
+    if (element_bytes(item) == 8) {
+        __asm__ volatile("movnti %1, (%0)\n\tsfence" : : "r"(address), "r"(value) : "memory");
+    } else {
+        uint32_t bits = (uint32_t)value;
+        if (unqualified(item) == F32) {
+            float scalar = (float)real_bits(value);
+            __builtin_memcpy(&bits, &scalar, sizeof(bits));
+        }
+        __asm__ volatile("movnti %1, (%0)\n\tsfence" : : "r"(address), "r"(bits) : "memory");
+    }
+    return OK;
+}
+
+int rt_push_nested_scalar(State *s, PackedList *list, const uint64_t *args, uint64_t flags) {
+    NestedCell *cell = nested_scalar_child(list, args[0], flags);
+    if (!cell) return failure(s, P_INDEX);
+    PackedList child = {cell->allocation, cell->length};
+    if (rt_push_unique_packed(s, &child, args[1], instruction_type(flags))) return ERROR;
+    *cell = (NestedCell){child.allocation, child.length};
+    return OK;
+}
+
 int rt_set_nested_list(State *s, PackedList *list, PackedList *source, uint64_t index, unsigned flags) {
     uint32_t position;
     if (!scalar_mutation_index((uint32_t)list->length, index, flags & RELATIVE, false, &position))
