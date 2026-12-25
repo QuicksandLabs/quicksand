@@ -297,6 +297,27 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     return any ? redirect : NULL;
 }
 
+/* The straight-line self-extension entry is smaller when it is the
+ * only required growth kernel. If ordinary growth is also used, share
+ * its code rather than linking both implementations. Generated self
+ * calls supply the identical three-word ABI with suffix == *dst; never
+ * redirect an entry also referenced by arbitrary runtime object code. */
+static unsigned *share_self_extension(const RuntimeImage *image, const bool *live, unsigned *redirect) {
+    const unsigned pairs[][2]={{rt_unique_extend_self,rt_unique_extend_whole},
+                              {rt_unique_extend_self16,rt_unique_extend_whole16}};
+    for (unsigned j=0;j<sizeof(pairs)/sizeof(*pairs);++j) {
+        unsigned from=image->helpers[pairs[j][0]], to=image->helpers[pairs[j][1]];
+        if (!from || !to || from==to || !live[from] || !live[to]) continue;
+        bool generated_only=true;
+        for (unsigned k=0;k<image->link_count;++k)
+            if (image->links[k].target==from) {generated_only=false;break;}
+        if (!generated_only) continue;
+        if (!redirect) redirect=allocate(image->count*sizeof(*redirect));
+        redirect[from]=to;
+    }
+    return redirect;
+}
+
 static size_t link_runtime(Program *program, Encoder *e, ImageKind kind) {
     const RuntimeImage *image = runtime_image(e);
     Footprint *size = e->footprint;
@@ -308,6 +329,7 @@ static size_t link_runtime(Program *program, Encoder *e, ImageKind kind) {
     unsigned *pending = allocate(image->count * sizeof(*pending));
     unsigned count = runtime_closure(image, e, NULL, live, pending);
     unsigned *redirect = reason_redirects(program, image, live, kind);
+    redirect = share_self_extension(image,live,redirect);
     if (redirect) {
         memset(live, 0, image->count * sizeof(*live));
         count = runtime_closure(image, e, redirect, live, pending);
@@ -3613,6 +3635,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             invoke_helper(e, op, op->imm & WIDE_TEXT ? (unique_text ? rt_unique_concat_whole16 : rt_concat_whole16) :
                                                       (unique_text ? rt_unique_concat_whole : rt_concat_whole));
         } else if (unique_text && op->dst == op->a && op->a == op->b) {
+            // Supply the same packet as general growth. The image linker
+            // may share that helper when both variants would be retained.
+            whole_text_pointer(e, DX, op->b);
             invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_unique_extend_self16 : rt_unique_extend_self);
         } else {
             whole_text_pointer(e, DX, op->b);

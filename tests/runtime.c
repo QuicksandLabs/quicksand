@@ -2727,7 +2727,7 @@ static void unique_whole_strings(State *s) {
     assert(whole_text_length(a) == 1 && whole_text_chars(a)[0] == '0');
     const unsigned char units[] = {0x41, 0, 0x3d, 0xd8, 0x00, 0xde};
     assert(!rt_unique_clone_native_text16(s, &wide, units, 3));
-    assert(!rt_unique_extend_self16(s, &wide));
+    assert(!rt_unique_extend_self16(s, &wide, wide));
     assert(whole_text_length(wide) == 6 && !memcmp(whole_text_chars(wide)+6, units, 6));
     struct { size_t length; unsigned char text[4096]; } suffix = {.length = 4096};
     unsigned char *old = b;
@@ -2754,12 +2754,12 @@ static void unique_whole_strings(State *s) {
     unsigned char *direct_old = direct_text;
     size_t direct_used = s->heap;
     *heap_limit(s) = direct_used;
-    assert(rt_unique_extend_self(s, &direct_text) == ERROR && s->problem == E_MEMORY);
+    assert(rt_unique_extend_self(s, &direct_text, direct_text) == ERROR && s->problem == E_MEMORY);
     assert(direct_text == direct_old && whole_text_length(direct_text) == length &&
            whole_text_chars(direct_text)[length - 1] == 'x' && s->heap == direct_used);
     rt_catch(s, NULL);
     *heap_limit(s) = prior;
-    assert(!rt_unique_extend_self(s, &direct_text));
+    assert(!rt_unique_extend_self(s, &direct_text, direct_text));
     assert(whole_text_length(direct_text) == 2 * length &&
            whole_text_chars(direct_text)[2 * length - 1] == 'x');
     rt_drop_unique_whole_text(&direct_text);

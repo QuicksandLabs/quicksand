@@ -512,6 +512,37 @@ print(joined,joined.len())
                            b"<rt_drop_whole_text>", b"<rt_leave_owned>", b"<acquire>"):
                 self.assertNotIn(helper, asm)
 
+    def test_image_shares_self_and_general_text_extension(self):
+        source="""
+noinline self_grow(int n) {
+    text=str(n)
+    text+=text
+    return text.len()
+}
+n=read_int(stdin)
+print(self_grow(n))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run",stdin=b"123\n").stdout,b"6\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_extend_self>",listing)
+        self.assertNotIn(b"<rt_unique_extend_whole>",listing)
+        self.source(source+"""
+noinline other_grow(int n) {
+    text=str(n)
+    text+="!"
+    return text.len()
+}
+print(other_grow(n))
+""")
+        self.assertEqual(self.command("run",stdin=b"123\n").stdout,b"6\n4\n")
+        warm=self.command("build","--asm").stdout
+        self.assertIn(b"<rt_unique_extend_whole>",warm)
+        self.assertNotIn(b"<rt_unique_extend_self>",warm)
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),binary)
+
     def test_homogeneous_owned_text_lists_have_native_header_cells(self):
         fixtures = [
             ("""n=read_int(stdin)
@@ -1426,7 +1457,47 @@ inspect(s)
 print(s)
 """)
         self.assertEqual(self.command("run",stdin=b"abc,def\n").stdout,b"abc\nabc,def\n")
-        self.assertNotIn(b"noinline inspect, typed argument frame ABI",self.command("lower").stdout)
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline inspect, typed argument frame ABI",report)
+        self.assertIn(b"noinline show, typed argument frame ABI, 16-byte borrowed text span",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_split_unique_view_list_header",listing)
+        for helper in (b"<rt_get_view_list>",b"<rt_copy_view_list>",b"<rt_drop_view_list>",b"<rt_get_view_span>"):
+            self.assertNotIn(helper,listing)
+
+    def test_piece_spans_are_read_only_call_arguments_across_failures(self):
+        self.source("""
+noinline measure(tainted str x,int offset) { return x.len()+(int)x[offset] }
+noinline wide_measure(tainted utf16 x,int offset) { return x.len()+(int)x[offset] }
+noinline lookup(tainted str text,int index,int offset) {
+    parts=text.split(",")
+    return measure(parts[index],offset)
+}
+noinline wide_lookup(tainted str text,int index,int offset) {
+    wide=utf16(text)
+    parts=wide.split(utf16(","))
+    return wide_measure(parts[index],offset)
+}
+text=read_line(stdin)
+match lookup(text,8,0) {ok(v)=>print(v);panic(p)=>print(p)}
+match lookup(text,0,99) {ok(v)=>print(v);panic(p)=>print(p)}
+print(lookup(text,0,1),wide_lookup(text,1,0),measure(text,0),text)
+""")
+        for profile in ("v1","v3"):
+            flags=("--target="+profile,)
+            self.assertEqual(self.command("run",*flags,stdin=b"abc,def\n").stdout,
+                             b"OutOfBounds\nOutOfBounds\n101 103 104 abc,def\n")
+            report=self.command("lower",*flags).stdout
+            self.assertIn(b"noinline measure, typed argument frame ABI, 16-byte borrowed text span",report)
+            self.assertIn(b"noinline wide_measure, typed argument frame ABI, 16-byte borrowed text span",report)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_split_unique_view_list_header",b"<rt_split_unique_view_list_header16>"):
+                self.assertIn(helper,listing)
+            for helper in (b"<rt_get_view_list>",b"<rt_copy_view_list>",b"<rt_drop_view_list>",b"<rt_get_view_span>"):
+                self.assertNotIn(helper,listing)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
 
     def test_compact_view_list_loop_and_failure_cleanup(self):
         self.source("""

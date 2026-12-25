@@ -4165,8 +4165,8 @@ run()
             binary=(self.work/"main").read_bytes()
             self.command("build",*flags,"-j4")
             self.assertEqual((self.work/"main").read_bytes(),binary)
-        # An incompatible projected-element call disables all callers of
-        # that result specialization, even callers with only local reads.
+        # A read-only projected-element call uses a span packet and no
+        # longer rejects the static piece result for other callers.
         self.source("""
 noinline parts() {return "a,b".split(",")}
 noinline show(str x) {print(x)}
@@ -4178,8 +4178,8 @@ run() {
 run()
 """)
         self.assertEqual(self.command("run").stdout,b"a\nb\n")
-        self.assertNotIn(b"noinline parts, typed argument frame ABI, unique static text piece result",
-                         self.command("lower").stdout)
+        self.assertIn(b"noinline parts, typed argument frame ABI, unique static text piece result",
+                      self.command("lower").stdout)
         self.source("""
 noinline parts() {return "a,b".split(",")}
 noinline consume() heap(1024) {

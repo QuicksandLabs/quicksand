@@ -91,6 +91,7 @@ int rt_unique_extend_whole16(State *s, unsigned char **dst, unsigned char *suffi
     return extend_whole_selected16(s, dst, suffix, true);
 }
 
-int rt_unique_extend_self16(State *s, unsigned char **dst) {
+int rt_unique_extend_self16(State *s, unsigned char **dst, unsigned char *suffix) {
+    (void)suffix; /* same packet ABI as the general extension kernel */
     return extend_whole_selected16(s, dst, *dst, true);
 }

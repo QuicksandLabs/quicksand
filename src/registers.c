@@ -525,6 +525,28 @@ static bool text_alias_shape(Instruction *op) {
             !op->target && !op->reasons) || native_validation(op);
 }
 
+static bool view_list_type(Type type) {
+    return (type & LIST) && string(element(type));
+}
+
+static bool text_piece_get_shape(Instruction *op) {
+    return op->op==GET && op->dst && op->a && op->b && !op->c && !path_indices(op) &&
+           view_list_type(instruction_type(op->imm));
+}
+
+/* A scalar-result call can borrow a contiguous piece just like an
+ * ordinary text span. The output cannot carry the piece's lifetime.
+ * The graph checks the proposed argument ABI; final storage requires
+ * the selected pointer/count parameter, not a whole-header parameter. */
+static bool text_piece_read_call(Instruction *op, int index, bool proposing) {
+    if (!direct_argument_edge(op) || !op->callee || !op->callee->typed_arguments ||
+        op->pins || op->resource || inline_call(op) || op->b || op->c ||
+        !candidate_text_slot(op->callee,index+1) || typed_text_take_argument(op->callee,index)) return false;
+    Type result=op->callee->result;
+    return (abi_scalar(result) || result==VOID || result==NEVER) &&
+           (proposing || typed_text_span_argument(op->callee,index));
+}
+
 static bool native_unary_text_shape(Instruction *op) {
     return op->op == STRING_OP && ((op->imm & 255) <= LOWER || (op->imm & 255) == TEXT_REVERSED) &&
            string((Type)(op->imm >> 8)) && !op->b && !op->c;
@@ -1200,7 +1222,7 @@ static bool piece_call_origin_homes(Instance *i, const unsigned char *kinds, con
 typedef struct TextDropPlan TextDropPlan;
 static bool *prove_local_text_views(Instance *fn, int operations, const unsigned char *kinds,
                                     const int *pieces, TextDropPlan *drops);
-static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool *external, const Storage *layout, int **result);
+static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool *external, const Storage *layout, ArgumentGraph *graph, int **result);
 
 static uint64_t returned_span_sources(Instruction *op) {
     return text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SPAN ? text_result_loan_sources(op) : 0;
@@ -1590,7 +1612,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                 if (text_argument_member(groups, j)) loans[j] = kinds[text_origin_root(aliases, j)];
             int *pieces = NULL;
             if (graph_piece_loans && (!piece_layout ||
-                !piece_span_plan(i, loans, external, piece_layout, &pieces))) return false;
+                !piece_span_plan(i, loans, external, piece_layout, graph, &pieces))) return false;
             remove_external_piece_intervals(i, pieces, loans, external, NULL);
             bool *proven = prove_local_text_views(i, operations, loans, pieces, NULL);
             for (Instruction *op = i->first; op; op = op->next)
@@ -2176,7 +2198,23 @@ static bool frame_argument_types(Instance *i) {
     return true;
 }
 
-static TextOrigin *text_origins(Instance *i, bool text_views) {
+/* The producer inventory, not merely the string-list element type,
+ * identifies piece cells. Ordinary lists of whole strings retain their
+ * smaller header ABI. This tentative layout is recomputed after ABI
+ * selection; no emitted storage is changed by the query. */
+static Storage *piece_argument_sources(Instance *i) {
+    bool any=false;
+    for (Instruction *op=i->first;op;op=op->next)
+        if (text_piece_get_shape(op)) {any=true;break;}
+    if (!any) return NULL;
+    size_t slots=(size_t)i->slots;
+    Storage *layout=allocate(slots*sizeof(*layout));
+    Range *ranges=allocate(slots*sizeof(*ranges));
+    return view_list_homes(i,ranges,layout)?layout:NULL;
+}
+
+static TextOrigin *text_origins(Instance *i, bool text_views, bool **piece_args) {
+    *piece_args=NULL;
     if (i->pointers) return NULL;
     if (i->resources || i->needs_cleanup) {
         if (!static_text_resource_scope(i)) return NULL;
@@ -2191,6 +2229,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
         text_origin_finish(static_origins,i->slots);
         return static_origins;
     }
+    Storage *piece_sources=text_views?piece_argument_sources(i):NULL;
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
     for (int j = 1; j <= i->arguments; ++j) {
@@ -2215,7 +2254,8 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
             }
         } else if (text_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
-        } else if (op->op == TEXT || op->op == TEXT16 || immortal_header_get(i,op) || native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) ||
+        } else if (op->op == TEXT || op->op == TEXT16 || (piece_sources && text_piece_get_shape(op) && piece_sources[op->a].view_list_home) ||
+                   immortal_header_get(i,op) || native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) ||
                    (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) || native_format_shape_words(op) ||
                    (op->op == CONCAT && !op->imm && !op->c) ||
                    whole_binary_text(i, op) || whole_join_parts(i, op)) {
@@ -2226,6 +2266,12 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
         }
     }
     text_origin_finish(origins, i->slots);
+    if (piece_sources) {
+        *piece_args=allocate((size_t)i->slots*sizeof(**piece_args));
+        for (Instruction *op=i->first;op;op=op->next)
+            if (text_piece_get_shape(op) && piece_sources[op->a].view_list_home)
+                (*piece_args)[text_origin_root(origins,op->dst)]=true;
+    }
     return origins;
 }
 
@@ -2238,13 +2284,15 @@ static bool text_shape_copy(Instruction *op) {
 }
 
 static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
+    Storage *piece_sources=include_views?piece_argument_sources(i):NULL;
     bool any = i->typed_text_spans != 0, views = false;
     unsigned copies = 0;
     for (Instruction *op = i->first; op; op = op->next) {
         if (text_view_shape(op) &&
             (include_views || (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice))) views = any = true;
-        if (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SPAN ||
-            (include_views && op->callee->typed_text_result == TEXT_HOME_SLICE))) any = true;
+        if ((piece_sources && text_piece_get_shape(op) && piece_sources[op->a].view_list_home) ||
+            (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SPAN ||
+            (include_views && op->callee->typed_text_result == TEXT_HOME_SLICE)))) any = true;
         if (text_shape_copy(op)) ++copies;
     }
     if (!any) return NULL;
@@ -2264,7 +2312,8 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
         if (text_shape_copy(op)) {
             edges[++edge] = (TextShapeEdge){op->dst, heads[op->a]};
             heads[op->a] = (int)edge;
-        } else if (((text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SPAN ||
+        } else if (((piece_sources && text_piece_get_shape(op) && piece_sources[op->a].view_list_home) ||
+                    (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_SPAN ||
                      (include_views && op->callee->typed_text_result == TEXT_HOME_SLICE))) ||
                     (views && text_view_shape(op) &&
                      (include_views ||
@@ -2443,6 +2492,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
     }
     for (Instance *i = p->instances; i; i = i->next) {
         TextOrigin *origins = NULL, *packed = NULL;
+        bool *piece_args=NULL;
         bool inspected = false, packed_inspected = false;
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->typed_arguments = false;
@@ -2473,7 +2523,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
                 }
                 if (callee->typed_text_arguments) {
                     if (!inspected) {
-                        origins = text_origins(i, text_views);
+                        origins = text_origins(i, text_views, &piece_args);
                         inspected = true;
                     }
                     uint64_t whole = callee->typed_text_arguments;
@@ -2485,6 +2535,8 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
                         if (!origins || !text_origin_whole(origins, slot)) callee->typed_arguments = false;
                         else {
                             int root = text_origin_root(origins, slot);
+                            if (piece_args && piece_args[root] && !text_piece_read_call(op,(int)j,true))
+                                callee->typed_arguments=false;
                             borrowed |= root <= i->arguments;
                             returned |= origins[root].result;
                         }
@@ -3251,7 +3303,7 @@ static void select_typed_arguments_inner(Program *p) {
     if (text_signatures)
         for (Instance *i = p->instances; i && !text_views; i = i->next)
             for (Instruction *op = i->first; op; op = op->next)
-                if (text_view_shape(op)) {
+                if (text_view_shape(op) || text_piece_get_shape(op)) {
                     text_views = true;
                     break;
                 }
@@ -5617,7 +5669,7 @@ static bool piece_text_range(Instance *fn, const int *pieces, const Storage *lay
     return false;
 }
 
-static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool *external, const Storage *layout, int **result) {
+static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool *external, const Storage *layout, ArgumentGraph *graph, int **result) {
     bool any = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         int source = view_list_producer(fn, op) ? op->a : piece_plan_source(fn, op, kinds, external);
@@ -5683,6 +5735,16 @@ static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool
         if (dst && !a && op->op == GET && pieces[op->a] && layout[op->a].view_list_home &&
             pieces[op->dst] == pieces[op->a]) continue;
         if (dst && a && candidate_whole_copy(fn, op) && pieces[op->dst] == pieces[op->a]) continue;
+        if (!dst && a && direct_argument_edge(op)) {
+            if (op->a<=0 || inputs>fn->slots-op->a) return false;
+            for (int j=0;j<inputs;++j) {
+                int slot=op->a+j;
+                if (pieces[slot] && !layout[slot].view_list_home &&
+                    !text_piece_read_call(op,j,graph!=NULL)) return false;
+            }
+            if (graph) layout_dependency(graph,argument_node(op->callee),layout_node(fn));
+            continue;
+        }
         if (dst || !a || inputs != 1) return false;
         // Exactly the read-only operations already supported by compact
         // view-list element spans; unfamiliar calls or result forwarding
@@ -5712,7 +5774,7 @@ static int *mark_text_views(Instance *fn, Range *ranges, int *count) {
     bool *external = literal ? external_piece_sources(fn, true, fn->typed_text_arguments) : NULL;
     bool planned = read_whole_layout(fn, NULL, incoming, true, true, kinds, literal, literal != NULL);
     if (planned && literal) {
-        planned = piece_span_plan(fn, kinds, external, fn->storage, &pieces);
+        planned = piece_span_plan(fn, kinds, external, fn->storage, NULL, &pieces);
         if (planned && pieces) {
             // External backing storage outlives the whole call; only local
             // ownership generations require exact scheduled drop intervals.
@@ -8321,9 +8383,7 @@ static void place_argument_packets(Instance *fn, Range *ranges) {
     }
 }
 
-static bool view_list_type(Type type) {
-    return (type & LIST) && string(element(type));
-}
+
 
 static bool view_list_producer(Instance *fn, Instruction *op) {
     if (op->op != STRING_OP || op->dst <= fn->arguments || direct(op) || path_indices(op)) return false;
@@ -10423,6 +10483,15 @@ static void view_list_spans(Instance *fn, Range *ranges) {
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         fixed_block_range(groups, fn->slots, op->dst, instruction_output_slots(op));
+        if (direct_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_text_spans) {
+            for (int j=0;j<instruction_input_slots(op);++j) {
+                if (text_piece_read_call(op,j,false)) view_span_use(groups,loans,op->a+j,pc);
+                else fixed_block_range(groups,fn->slots,op->a+j,1);
+            }
+            fixed_block_range(groups,fn->slots,op->b,second);
+            fixed_block_range(groups,fn->slots,op->c,third);
+            continue;
+        }
         TextKernel kernel = text_kernel(op), wide_kernel = wide_text_kernel(op);
         bool predicate = kernel >= TEXT_FIND && kernel <= TEXT_AFFIX && !op->native && op->a && op->b && !op->c;
         bool wide_predicate = wide_kernel >= TEXT_FIND && wide_kernel <= TEXT_AFFIX && !op->native &&
@@ -17666,7 +17735,7 @@ static Storage *piece_result_layout(Instance *i) {
         return NULL;
     }
     int *pieces = NULL;
-    if (!piece_span_plan(i, kinds, external, layout, &pieces)) {
+    if (!piece_span_plan(i, kinds, external, layout, NULL, &pieces)) {
         i->storage = old;
         return NULL;
     }
