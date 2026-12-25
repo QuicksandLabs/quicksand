@@ -7310,6 +7310,109 @@ static bool cell_print_alias(Instance *fn, TextOrigin *groups, Instruction *copy
     return formed && read && ended;
 }
 
+static bool scalar_alias_read(Instruction *op, int slot) {
+    if (op->op == COPY && op->a == slot && scalar_list_type((Type)op->imm)) return true;
+    if (op->op == CLONE && op->a == slot && scalar_list_type((Type)op->imm)) return true;
+    if (op->op == VIEW && op->a == slot && scalar_list_type(instruction_type(op->imm))) return true;
+    if (op->op == INVOKE && op->callee && !op->dispatch && op->a && op->a <= slot &&
+        slot-op->a < call_inputs(op)) return typed_list_argument(op->callee,slot-op->a);
+    if (packed_search_list(op) == slot || (packed_reduction(op) && op->a == slot)) return true;
+    if (op->a != slot) return false;
+    switch (op->op) {
+    case LENGTH: case GET: case CHECK_INDEX: case PREFETCH:
+    case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: case PRINT:
+        return true;
+    default: return false;
+    }
+}
+
+static bool scalar_list_read_alias(Instance *fn, TextOrigin *groups, Instruction *copy,
+                                  int operations, TextDropPlan *drops, const int *rewind, size_t *budget) {
+    if (!scalar_list_type((Type)copy->imm) || copy->dst <= fn->arguments ||
+        copy->target || copy->reasons || copy->pins || copy->inactive ||
+        (size_t)operations > *budget) return false;
+    *budget -= (size_t)operations;
+    bool *aliases = allocate((size_t)fn->slots);
+    aliases[copy->dst] = true;
+    int root = text_origin_root(groups,copy->a), owner = copy->a;
+    int pc = 0, formation = 0, last = 0, write = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op == copy) { formation = pc; continue; }
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int outputs=instruction_output_slots(op);
+        if (!formation && op->dst && op->dst <= owner && owner-op->dst < outputs)
+            write = op->op == DROP ? 0 : pc;
+        if (formation && cell_source_copy(op) && op->a && aliases[op->a]) {
+            if (op->dst <= fn->arguments || op->dst == owner || op->pins || op->resource ||
+                op->target || op->reasons || !scalar_list_type((Type)op->imm)) return false;
+            aliases[op->dst] = true;
+        }
+    }
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op == copy || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int output=instruction_output_slots(op);
+        for (int j=op->dst; j && j<fn->slots && j-op->dst<output; ++j)
+            if (aliases[j] && op->op != DROP && !(cell_source_copy(op) && aliases[op->a])) return false;
+        int starts[] = {op->a,op->b,op->c};
+        int counts[] = {instruction_input_slots(op), op->op == DB_WRITE ? (int)op->imm :
+            op->op == VIEW ? 2 : op->b && vector_op(op) ? vector_slots(op,2) : 1,
+            path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op,3) : 1};
+        for (unsigned k=0;k<3;++k)
+            for (int j=starts[k]; j>0 && j<fn->slots && j-starts[k]<counts[k]; ++j) {
+                if (!aliases[j]) continue;
+                if (pc < formation || !scalar_alias_read(op,j)) return false;
+                last=pc;
+            }
+    }
+    if (!formation || !last || !write) return false;
+    int endpoint=text_loan_closing_position(last,rewind[last]);
+    if (rewind[formation]>=formation && rewind[formation]!=rewind[last]) return false;
+    pc=0;
+    Instruction *previous=NULL, *destruction=NULL;
+    int drop_pc=0, owner_write=write;
+    for (Instruction *op=fn->first; op; previous=op,op=op->next) {
+        ++pc;
+        if (pc<=formation || pc>endpoint || op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
+        if (op->pins || op->resource || op->tail || inline_call(op)) return false;
+        if (cell_source_copy(op) && op->a==owner && packed_owner_transfer(op)) {
+            if (destruction || aliases[op->dst] || rewind[pc]>=pc) return false;
+            int edge=0;
+            for (Instruction *q=fn->first;q;q=q->next) {
+                ++edge;
+                if (q->target && q->op!=LABEL && edge<pc && q->target->position>(size_t)pc &&
+                    q->target->position<=(size_t)endpoint) return false;
+            }
+            owner=op->dst;
+            owner_write=pc;
+            continue;
+        }
+        if (op->op==DROP && op->dst==owner) {
+            if (destruction || op->target || op->reasons || op->inactive) return false;
+            destruction=op;
+            drop_pc=pc;
+            continue;
+        }
+        int changed=packed_mutation_list(op);
+        if (op->op==APPEND || op->op==SET || op->op==EXTEND || op->op==NEW_LIST || op->op==ARRAY_STORAGE || op->op==CLONE)
+            changed=op->dst;
+        if (changed && text_origin_root(groups,changed)==root) return false;
+        if (op->op==DROP && !aliases[op->dst] && text_origin_root(groups,op->dst)==root &&
+            !(previous && cell_source_copy(previous) && previous->a==op->dst && packed_owner_transfer(previous))) return false;
+        if (op->op==POINTER_SET || (op->op==INVOKE && op->callee && op->callee->pointers && op->callee->pointers->writes))
+            return false;
+    }
+    if (destruction) {
+        MultiTextLoan loan={.owner=owner,.owners=1,.first=owner_write>=formation?owner_write+1:formation,
+                            .last=last,.pieces=endpoint>last};
+        MultiTextLoan generation={.write=owner_write,.drop=drop_pc,.interference=true};
+        if (loan.pieces || !plan_text_owner_drop(fn,owner,&loan,generation,rewind,NULL,copy->dst,drops)) return false;
+    }
+    return true;
+}
+
 typedef struct {
     Instruction *view;
     int source, position, last;
@@ -7344,8 +7447,19 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
     unsigned char *seen = allocate(states);
     size_t *queue = allocate(states * sizeof(*queue));
     size_t pc = 0;
-    for (Instruction *op = fn->first; op; op = op->next, ++pc)
+    uint8_t *definitions=allocate((size_t)fn->slots);
+    for (Instruction *op = fn->first; op; op = op->next, ++pc) {
         if (op->op == LABEL) op->target->position = pc + 1;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int outputs=instruction_output_slots(op);
+        for (int j=op->dst; j && j<fn->slots && j-op->dst<outputs; ++j)
+            if (definitions[j]<2) ++definitions[j];
+    }
+    bool *read_alias = allocate((size_t)fn->slots);
+    for (Instruction *op=fn->first; op; op=op->next)
+        if (cell_source_copy(op) && definitions[op->dst]==1 &&
+            (op->cell_read_alias || read_alias[op->a]))
+            read_alias[op->dst]=true;
     pc = 0;
     Instruction *previous = NULL;
     for (Instruction *op = fn->first; op; previous = op, op = op->next, ++pc) {
@@ -7357,6 +7471,7 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
             if (!op->target->position || op->target->position > n) return true;
             node->branch = (int)op->target->position - 1;
         }
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int changed = packed_mutation_list(op);
         if (op->op == APPEND || op->op == SET || op->op == EXTEND || row_mutation(op->op)) changed = op->dst;
         if (op->op == ROW_REMOVE) changed = op->a;
@@ -7365,12 +7480,14 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
         bool transfer = cell_source_copy(op) && packed_owner_transfer(op);
         if ((op->op == NEW_LIST || op->op == ARRAY_STORAGE || op->op == ROW_NEW || op->op == ROW_CLONE || cell_source_copy(op)) &&
             snapshot_operand_root(groups, fn->slots, op->dst) == source) {
-            if (!cell_source_copy(op) || transfer || !cell_print_alias(fn, groups, op))
+            bool fresh_alias = cell_source_copy(op) && op->dst > fn->arguments && definitions[op->dst] == 1;
+            if (!fresh_alias && (!cell_source_copy(op) || transfer || !cell_print_alias(fn, groups, op)))
                 source_write = true;
         }
         bool dropped = op->op == DROP && !(previous && cell_source_copy(previous) &&
             previous->a == op->dst && packed_owner_transfer(previous));
-        if (dropped && op != deferred_drop && snapshot_operand_root(groups, fn->slots, op->dst) == source) source_write = true;
+        if (dropped && op != deferred_drop && !read_alias[op->dst] &&
+            snapshot_operand_root(groups, fn->slots, op->dst) == source) source_write = true;
         bool indirect = op->op == POINTER_SET ||
                         (op->op == INVOKE && op->callee->pointers && op->callee->pointers->writes);
         node->invalidates = source_write || slice_write || indirect;
@@ -7382,7 +7499,7 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
                  op->c && vector_op(op) ? vector_slots(op, 3) : 1, destination)));
         if (op->op == DROP && op->dst && binding[op->dst] >= 0) node->destroy = binding[op->dst];
         else if (cell_source_copy(op) && op->dst && binding[op->dst] >= 0) {
-            if (binding[op->a] >= 0 && (transfer || row_record((Type)op->imm))) {
+            if (binding[op->a] >= 0 && (transfer || row_record((Type)op->imm) || scalar_list_type((Type)op->imm))) {
                 node->move_from = binding[op->a];
                 node->move_to = binding[op->dst];
                 node->shares = !transfer;
@@ -7412,7 +7529,7 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
         if (op->op == VIEW && scalar_list_type(instruction_type(op->imm)) &&
             text_origin_marked(groups, op->a)) any = true;
     if (!any) return NULL;
-    if (fn->has_handlers || fn->tail_loop || fn->tail_slots || fn->directives) { *valid = false; return NULL; }
+    if (fn->tail_loop || fn->tail_slots || fn->directives) { *valid = false; return NULL; }
     CellSlice *plans = allocate((size_t)fn->slots * sizeof(*plans));
     bool *roots = allocate((size_t)fn->slots * sizeof(*roots));
     int *selected = allocate((size_t)fn->slots * sizeof(*selected));
@@ -7423,11 +7540,10 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
     int pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
-        bool branch = op->op == LABEL || op->op == JUMP || op->op == IF_COMPARE ||
-                      op->op == IF_TRUE || op->op == IF_FALSE;
+        bool branch = op->target || op->op == LABEL || op->op == JUMP || op->op == IF_COMPARE ||
+                      op->op == IF_TRUE || op->op == IF_FALSE || op->op == IF_TAG || op->op == IF_REASON;
         control_flow |= branch;
-        if ((op->target && !branch) || op->op == IF_TAG || op->op == IF_REASON || op->op == CATCH ||
-            op->pins || op->resource || op->tail || op->profile || op->op == PIN || op->op == UNPIN ||
+        if (op->pins || op->resource || op->tail || op->profile || op->op == PIN || op->op == UNPIN ||
             inline_call(op) || (op->op == LABEL && loop_directive(op->target))) { *valid = false; return NULL; }
         if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm)) || !roots[op->a]) continue;
         int src = text_origin_root(groups, op->a), dst = text_origin_root(groups, op->dst);
@@ -7534,6 +7650,97 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
     return plans;
 }
 
+static bool snapshot_tree_access(TextOrigin *groups, const bool *tree, int slots, int first, int count) {
+    for (int j=first;j>0 && j<slots && j-first<count;++j)
+        if (tree[text_origin_root(groups,j)]) return true;
+    return false;
+}
+
+static void refine_scalar_slice_loans(Instance *fn, TextOrigin *groups, CellSlice *slices,
+                                       int operations, const int *rewind, TextDropPlan *drops, size_t *remaining) {
+    size_t n=(size_t)fn->slots;
+    bool *aliases=allocate(n), *tree=allocate(n);
+    int *definitions=allocate(n*sizeof(*definitions)), *formations=allocate(n*sizeof(*formations));
+    bool *other_owner=allocate(n);
+    for (Instruction *op=fn->first; op; op=op->next) {
+        if (op->op==DROP || op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
+        int output=instruction_output_slots(op);
+        for (int j=op->dst; j && j<fn->slots && j-op->dst<output; ++j) ++definitions[j];
+        if (op->dst && op->op==VIEW) ++formations[text_origin_root(groups,op->dst)];
+        if (op->dst && (op->op==NEW_LIST || op->op==ARRAY_STORAGE || op->op==CLONE))
+            other_owner[text_origin_root(groups,op->dst)]=true;
+    }
+    for (Instruction *op=fn->first; op; op=op->next)
+        if (cell_source_copy(op) && definitions[op->dst]==1 && (op->cell_read_alias || aliases[op->a]))
+            aliases[op->dst]=true;
+    for (Instruction *formation=fn->first; formation; formation=formation->next) {
+        if (formation->op!=VIEW || !formation->dst) continue;
+        int j=text_origin_root(groups,formation->dst);
+        CellSlice *plan=&slices[j];
+        if (plan->view!=formation || !plan->copy || (size_t)operations>*remaining) continue;
+        *remaining-=(size_t)operations;
+        int anchor=plan->source, depth=0;
+        while (slices[anchor].view && !slices[anchor].copy && ++depth<fn->slots)
+            anchor=slices[anchor].source;
+        if (depth>=fn->slots || anchor==j) continue;
+        memset(tree,0,n);
+        tree[j]=true;
+        for (Instruction *op=formation->next;op;op=op->next)
+            if (op->op==VIEW && op->dst) {
+                int child=text_origin_root(groups,op->dst);
+                if (slices[child].view && tree[slices[child].source]) tree[child]=true;
+            }
+        bool valid=true;
+        for (int k=1;k<fn->slots;++k)
+            if (tree[k] && (formations[k]!=1 || other_owner[k])) { valid=false; break; }
+        if (!valid) continue;
+        int pc=0,last=plan->position;
+        for (Instruction *op=fn->first; op; op=op->next) {
+            ++pc;
+            if (op->op==DROP || op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
+            int second=op->op==VIEW?2:op->b && vector_op(op)?vector_slots(op,2):1;
+            int third=path_indices(op)?(int)path_indices(op):op->c && vector_op(op)?vector_slots(op,3):1;
+            if (snapshot_tree_access(groups,tree,fn->slots,op->a,instruction_input_slots(op)) ||
+                snapshot_tree_access(groups,tree,fn->slots,op->dst,instruction_output_slots(op)) ||
+                snapshot_tree_access(groups,tree,fn->slots,op->b,second) ||
+                snapshot_tree_access(groups,tree,fn->slots,op->c,third)) last=pc;
+        }
+        Instruction *drop=NULL,*previous=NULL;
+        int owner=0,destruction=0;
+        pc=0;
+        for (Instruction *op=fn->first;op;previous=op,op=op->next) {
+            ++pc;
+            if (pc<plan->position || pc>last || op->op!=DROP || aliases[op->dst] ||
+                text_origin_root(groups,op->dst)!=anchor ||
+                (previous && cell_source_copy(previous) && previous->a==op->dst && packed_owner_transfer(previous))) continue;
+            if (drop) { valid=false; break; }
+            drop=op;
+            owner=op->dst;
+            destruction=pc;
+        }
+        if (!valid || (drop && definitions[owner]!=1)) continue;
+        for (int k=1;k<fn->slots;++k)
+            if (tree[k] && snapshot_cfg_copy(fn,groups,k,anchor,slices[k].view,drop,remaining)) {
+                valid=false; break;
+            }
+        if (!valid) continue;
+        if (drop) {
+            int write=0;
+            pc=0;
+            for (Instruction *op=fn->first;op;op=op->next) {
+                ++pc;
+                if (op->op!=DROP && op->op!=IF_TAG && op->op!=IF_REASON && op->op<KEEP_ALIVE &&
+                    op->dst && op->dst<=owner && owner-op->dst<instruction_output_slots(op)) write=pc;
+            }
+            if (!write || write>=plan->position) continue;
+            MultiTextLoan loan={.owner=owner,.owners=1,.first=plan->position,.last=last};
+            MultiTextLoan generation={.write=write,.drop=destruction,.interference=true};
+            if (!plan_text_owner_drop(fn,owner,&loan,generation,rewind,NULL,plan->view->dst,drops)) continue;
+        }
+        for (int k=1;k<fn->slots;++k) if (tree[k]) slices[k].copy=false;
+    }
+}
+
 static bool native_projected_row_cell(Instruction *op) {
     const RowLayout *layout = (const RowLayout *)op->text;
     unsigned slot = (unsigned)op->imm & 65535, width = projected_width(op->imm);
@@ -7600,9 +7807,27 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
     bool valid = true;
     CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget, slices_only);
     if (!valid) return false;
+    int operations=0;
+    for (Instruction *op=fn->first;op;op=op->next) {
+        ++operations;
+        if (op->op==LABEL) op->target->position=(size_t)operations;
+    }
+    TextDropPlan *alias_drops=slices_only?allocate(((size_t)operations+1)*sizeof(*alias_drops)):NULL;
+    int *rewind=slices_only?allocate(((size_t)operations+1)*sizeof(*rewind)):NULL;
+    if (rewind) {
+        int pc=0;
+        for (Instruction *op=fn->first;op;op=op->next) {
+            ++pc;
+            if (op->target && op->op!=LABEL && op->target->position<(size_t)pc)
+                rewind[op->target->position]=pc;
+        }
+        text_loan_rewinds(rewind,operations);
+    }
+    size_t alias_budget=(size_t)budget*16;
     for (int j = 1; j <= fn->arguments; ++j)
         if (text_origin_marked(groups, j)) return false;
     for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         bool dst = cell_group_range(groups, fn->slots, op->dst, instruction_output_slots(op));
         bool a = cell_group_range(groups, fn->slots, op->a, instruction_input_slots(op));
         int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
@@ -7619,8 +7844,12 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
             continue;
         }
         if (cell_source_copy(op) && dst && a && !b && !c) {
+            int root = text_origin_root(groups,op->dst);
+            if (slices && slices[root].view && !slices[root].copy) continue;
             if (!packed_owner_transfer(op)) {
-                if (!cell_print_alias(fn, groups, op)) return false;
+                if (!cell_print_alias(fn, groups, op) &&
+                    !(slices_only && scalar_list_read_alias(fn,groups,op,operations,alias_drops,rewind,&alias_budget)))
+                    return false;
                 // Row owners still use their existing representation.
                 // The transient print is proven finished before writes;
                 // only scalar home layouts are migrated in this step.
@@ -7633,11 +7862,16 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
                      (op->op == ARRAY_STORAGE && scalar_list_type(instruction_type(op->imm)) && !op->contract &&
                       !(op->imm & (PACK_OWNED | PACK_LAZY)) &&
                       (array_mode(op->imm) == ARRAY_VALUES || array_mode(op->imm) == ARRAY_ZERO));
+        if (op->op == CLONE && scalar_list_type((Type)op->imm) && !b && !c) {
+            if (dst) groups[text_origin_root(groups, op->dst)].defined = true;
+            continue;
+        }
         if (fresh && dst && !a && !b && !c) {
             groups[text_origin_root(groups, op->dst)].defined = true;
             continue;
         }
         if (op->op == DROP && dst && !a && !b && !c) continue;
+        if (!dst && !c && packed_search_list(op) && text_origin_marked(groups,packed_search_list(op))) continue;
         if (a && !dst && !b && !c) {
             switch (op->op) {
             case POINTER_VIEW: case LENGTH: case GET: case CHECK_INDEX: case PREFETCH:
@@ -7661,6 +7895,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j)
         if (groups[j].parent == j && groups[j].whole && !groups[j].defined) return false;
+    if (slices && slices_only) refine_scalar_slice_loans(fn,groups,slices,operations,rewind,alias_drops,&alias_budget);
     if (slices)
         for (Instruction *op = fn->first; op; op = op->next)
             if (op->op == VIEW && scalar_list_type(instruction_type(op->imm))) {
@@ -7668,6 +7903,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
                 if (plan->view && plan->source == text_origin_root(groups, op->a))
                     op->slice_plan = plan->copy ? SLICE_COPY : SLICE_BORROW;
             }
+    if (alias_drops) apply_text_owner_drops(fn,alias_drops,operations,false);
     return true;
 }
 

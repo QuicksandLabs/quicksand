@@ -93,7 +93,8 @@ show(int n) {
 show(300)
 """)
         listing = self.command("build", "--asm").stdout
-        self.assertIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertIn(b"<rt_view_borrowed_words>", listing)
+        self.assertNotIn(b"<rt_snapshot_unique_span>", listing)
         self.assertNotIn(b"<rt_view_packed>", listing)
         self.assertNotIn(b"<rt_move_view_packed>", listing)
         self.assertIn(b"<rt_print_packed_i32>", listing)

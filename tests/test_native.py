@@ -4236,10 +4236,10 @@ scan(8, 1, 6)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for symbol in (b"rt_view_packed", b"rt_view_slice", b"rt_print_packed_i32", b"rt_sum_packed_i32", b"rt_new_packed"):
+            for symbol in (b"rt_snapshot_unique_span", b"rt_view_borrowed_words", b"rt_print_packed_i32", b"rt_sum_packed_i32", b"rt_new_unique_packed"):
                 self.assertIn(b"<" + symbol + b">", asm)
             self.assertNotIn(b"<rt_view_words>", asm)
-            self.assertIn(b"16-byte contiguous scalar slice, static element width", self.command("lower", target).stdout)
+            self.assertIn(b"16-byte statically selected independent scalar snapshot", self.command("lower", target).stdout)
             if level <= 3:
                 self.assertEqual(self.command("run", target).stdout, b"99 7 [2, 3, 4, 5, 6] [3, 4, 5, 6] 3 6 4 18 20\n")
             image = (self.work / "main").read_bytes()
@@ -4257,7 +4257,7 @@ scan(5, 2, 20)
 scan(5, -3, 2)
 """)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 5] 3\n[1, 2, 3, 4] [] [3, 4]\nOutOfBounds\n[1, 2, 3, 4] [] [3, 4]\n")
-        self.assertRegex(self.command("build", "--asm", "--no-cache").stdout, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_view_borrowed_words>", self.command("build", "--asm", "--no-cache").stdout)
 
     def test_contiguous_slice_in_stack_base_pinned_frame(self):
         self.source("""
@@ -4291,7 +4291,7 @@ scan(1000)
         modular = (sum(range(2, 1000)) + 128) % 256 - 128
         self.assertEqual(self.command("run").stdout, f"{modular}\nIntegerOverflow\n0.75 [1.25, -0.5]\n".encode())
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_view_borrowed_words>", listing)
         self.assertRegex(listing, rb"<rt_(?:wrap|narrow)_packed8>")
         self.assertIn(b"<rt_sum_packed_i8>", listing)
         self.assertIn(b"<rt_sum_packed_f32>", listing)
@@ -4315,10 +4315,10 @@ scan(12)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for name in (b"rt_view_packed", b"rt_view_slice", b"rt_print_packed_i32", b"rt_sum_packed_i32"):
+            for name in (b"rt_snapshot_unique_span", b"rt_print_packed_i32", b"rt_sum_packed_i32"):
                 self.assertIn(b"<" + name + b">", asm)
             self.assertNotIn(b"<rt_view_words>", asm)
-            self.assertIn(b"16-byte contiguous scalar slice", self.command("lower", target).stdout)
+            self.assertIn(b"16-byte statically selected independent scalar snapshot", self.command("lower", target).stdout)
             if level <= 3:
                 self.assertEqual(self.command("run", target).stdout, b'99 [2, 3, 4, 5, 6, 7, 8, 9, 10, 11] [2, 3, 4, 5, 6, 7, 8, 9, 10, 11] [3, 4, 5] 3 5 12 12\n')
             image = (self.work / "main").read_bytes()
@@ -4396,9 +4396,9 @@ scan(int n) {
 scan(10)
 """
         for stop, expected, helper in (
-            ("9", b"[2, 3, 4, 5, 6, 7, 8, 9] 44\n", b"rt_move_view_packed"),
-            ("5", b"[2, 3, 4, 5] 14\n", b"rt_move_view_packed"),
-            ("3", b"[2, 3] 5\n", b"rt_move_view_packed"),
+            ("9", b"[2, 3, 4, 5, 6, 7, 8, 9] 44\n", b"rt_view_borrowed_words"),
+            ("5", b"[2, 3, 4, 5] 14\n", b"rt_view_borrowed_words"),
+            ("3", b"[2, 3] 5\n", b"rt_view_borrowed_words"),
         ):
             self.source(source.replace("STOP", stop))
             listing = self.command("build", "--asm", "-j4").stdout
@@ -4419,8 +4419,9 @@ scan(int n) {
 scan(12)
 """, '[2, 3, 4, 5, 6, 7, 8, 9, 10, 11] [3, 4, 5] 3 5 12\n')
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_slice>")
+        self.assertIn(b"<rt_view_borrowed_words>", listing)
+        self.assertNotIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertNotIn(b"<rt_view_slice>", listing)
         self.output("""
 scan(int n) {
     xs = [i for i in 1..n]
@@ -4485,6 +4486,37 @@ parent_write(6,2)
             if level<4:
                 self.assertEqual(self.command("run",target).stdout,expected)
 
+    def test_nested_slice_loans_use_only_required_heap_storage(self):
+        self.source("""
+noinline scan(int n) heap(48KiB) {
+    xs=[i for i in 1..n]
+    a=xs[1:]
+    b=a[1:]
+    c=b[1:]
+    print(c.len(),c[0],c[-1])
+}
+scan(8192)
+""")
+        self.assertEqual(self.command("run").stdout,b"8189 4 8192\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"statically selected borrowed scalar snapshot"),3)
+        self.assertNotIn(b"statically selected independent scalar snapshot",report)
+        self.source("""
+noinline scan(int n) heap(128KiB) {
+    xs=[i for i in 1..n]
+    a=xs[1:]
+    b=a[1:]
+    copied=b
+    xs[2]=99
+    print(xs[2],a[1],copied[0],copied[-1])
+}
+scan(8192)
+""")
+        self.assertEqual(self.command("run").stdout,b"99 3 3 8192\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"statically selected independent scalar snapshot"),1)
+        self.assertEqual(report.count(b"statically selected borrowed scalar snapshot"),1)
+
     def test_dynamic_slice_layout_nested_reads_and_reductions(self):
         self.source("""
 scan(int n, int step) {
@@ -4504,11 +4536,11 @@ scan(12, 3)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             listing = self.command("build", "--asm", "--no-cache", target).stdout
-            self.assertIn(b"<rt_view_packed>", listing)
-            self.assertRegex(listing, rb"<rt_(?:move_)?view_slice>")
+            self.assertIn(b"<rt_snapshot_unique_span>", listing)
+            self.assertNotIn(b"<rt_view_slice>", listing)
             self.assertIn(b"<rt_print_packed_i32>", listing)
             self.assertIn(b"<rt_sum_packed_i32>", listing)
-            self.assertIn(b"16-byte contiguous scalar slice", self.command("lower", target).stdout)
+            self.assertIn(b"16-byte statically selected independent scalar snapshot", self.command("lower", target).stdout)
             self.assertNotIn(b"<rt_view_words>", listing)
             if level <= 3:
                 self.assertEqual(self.command("run", target).stdout, b"99 [4, 5, 6, 7, 8, 9, 10, 11, 12] [5, 6, 7, 8, 9, 10, 11, 12] [5, 6, 7] 7 3 18 18\n")
@@ -4530,7 +4562,8 @@ scan(0, 3)
 """)
         self.assertEqual(self.command("run").stdout, b'[3, 4, 5] 3 12\n[1, 2, 3, 4, 5] 5 15\nOutOfBounds\n[] 0 0\n[] 0 0\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertRegex(asm, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_view_packed>", asm)
 
     def test_snapshot_lifetime_follows_backedges_and_branches(self):
         for source, expected, helper in (
@@ -4820,7 +4853,7 @@ work(3)
             self.assertEqual(self.command("run","--target="+version).stdout,expected)
         self.assertEqual(self.command("run","--no-cache").stdout,expected)
         asm=self.command("build","--asm","--no-cache").stdout
-        self.assertIn(b"<rt_insert_packed>",asm)
+        self.assertIn(b"<rt_insert_unique_packed>",asm)
         self.assertIn(b"<rt_count_packed_i32>",asm)
         self.assertIn(b"<rt_count_packed_i32>",asm)
 
@@ -4870,10 +4903,11 @@ scan(6, 3)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for kind in ("unique_packed", "slice"):
-                for op in ("insert", "remove", "pop", "reverse"):
-                    home = "packed" if op == "pop" and kind == "unique_packed" else kind
-                    self.assertIn(f"<rt_{op}_{home}>".encode(), asm)
+            for op in ("insert", "remove", "pop", "reverse"):
+                home = "packed" if op == "pop" else "unique_packed"
+                self.assertIn(f"<rt_{op}_{home}>".encode(), asm)
+                self.assertNotIn(f"<rt_{op}_slice>".encode(), asm)
+            self.assertIn(b"<rt_snapshot_unique_span>", asm)
             if level < 4:
                 self.assertEqual(self.command("run", target).stdout, output)
 
@@ -4995,10 +5029,10 @@ scan(9, 2)
 """)
         self.assertEqual(self.command("run").stdout, b'[5, 6, 7, 8, 9] 35\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_view_packed>", asm)
-        self.assertIn(b"<rt_move_view_slice>", asm)
-        self.assertIn(b"<rt_move_view_slice>", asm)
-        self.assertIn(b"<rt_leave_packed_only>", asm)
+        self.assertIn(b"<rt_view_borrowed_words>", asm)
+        self.assertNotIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_move_view_slice>", asm)
+        self.assertNotIn(b"<rt_move_view_packed>", asm)
         self.assertNotIn(b"<rt_view_words>", asm)
 
     def test_contiguous_slice_transfers_last_use(self):
@@ -5013,8 +5047,9 @@ scan(6)
 """)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 5, 6] 18\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_view_packed>", listing)
-        self.assertIn(b"<rt_move_view_slice>", listing)
+        self.assertIn(b"<rt_view_borrowed_words>", listing)
+        self.assertNotIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertNotIn(b"<rt_move_view_slice>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
 
     def test_contiguous_slice_mutation_and_clone_stay_typed(self):
@@ -5033,9 +5068,10 @@ scan(5)
 """)
         self.assertEqual(self.command("run").stdout, b"[1, 2, 3, 4, 5] [2, 3, 4, 5] [99, 77, 4, 5, 8, 9] 9 202\n")
         asm = self.command("build", "--asm", "--no-cache").stdout
-        for name in (b"rt_view_packed", b"rt_clone_slice", b"rt_set_slice", b"rt_push_slice"):
+        for name in (b"rt_snapshot_unique_span", b"rt_clone_unique_packed", b"rt_push_unique_packed"):
             self.assertIn(b"<" + name + b">", asm)
-        self.assertNotIn(b"<rt_view_words>", asm)
+        for name in (b"rt_view_words", b"rt_view_packed", b"rt_clone_slice", b"rt_set_slice", b"rt_push_slice"):
+            self.assertNotIn(b"<" + name + b">", asm)
 
     def test_packed_sum_wrap_float_and_checked_failure(self):
         self.source("""
