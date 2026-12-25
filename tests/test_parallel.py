@@ -325,6 +325,32 @@ par for i in 0..9000 {a[i]=2}
 print(before[0],a[0],before[-1],a[-1])
 ""","1 2 1 2\n")
 
+    def test_native_fixed_parallel_snapshot_survives_logical_stack_drop(self):
+        source="""
+noinline work(int factor) {
+    int xs[9000]
+    par for i in 0..8999 {xs[i]=i*factor}
+    print(xs[1:4])
+}
+for i in 1..4 {work(i)}
+"""
+        self.source(source)
+        expected=b"[1, 2, 3]\n[2, 4, 6]\n[3, 6, 9]\n[4, 8, 12]\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower").stdout
+        self.assertIn(b"native disjoint output span",report)
+        self.assertIn(b"16-byte statically selected borrowed scalar snapshot",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_thread_parallel>",listing)
+        self.output("""
+int xs[9000]
+before=xs[:3]
+par for i in 0..8999 {xs[i]=i+1}
+print(before,xs[:3])
+""","[0, 0, 0] [1, 2, 3]\n")
+
     def test_invalid_headers_and_dependencies(self):
         examples = [
             ("par for i in [1,2,3] { assert i>0 }",

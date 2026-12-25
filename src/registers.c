@@ -3367,6 +3367,17 @@ static bool accounted_native_call(Instruction *op) {
 void select_accounted_frames(Program *p) {
     if (p->arch != ARCH_AMD64 || p->contexts || p->has_context || p->has_tasks || p->coverage ||
         p->testing || p->library || p->cpu_regions) return;
+    // Threaded images use the runtime's linked frame accounting.
+    // The final reachability/effect pass sets p->threaded later, so
+    // do not select the incompatible direct charge merely because a
+    // spawn is nested inside a called function rather than this body.
+    if (p->threaded || p->spawns) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i->allocator_mode && is(i->allocator_mode, "true")) return;
+        for (Instruction *op = i->first; op; op = op->next)
+            if (!op->inactive && (op->op == THREAD_START || op->op == PAR_FOR ||
+                                 (op->op == SCHED_OPEN && op->imm))) return;
+    }
     for (Instance *i = p->instances; i; i = i->next) {
         Function *f = i->function;
         if (!i->storage || typed_outcome_body(i) || i->compact_call || i->directives || i->pin_slots || i->recursive || i->has_handlers ||
@@ -13071,6 +13082,104 @@ static Storage *native_list_result_layout(Instance *i, Program *fixed_program) {
     return layout;
 }
 
+typedef struct ParallelOutputView {
+    struct ParallelOutputView *next;
+    Instance *caller;
+    Instruction *view;
+    bool stack_source;
+} ParallelOutputView;
+
+/* Prove the derived range is formed once per use interval and is
+ * consumed only as a read-only local snapshot. A mutable or escaping
+ * range is not converted by this late parallel source proof. */
+static bool parallel_local_snapshot_reads(Instance *fn, TextOrigin *groups, Instruction *view) {
+    int root = text_origin_root(groups, view->dst);
+    for (int j = 1; j <= fn->arguments; ++j)
+        if (text_origin_root(groups, j) == root) return false;
+    size_t formation = 0, last = 0, pc = 0;
+    bool read = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op == LABEL) op->target->position = pc;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        bool dst = snapshot_group_access(groups, fn->slots, op->dst, instruction_output_slots(op), root);
+        bool a = snapshot_group_access(groups, fn->slots, op->a, instruction_input_slots(op), root);
+        bool b = snapshot_group_access(groups, fn->slots, op->b, op->op == VIEW ? 2 :
+                                      op->b && vector_op(op) ? vector_slots(op, 2) : 1, root);
+        bool c = snapshot_group_access(groups, fn->slots, op->c, path_indices(op) ? (int)path_indices(op) :
+                                      op->c && vector_op(op) ? vector_slots(op, 3) : 1, root);
+        if (!dst && !a && !b && !c) continue;
+        if (b || c || op->pins || op->resource || op->tail || op->inactive) return false;
+        if (op == view) {
+            if (!dst || a || formation) return false;
+            formation = last = pc;
+        } else if (!formation) return false;
+        else if (dst && a && cell_source_copy(op) && !op->target && !op->reasons && op->dst > fn->arguments)
+            last = pc;
+        else if (!dst && a && list_read_operation(op, op->a)) {
+            read = true;
+            last = pc;
+        } else return false;
+    }
+    if (!formation || !read) return false;
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL && !rest_result_edge_safe(formation, last, pc, op->target->position))
+            return false;
+    }
+    return true;
+}
+
+static void propose_parallel_output_views(Instance *i, Program *p, ParallelOutputView **plans) {
+    if (!i->has_scalar_slices || i->pointers || i->resources || i->directives || i->pin_slots ||
+        i->tail_slots || i->tail_loop || i->needs_cleanup) return;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = i->first; op; op = op->next)
+        if (parallel_output_edge(op)) text_origin_mark(groups, op->dst);
+    size_t budget = (size_t)p->proof_budget * 16;
+    for (Instruction *view = i->first; view; view = view->next) {
+        if (view->op != VIEW || view->slice_plan || view->contract || view->native_slice_result ||
+            view->native_slice_argument_copy || (view->reasons & (1u << E_MEMORY)) ||
+            !scalar_list_type(instruction_type(view->imm)) || view->a <= i->arguments ||
+            !text_origin_marked(groups, view->a)) continue;
+        int source = text_origin_root(groups, view->a), destination = text_origin_root(groups, view->dst);
+        if (source == destination || !parallel_local_snapshot_reads(i, groups, view)) continue;
+        bool stack_source = false;
+        if (snapshot_cfg_copy(i, groups, destination, source, view, NULL, &budget)) {
+            // A unique inline scalar array's binding may end before
+            // the read. Its physical payload still lives in the frame.
+            // Ignore only the one exact logical drop, never a write or
+            // a later formation, and require that actual fixed home.
+            Instruction *origin = NULL, *drop = NULL, *previous = NULL;
+            bool ambiguous = false;
+            for (Instruction *op = i->first; op; previous = op, op = op->next) {
+                if (!op->dst || text_origin_root(groups, op->dst) != source) continue;
+                if (op->op == ARRAY_STORAGE && !op->contract && !(op->imm & (PACK_OWNED | PACK_LAZY)) &&
+                    scalar_list_type(instruction_type(op->imm)) &&
+                    (array_mode(op->imm) == ARRAY_ZERO || array_mode(op->imm) == ARRAY_VALUES)) {
+                    if (origin) ambiguous = true;
+                    origin = op;
+                } else if (op->op == DROP && !op->reasons && !op->target && !op->resource && !op->pins &&
+                           !(previous && cell_source_copy(previous) && previous->a == op->dst && packed_owner_transfer(previous))) {
+                    if (drop) ambiguous = true;
+                    drop = op;
+                }
+            }
+            if (ambiguous || !origin || !drop ||
+                snapshot_cfg_copy(i, groups, destination, source, view, drop, &budget)) continue;
+            stack_source = true;
+        }
+        ParallelOutputView *plan = allocate(sizeof(*plan));
+        *plan = (ParallelOutputView){*plans, i, view, stack_source};
+        *plans = plan;
+        view->slice_plan = SLICE_BORROW;
+    }
+}
+
 static uint64_t parallel_output_signature(Instance *i) {
     Function *f = i->function;
     if (!f->parallel || i->typed_arguments || i->arguments != f->count || i->arguments < 3 ||
@@ -13111,6 +13220,7 @@ void select_native_parallel_outputs(Program *p) {
             }
         }
     for (unsigned pass = 0; pass < 8; ++pass) {
+        ParallelOutputView *views = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (i->parallel_output_packet)
                 i->compact_visit = 0;
@@ -13127,6 +13237,7 @@ void select_native_parallel_outputs(Program *p) {
                         continue;
                     }
                     if (!inspected) {
+                        propose_parallel_output_views(i, p, &views);
                         layout = native_list_result_layout(i, p);
                         inspected = true;
                     }
@@ -13135,7 +13246,20 @@ void select_native_parallel_outputs(Program *p) {
                         target->compact_visit |= OUTPUT_BLOCKED;
                 }
             }
-            if (inspected) reset_argument_storage(i);
+            if (inspected) {
+                for (ParallelOutputView *plan = views; plan; plan = plan->next) {
+                    if (plan->caller != i) continue;
+                    Instruction *view = plan->view;
+                    if (layout && layout[view->dst].packed && layout[view->dst].borrowed_list &&
+                        !layout[view->dst].slice_home &&
+                        (layout[view->a].fixed_array || (!plan->stack_source &&
+                         (unique_list_result_home(layout, view->a) ||
+                          (layout[view->a].packed && layout[view->a].borrowed_list))))) continue;
+                    for (Instruction *op = i->first; op; op = op->next)
+                        if (parallel_output_edge(op)) op->callee->compact_visit |= OUTPUT_BLOCKED;
+                }
+                reset_argument_storage(i);
+            }
         }
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
@@ -13145,6 +13269,9 @@ void select_native_parallel_outputs(Program *p) {
             i->typed_list_arguments = 0;
             changed = true;
         }
+        if (changed)
+            for (ParallelOutputView *plan = views; plan; plan = plan->next)
+                plan->view->slice_plan = SLICE_LEGACY;
         if (!changed) return;
     }
 }
