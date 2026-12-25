@@ -446,10 +446,12 @@ struct Instruction {
         uint8_t *actual_access;
         ThreadGroup *group;
         char *pack_layout;
-        Instruction *test_origin;
         Instruction *paired_branch;
         AtomicCell *cell;
     };
+    // Coverage aliases must not overwrite a call's receiver or other
+    // operation-specific metadata in the shared union above.
+    Instruction *test_origin;
     Record *contract;
     Resource *resource;
     unsigned handled, reasons, required, discharged;
@@ -1307,6 +1309,8 @@ void select_native_outcome_text_modes(Program *program);
 void select_native_outcome_list_homes(Program *program);
 void select_native_outcome_list_entries(Program *program);
 unsigned native_outcome_text_mode(Type nominal, int slot);
+unsigned provisional_outcome_text_mode(Type nominal, unsigned variant, int slot);
+bool native_owned_text_source(Instruction *op);
 bool native_outcome_list_borrowed(Type nominal, int slot);
 bool native_outcome_has_owned_fields(Type nominal);
 void assign_storage(Instance *instance, Program *program);

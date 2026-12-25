@@ -6,6 +6,21 @@
 #define OUTCOME_MODE 0
 #endif
 
+extern unsigned nondet_unsigned(void);
+
+static void check_owner_lanes(void) {
+    unsigned lane = 0, expected = OUTCOME_TEXT_STATIC;
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned assignment = nondet_unsigned() % 4;
+        unsigned next = outcome_text_next_lane(lane, assignment);
+        if (assignment == OUTCOME_TEXT_STATIC || assignment == OUTCOME_TEXT_OWNED) expected = assignment;
+        assert(next < 2);
+        assert((next == 0 ? OUTCOME_TEXT_STATIC : OUTCOME_TEXT_OWNED) == expected);
+        if (!assignment || assignment == (OUTCOME_TEXT_STATIC | OUTCOME_TEXT_OWNED)) assert(next == lane);
+        lane = next;
+    }
+}
+
 int main(void) {
     OutcomeTextSite text[5] = {0};
     text[0].kinds = OUTCOME_TEXT_STATIC;
@@ -24,4 +39,5 @@ int main(void) {
     assert(outcome_text_root(text + 3) == outcome_text_root(text + 1));
     assert(outcome_text_root(text + 4)->kinds == (escape ? expected : OUTCOME_TEXT_UNKNOWN));
     assert((outcome_text_root(text + 0) == outcome_text_root(text + 1)) == connect);
+    check_owner_lanes();
 }

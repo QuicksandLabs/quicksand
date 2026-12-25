@@ -456,3 +456,49 @@ print(run(read_int(stdin)))
 """
         self.source(loop)
         self.outputs({10000: "118005\n"})
+
+    def test_loop_slots_replace_earlier_payloads(self):
+        source = """struct Gone { str name; int at }
+int err(Gone | OutOfMemory) take(int n) {
+    if n % 3 == 0 { err(Gone("item " + str(n), n)) }
+    return n
+}
+n = read_int(stdin)
+total = 0
+last = "none"
+for i in 0..n {
+    match take(i) {
+        ok(v) => total += v
+        err(Gone g) => {
+            last = g.name
+            total += g.at * 100
+        }
+        err(e) => print(e)
+    }
+}
+print(total, last)
+"""
+        self.source(source)
+        self.outputs({-1: "0 none\n", 0: "0 item 0\n", 7: "919 item 6\n"})
+
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_move_unique_whole_text:", listing)
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.identical_builds()
+        self.source(source.replace("n = read_int(stdin)", "show(int n) {").replace(
+            "print(total, last)\n", "print(total, last)\n}\ntest \"all\" {\n    show(-1)\n    show(0)\n    show(7)\n}\n"))
+        expected = b"0 none\n0 item 0\n919 item 6\nPASS all\n"
+        self.assertEqual(self.command("test").stdout, expected)
+        self.assertIn(expected, self.command("cover").stdout)
+
+        # Assigning back to a literal must discard an old dynamic owner
+        # on that control-flow edge, not introduce a runtime owner bit.
+        reset = source.replace("    }\n}\nprint(total, last)", '    }\n    if i % 4 == 2 { last = "reset" }\n}\nprint(total, last)')
+        self.source(reset)
+        self.outputs({-1: "0 none\n", 0: "0 item 0\n", 2: "3 reset\n", 3: "303 item 3\n", 7: "919 reset\n"})
+        self.identical_builds()
+        self.source(reset.replace("n = read_int(stdin)", "int err panic run(int n) heap(65536) {").replace(
+            "total += v", "total += 1").replace("total += g.at * 100", "total += 1").replace(
+            "print(total, last)", "return total + last.len()\n}\nprint(run(read_int(stdin)))"))
+        self.outputs({60000: "60011\n"})

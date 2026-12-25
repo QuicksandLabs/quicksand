@@ -281,7 +281,7 @@ def commands(tool, large):
                "--unwind", "5", "--quiet", "--multi-property", "tests/verification/risc_outcome_header_origin.c"]
         for mode in range(4):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
-                   "--unwind", "4", "--quiet", "--multi-property", "-D", f"OUTCOME_MODE={mode}",
+                   "--unwind", "6", "--quiet", "--multi-property", "-D", f"OUTCOME_MODE={mode}",
                    "tests/verification/outcome_text_origin.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "26",
                "--quiet", "--multi-property", "tests/verification/reason_names.c"]

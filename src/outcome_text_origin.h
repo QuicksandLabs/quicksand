@@ -3,6 +3,13 @@
 
 enum { OUTCOME_TEXT_STATIC = 1, OUTCOME_TEXT_OWNED = 2, OUTCOME_TEXT_UNKNOWN = 4 };
 
+/* Compile-time successor lane for a whole binding's assignment. Zero
+ * means an operation that does not change the origin. A transparent
+ * assignment from the current lane also keeps that lane. */
+static inline unsigned outcome_text_next_lane(unsigned lane, unsigned assignment) {
+    return assignment == OUTCOME_TEXT_STATIC ? 0 : assignment == OUTCOME_TEXT_OWNED ? 1 : lane;
+}
+
 typedef struct OutcomeTextSite {
     struct OutcomeTextSite *parent;
     unsigned kinds, rank;

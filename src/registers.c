@@ -534,7 +534,7 @@ static bool text_clone_shape(Instruction *op) {
     return op->op == CLONE && string((Type)op->imm) && op->a && op->a != op->dst && !op->b && !op->c;
 }
 
-static bool intrinsically_owned_text(Instruction *op) {
+bool native_owned_text_source(Instruction *op) {
     return text_clone_shape(op) || op->op == TRANSCODE || native_unary_text_shape(op) || replace_shape(op) ||
            (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
            (native_format_shape_words(op) && !(op->imm >> 16)) ||
@@ -542,6 +542,8 @@ static bool intrinsically_owned_text(Instruction *op) {
            (op->op == TEXT_JOIN && !(op->imm & GROW_TEXT)) ||
            (op->op == TEXT_REPEAT && op->dst != op->a && (op->imm & (REPEAT_NONUNIT | REPEAT_OWNED_SOURCE)));
 }
+
+
 
 static bool text_growth_shape(Instruction *op) {
     return (op->op == TEXT_EXTEND && op->a == op->dst && !(op->imm & ~(uint64_t)WIDE_TEXT) && !op->c) ||
@@ -576,7 +578,7 @@ static void prove_repeat_sources(Instance *i) {
         } else if (repeat_ownership_edge(op)) {
             op->imm &= ~(uint64_t)REPEAT_OWNED_SOURCE;
             dst->defined = true;
-        } else if (intrinsically_owned_text(op)) {
+        } else if (native_owned_text_source(op)) {
             dst->defined = dst->whole = true;
         } else if (!text_growth_shape(op)) {
             int width = instruction_output_slots(op);
@@ -689,7 +691,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
         unsigned kind = 0;
         if (op->op == TEXT || op->op == TEXT16) kind = RESULT_STATIC;
         else if (text_view_shape(op) && !op->c) kind = RESULT_SLICE;
-        else if (intrinsically_owned_text(op)) kind = RESULT_OWNED;
+        else if (native_owned_text_source(op)) kind = RESULT_OWNED;
         else if (text_growth_shape(op)) {
             kinds[op->dst] |= RESULT_GROW;
             continue;
@@ -916,7 +918,7 @@ static bool classify_product_result(Instance *i, unsigned depth) {
         }
         unsigned kind = 0;
         if (op->op == TEXT || op->op == TEXT16) kind = RESULT_STATIC;
-        else if (intrinsically_owned_text(op)) kind = RESULT_OWNED;
+        else if (native_owned_text_source(op)) kind = RESULT_OWNED;
         else if (text_growth_shape(op) || native_text_edit(i, op)) {
             kinds[op->dst] |= RESULT_GROW;
             continue;
@@ -2546,7 +2548,7 @@ static TextOrigin *reason_origins(Instance *i, bool owned) {
         if (op->op == COPY && byte_string((Type)op->imm) && text_alias_shape(op)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
-        } else if (op->op == TEXT || (owned && (intrinsically_owned_text(op) ||
+        } else if (op->op == TEXT || (owned && (native_owned_text_source(op) ||
                    (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_OWNED))))
             dst->defined = dst->whole = true;
         else if (owned && text_growth_shape(op)) dst->defined = true;
@@ -16490,6 +16492,14 @@ const uint8_t *native_outcome_variant_modes(Type nominal, unsigned variant) {
     return layout->modes + (size_t)(variant - 1) * r->slots;
 }
 
+unsigned provisional_outcome_text_mode(Type nominal, unsigned variant, int slot) {
+    Record *r = record(nominal);
+    if (!r || slot < 0 || slot >= r->slots || !r->outcome_physical || r->outcome_physical->owner != r) return 0;
+    if (!variant && r->outcome_physical->count == 1) variant = 1;
+    const uint8_t *modes = native_outcome_variant_modes(nominal, variant);
+    return modes ? modes[slot] : 0;
+}
+
 static unsigned outcome_variant_index(Record *r, const uint8_t *modes) {
     struct OutcomePhysicalLayout *layout = r->outcome_physical;
     if (!layout || layout->owner != r) return 0;
@@ -16636,7 +16646,7 @@ static bool private_outcome_text_packet(Instance *i, Instruction *call, int slot
             continue;
         }
         if (call_at) return false;
-        if (dst && !a && intrinsically_owned_text(op)) {
+        if (dst && !a && native_owned_text_source(op)) {
             if (producer || instruction_output_slots(op) != 1) return false;
             producer = pc;
             continue;
@@ -16781,7 +16791,7 @@ static bool old_outcome_generation_dead(Instance *i, Instruction *start, bool af
                 if (op->op == DROP && !op->target && !op->reasons) continue;
                 define = op->op == COPY || op->op == TEXT || op->op == TEXT16 || op->op == CATCH ||
                          op->op == CONSTANT || op->op == INVOKE || op->op == NEW_LIST || op->op == CLONE ||
-                         intrinsically_owned_text(op);
+                         native_owned_text_source(op);
                 if (!define) return false;
             }
         }

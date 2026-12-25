@@ -1,6 +1,7 @@
 #include "check.h"
 #include "task_layout.h"
 #include "native_outcome.h"
+#include "outcome_text_origin.h"
 #include "text_call_loan.h"
 #include "unit.h"
 #include "pointers.h"
@@ -1196,12 +1197,327 @@ static void split_native_text_joins(Program *p, Instance *i) {
     }
 }
 
+/* Specialize a local text binding's continuation by its statically
+ * established storage origin. The two control-flow lanes share all
+ * unrelated slots; a cross-lane edge is the existing assignment's
+ * continuation, not a runtime ownership test. Flow runs afterwards and
+ * schedules each lane's destruction using ordinary native owner homes. */
+enum { ORIGIN_MIXED = OUTCOME_TEXT_STATIC | OUTCOME_TEXT_OWNED };
+
+typedef struct {
+    Instruction *original, *node[2];
+    Label *entry[2];
+    size_t target;
+    unsigned next_state[2];
+    bool reachable[2];
+} TextStateNode;
+
+static bool state_copy_leaf(Instruction *op, int field) {
+    if (op->op != COPY || op->target || op->reasons || op->b || op->c) return false;
+    Type t = (Type)op->imm;
+    if (string(t)) return field == 0 && !text_view_type(t);
+    Record *r = record(t);
+    return r && field >= 0 && field < r->slots && string(r->flat[field]) && !text_view_type(r->flat[field]);
+}
+
+static bool state_fallthrough(Instruction *op) {
+    return op->op != JUMP && op->op != FAIL && op->op != PROPAGATE && op->op != FINISH &&
+           !(op->op == INVOKE && op->imm == NEVER);
+}
+
+static bool state_metadata(Opcode op) {
+    return op == READ_BINDING || op == WRITE_BINDING || op == END_BINDING || op == MOVE_BINDING || op == MUTATE_BINDING;
+}
+
+static bool state_reads(Instruction *op, int slot) {
+    if (op->op == IF_TAG || op->op == IF_REASON || op->op == LABEL || op->op == COV_MATCH) return false;
+    if (state_metadata(op->op)) return op->a == slot || op->dst == slot;
+    int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+             op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+    int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+    return join_slot_in(slot, op->a, instruction_input_slots(op)) || join_slot_in(slot, op->b, bn) ||
+           join_slot_in(slot, op->c, cn);
+}
+
+static bool state_defines(Instruction *op, int slot) {
+    return !state_metadata(op->op) && op->op != IF_TAG && op->op != IF_REASON && op->op != LABEL &&
+           op->op != COV_MATCH && join_slot_in(slot, op->dst, instruction_output_slots(op));
+}
+
+static void state_enqueue(TextStateNode *nodes, size_t count, size_t pc, unsigned state,
+                          size_t *queue, size_t *tail) {
+    if (!pc || pc > count || nodes[pc].reachable[state]) return;
+    nodes[pc].reachable[state] = true;
+    queue[(*tail)++] = 2 * pc + state;
+}
+
+/* Conservative first closed component: one independently rebound
+ * whole-string binding plus transparent nonescaping aliases that are
+ * dead at every layout-changing assignment. Reject multi-cell packet
+ * operands so remapping a string never separates a contiguous packet. */
+static bool specialize_text_owner_states(Program *p, Instance *i) {
+    if (p->arch != ARCH_AMD64 || !p->has_native_managed_outcomes || i->resources || i->needs_cleanup ||
+        i->pointers || i->directives || i->pin_slots || i->has_handlers || i->uses || i->external_imports ||
+        i->external_variant || i->function->inlining == INLINE_CALL || i->recursive) return false;
+    size_t count = 0, budget = 5000000;
+    bool typed_catch = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++count;
+        if (op->pins || op->resource || op->tail || op->dispatch || op->contract || op->inactive || op->test_copy ||
+            op->receiver || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == PAR_FOR || op->op == TRIAL ||
+            op->op == COV_SAMPLE || op->op == PROOF_SITE || op->op == PROOF_OLD || op->op == THREAD_START ||
+            op->op == TASK_SPAWN || op->op == THREAD_JOIN || op->op == TASK_AWAIT || (op->op == LABEL && (loop_directive(op->target) || op->target->resume || op->imm)) ||
+            (op->op == JUMP && op->imm) || (op->op == FAIL && typed_outcome_payload(op))) return false;
+        typed_catch |= op->op == CATCH && managed_outcome_payload(typed_outcome_payload(op));
+    }
+    if (!typed_catch || !count || count > 2048) return false;
+    size_t slots = (size_t)i->slots;
+    uint8_t *modes = allocate(slots), *fixed = allocate(slots);
+    TextStateNode *nodes = allocate((count + 1) * sizeof(*nodes));
+    size_t pc = 0;
+    for (int j = 1; j <= i->arguments; ++j) modes[j] = OUTCOME_TEXT_UNKNOWN;
+    for (Instruction *op = i->first; op; op = op->next) {
+        nodes[++pc].original = op;
+        if (op->op == LABEL) op->target->position = pc;
+        if (!op->dst || state_metadata(op->op) || op->op == DROP || op->op >= KEEP_ALIVE ||
+            op->op == IF_TAG || op->op == IF_REASON) continue;
+        if (op->dst >= i->slots) return false;
+        int output = instruction_output_slots(op);
+        if (output > i->slots - op->dst) return false;
+        for (int j = 0; j < output; ++j) {
+            if (state_copy_leaf(op, j)) continue;
+            unsigned mode = OUTCOME_TEXT_UNKNOWN;
+            if (!j && (op->op == TEXT || op->op == TEXT16)) mode = OUTCOME_TEXT_STATIC;
+            else if (!j && native_owned_text_source(op)) mode = OUTCOME_TEXT_OWNED;
+            else if (op->op == CATCH && typed_outcome_payload(op)) {
+                Record *r = record(typed_outcome_payload(op));
+                if (r && j < r->slots && string(r->flat[j]) && !text_view_type(r->flat[j])) {
+                    unsigned known = provisional_outcome_text_mode(r->type, op->outcome_variant, j);
+                    if (known == OUTCOME_TEXT_STATIC || known == OUTCOME_TEXT_OWNED) mode = known;
+                }
+            }
+            modes[op->dst+j] |= (uint8_t)mode;
+            fixed[op->dst+j] |= (uint8_t)mode;
+        }
+    }
+    for (pc = 1; pc <= count; ++pc) {
+        Instruction *op = nodes[pc].original;
+        if (op->target && op->op != LABEL) {
+            nodes[pc].target = op->target->position;
+            if (!nodes[pc].target || nodes[pc].target > count ||
+                nodes[nodes[pc].target].original->op != LABEL) return false;
+        }
+    }
+    bool changed;
+    do {
+        changed = false;
+        for (pc = 1; pc <= count; ++pc) {
+            if (!budget--) return false;
+            Instruction *op = nodes[pc].original;
+            if (op->op != COPY || !op->a || !op->dst) continue;
+            int output = instruction_output_slots(op);
+            if (op->a >= i->slots || output > i->slots - op->a || output > i->slots - op->dst) return false;
+            for (int j = 0; j < output; ++j) if (state_copy_leaf(op, j)) {
+                uint8_t next = modes[op->dst+j] | modes[op->a+j];
+                changed |= modes[op->dst+j] != next;
+                modes[op->dst+j] = next;
+            }
+        }
+    } while (changed);
+    // Unknown origins cannot be made native merely by merging them
+    // with a known literal or owner definition.
+    for (pc = 1; pc <= count; ++pc) {
+        Instruction *op = nodes[pc].original;
+        if (op->op != COPY || !op->a || !op->dst) continue;
+        for (int j = 0; j < instruction_output_slots(op); ++j)
+            if (state_copy_leaf(op, j) && !modes[op->a+j]) modes[op->dst+j] |= OUTCOME_TEXT_UNKNOWN;
+    }
+    do {
+        changed = false;
+        for (pc = 1; pc <= count; ++pc) {
+            if (!budget--) return false;
+            Instruction *op = nodes[pc].original;
+            if (op->op != COPY || !op->a || !op->dst) continue;
+            for (int j = 0; j < instruction_output_slots(op); ++j) if (state_copy_leaf(op, j) && (modes[op->a+j] & OUTCOME_TEXT_UNKNOWN)) {
+                changed |= !(modes[op->dst+j] & OUTCOME_TEXT_UNKNOWN);
+                modes[op->dst+j] |= OUTCOME_TEXT_UNKNOWN;
+            }
+        }
+    } while (changed);
+    int primary = 0, mapped = 0;
+    int *map = allocate(slots * sizeof(*map)), ids[32];
+    for (int slot = i->arguments + 1; slot < i->slots; ++slot) {
+        if (modes[slot] != ORIGIN_MIXED) continue;
+        unsigned direct_modes = fixed[slot];
+        for (pc = 1; pc <= count; ++pc) {
+            if (!budget--) return false;
+            Instruction *op = nodes[pc].original;
+            if (op->op == COPY && op->dst == slot && instruction_output_slots(op) == 1 && state_copy_leaf(op, 0)) {
+                unsigned kind = modes[op->a];
+                if (kind == OUTCOME_TEXT_STATIC || kind == OUTCOME_TEXT_OWNED) direct_modes |= kind;
+            }
+        }
+        if (direct_modes == ORIGIN_MIXED) {
+            if (primary) return false;
+            primary = slot;
+        } else if (direct_modes) return false;
+        if (mapped == 32 || i->slots + mapped >= MAX_SLOTS) return false;
+        ids[mapped] = slot;
+        map[slot] = i->slots + mapped++;
+    }
+    if (!primary) return false;
+    // Every aliased mixed slot is a one-cell transparent descendant,
+    // and no multi-cell operation may cross a remapped slot boundary.
+    for (pc = 1; pc <= count; ++pc) {
+        Instruction *op = nodes[pc].original;
+        unsigned assignment = 0;
+        if (state_defines(op, primary)) {
+            if (op->dst != primary || op->reasons || op->target || instruction_output_slots(op) != 1) return false;
+            if (op->op == COPY && state_copy_leaf(op, 0)) assignment = modes[op->a];
+            else if (op->op == TEXT || op->op == TEXT16) assignment = OUTCOME_TEXT_STATIC;
+            else return false;
+            if (assignment != OUTCOME_TEXT_STATIC && assignment != OUTCOME_TEXT_OWNED && assignment != ORIGIN_MIXED) return false;
+        }
+        nodes[pc].next_state[0] = outcome_text_next_lane(0, assignment);
+        nodes[pc].next_state[1] = outcome_text_next_lane(1, assignment);
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op == LABEL || op->op == COV_MATCH || state_metadata(op->op)) continue;
+        for (int k = 0; k < mapped; ++k) {
+            int j = ids[k];
+            if (!budget--) return false;
+            if (state_defines(op,j) && (op->dst != j || instruction_output_slots(op) != 1 ||
+                (j != primary && (!state_copy_leaf(op,0) || !map[op->a])))) return false;
+            if (state_reads(op,j)) {
+                // A derived view, escaping call or returned mixed value
+                // needs its own continuation/lifetime proof. This lane
+                // transaction only admits ordinary reads and operations
+                // that construct an independent result.
+                if (op->op == COPY && !state_copy_leaf(op,0)) return false;
+                if (op->op != COPY && op->op != PRINT && op->op != LENGTH && op->op != GET &&
+                    op->op != CHECK_INDEX && op->op != COMPARE && op->op != COUNT && op->op != PARSE_INT &&
+                    !native_owned_text_source(op)) return false;
+                int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                         op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+                if ((join_slot_in(j,op->a,instruction_input_slots(op)) && (op->a != j || instruction_input_slots(op) != 1)) ||
+                    (join_slot_in(j,op->b,bn) && (op->b != j || bn != 1)) ||
+                    (join_slot_in(j,op->c,cn) && (op->c != j || cn != 1))) return false;
+            }
+        }
+    }
+    // A descendant's current representation cannot depend on the new
+    // primary value if it was formed before that value was assigned.
+    // A backwards liveness proof excludes exactly those transitions.
+    for (int k = 0; k < mapped; ++k) {
+        int slot = ids[k];
+        if (slot == primary) continue;
+        bool *live = allocate(count + 2);
+        do {
+            changed = false;
+            for (pc = count; pc; --pc) {
+                if (!budget--) return false;
+                Instruction *op = nodes[pc].original;
+                bool out = (state_fallthrough(op) && live[pc+1]) || (nodes[pc].target && live[nodes[pc].target]);
+                bool in = state_reads(op, slot) || (!state_defines(op,slot) && out);
+                if (in && !live[pc]) { live[pc] = true; changed = true; }
+            }
+        } while (changed);
+        for (pc = 1; pc <= count; ++pc)
+            if ((nodes[pc].next_state[0] != 0 || nodes[pc].next_state[1] != 1) && live[pc+1]) return false;
+    }
+    size_t *queue = allocate(2 * (count+1) * sizeof(*queue));
+    size_t head = 0, tail = 0;
+    state_enqueue(nodes,count,1,0,queue,&tail);
+    while (head < tail) {
+        size_t at = queue[head++];
+        pc = at / 2;
+        unsigned state = (unsigned)(at % 2);
+        if (state_fallthrough(nodes[pc].original)) state_enqueue(nodes,count,pc+1,nodes[pc].next_state[state],queue,&tail);
+        if (nodes[pc].target) state_enqueue(nodes,count,nodes[pc].target,state,queue,&tail);
+    }
+    if (!tail || tail > count * 2 || tail <= count/2) return false;
+    bool changed_lane = false;
+    for (pc = 1; pc <= count; ++pc) changed_lane |= nodes[pc].reachable[1];
+    if (!changed_lane) return false;
+    // Commit only after the analysis above has closed. Preserve one
+    // original instruction per source operation for diagnostics and
+    // coverage, and let the other physical lane share its probes.
+    Instruction *coverage_label = NULL;
+    for (pc = 1; pc <= count; ++pc) {
+        TextStateNode *n = nodes+pc;
+        if (n->original->op == LABEL && !coverage_label) coverage_label = n->original;
+        bool kept = false;
+        for (unsigned state = 0; state < 2; ++state) if (n->reachable[state]) {
+            Instruction *node = kept ? allocate(sizeof(*node)) : n->original;
+            if (kept) {
+                *node = *n->original;
+                if (p->testing) { node->test_copy = true; node->test_origin = n->original; }
+                for (OutcomeUse *use = i->outcome_uses; use; use = use->next) if (use->op == n->original) {
+                    OutcomeUse *duplicate = allocate(sizeof(*duplicate));
+                    *duplicate = *use; duplicate->op = node; duplicate->next = i->outcome_uses; i->outcome_uses = duplicate;
+                    break;
+                }
+            }
+            kept = true;
+            n->node[state] = node;
+            if (n->original->op == LABEL) {
+                Label *label = allocate(sizeof(*label));
+                *label = *n->original->target; label->position = 0; label->bound = false; label->incoming = false; label->failure_relay = NULL;
+                n->entry[state] = label;
+            }
+        }
+    }
+    for (pc = 1; pc < count; ++pc)
+        for (unsigned state = 0; state < 2; ++state) if (nodes[pc].reachable[state] &&
+            nodes[pc].next_state[state] != state && state_fallthrough(nodes[pc].original)) {
+            TextStateNode *to = nodes + pc + 1;
+            unsigned lane = nodes[pc].next_state[state];
+            if (!to->entry[lane]) { to->entry[lane] = allocate(sizeof(Label)); }
+        }
+    Instruction *first = NULL, *last = NULL;
+    for (unsigned state = 0; state < 2; ++state) for (pc = 1; pc <= count; ++pc) {
+        TextStateNode *n = nodes + pc;
+        if (!n->reachable[state]) continue;
+        Instruction *node = n->node[state];
+        if (n->entry[state] && node->op != LABEL) {
+            Instruction *label = allocate(sizeof(*label));
+            *label = (Instruction){.op=LABEL,.target=n->entry[state],.token=node->token,.profile=node->profile};
+            if (last) last->next = label; else first = label;
+            last = label;
+        }
+        if (node->op == LABEL) node->target = n->entry[state];
+        else if (n->target) node->target = nodes[n->target].entry[state];
+        if (node->op != IF_TAG && node->op != IF_REASON && node->op != LABEL && node->op != COV_MATCH) {
+            unsigned write_state = node->dst == primary && state_defines(node,primary) ? n->next_state[state] : state;
+            if (node->dst > 0 && node->dst < (int)slots && map[node->dst] && write_state) node->dst = map[node->dst];
+            if (state) {
+                if (node->a > 0 && node->a < (int)slots && map[node->a]) node->a = map[node->a];
+                if (node->b > 0 && node->b < (int)slots && map[node->b]) node->b = map[node->b];
+                if (node->c > 0 && node->c < (int)slots && map[node->c]) node->c = map[node->c];
+            }
+        }
+        if (last) last->next = node; else first = node;
+        last = node;
+        if (pc < count && state_fallthrough(node) && n->next_state[state] != state) {
+            Instruction *jump = allocate(sizeof(*jump));
+            *jump = (Instruction){.op=JUMP,.target=nodes[pc+1].entry[n->next_state[state]],.token=node->token,.profile=node->profile};
+            if (p->testing && coverage_label) { jump->test_copy = true; jump->test_origin = coverage_label; }
+            last->next = jump; last = jump;
+        }
+    }
+    if (!first || !last) fatal("empty specialized text owner component");
+    last->next = NULL;
+    i->first = first; i->last = last; i->slots += mapped;
+    return true;
+}
+
 static void prepare_instance(Program *program, Instance *i) {
     if (!program->has_native_diagnostics) prepare_outcome_layout(program, i);
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);
         split_native_text_joins(program, i);
+        specialize_text_owner_states(program, i);
         check_flow(i);
     }
     if (i->arrays) prepare_first_touch(i);
