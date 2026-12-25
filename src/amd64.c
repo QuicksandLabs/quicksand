@@ -4268,6 +4268,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             invoke_helper(e, op, rt_catch_discard);
             return;
         }
+        if (op->native_static_reason) {
+            if (e->reason_span_mode != REASON_SPANS_NATIVE_HEADERS ||
+                e->function->storage[op->dst].text_home != TEXT_HOME_STATIC)
+                fatal("unproven native static reason header");
+            runtime_context(e,op);
+            address(e,SI,op->dst);
+            invoke_helper(e,op,rt_catch_native_static_header);
+            return;
+        }
         if (e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
             runtime_context(e,op);
             address(e,SI,op->dst);

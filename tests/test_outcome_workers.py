@@ -288,6 +288,62 @@ run(0)
         self.reject(scoped, "undeclared error type Bad")
 
 
+    def test_real_and_simulated_threads_share_a_program(self):
+        source = self.worker + """int err panic pair(int a, int b) {
+    x = thread.start(work, a)
+    y = thread.start(work, b)
+    return thread.join(x) + thread.join(y)
+}
+void err panic scoped(int a, int b) {
+    thread.scope {
+        thread.start(work, a)
+        thread.start(work, b)
+    }
+}
+str err panic kind(int a, int b) {
+    str paired = match pair(a, b) {
+        ok(v) => str(v)
+        err(Bad e) => e.text
+        err(e) => str(e)
+        panic(_) => "panic"
+    }
+    str held = match scoped(a, b) {
+        ok(_) => "done"
+        err(Bad e) => e.text
+        err(e) => str(e)
+        panic(_) => "panic"
+    }
+    return paired + "," + held
+}
+void err panic cases() {
+    assert kind(0, 0) == "2,done"
+    assert kind(3, 0) == "value 3,value 3"
+    assert kind(3, 4) == "value 3,value 3"
+    assert kind(0, 4) == "value 4,value 4"
+    assert kind(9, 0) == "Panicked,Panicked"
+    assert kind(0, 9) == "Panicked,Panicked"
+}
+test "simulated" (sched=Sim(threads=2)) { cases() }
+test "real" { cases() }
+test "uncaught" { print(pair(0, 8)) }
+"""
+        self.source(source)
+        result = self.command("test", status=1)
+        self.assertIn(b"PASS simulated", result.stdout)
+        self.assertIn(b"PASS real", result.stdout)
+        self.assertIn(b"FAIL uncaught", result.stdout)
+        self.assertIn(b"err at line 6: Bad {text=value 8, n=8}", result.stderr)
+
+        self.source(source.split("void err panic cases()")[0] + """
+n=read_int(stdin)
+print(kind(n,0))
+""")
+        self.outputs({0:"2,done\n", 3:"value 3,value 3\n", 9:"Panicked,Panicked\n"})
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_catch_native_static_header:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.identical_builds()
+
     def test_simulated_scope_holds_sleeping_workers(self):
         self.source("""#import <thread>
 struct Bad { str text }

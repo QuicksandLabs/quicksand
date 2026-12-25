@@ -646,6 +646,7 @@ void rt_catch_discard(State *s);
 void rt_catch_code_span(State *s, BorrowedSpan *dst);
 void rt_catch_static_header_span(State *s, BorrowedSpan *dst);
 void rt_catch_native_header_span(State *s, BorrowedSpan *dst);
+void rt_catch_native_static_header(State *s, const unsigned char **dst);
 
 static inline __attribute__((always_inline)) int failure(State *s, Reason problem) {
     return rt_fail_code(s, problem);

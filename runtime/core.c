@@ -494,6 +494,13 @@ void rt_catch_native_header_span(State *s, BorrowedSpan *dst) {
     clear_caught(s);
 }
 
+void rt_catch_native_static_header(State *s, const unsigned char **dst) {
+    // The closed static-reason graph proves custom text already resides
+    // in an immortal whole header. No runtime ownership test is needed.
+    *dst = custom_reason(s->problem) ? s->reason.address : reason_name_header(s->problem);
+    clear_caught(s);
+}
+
 void rt_catch(State *s, Value *dst) {
     if (!dst) {
         rt_catch_discard(s);

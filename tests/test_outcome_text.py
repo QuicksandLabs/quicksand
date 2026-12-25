@@ -502,3 +502,42 @@ print(total, last)
             "total += v", "total += 1").replace("total += g.at * 100", "total += 1").replace(
             "print(total, last)", "return total + last.len()\n}\nprint(run(read_int(stdin)))"))
         self.outputs({60000: "60011\n"})
+
+    def test_independent_mixed_text_loop_lanes_and_join_packet(self):
+        source = """struct Bad { str why }
+int err(Bad | OutOfMemory) fail_if(int n) {
+    if n % 3 == 0 { return err(Bad(f"first{n}")) }
+    return n
+}
+str err mixed(int n) heap(65536) {
+    x="a"
+    y="b"
+    for i in 0..n {
+        match fail_if(i) {
+            ok(v)=> { if v%4==1 { x=f"x{v}" } }
+            err(Bad b)=>x=b.why
+            err(_)=> x="failed"
+        }
+        if i%2==0 { y=f"y{i}" } else { y="b" }
+        if i%5==0 { x="a" }
+    }
+    return x+" "+y
+}
+print(mixed(read_int(stdin)))
+"""
+        self.source(source)
+        self.outputs({-1: "a b\n", 0: "a y0\n", 3: "first3 b\n", 7: "first6 b\n", 60000: "a y60000\n"})
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_move_unique_whole_text:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.identical_builds()
+        self.source(source.split("print(mixed(read_int(stdin)))")[0] + """test "all" {
+    assert mixed(-1) == "a b"
+    assert mixed(0) == "a y0"
+    assert mixed(3) == "first3 b"
+    assert mixed(7) == "first6 b"
+}
+""")
+        self.assertIn(b"PASS all", self.command("test").stdout)
+        self.assertIn(b"PASS all", self.command("cover").stdout)

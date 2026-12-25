@@ -244,6 +244,31 @@ static inline size_t reason_name_length(Reason p) {
     return reason_info(p) & REASON_LENGTH_MASK;
 }
 
+typedef struct {
+    struct { size_t count; char text[sizeof("str")]; } fallback;
+#define QS_REASON_HEADER_FIELD(code, text) struct { size_t count; char bytes[sizeof(text)]; } header_##code;
+    QS_REASON_NAMES(QS_REASON_HEADER_FIELD)
+#undef QS_REASON_HEADER_FIELD
+} ReasonHeaders;
+
+static const ReasonHeaders reason_headers = {
+    .fallback = {sizeof("str")-1, "str"},
+#define QS_REASON_HEADER_DATA(code, text) .header_##code = {sizeof(text)-1, text},
+    QS_REASON_NAMES(QS_REASON_HEADER_DATA)
+#undef QS_REASON_HEADER_DATA
+};
+_Static_assert(sizeof(ReasonHeaders) <= UINT16_MAX, "reason headers fit");
+
+static const uint16_t reason_header_offset[R_COUNT] = {
+#define QS_REASON_HEADER_OFFSET(code, text) [code] = offsetof(ReasonHeaders,header_##code),
+    QS_REASON_NAMES(QS_REASON_HEADER_OFFSET)
+#undef QS_REASON_HEADER_OFFSET
+};
+
+static inline const unsigned char *reason_name_header(Reason p) {
+    unsigned index = (unsigned)p;
+    return (const unsigned char *)&reason_headers + (index < R_COUNT ? reason_header_offset[index] : 0);
+}
 #undef QS_REASON_NAMES
 
 typedef enum {

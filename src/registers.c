@@ -1325,8 +1325,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                 kinds[root] = kind;
                 aliases[slot].defined = true;
             }
-        } else if (op->op == CATCH && op->dst && i->native_reason_span_slots &&
-                   i->native_reason_span_slots[op->dst] && text_argument_member(groups, op->dst)) {
+        } else if (op->op == CATCH && op->dst &&
+                   (op->native_static_reason || (i->native_reason_span_slots && i->native_reason_span_slots[op->dst])) &&
+                   text_argument_member(groups, op->dst)) {
             int root = text_origin_root(aliases, op->dst);
             if (kinds[root] && kinds[root] != 1) return false;
             kinds[root] = 1;
@@ -5986,6 +5987,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         text_slot_width(fn, ranges, slot, (unsigned)text_width(record(typed_outcome_payload(op))->flat[j]));
                     } else touch(&ranges[slot], pc, block, weight, false);
                 }
+            } else if (op->op == CATCH && op->native_static_reason) {
+                Range *r = &ranges[op->dst];
+                r->text_use = r->text_literal = true;
+                text_slot_width(fn,ranges,op->dst,1);
+                fn->storage[op->dst].text_home = TEXT_HOME_STATIC;
             } else if (op->op == CATCH && op->dst && fn->native_reason_span_slots &&
                        fn->native_reason_span_slots[op->dst]) {
                 Range *r = &ranges[op->dst];
@@ -7284,7 +7290,7 @@ static TextOrigin *static_reason_span_groups(Instance *fn, Program *p) {
     for (Instruction *op=fn->first;op;op=op->next) {
         if (op->op == DROP || op->op == IF_REASON || op->op == IF_TAG || op->op >= KEEP_ALIVE) continue;
         if (code_reason_copy(op)) { groups[op->dst].defined=true; continue; }
-        if (op->op == CATCH && op->dst && !typed_outcome_payload(op) && !op->resource && !op->pins) {
+        if (op->op == CATCH && op->dst && !typed_outcome_payload(op) && !op->resource && !op->pins && !op->native_static_reason) {
             groups[op->dst].defined=true;
             text_origin_mark(groups,op->dst);
             continue;
@@ -16425,6 +16431,7 @@ static bool outcome_text_producer(Instance *i, Instruction *op) {
 static TextOrigin *outcome_text_groups(Instance *i) {
     bool any = false;
     for (Instruction *op = i->first; op && !any; op = op->next) {
+        if (op->native_static_reason) { any = true; break; }
         Type type = typed_outcome_payload(op);
         if ((op->op != FAIL && (op->op != CATCH || !op->dst)) || !type) continue;
         Record *r = record(type);
@@ -16437,6 +16444,7 @@ static TextOrigin *outcome_text_groups(Instance *i) {
         if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c)
             text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = i->first; op; op = op->next) {
+        if (op->native_static_reason) { text_origin_mark(groups,op->dst); continue; }
         Type type = typed_outcome_payload(op);
         if ((op->op != FAIL && op->op != CATCH) || !type) continue;
         int base = op->op == FAIL ? op->a : op->dst;
@@ -16905,7 +16913,7 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
         }
         if (dst && output == 1 && (outcome_text_producer(i, op) ||
             (i->outcome_text_slots[op->dst] == OUTCOME_TEXT_STATIC &&
-             (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons))) {
+             (op->op == TEXT || op->op == TEXT16 || op->native_static_reason) && !op->target && !op->reasons))) {
             groups[op->dst].defined = true;
             continue;
         }
@@ -17477,7 +17485,7 @@ void select_native_outcome_text_modes(Program *program) {
                 int slot = op->dst + j;
                 if (!text_origin_marked(groups, slot)) continue;
                 unsigned kind = OUTCOME_TEXT_UNKNOWN;
-                if (output == 1 && (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons)
+                if (output == 1 && (op->op == TEXT || op->op == TEXT16 || op->native_static_reason) && !op->target && !op->reasons)
                     kind = OUTCOME_TEXT_STATIC;
                 else if (output == 1 && outcome_text_producer(i, op)) kind = OUTCOME_TEXT_OWNED;
                 outcome_text_root(&proof->sites[text_origin_root(groups, slot)])->kinds |= kind;

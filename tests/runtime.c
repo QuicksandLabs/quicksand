@@ -820,6 +820,11 @@ static void diagnostic_payload(State *s) {
     assert(rt_fail_static_header(s,NULL,P_CUSTOM)==PANIC);
     rt_catch_static_header_span(s,&static_caught);
     assert(!static_caught.data && !static_caught.length && !s->tag && !s->heap);
+    const unsigned char *whole_reason = NULL;
+    assert(rt_fail_static_header(s,(const unsigned char *)&static_reason,E_CUSTOM)==ERROR);
+    rt_catch_native_static_header(s,&whole_reason);
+    assert(whole_reason==(const unsigned char *)&static_reason);
+    assert(!s->tag && !s->heap && !s->reason.address);
     // The code-only link variants preserve every builtin reason and never
     // allocate a diagnostic payload. Whole-program linking admits them only
     // when no custom reason producer is reachable.
@@ -844,6 +849,13 @@ static void diagnostic_payload(State *s) {
         assert(caught.length==(size_t)original.length);
         assert(caught.data == data(original) || !memcmp(caught.data,data(original),caught.length));
         assert(!s->tag && !s->problem && !s->heap && !s->reason.address && !s->secondary.tag && !s->secondary.reason.address);
+        assert(rt_fail_code_only(s,code)==status);
+        const unsigned char *whole = NULL;
+        rt_catch_native_static_header(s,&whole);
+        assert(whole_text_length(whole)==caught.length);
+        assert(!memcmp(whole + TEXT_PREFIX,caught.data,caught.length));
+        assert(!s->tag && !s->heap && !s->reason.address);
+
         assert(rt_fail_code_only(s,code)==status);
         rt_catch_static_header_span(s,&caught);
         assert(caught.length==(size_t)original.length);

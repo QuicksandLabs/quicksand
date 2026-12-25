@@ -1251,19 +1251,20 @@ static void state_enqueue(TextStateNode *nodes, size_t count, size_t pc, unsigne
     queue[(*tail)++] = 2 * pc + state;
 }
 
-/* Conservative first closed component: one independently rebound
- * whole-string binding plus transparent nonescaping aliases that are
- * dead at every layout-changing assignment. Reject multi-cell packet
- * operands so remapping a string never separates a contiguous packet. */
+/* One closed component is an independently rebound whole-string
+ * binding plus transparent nonescaping aliases. Staged contiguous
+ * text packets are remapped together, and every derived cell is
+ * proved dead at each layout-changing assignment. Repeating this
+ * transaction builds a bounded product of independent origins. */
 static bool specialize_text_owner_states(Program *p, Instance *i) {
     if (p->arch != ARCH_AMD64 || !p->has_native_managed_outcomes || i->resources || i->needs_cleanup ||
-        i->pointers || i->directives || i->pin_slots || i->has_handlers || i->uses || i->external_imports ||
+        i->pointers || i->directives || i->pin_slots || i->has_handlers || i->external_imports ||
         i->external_variant || i->function->inlining == INLINE_CALL || i->recursive) return false;
     size_t count = 0, budget = 5000000;
     bool typed_catch = false;
     for (Instruction *op = i->first; op; op = op->next) {
         ++count;
-        if (op->pins || op->resource || op->tail || op->dispatch || op->contract || op->inactive || op->test_copy ||
+        if (op->pins || op->resource || op->tail || op->dispatch || op->contract || op->inactive ||
             op->receiver || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == PAR_FOR || op->op == TRIAL ||
             op->op == COV_SAMPLE || op->op == PROOF_SITE || op->op == PROOF_OLD || op->op == THREAD_START ||
@@ -1288,7 +1289,9 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
         for (int j = 0; j < output; ++j) {
             if (state_copy_leaf(op, j)) continue;
             unsigned mode = OUTCOME_TEXT_UNKNOWN;
-            if (!j && (op->op == TEXT || op->op == TEXT16)) mode = OUTCOME_TEXT_STATIC;
+            if (!j && (op->op == TEXT || op->op == TEXT16 ||
+                (op->op == CATCH && op->dst && !typed_outcome_payload(op) &&
+                 p->reason_span_mode == REASON_SPANS_NATIVE_HEADERS))) mode = OUTCOME_TEXT_STATIC;
             else if (!j && native_owned_text_source(op)) mode = OUTCOME_TEXT_OWNED;
             else if (op->op == CATCH && typed_outcome_payload(op)) {
                 Record *r = record(typed_outcome_payload(op));
@@ -1347,6 +1350,7 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
     } while (changed);
     int primary = 0, mapped = 0;
     int *map = allocate(slots * sizeof(*map)), ids[32];
+    uint8_t *direct = allocate(slots);
     for (int slot = i->arguments + 1; slot < i->slots; ++slot) {
         if (modes[slot] != ORIGIN_MIXED) continue;
         unsigned direct_modes = fixed[slot];
@@ -1358,17 +1362,67 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
                 if (kind == OUTCOME_TEXT_STATIC || kind == OUTCOME_TEXT_OWNED) direct_modes |= kind;
             }
         }
-        if (direct_modes == ORIGIN_MIXED) {
-            if (primary) return false;
-            primary = slot;
-        } else if (direct_modes) return false;
-        if (mapped == 32 || i->slots + mapped >= MAX_SLOTS) return false;
-        ids[mapped] = slot;
-        map[slot] = i->slots + mapped++;
+        direct[slot] = (uint8_t)direct_modes;
+        if (!primary && direct_modes == ORIGIN_MIXED) primary = slot;
     }
-    if (!primary) return false;
-    // Every aliased mixed slot is a one-cell transparent descendant,
-    // and no multi-cell operation may cross a remapped slot boundary.
+    if (!primary || i->slots >= MAX_SLOTS) return false;
+    // Close the forward transparent-copy component of this origin.
+    // Other independently rebound origins are left in their own slots
+    // for a subsequent bounded product specialization.
+    map[primary] = 1; ++mapped;
+    do {
+        changed = false;
+        for (pc = 1; pc <= count; ++pc) {
+            if (!budget--) return false;
+            Instruction *op = nodes[pc].original;
+            if (op->op != COPY || !op->dst || !op->a || instruction_output_slots(op) != 1 ||
+                !state_copy_leaf(op,0) || !map[op->a] || map[op->dst]) continue;
+            if (modes[op->dst] != ORIGIN_MIXED || direct[op->dst] ||
+                mapped == 32 || i->slots + mapped >= MAX_SLOTS) return false;
+            map[op->dst] = 1; ++mapped;
+            changed = true;
+        }
+    } while (changed);
+    // Keep an interpolation/join's staged packet contiguous in both
+    // lanes. Nonmixed packet cells are private staging slots, not
+    // additional ownership roots. Prove them dead at each transition.
+    bool *packet = allocate(slots);
+    for (pc = 1; pc <= count; ++pc) {
+        Instruction *op = nodes[pc].original;
+        if ((op->op != TEXT_JOIN && op->op != TEXT_FORMAT) || !op->a ||
+            !native_owned_text_source(op)) continue;
+        int input = instruction_input_slots(op);
+        if (input < 1 || input > i->slots - op->a) return false;
+        bool touched = false;
+        for (int k = 0; k < input; ++k) touched |= map[op->a+k] != 0;
+        if (!touched) continue;
+        for (int k = 0; k < input; ++k) {
+            int slot = op->a+k;
+            if (map[slot]) continue;
+            if (slot <= i->arguments || mapped == 32 || i->slots + mapped >= MAX_SLOTS) return false;
+            map[slot] = 1; packet[slot] = true; ++mapped;
+        }
+    }
+    int next_slot = i->slots, selected = 0;
+    for (int slot = i->arguments+1; slot < i->slots; ++slot)
+        if (map[slot]) { ids[selected++] = slot; map[slot] = next_slot++; }
+    if (selected != mapped) fatal("invalid text continuation slot map");
+    // Mark only caught static reasons flowing into this component.
+    bool *reason_sources = allocate(slots);
+    for (int k = 0; k < mapped; ++k)
+        if (!packet[ids[k]]) reason_sources[ids[k]] = true;
+    do {
+        changed = false;
+        for (pc = 1; pc <= count; ++pc) {
+            if (!budget--) return false;
+            Instruction *op = nodes[pc].original;
+            if (op->op != COPY || !op->a || !op->dst) continue;
+            for (int j = 0; j < instruction_output_slots(op); ++j)
+                if (state_copy_leaf(op,j) && reason_sources[op->dst+j] && !reason_sources[op->a+j]) {
+                    reason_sources[op->a+j] = true; changed = true;
+                }
+        }
+    } while (changed);
     for (pc = 1; pc <= count; ++pc) {
         Instruction *op = nodes[pc].original;
         unsigned assignment = 0;
@@ -1377,7 +1431,8 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
             if (op->op == COPY && state_copy_leaf(op, 0)) assignment = modes[op->a];
             else if (op->op == TEXT || op->op == TEXT16) assignment = OUTCOME_TEXT_STATIC;
             else return false;
-            if (assignment != OUTCOME_TEXT_STATIC && assignment != OUTCOME_TEXT_OWNED && assignment != ORIGIN_MIXED) return false;
+            if (assignment != OUTCOME_TEXT_STATIC && assignment != OUTCOME_TEXT_OWNED &&
+                (assignment != ORIGIN_MIXED || !map[op->a])) return false;
         }
         nodes[pc].next_state[0] = outcome_text_next_lane(0, assignment);
         nodes[pc].next_state[1] = outcome_text_next_lane(1, assignment);
@@ -1386,7 +1441,7 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
             int j = ids[k];
             if (!budget--) return false;
             if (state_defines(op,j) && (op->dst != j || instruction_output_slots(op) != 1 ||
-                (j != primary && (!state_copy_leaf(op,0) || !map[op->a])))) return false;
+                (j != primary && (!state_copy_leaf(op,0) || (!packet[j] && !map[op->a]))))) return false;
             if (state_reads(op,j)) {
                 // A derived view, escaping call or returned mixed value
                 // needs its own continuation/lifetime proof. This lane
@@ -1399,7 +1454,13 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
                 int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
                          op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
                 int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
-                if ((join_slot_in(j,op->a,instruction_input_slots(op)) && (op->a != j || instruction_input_slots(op) != 1)) ||
+                bool contiguous = false;
+                if ((op->op == TEXT_JOIN || op->op == TEXT_FORMAT) && op->a && native_owned_text_source(op)) {
+                    contiguous = map[op->a] != 0;
+                    for (int m = 1; contiguous && m < instruction_input_slots(op); ++m)
+                        contiguous = map[op->a+m] == map[op->a]+m;
+                }
+                if ((join_slot_in(j,op->a,instruction_input_slots(op)) && !contiguous && (op->a != j || instruction_input_slots(op) != 1)) ||
                     (join_slot_in(j,op->b,bn) && (op->b != j || bn != 1)) ||
                     (join_slot_in(j,op->c,cn) && (op->c != j || cn != 1))) return false;
             }
@@ -1445,13 +1506,16 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
     Instruction *coverage_label = NULL;
     for (pc = 1; pc <= count; ++pc) {
         TextStateNode *n = nodes+pc;
+        if (p->reason_span_mode == REASON_SPANS_NATIVE_HEADERS && n->original->op == CATCH &&
+            n->original->dst && !typed_outcome_payload(n->original) && reason_sources[n->original->dst])
+            n->original->native_static_reason = true;
         if (n->original->op == LABEL && !coverage_label) coverage_label = n->original;
         bool kept = false;
         for (unsigned state = 0; state < 2; ++state) if (n->reachable[state]) {
             Instruction *node = kept ? allocate(sizeof(*node)) : n->original;
             if (kept) {
                 *node = *n->original;
-                if (p->testing) { node->test_copy = true; node->test_origin = n->original; }
+                if (p->testing) { node->test_copy = true; node->test_origin = n->original->test_copy ? n->original->test_origin : n->original; }
                 for (OutcomeUse *use = i->outcome_uses; use; use = use->next) if (use->op == n->original) {
                     OutcomeUse *duplicate = allocate(sizeof(*duplicate));
                     *duplicate = *use; duplicate->op = node; duplicate->next = i->outcome_uses; i->outcome_uses = duplicate;
@@ -1501,7 +1565,7 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
         if (pc < count && state_fallthrough(node) && n->next_state[state] != state) {
             Instruction *jump = allocate(sizeof(*jump));
             *jump = (Instruction){.op=JUMP,.target=nodes[pc+1].entry[n->next_state[state]],.token=node->token,.profile=node->profile};
-            if (p->testing && coverage_label) { jump->test_copy = true; jump->test_origin = coverage_label; }
+            if (p->testing && coverage_label) { jump->test_copy = true; jump->test_origin = coverage_label->test_copy ? coverage_label->test_origin : coverage_label; }
             last->next = jump; last = jump;
         }
     }
@@ -1517,7 +1581,7 @@ static void prepare_instance(Program *program, Instance *i) {
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);
         split_native_text_joins(program, i);
-        specialize_text_owner_states(program, i);
+        for (unsigned lane = 0; lane < 3 && specialize_text_owner_states(program, i); ++lane) {}
         check_flow(i);
     }
     if (i->arrays) prepare_first_touch(i);
