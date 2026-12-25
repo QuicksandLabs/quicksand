@@ -1014,8 +1014,11 @@ static void get_nested_span(Encoder *e, Instruction *op) {
     memory(e, 0x8b, DX, source);
     encode(e, 0x48, 0xc1, 0xe1, 4);
     encode(e, 0x48, 0x8b);
-    element_address(e, AX, DX, 0, ALLOCATION_HEADER);
+    bool borrowed = e->function->storage[op->a].borrowed_list;
+    unsigned header = borrowed ? 0 : ALLOCATION_HEADER;
+    element_address(e, AX, DX, 0, header);
     bool take = e->function->storage[op->dst].unique_owner;
+    if (take && borrowed) fatal("cannot transfer a native child from a borrowed nested span");
     if (!take) {
         Label *empty = allocate(sizeof(Label));
         encode(e, 0x48, 0x85, 0xc0);
@@ -1025,7 +1028,7 @@ static void get_nested_span(Encoder *e, Instruction *op) {
     }
     frame_access(e, 0x89, AX, destination);
     encode(e, 0x48, 0x8b);
-    element_address(e, AX, DX, 0, ALLOCATION_HEADER + sizeof(uintptr_t));
+    element_address(e, AX, DX, 0, header + sizeof(uintptr_t));
     frame_access(e, 0x89, AX, destination + sizeof(uintptr_t));
     if (take) {
         encode(e, 0x31, 0xc0);

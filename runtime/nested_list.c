@@ -63,6 +63,19 @@ int rt_clone_nested_list(State *s, PackedList *dst, const PackedList *src, Type 
     return clone_nested_range(s, dst, src, 0, src->length, element(type));
 }
 
+/* Read-only nested slices carry the actual first child cell and
+ * count. All child owners remain in the statically live source. */
+int rt_borrow_nested_list(State *s, BorrowedSpan *dst, const PackedList *src,
+                          const int64_t *bounds, unsigned flags) {
+    SliceWindow window;
+    Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &window);
+    if (reason != R_OK) return failure(s, reason);
+    const unsigned char *data = src->allocation ? src->allocation->data : NULL;
+    if (window.first) data += (size_t)window.first * sizeof(NestedCell);
+    *dst = (BorrowedSpan){data, window.length};
+    return OK;
+}
+
 int rt_snapshot_nested_list(State *s, PackedList *dst, const PackedList *src, const int64_t *bounds, unsigned flags) {
     SliceWindow window;
     Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &window);

@@ -2290,6 +2290,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (native_nested_list_home(e->function->storage[op->dst]) && op->op != CATCH) {
+        bool borrowed = e->function->storage[op->dst].borrowed_list;
+        if (op->op == COPY && borrowed) {
+            if (!native_nested_list_home(e->function->storage[op->a]) ||
+                !e->function->storage[op->a].borrowed_list)
+                fatal("invalid native nested borrow copy");
+            unsigned src = displacement(e, op->a), dst = displacement(e, op->dst);
+            if (src != dst) {
+                frame_access(e, 0x8b, AX, src);
+                frame_access(e, 0x8b, DX, src + 8);
+                frame_access(e, 0x89, AX, dst);
+                frame_access(e, 0x89, DX, dst + 8);
+            }
+            return;
+        }
         if (op->op == DROP || op->op == COPY) {
             address(e, DI, op->dst);
             if (op->op == COPY) {
@@ -2302,8 +2316,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             return;
         }
         if (op->op == VIEW) {
-            if (!native_nested_list_home(e->function->storage[op->a]) || e->temporary_stack ||
-                e->function->call_stack_bytes < 16) fatal("invalid native nested snapshot");
+            if (!native_nested_list_home(e->function->storage[op->a]) ||
+                e->function->storage[op->a].borrowed_list || e->temporary_stack ||
+                e->function->call_stack_bytes < 16) fatal("invalid native nested slice");
+            if (borrowed && (op->imm & (OMIT_START|OMIT_END)) == (OMIT_START|OMIT_END)) {
+                borrowed_span_words(e, op->a, 2 * WHOLE_SLOT_SIZE);
+                unsigned dst = displacement(e, op->dst);
+                frame_access(e, 0x89, AX, dst);
+                frame_access(e, 0x89, DX, dst + 8);
+                return;
+            }
             adjust_frame(e, 16, true);
             e->temporary_stack = 16;
             for (int j = 0; j < 2; ++j) {
@@ -2317,7 +2339,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, DX, op->a);
             encode(e, 0x48, 0x89, 0xe1);
             load_constant(e, 8, (unsigned)op->imm);
-            invoke_helper(e, op, rt_snapshot_nested_list);
+            invoke_helper(e, op, borrowed ? rt_borrow_nested_list : rt_snapshot_nested_list);
             adjust_frame(e, 16, false);
             e->temporary_stack = 0;
             check(e, op->target);
@@ -3872,15 +3894,23 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->imm & END_PRINT) fatal("invalid native nested print");
         location(e, op->token);
         runtime_context(e, op);
-        address(e, SI, op->a);
+        bool borrowed = e->function->storage[op->a].borrowed_list;
+        if (borrowed) packed_span(e, op->a);
+        else address(e, SI, op->a);
         static const size_t printers[] = {
             rt_print_nested_bool, rt_print_nested_i8, rt_print_nested_u8, rt_print_nested_i16,
             rt_print_nested_u16, rt_print_nested_i32, rt_print_nested_u32, rt_print_nested_i64,
             rt_print_nested_u64, rt_print_nested_f32, rt_print_nested_f64
         };
+        static const size_t span_printers[] = {
+            rt_print_nested_span_bool, rt_print_nested_span_i8, rt_print_nested_span_u8,
+            rt_print_nested_span_i16, rt_print_nested_span_u16, rt_print_nested_span_i32,
+            rt_print_nested_span_u32, rt_print_nested_span_i64, rt_print_nested_span_u64,
+            rt_print_nested_span_f32, rt_print_nested_span_f64
+        };
         Type item = unqualified(element(element(instruction_type(op->imm)))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("invalid native nested print type");
-        invoke_helper(e, op, printers[item - BOOL]);
+        invoke_helper(e, op, (borrowed ? span_printers : printers)[item - BOOL]);
         check(e, op->target);
         return;
     }

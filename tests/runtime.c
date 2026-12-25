@@ -2767,6 +2767,16 @@ static void native_nested_snapshots(State *s) {
     int64_t bounds[2] = {1,3};
     unsigned flags = LIST_LEVEL | LIST | U64;
     size_t used = s->heap;
+    BorrowedSpan span = {0};
+    assert(!rt_borrow_nested_list(s, &span, &source, bounds, flags));
+    assert(span.data == source.allocation->data + sizeof(PackedList) && span.length == 2 && s->heap == used);
+    PackedList borrowed;
+    memcpy(&borrowed, span.data, sizeof(borrowed));
+    assert(nested_test_word(borrowed) == 11 && borrowed.allocation->references == 64);
+    int64_t bad_bounds[2] = {-1,3};
+    assert(rt_borrow_nested_list(s, &span, &source, bad_bounds, flags) == PANIC);
+    assert(span.data == source.allocation->data + sizeof(PackedList) && span.length == 2 && s->heap == used);
+    rt_catch(s, NULL);
     *heap_limit(s) = used;
     assert(rt_snapshot_nested_list(s, &destination, &source, bounds, flags) == ERROR);
     assert(destination.allocation == before && destination.length == 1 && source.length == 3 && s->heap == used);

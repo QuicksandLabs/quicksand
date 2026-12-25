@@ -291,14 +291,15 @@ static inline __attribute__((always_inline)) int print_packed(State *s, const un
     return print_result(s, append_packed_cells(&output, cursor, count, item, real) && flush(&output));
 }
 
-static inline __attribute__((always_inline)) int print_nested_cells(State *s, const PackedList *list, Type item, RealText real) {
+static inline __attribute__((always_inline)) int print_nested_cells(State *s, const NestedCell *cells, size_t count,
+                                                                    Type item, RealText real) {
     unsigned char buffer[PRINT_BYTES];
     Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
     start_output(s);
     bool ok = add_print_bytes(&output, "[", 1);
-    for (size_t i = 0; ok && i < list->length; ++i) {
+    for (size_t i = 0; ok && i < count; ++i) {
         if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
-        NestedCell cell = nested_cells(*list)[i];
+        NestedCell cell = cells[i];
         ok = append_packed_cells(&output, cell.allocation ? cell.allocation->data : NULL, cell.length, item, real);
     }
     return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
@@ -309,7 +310,10 @@ static inline __attribute__((always_inline)) int print_nested_cells(State *s, co
         return print_packed(s, cursor, count, type, real); \
     } \
     int rt_print_nested_##name(State *s, const PackedList *list) { \
-        return print_nested_cells(s, list, type, real); \
+        return print_nested_cells(s, list->allocation ? nested_cells(*list) : NULL, list->length, type, real); \
+    } \
+    int rt_print_nested_span_##name(State *s, const NestedCell *cells, size_t count) { \
+        return print_nested_cells(s, cells, count, type, real); \
     }
 PACKED_PRINTER(bool, BOOL, NULL)
 PACKED_PRINTER(i8, I8, NULL)

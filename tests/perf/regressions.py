@@ -3576,6 +3576,17 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)measure(i)}
 print(total)
 """,f"{loops*(loops+1)+16*loops}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-contiguous-borrow": Case("""
+noinline measure(int n) {
+    xs=[[n,n+1],[n+2,n+3]]
+    ys=xs[1:]
+    return sum(ys[0])+sum(xs[0])
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i)}
+print(total)
+""",f"{2*loops*(loops+1)+6*loops}\n".encode(),f"{loops}\n".encode()),
         "native-nested-child-snapshot": Case("""
 noinline measure(int n) {
     a=[[n,n+1],[n+2,n+3],[n+4,n+5],[n+6,n+7]]

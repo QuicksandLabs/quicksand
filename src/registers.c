@@ -10708,7 +10708,7 @@ static bool nested_child_copy_closed(Instance *fn, TextOrigin *aliases, NestedIt
 }
 
 static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse *indices,
-                               Instruction **child_snapshots, NestedItemUse *item, Instruction *get) {
+                               Instruction **child_snapshots, bool *borrowed, NestedItemUse *item, Instruction *get) {
     if (item->blocked || item->producer != get) return false;
     if (get->op == POP || get->op == REMOVE) {
         item->take = true;
@@ -10722,7 +10722,8 @@ static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse
     bool snapshot = item->last_read->op == VIEW;
     if (extend && !nested_path_self_extension(fn, indices, item, item->last_read)) return false;
     if (snapshot && (!child_snapshots || child_snapshots[item->last_read->dst] != item->last_read)) return false;
-    bool take = !extend && !snapshot && nested_clean_drop(get->next, get->a, get) &&
+    bool take = !extend && !snapshot && !(borrowed && borrowed[get->a]) &&
+                nested_clean_drop(get->next, get->a, get) &&
                 nested_clean_drop(item->last_read->next, get->dst, item->last_read);
     int root = text_origin_root(groups, get->a), pc = item->born;
     for (Instruction *op = get->next; op && pc < item->last; op = op->next) {
@@ -10730,6 +10731,7 @@ static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
         if (take || (extend && op == item->last_read)) continue;
+        if (op->op == DROP && borrowed && borrowed[op->dst]) continue;
         if ((op->op == POP || op->op == REMOVE) && text_origin_root(groups, op->a) == root) return false;
         for (int j = op->dst; j && j < fn->slots && j - op->dst < instruction_output_slots(op); ++j)
             if (text_origin_root(groups, j) == root) return false;
@@ -10796,6 +10798,53 @@ static Instruction **nested_snapshot_candidates(Instance *fn, unsigned proof_bud
     return selected;
 }
 
+/* A nested borrow is a separate logical binding with a native cell
+ * pointer/count. Do not retain the outer owner, or treat a borrowed
+ * child as a movable child owner. Initially close the direct view
+ * component; a view of a view or a clone of a borrowed outer requires
+ * an additional transitive owner proof. */
+static Instruction **nested_borrow_candidates(Instance *fn, Instruction **snapshots,
+                                              unsigned proof_budget, bool **borrowed_slots) {
+    if (!snapshots) return NULL;
+    size_t n = (size_t)fn->slots;
+    TextOrigin *aliases = allocate(n * sizeof(*aliases));
+    Instruction **selected = allocate(n * sizeof(*selected));
+    bool *borrowed = allocate(n), *roots = allocate(n);
+    for (int j = 0; j < fn->slots; ++j) aliases[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == COPY && nested_scalar_list_type((Type)op->imm) && op->a && op->dst && !op->b && !op->c)
+            text_origin_link(aliases, op->a, op->dst);
+    size_t budget = (size_t)proof_budget * 16;
+    for (Instruction *view = fn->first; view; view = view->next) {
+        if (view->op != VIEW || !nested_scalar_list_type(instruction_type(view->imm)) ||
+            snapshots[view->dst] == view || view->a <= fn->arguments || view->dst <= fn->arguments ||
+            view->contract || view->pins || view->resource || view->inactive ||
+            !view->b || view->b >= fn->slots - 1 || view->c) continue;
+        int source = text_origin_root(aliases, view->a), destination = text_origin_root(aliases, view->dst);
+        if (source == destination || roots[destination]) continue;
+        bool closed = true;
+        for (Instruction *op = fn->first; op && closed; op = op->next) {
+            if (op == view || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
+            bool d = snapshot_group_access(aliases, fn->slots, op->dst, instruction_output_slots(op), destination);
+            bool a = snapshot_group_access(aliases, fn->slots, op->a, instruction_input_slots(op), destination);
+            if (!a && !d) continue;
+            if (op->op == DROP && d && !a) continue;
+            if (op->op == COPY && d && a && nested_scalar_list_type((Type)op->imm) && packed_owner_transfer(op)) continue;
+            if (a && !d && (op->op == GET || op->op == LENGTH || op->op == CHECK_INDEX ||
+                (op->op == PRINT && !(op->imm & END_PRINT)))) continue;
+            closed = false;
+        }
+        if (!closed) continue;
+        size_t before = budget;
+        if (snapshot_cfg_copy(fn, aliases, destination, source, view, NULL, &budget) || before == budget) continue;
+        selected[view->dst] = view;
+        roots[destination] = true;
+    }
+    for (int j = 1; j < fn->slots; ++j) borrowed[j] = roots[text_origin_root(aliases,j)];
+    *borrowed_slots = borrowed;
+    return selected;
+}
+
 static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget) {
     bool outcome = typed_nested_payloads(fn);
     if (!outcome && (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
@@ -10812,6 +10861,8 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
     if (!any) return;
     size_t n = (size_t)fn->slots;
     Instruction **snapshots = !outcome ? nested_snapshot_candidates(fn, proof_budget) : NULL;
+    bool *borrowed = NULL;
+    Instruction **borrows = nested_borrow_candidates(fn, snapshots, proof_budget, &borrowed);
     TextOrigin *groups = allocate(n * sizeof(*groups));
     NestedItemUse *items = allocate(n * sizeof(*items));
     HeaderUse *indices = extensions ? allocate(n * sizeof(*indices)) : NULL;
@@ -10821,7 +10872,8 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
     for (Instruction *op = fn->first; op; op = op->next) {
         Type type = instruction_type(op->imm);
         if (((op->op == COPY || op->op == CLONE) ||
-             (snapshots && op->op == VIEW && snapshots[op->dst] == op)) &&
+             (op->op == VIEW && ((snapshots && snapshots[op->dst] == op) ||
+                                 (borrows && borrows[op->dst] == op)))) &&
             nested_scalar_list_type(type) && op->a > fn->arguments && op->dst > fn->arguments)
             text_origin_link(groups, op->a, op->dst);
         if (op->dst <= fn->arguments) continue;
@@ -10917,7 +10969,8 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
             groups[op->dst].defined = true;
             continue;
         }
-        if (snapshots && nested && op->op == VIEW && snapshots[op->dst] == op) {
+        if (nested && op->op == VIEW && ((snapshots && snapshots[op->dst] == op) ||
+                                       (borrows && borrows[op->dst] == op))) {
             groups[op->dst].defined = true;
             fixed_block_range(groups, fn->slots, op->b, 2);
             continue;
@@ -10947,7 +11000,7 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         bool read = op->op == LENGTH || op->op == CHECK_INDEX ||
                     (nested && op->op == PRINT && !(op->imm & END_PRINT)) ||
                     (nested && (op->op == GET || op->op == POP || op->op == REMOVE) &&
-                     nested_read_closed(fn, groups, indices, child_snapshots, &items[op->dst], op));
+                     nested_read_closed(fn, groups, indices, child_snapshots, borrowed, &items[op->dst], op));
         int bn = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                  op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
@@ -10963,7 +11016,9 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
     text_origin_finish(groups, fn->slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j)
         if (text_origin_whole(groups, j) && (!outcome || required[text_origin_root(groups, j)])) {
-        fn->storage[j].list_home = fn->storage[j].unique_owner = fn->storage[j].packed = true;
+        fn->storage[j].list_home = fn->storage[j].packed = true;
+        fn->storage[j].borrowed_list = borrowed && borrowed[j];
+        fn->storage[j].unique_owner = !fn->storage[j].borrowed_list;
         fn->storage[j].nested_list_home = true;
         fn->storage[j].table_kind = types[text_origin_root(groups, j)];
         ranges[j].pinned = true;
@@ -16513,7 +16568,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!native_nested_list_home(fn->storage[j])) continue;
+        if (!native_nested_list_home(fn->storage[j]) || fn->storage[j].borrowed_list) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots,
             fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots + fn->header_list_slots + fn->nested_list_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;

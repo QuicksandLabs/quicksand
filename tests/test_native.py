@@ -1980,6 +1980,57 @@ print(xs, ys, pair.left.data, pair.right.data)
         self.assertNotIn(b"<rt_stream_bits>",asm)
         self.assertNotIn(b"<rt_drop>",asm)
 
+    def test_native_contiguous_nested_list_borrows(self):
+        for type in ("bool","int8","uint8","int16","uint16","int","uint32","int64","uint64","float","double"):
+            a,b,c,d=("true","false","false","true") if type=="bool" else ("1","2","3","4")
+            self.source(f"""
+list(list({type})) xs=[[{a},{b}],[{c},{d}]]
+ys=xs[1:]
+print(ys,xs)
+""")
+            expect=(b"[[false, true]] [[true, false], [false, true]]\n" if type=="bool" else
+                    b"[[3.0, 4.0]] [[1.0, 2.0], [3.0, 4.0]]\n" if type in ("float","double") else
+                    b"[[3, 4]] [[1, 2], [3, 4]]\n")
+            for target in ("v1","v3"):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run","--no-cache",*flags).stdout,expect)
+                report=self.command("lower",*flags).stdout
+                self.assertIn(b"native contiguous nested-list borrow",report)
+                self.assertEqual(report,self.command("lower","--no-cache",*flags).stdout)
+                asm=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_borrow_nested_list>",asm)
+                for generic in (b"<rt_view_words>",b"<rt_snapshot_nested_list>",b"<rt_drop>",b"<rt_print_list>"):
+                    self.assertNotIn(generic,asm)
+        for code, expect in (("""
+xs=[[1,2],[3,4],[5,6]]
+ys=xs[1:]
+print(sum(ys[0]),ys,xs)
+""",b"7 [[3, 4], [5, 6]] [[1, 2], [3, 4], [5, 6]]\n"),("""
+xs=[[1,2],[3,4]]
+ys=xs[1:]
+print(ys)
+xs.reverse()
+print(xs)
+""",b"[[3, 4]]\n[[3, 4], [1, 2]]\n"),("""
+list(list(int)) xs=[]
+ys=xs[:]
+print(ys,xs)
+""",b"[] []\n")):
+            self.source(code)
+            self.assertEqual(self.command("run","--no-cache").stdout,expect)
+            self.assertNotIn(b"<rt_view_words>",self.command("build","--asm").stdout)
+            self.assertIn(b"native contiguous nested-list borrow",self.command("lower").stdout)
+        self.source("""
+noinline broken(int lo) {
+    xs=[[1],[2]]
+    ys=xs[lo:]
+    print(ys,xs)
+}
+broken(-1)
+""")
+        self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+        self.assertIn(b"native contiguous nested-list borrow",self.command("lower").stdout)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

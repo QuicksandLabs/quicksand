@@ -88,6 +88,32 @@ mutate(xs)
 print(xs)
 ""","[3, 9]\n[1, 2]\n")
 
+    def test_mutating_void_forwarder_preserves_field_on_typed_error(self):
+        source="""
+dataclass Rejected { int code }
+struct Box { list(int) data; int tag }
+noinline void err(Rejected | OutOfMemory) mutate(list(int) values,int fail) {
+    values.append(99)
+    if fail != 0 { return err(Rejected(7)) }
+}
+noinline void err(Rejected | OutOfMemory) relay(list(int) values,int fail) {
+    mutate(values,fail)
+}
+run(int fail) {
+    b=Box([1,2,3],42)
+    match relay(b.data,fail) {
+        err(Rejected e) => print(e.code,b.data,b.tag)
+        err(OutOfMemory e) => print(e,b.data,b.tag)
+        ok(_) => print("ok")
+    }
+}
+run(1)
+"""
+        self.reject(source,"requires copy(argument)")
+        self.source(source.replace("relay(b.data,fail)","relay(copy(b.data),fail)"))
+        for flags in (("--no-cache",),()):
+            self.assertEqual(self.command("run",*flags).stdout,b"7 [1, 2, 3] 42\n")
+
     def test_owning_record_fields_require_copy_if_original_is_live(self):
         source="""
 struct Box { list(int) data }

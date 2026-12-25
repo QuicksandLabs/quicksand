@@ -585,9 +585,11 @@ void native_report(Program *p, Instance *i) {
             else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
         }
         if (op->op == VIEW && i->storage && native_nested_list_home(i->storage[op->dst]))
-            name = "independent native nested-list snapshot";
+            name = i->storage[op->dst].borrowed_list ? "native contiguous nested-list borrow" :
+                   "independent native nested-list snapshot";
         if (op->op == PRINT && i->storage && native_nested_list_home(i->storage[op->a]))
-            name = "native nested scalar list print";
+            name = i->storage[op->a].borrowed_list ? "native borrowed nested scalar list print" :
+                   "native nested scalar list print";
         if (nested_scalar_path(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
             name = op->op == SET ? (op->imm & STREAM_STORE ? "movnti, sfence through 1 native nested scalar cell" :
                    "set native nested scalar cell") : op->op == EXTEND ? "extend native nested scalar cell from itself" :
@@ -668,7 +670,8 @@ void native_report(Program *p, Instance *i) {
             name = "16-byte statically selected independent scalar snapshot";
         else if (op->op == VIEW && op->slice_plan == SLICE_BORROW && i->storage && i->storage[op->dst].borrowed_list)
             name = "16-byte statically selected borrowed scalar snapshot";
-        else if (op->op == VIEW && !op->row_slice_plan && i->storage && i->storage[op->dst].borrowed_list)
+        else if (op->op == VIEW && !op->row_slice_plan && i->storage && i->storage[op->dst].borrowed_list &&
+                 !native_nested_list_home(i->storage[op->dst]))
             name = format("16-byte borrowed subview, static element width %u", i->storage[op->dst].slice_width);
         else if (op->op == VIEW && !op->row_slice_plan && i->storage && i->storage[op->dst].slice_home)
             name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static element width" :
