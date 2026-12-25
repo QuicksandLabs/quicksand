@@ -6420,3 +6420,41 @@ run(2)
         expected=b"1 2 true false\n-1 0 false true\n[1, 99, 2, 99, 2, 99, 3]\n"
         for target in ("v1","v3"):
             self.assertEqual(self.command("run","--target="+target).stdout,expected)
+
+    def test_last_use_scalar_list_arguments_transfer_unique_native_owners(self):
+        self.source("""
+noinline edit(list(int) xs,int n) {
+    xs[0]=n
+    xs.append(n+1)
+    return xs
+}
+noinline work(int n) {
+    a=[i for i in 1..n]
+    return edit(a,n+2).sum()
+}
+a=[1,2,3]
+b=edit(a,9)
+print(b,edit([3,4],7),work(5))
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"[9, 2, 3, 10] [7, 4, 8] 29\n")
+            self.assertEqual(self.command("lower",*flags).stdout.count(b"private native list argument transfer"),3)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_copy_packed>",b"<rt_set_packed>",b"<rt_push_packed>",b"<rt_enter>"):
+                self.assertNotIn(helper,listing)
+
+    def test_last_use_list_argument_cache_keeps_live_source_independent(self):
+        source="""
+noinline edit(list(int) xs,int n) { xs[0]=n; xs.append(n+1); return xs }
+a=[1,2,3]
+print(edit(a,9))
+print(edit([4,5],7))
+"""
+        for live in (False,True,False):
+            self.source(source+("print(a)\n" if live else ""))
+            expected=b"[9, 2, 3, 10]\n[7, 5, 8]\n"+(b"[1, 2, 3]\n" if live else b"")
+            self.assertEqual(self.command("run").stdout,expected)
+            report=self.command("lower").stdout
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            self.assertEqual(report.count(b"private native list argument transfer"),0 if live else 2)

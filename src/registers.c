@@ -2680,6 +2680,12 @@ bool typed_argument_flow_candidates(Program *p) {
         for (int j = 0; j < i->function->count; ++j) {
             if (managed_packet_record(native_packet_record(i->args[j])) ||
                 (i->function->params[j].copy && scalar_list_type(i->args[j]))) return true;
+            if (scalar_list_type(i->args[j]) && i->arguments == i->function->count) {
+                if (scalar_list_type(i->result)) return true;
+                for (Instruction *op = i->first; op; op = op->next)
+                    if ((op->dst == j + 1 || op->a == j + 1) &&
+                        (list_preserving_mutation(op) || op->op == POP || op->op == REMOVE)) return true;
+            }
             text |= string(i->args[j]);
         }
         if (text) {
@@ -12634,10 +12640,10 @@ static bool unique_list_result_home(const Storage *layout, int slot) {
     return layout && local_packed_owner(layout[slot]) && layout[slot].unique_owner;
 }
 
-/* A copy parameter owns an independent caller-created value. Send its
- * native two-word home by address and take the contents only after the
- * callee has established its frame. A failed frame entry consequently
- * leaves the caller's temporary responsible for its own destruction. */
+/* A consumed parameter owns an independent caller-created value, either
+ * an explicit copy or a proven dead local owner. Send its native two-word
+ * home by address and take the contents only after successful frame entry.
+ * A failed frame entry leaves the caller responsible for destruction. */
 static uint64_t candidate_list_take_signature(Program *p, Instance *i) {
     Function *f = i->function;
     if (i == p->main || i->typed_arguments || i->typed_list_result || typed_product_result_mask(i) ||
@@ -12651,7 +12657,7 @@ static uint64_t candidate_list_take_signature(Program *p, Instance *i) {
     Type item = UNKNOWN;
     for (int j = 0; j < f->count; ++j) {
         if (abi_scalar(i->args[j])) continue;
-        if (!f->params[j].copy || f->params[j].rest || parameter_shape(i, j) ||
+        if (f->params[j].rest || parameter_shape(i, j) ||
             !scalar_list_type(i->args[j]) || take) return 0;
         take = UINT64_C(1) << j;
         item = i->args[j];
@@ -12678,19 +12684,20 @@ static bool take_group_range(TextOrigin *groups, int slots, int root, int first,
     return false;
 }
 
-/* Each selected packet is an independent clone plus a chain of sole
- * transfers, never a shared or borrowed alias of a caller binding.
- * All other operations on this origin are its (possibly empty) drops.
- * No control edge may enter the setup after the clone, including a
- * backedge which would otherwise re-use its consumed home. */
-static bool private_copy_packet(Instance *i, Instruction *call, int slot) {
+/* Each selected packet has one fresh producer and a chain of sole
+ * transfers, never a shared or borrowed alias. Scalar reads and edits
+ * may build that local value before the call, but every later use of
+ * the moved generation must be its scheduled empty destruction.
+ * No edge from outside the producer/call interval may jump past fresh
+ * initialization, including re-entry after a successful move. */
+static bool private_owner_packet(Instance *i, Instruction *call, int slot) {
     if (slot <= i->arguments || slot >= i->slots) return false;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
         if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
     int root = text_origin_root(groups, slot);
-    size_t clone = 0, call_at = 0, pc = 0;
+    size_t producer = 0, call_at = 0, pc = 0;
     for (Instruction *op = i->first; op; op = op->next) {
         ++pc;
         if (op->op == LABEL) op->target->position = pc;
@@ -12705,25 +12712,38 @@ static bool private_copy_packet(Instance *i, Instruction *call, int slot) {
         if (!dst && !a && !b && !c) continue;
         if (b || c || op->pins || op->resource) return false;
         if (op == call) {
-            if (dst || !a || !clone || call_at) return false;
+            if (dst || !a || !producer || call_at) return false;
             for (int j = 0; j < instruction_input_slots(op); ++j)
                 if (op->a + j != slot && text_origin_root(groups, op->a + j) == root) return false;
             call_at = pc;
             continue;
         }
         if (call_at) return false;
-        if (op->op == CLONE && dst && !a && scalar_list_type((Type)op->imm)) {
-            if (clone) return false;
-            clone = pc;
+        bool fresh = unique_list_result_edge(op) ||
+                     ((op->op == CLONE || op->op == NEW_LIST || op->native_fixed_owner ||
+                       (op->op == VIEW && op->slice_plan == SLICE_COPY)) &&
+                      scalar_list_type(instruction_type(op->imm)));
+        if (fresh && dst && !a) {
+            if (producer) return false;
+            producer = pc;
             continue;
         }
-        if (cell_source_copy(op) && dst && a && clone && packed_owner_transfer(op)) continue;
+        if (!producer) return false;
+        if (cell_source_copy(op) && dst && a && packed_owner_transfer(op)) continue;
+        if (list_preserving_mutation(op) && dst && !a) continue;
+        if ((op->op == POP || op->op == REMOVE) && a && !dst &&
+            scalar_list_type(instruction_type(op->imm))) continue;
+        if (a && !dst && list_read_operation(op, op->a)) continue;
         return false;
     }
-    if (!clone || !call_at) return false;
-    for (Instruction *op = i->first; op; op = op->next)
+    if (!producer || !call_at) return false;
+    pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
         if (op->target && op->op != LABEL &&
-            op->target->position > clone && op->target->position <= call_at) return false;
+            op->target->position > producer && op->target->position <= call_at &&
+            (pc <= producer || pc >= call_at)) return false;
+    }
     return true;
 }
 
@@ -12778,7 +12798,7 @@ void select_native_list_take_calls(Program *p) {
                     callee->compact_visit |= TAKE_BLOCKED;
                 for (uint64_t bits = callee->typed_list_take_arguments; bits; bits &= bits - 1) {
                     int slot = op->a + (int)__builtin_ctzll(bits);
-                    if (!unique_list_result_home(layout, slot) || !private_copy_packet(i, op, slot))
+                    if (!unique_list_result_home(layout, slot) || !private_owner_packet(i, op, slot))
                         callee->compact_visit |= TAKE_BLOCKED;
                 }
                 if (callee->typed_list_result && op->dst && !unique_list_result_home(layout, op->dst))
@@ -13577,7 +13597,26 @@ void assign_storage(Instance *fn, Program *program) {
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
     if (program->arch == ARCH_AMD64) select_raw_thread_handles(fn, ranges);
-    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_scalar_list_homes(fn, ranges, false);
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
+        unique_scalar_list_homes(fn, ranges, false);
+        unsigned kept = 0;
+        bool removed = false;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (op->op == SET && op->native && !op->contract && !path_indices(op) &&
+                scalar_list_type(instruction_type(op->imm))) {
+                Storage home = fn->storage[op->dst];
+                if (home.list_home && home.unique_owner && !home.borrowed_list && !home.slice_home) {
+                    removed |= (op->reasons & (1u << E_MEMORY)) != 0;
+                    op->discharged |= op->reasons & (1u << E_MEMORY);
+                    op->reasons &= ~(1u << E_MEMORY);
+                    if (!op->reasons) op->target = NULL;
+                }
+            }
+            kept |= op->reasons & ~op->handled;
+        }
+        if (removed && !(kept & (1u << E_MEMORY)) && !fn->resources && !fn->needs_cleanup)
+            fn->reason_mask &= ~(1u << E_MEMORY);
+    }
     if (view_lists) {
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
             if (fn->storage[j].view_list_home && (ranges[j].scalar || ranges[j].group || ranges[j].compact_word ||

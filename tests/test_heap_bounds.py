@@ -275,3 +275,30 @@ print(sample(), 1)
         warm = self.command("bounds", status=1)
         self.assertIn(b"exceeds heap(64, static)", warm.stderr)
         self.assertEqual(warm.stderr, self.command("bounds", "--no-cache", status=1).stderr)
+
+    def test_native_taken_list_charge_returns_or_is_consumed_without_growth(self):
+        source="""
+noinline edit(list(int) xs) heap(0, static) {
+    xs[0]=99
+    return xs
+}
+noinline consume(list(int) xs) heap(0, static) {
+    xs[0]=7
+    return xs[0]
+}
+noinline repeated() heap(32, static) {
+    total=0
+    for i in 1..1000 {
+        a=[i,i+1,i+2]
+        b=edit(a)
+        total+=b[0]
+    }
+    for i in 1..1000 { total+=consume([i,i+1,i+2]) }
+    return total
+}
+print(repeated())
+"""
+        self.output(source,"106000\n")
+        self.assertIn(b"heap: at most 32 bytes",self.command("bounds").stdout)
+        self.reject(source.replace("heap(32, static)","heap(31, static)"),
+                    "heap bound of 32 bytes in 'repeated' exceeds heap(31, static)")

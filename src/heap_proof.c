@@ -10,13 +10,13 @@ enum { GLOBAL = 1, POOL = 2, ARENA = 4, PROOF_BYTES = 32 << 20 };
 typedef struct HeapBound {
     size_t peak, retained;
     Token *missing;
-    uint32_t result;
+    uint32_t result, take_result; /* unchanged incoming native owner, parameter slot */
     unsigned pending, allocators, direct_prefix;
     bool returned, exclusive;
 } HeapBound;
 
 typedef struct {
-    uint32_t extent, charge, spare, lower, table;
+    uint32_t extent, charge, spare, lower, table, take_origin;
     uint32_t children, child_bound; // accounted key storage and its independent-copy upper bound
     bool stack, plain_row;
     const RowLayout *layout;
@@ -133,6 +133,10 @@ static bool merge(Proof *p, Label *label, size_t extra) {
                 a->spare = b.spare;
                 changed = true;
             }
+            if (a->take_origin && a->take_origin != b.take_origin) {
+                a->take_origin = 0;
+                changed = true;
+            }
             if (a->stack && !b.stack) {
                 a->stack = false;
                 changed = true;
@@ -189,6 +193,7 @@ static void forget(Slot *slot) {
     slot->children = 0;
     slot->spare = 0;
     slot->stack = false;
+    slot->take_origin = 0;
 }
 
 static bool discard(Proof *p, Slot *slot) {
@@ -354,6 +359,7 @@ static bool grow(Proof *p, Slot *dst, size_t payload, uint32_t length) {
     dst->extent = length;
     dst->spare = 0;
     dst->stack = false;
+    dst->take_origin = 0;
     return true;
 }
 
@@ -421,6 +427,7 @@ static bool resize_views(Proof *p, Slot *dst, size_t extra) {
 }
 
 static bool resize_list(Proof *p, Slot *dst, Type type, size_t extra) {
+    dst->take_origin = 0;
     if (!dst->extent || (row_record(type) && !dst->layout)) return false;
     size_t old = dst->extent - 1;
     size_t needed = old + extra;
@@ -498,7 +505,7 @@ static bool allocates_result(Type type) {
 
 static bool invoke(Proof *p, Instruction *op) {
     size_t maximum = 0, retained = 0;
-    uint32_t result = 0;
+    uint32_t result = 0, take_result = 0;
     bool exclusive = true;
     for (size_t j = 0; j < target_count(op); ++j) {
         Instance *callee = target_at(op, j);
@@ -507,16 +514,39 @@ static bool invoke(Proof *p, Instruction *op) {
         if (bound->peak > maximum) maximum = bound->peak;
         if (bound->retained > retained) retained = bound->retained;
         result = j ? join_extent(result, bound->result) : bound->result;
+        take_result = j ? (take_result == bound->take_result ? take_result : 0) : bound->take_result;
         exclusive &= bound->exclusive;
+    }
+    // A static take packet moves the caller's existing charge rather
+    // than allocating in the callee. On a successful scalar/void call
+    // that owner is destroyed; an unchanged returned owner brings its
+    // extent and charge back to the caller's result home. Failure edges
+    // retain the conservative pre-call accounting.
+    Slot transferred = {0};
+    size_t consumed = 0;
+    uint64_t taken = !op->dispatch && target_count(op) == 1 ? op->callee->typed_list_take_arguments : 0;
+    if (taken) {
+        for (uint64_t bits = taken; bits; bits &= bits - 1) {
+            unsigned j = (unsigned)__builtin_ctzll(bits);
+            Slot value = p->slots[op->a + j];
+            if (take_result == j + 1) transferred = value;
+            if (!allocates_result(op->callee->result))
+                consumed += (size_t)value.charge + value.children;
+        }
     }
     for (int j = 0; j < op->callee->arguments; ++j) forget(p->slots + op->a + j);
     if (op->target && !merge(p, op->target, maximum)) return false;
-    if (!peak(p, maximum)) return false;
+    if (!peak(p, maximum) || consumed > p->live) return false;
+    p->live -= consumed;
     p->live += retained;
     if (op->callee->results) {
         memset(p->slots + op->dst, 0, sizeof(Slot) * (size_t)op->callee->results);
-        p->slots[op->dst].extent = result;
-        if (exclusive) p->slots[op->dst].charge = (uint32_t)retained;
+        if (take_result && take_result <= 64 && (taken & (UINT64_C(1) << (take_result - 1))))
+            p->slots[op->dst] = transferred;
+        else {
+            p->slots[op->dst].extent = result;
+            if (exclusive) p->slots[op->dst].charge = (uint32_t)retained;
+        }
     }
     return true;
 }
@@ -574,6 +604,16 @@ static bool transfer(Proof *p, Instruction *op) {
             return true;
         }
         if (!op->next || op->next->op != DROP || op->next->dst != op->a) forget(dst);
+        if (dst->take_origin && (!p->instance->storage ||
+            !p->instance->storage[op->a].unique_owner || !p->instance->storage[op->dst].unique_owner ||
+            !p->instance->storage[op->a].list_home || !p->instance->storage[op->dst].list_home ||
+            p->instance->storage[op->a].borrowed_list || p->instance->storage[op->dst].borrowed_list ||
+            p->instance->storage[op->a].slice_home || p->instance->storage[op->dst].slice_home ||
+            op->native || !op->next || op->next->op != DROP || op->next->dst != op->a ||
+            op->target || op->next->target || op->reasons || op->next->reasons ||
+            op->pins || op->next->pins || op->resource || op->next->resource ||
+            op->inactive || op->next->inactive || op->profile != op->next->profile))
+            dst->take_origin = 0;
         forget(a);
         return true;
     case DROP:
@@ -746,6 +786,7 @@ static bool transfer(Proof *p, Instruction *op) {
         if (!(op->op == POP && !op->c && !op->contract && !(op->reasons & (1u << E_MEMORY))) &&
             !resize_list(p, a, type, 0)) return false;
         if (a->extent > 1) --a->extent;
+        a->take_origin = 0;
         break;
     case SET:
         if (string(type)) {
@@ -755,6 +796,14 @@ static bool transfer(Proof *p, Instruction *op) {
         }
         forget(a);
         if (op->contract) return resize_views(p, dst, 0);
+        // The native scalar store writes directly into a statically
+        // unique allocation. Its extent is relevant to bounds, not
+        // to heap usage; even an incoming owner needs no allocation.
+        if (op->native && native_outcome_scalar_list(type) && p->instance->storage) {
+            Storage home = p->instance->storage[op->dst];
+            if (home.list_home && home.unique_owner && !home.borrowed_list && !home.slice_home)
+                return true;
+        }
         return resize_list(p, dst, type, 0);
     case REVERSE: case PAR_UNIQUE:
         return resize_list(p, dst, type, 0);
@@ -780,6 +829,7 @@ static bool transfer(Proof *p, Instruction *op) {
                 if (dst==a || !discard(p,dst)) return false;
                 *dst=*a;
                 dst->extent=extent(upper);
+                dst->take_origin = 0;
                 *a=(Slot){0};
                 return true;
             }
@@ -875,6 +925,9 @@ static Token *walk(Proof *p, Instruction *op) {
             if (sequence(op->imm)) {
                 uint32_t n = p->slots[op->a].extent;
                 p->result->result = p->result->returned ? join_extent(p->result->result, n) : n;
+                uint32_t origin = p->slots[op->a].take_origin;
+                p->result->take_result = p->result->returned ?
+                    (p->result->take_result == origin ? origin : 0) : origin;
                 bool exclusive = p->live && p->slots[op->a].charge == p->live;
                 p->result->exclusive = exclusive && (!p->result->returned || p->result->exclusive);
                 p->result->returned = true;
@@ -952,6 +1005,8 @@ static Token *measure(Instance *i, HeapBound *bounds, Workspace *space) {
         if (points[pc].first->op == NEW_LIST || points[pc].first->op == TABLE_CLEAR ||
             points[pc].first->op == ROW_NEW)
             recognize_collection(&proof, pc);
+    for (int j = 1; j <= i->arguments; ++j)
+        if (typed_list_take_argument(i, j - 1)) proof.slots[j].take_origin = (uint32_t)j;
     Token *missing = walk(&proof, i->first);
     while (!missing && proof.pending) {
         Point *point = dequeue(&proof);
@@ -1011,6 +1066,10 @@ static void allocators(Program *p, HeapBound *bounds, Instance **queue) {
     }
 }
 
+static bool needs_heap_summary(Instance *i) {
+    return i->allocation || i->typed_list_take_arguments;
+}
+
 static HeapBound *inferred(Program *p, Instance *i) {
     if (p->heap_bounds) return p->heap_bounds + i->ordinal;
     size_t count = (size_t)p->instance_count;
@@ -1020,22 +1079,32 @@ static HeapBound *inferred(Program *p, Instance *i) {
     for (size_t k = 0; k < count; ++k)
         bounds[k].direct_prefix = p->threaded ? TEAM_DIRECT_PREFIX : LOCAL_DIRECT_PREFIX;
     for (Instance *child = p->instances; child; child = child->next) {
-        if (!child->allocation) continue;
+        if (!needs_heap_summary(child)) continue;
         for (unsigned j = 0; j < child->caller_count; ++j) {
             Instance *caller = child->callers[j].instance;
-            if (caller->allocation) ++bounds[caller->ordinal].pending;
+            if (needs_heap_summary(caller)) ++bounds[caller->ordinal].pending;
         }
     }
     size_t tail = 0;
     for (Instance *f = p->instances; f; f = f->next)
-        if (f->allocation && !bounds[f->ordinal].pending) queue[tail++] = f;
+        if (needs_heap_summary(f) && !bounds[f->ordinal].pending) queue[tail++] = f;
     Workspace space = {0};
     for (size_t head = 0; head < tail; ++head) {
         Instance *child = queue[head];
-        bounds[child->ordinal].missing = measure(child, bounds, &space);
+        HeapBound *summary = bounds + child->ordinal;
+        summary->missing = measure(child, bounds, &space);
+        // Nonallocating functions already have a zero additional heap
+        // bound from the effect pass. Their optional ownership summary
+        // can fail conservatively without making that bound unknown.
+        if (!child->allocation && summary->missing) {
+            summary->missing = NULL;
+            summary->take_result = summary->result = 0;
+            summary->peak = summary->retained = 0;
+            summary->returned = summary->exclusive = false;
+        }
         for (unsigned j = 0; j < child->caller_count; ++j) {
             Instance *caller = child->callers[j].instance;
-            if (caller->allocation && !--bounds[caller->ordinal].pending) queue[tail++] = caller;
+            if (needs_heap_summary(caller) && !--bounds[caller->ordinal].pending) queue[tail++] = caller;
         }
     }
     for (Instance *f = p->instances; f; f = f->next)
