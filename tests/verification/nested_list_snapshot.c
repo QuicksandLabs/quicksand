@@ -1,6 +1,12 @@
 #include "../../runtime/nested_list.c"
 #include <assert.h>
 
+#ifndef SNAPSHOT_FAIL
+#define SNAPSHOT_FAIL 4
+#endif
+#ifndef SNAPSHOT_FINAL_DROP
+#define SNAPSHOT_FINAL_DROP 0
+#endif
 enum { SOURCE, OLD, NEW, CELLS = 3 };
 static _Alignas(uintptr_t) unsigned char lists[3][sizeof(Allocation) + CELLS * sizeof(NestedCell)];
 static _Alignas(uintptr_t) unsigned char children[3][CELLS][sizeof(Allocation) + 8];
@@ -38,20 +44,41 @@ int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Typ
 }
 
 void release_unique_packed(PackedList list) {
-    if (!list.allocation) return;
-    for (unsigned i = 0; i < 3; ++i) {
-        if (list.allocation == outer(i)) {
-            assert(!outer_drops[i]);
-            ++outer_drops[i];
-            return;
-        }
-        for (unsigned j = 0; j < CELLS; ++j)
-            if (list.allocation == inner(i,j)) {
-                assert(!child_drops[i][j]);
-                ++child_drops[i][j];
-                return;
-            }
+    Allocation *owner = list.allocation;
+    if (!owner) return;
+    if (owner == outer(OLD)) {
+        assert(!outer_drops[OLD]);
+        ++outer_drops[OLD];
+        return;
     }
+    if (owner == outer(NEW)) {
+        assert(!outer_drops[NEW]);
+        ++outer_drops[NEW];
+        return;
+    }
+    if (owner == inner(OLD,0)) {
+        assert(!child_drops[OLD][0]);
+        ++child_drops[OLD][0];
+        return;
+    }
+    for (unsigned j = 0; j < CELLS; ++j) if (owner == inner(NEW,j)) {
+        assert(!child_drops[NEW][j]);
+        ++child_drops[NEW][j];
+        return;
+    }
+#if SNAPSHOT_FINAL_DROP
+    if (owner == outer(SOURCE)) {
+        assert(!outer_drops[SOURCE]);
+        ++outer_drops[SOURCE];
+        return;
+    }
+    for (unsigned j = 0; j < CELLS; ++j) if (owner == inner(SOURCE,j)) {
+        assert(!child_drops[SOURCE][j]);
+        ++child_drops[SOURCE][j];
+        return;
+    }
+#endif
+    // The source is never destroyed by snapshot formation.
     assert(false);
 }
 
@@ -73,7 +100,7 @@ int main(void) {
         ((bits & 1) ? RELATIVE : 0) | ((bits & 2) ? REL_END : 0) |
         ((bits & 4) ? OMIT_START : 0) | ((bits & 8) ? OMIT_END : 0);
     int64_t bounds[2] = {(int)(nondet_unsigned()%7)-2, (int)(nondet_unsigned()%7)-2};
-    fail = nondet_unsigned() % (CELLS+2);
+    fail = SNAPSHOT_FAIL;
     bool bad = (bounds[0] < 0 && !(flags & RELATIVE)) || (bounds[1] < 0 && !(flags & REL_END));
     first = flags & OMIT_START ? 0 : reference_bound(bounds[0], flags & RELATIVE);
     unsigned end = flags & OMIT_END ? CELLS : reference_bound(bounds[1], flags & REL_END);
@@ -105,9 +132,19 @@ int main(void) {
                        nested_cells(destination)[j].length == first+j+1 && !child_drops[NEW][j]);
         }
     }
+    // Default checks split each allocation-failure position while
+    // preserving symbolic bounds, exact replacement and partial
+    // failure cleanup. Surviving-owner destruction has its own
+    // nested-list ownership proof; large checks also compose it here.
+#if SNAPSHOT_FINAL_DROP
     rt_drop_nested_list(&source);
     rt_drop_nested_list(&destination);
-    assert(outer_drops[SOURCE] == 1 && outer_drops[OLD] == 1);
+    assert(outer_drops[SOURCE] == 1 && outer_drops[OLD] == 1 && child_drops[OLD][0] == 1);
     for (unsigned j = 0; j < CELLS; ++j) assert(child_drops[SOURCE][j] == 1);
+    if (!bad && !fails && count) {
+        assert(outer_drops[NEW] == 1);
+        for (unsigned j = 0; j < CELLS; ++j) assert(child_drops[NEW][j] == (j < count));
+    }
     assert(!source.allocation && !destination.allocation);
+#endif
 }

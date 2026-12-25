@@ -258,8 +258,10 @@ def commands(tool, large):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "8", "--quiet", "--multi-property", "-D", f"CLONE_FAILURE={mode}",
                    "tests/verification/nested_list_clone.c"]
-        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
-               "--unwind", "8", "--quiet", "--multi-property", "tests/verification/nested_list_snapshot.c"]
+        for failure in range(5):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+                   "--unwind", "5", "--quiet", "--multi-property", "-D", f"SNAPSHOT_FAIL={failure}",
+                   "-D", f"SNAPSHOT_FINAL_DROP={int(large)}", "tests/verification/nested_list_snapshot.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", "12", "--quiet", "--multi-property", "tests/verification/risc_outcome_layout.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",

@@ -476,9 +476,12 @@ class Verification(unittest.TestCase):
                 self.assertIn("--unsigned-overflow-check", command)
                 self.assertIn("--multi-property", command)
             nested_snapshots = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/nested_list_snapshot.c"]
-            self.assertEqual(len(nested_snapshots), 1)
-            self.assertIn("--unsigned-overflow-check", nested_snapshots[0])
-            self.assertIn("--multi-property", nested_snapshots[0])
+            self.assertEqual(len(nested_snapshots), 5)
+            for failure, command in enumerate(nested_snapshots):
+                self.assertIn(f"SNAPSHOT_FAIL={failure}", command)
+                self.assertIn(f"SNAPSHOT_FINAL_DROP={int(large)}", command)
+                self.assertIn("--unsigned-overflow-check", command)
+                self.assertIn("--multi-property", command)
             risc_outcomes = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/risc_outcome_layout.c"]
             self.assertEqual(len(risc_outcomes), 1)
             self.assertIn("--unsigned-overflow-check", risc_outcomes[0])

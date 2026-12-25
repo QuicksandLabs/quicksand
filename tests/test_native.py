@@ -1887,6 +1887,56 @@ extend_other(1,1)
         self.assertEqual(self.command("run").stdout,b"[[1, 2, 3, 4], [3, 4]]\n[[1, 2], [3, 4, 3, 4]]\n")
         self.assertNotIn(b"<rt_extend_nested_scalar_self>",self.command("build","--asm").stdout)
 
+    def test_native_nested_child_independent_snapshot(self):
+        self.source("""
+a = [[1,2], [3,4], [5,6], [7,8]]
+b = a[:]
+c = b[0][:]
+b[-1][0] = -7
+b[0].extend(b[0])
+c[1] = 17
+print(a, b, c)
+""")
+        expected=b"[[1, 2], [3, 4], [5, 6], [7, 8]] [[1, 2, 1, 2], [3, 4], [5, 6], [-7, 8]] [1, 17]\n"
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            cold=self.command("lower","--no-cache",*flags).stdout
+            self.assertEqual(cold,self.command("lower",*flags).stdout)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for native in (b"<rt_snapshot_nested_list>",b"<rt_snapshot_unique_span>",b"<rt_extend_nested_scalar_self>",
+                           b"<rt_set_nested_scalar>",b"<rt_print_nested_i32>"):
+                self.assertIn(native,asm)
+            for generic in (b"<rt_view_words>",b"<rt_list_path>",b"<rt_drop>",b"<rt_clone>",b"<rt_print_list>"):
+                self.assertNotIn(generic,asm)
+        for type in ("bool","int8","uint8","int16","uint16","int","uint32","int64","uint64","float","double"):
+            a,b,c,d,e=("true","false","false","true","true") if type=="bool" else ("1","2","3","4","5")
+            self.source(f"""
+list(list({type})) xs=[[{a},{b}],[{c},{d}]]
+ys=xs[0][:]
+ys[1]={e}
+xs[0].extend(xs[0])
+print(xs,ys)
+""")
+            expected=(b"[[true, false, true, false], [false, true]] [true, true]\n" if type=="bool" else
+                      b"[[1.0, 2.0, 1.0, 2.0], [3.0, 4.0]] [1.0, 5.0]\n" if type in ("float","double") else
+                      b"[[1, 2, 1, 2], [3, 4]] [1, 5]\n")
+            for target in ("v1","v3"):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+                asm=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_snapshot_unique_span>",asm)
+                self.assertNotIn(b"<rt_view_words>",asm)
+                self.assertNotIn(b"<rt_list_path>",asm)
+        self.source("""
+xs=[[1,2],[3,4]]
+ys=xs[0][:]
+print(ys,xs)
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 2] [[1, 2], [3, 4]]\n")
+        self.assertNotIn(b"<rt_snapshot_unique_span>",self.command("build","--asm").stdout)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

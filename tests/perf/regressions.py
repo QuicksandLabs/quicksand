@@ -3563,6 +3563,21 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)visit(i)}
 print(total)
 """,f"{sum(len(str(i+9))+len(str(i))+len(str(i+1)) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-child-snapshot": Case("""
+noinline measure(int n) {
+    a=[[n,n+1],[n+2,n+3],[n+4,n+5],[n+6,n+7]]
+    b=a[:]
+    c=b[0][:]
+    b[-1][0]=n+9
+    b[0].extend(b[0])
+    c[1]=n+10
+    return sum(a[0])+sum(b[0])+sum(c)+b[-1][0]
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i)}
+print(total)
+""",f"{9*loops*(loops+1)//2+22*loops}\n".encode(),f"{loops}\n".encode()),
         "native-nested-scalar-self-extension": Case("""
 noinline measure(int n) {
     xs=[[n,n+1],[n+2]]
