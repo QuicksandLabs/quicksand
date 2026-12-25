@@ -9,6 +9,7 @@
 #include "list_loan.h"
 #include "text_call_loan.h"
 #include "table_origin_mask.h"
+#include "value_owner_pair.h"
 #include "sample_layout.h"
 #include "trial.h"
 #include "context.h"
@@ -597,18 +598,7 @@ static int table_parameter_slot(Instance *fn, unsigned parameter) {
     return slot;
 }
 
-/* Prove that every reaching definition of a table alias is a caller
- * parameter. Follow actual typed COPYs, not assignment syntax. An
- * allocation, clone, mutation or unresolved definition prevents this
- * proof. Several possible caller parameters are represented by a union
- * of lifetime requirements, never a run-time origin tag. */
-static uint64_t table_parameter_origins(Graph *g, Instance *fn, int pc, int slot) {
-    int parameter = table_parameter(fn, slot);
-    if (parameter >= 0) return table_origin_bit((unsigned)parameter);
-    bool possible = false;
-    for (int j = 0; j < fn->function->count; ++j)
-        possible |= table_type(fn->args[j]) && !fn->function->params[j].copy;
-    if (!possible || slot <= fn->arguments) return 0;
+static void prepare_origin_inputs(Graph *g) {
     if (!g->table_inputs) {
         g->table_inputs = allocate((size_t)g->count * sizeof(*g->table_inputs));
         bool *reached = allocate((size_t)g->count);
@@ -640,6 +630,21 @@ static uint64_t table_parameter_origins(Graph *g, Instance *fn, int pc, int slot
             }
         }
     }
+}
+
+/* Prove that every reaching definition of a table alias is a caller
+ * parameter. Follow actual typed COPYs, not assignment syntax. An
+ * allocation, clone, mutation or unresolved definition prevents this
+ * proof. Several possible caller parameters are represented by a union
+ * of lifetime requirements, never a run-time origin tag. */
+static uint64_t table_parameter_origins(Graph *g, Instance *fn, int pc, int slot) {
+    int parameter = table_parameter(fn, slot);
+    if (parameter >= 0) return table_origin_bit((unsigned)parameter);
+    bool possible = false;
+    for (int j = 0; j < fn->function->count; ++j)
+        possible |= table_type(fn->args[j]) && !fn->function->params[j].copy;
+    if (!possible || slot <= fn->arguments) return 0;
+    prepare_origin_inputs(g);
     int low = 0, high = g->count;
     while (low + 1 < high) {
         int middle = low + (high - low) / 2;
@@ -843,6 +848,358 @@ void infer_table_result_loans(Program *program) {
         if (++rounds > MAX_DEPTH && changed)
             error(bodies->fn->function->name, "table result lifetime inference limit reached");
     } while (changed);
+}
+
+/* A void value-call that edits an owning dynamic list needs an owner,
+ * not a shared read-only borrow. Unlike x=f(x), it cannot write the
+ * changed value into a caller result. A live original must be copied
+ * explicitly (either in the argument or in the parameter declaration).
+ * These summaries are derived from checked instructions, including
+ * restored bodies, and carry no run-time ownership metadata. */
+typedef struct {
+    Instance *fn;
+    Graph graph;
+    uint64_t writes;
+} ValueOwnerBody;
+
+typedef struct {
+    ValueOwnerBody **entries;
+    size_t mask;
+} ValueOwnerSummaries;
+
+typedef struct ValueOwnerLabel {
+    Label *label;
+    int block;
+    struct ValueOwnerLabel *next;
+} ValueOwnerLabel;
+
+/* A transient post-flow graph has different block numbers after the
+ * earlier flow pass inserted drops and removed binding markers. Do
+ * not overwrite the labels required by saved resource/result graphs. */
+static Graph value_owner_graph(Instance *fn, ValueOwnerLabel **saved) {
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == LABEL) {
+            ValueOwnerLabel *entry = allocate(sizeof(*entry));
+            *entry = (ValueOwnerLabel){op->target, op->target->block, *saved};
+            *saved = entry;
+        }
+    return graph(fn, NULL);
+}
+
+/* Ordinals need not be assigned yet, and can change during outcome
+ * layout. Use the actual instance identity for this transient pass. */
+static ValueOwnerBody **value_owner_entry(ValueOwnerSummaries *summaries, Instance *fn) {
+    size_t at = ((uintptr_t)fn >> 4) & summaries->mask;
+    while (summaries->entries[at] && summaries->entries[at]->fn != fn)
+        at = (at + 1) & summaries->mask;
+    return summaries->entries + at;
+}
+
+static ValueOwnerBody *value_owner_summary(ValueOwnerSummaries *summaries, Instance *fn) {
+    return fn ? *value_owner_entry(summaries, fn) : NULL;
+}
+
+static bool dynamic_owner_parameter(Instance *fn, unsigned j) {
+    Type type = fn->args[j];
+    Param param = fn->function->params[j];
+    return j < 64 && (type & LIST) && !pointer_type(type) && !table_type(type) &&
+           !param.shape && !param.copy && !param.reference && !param.captured &&
+           !param.rest && !(fn->function->receiver && j == 0);
+}
+
+static int dynamic_owner_parameter_at(Instance *fn, int slot) {
+    int base = 1;
+    for (int j = 0; j < fn->function->count; ++j) {
+        if (base == slot && dynamic_owner_parameter(fn, (unsigned)j)) return j;
+        base += value_slots(fn->args[j]);
+    }
+    return -1;
+}
+
+static int list_owner_mutation(Instruction *op) {
+    if (!(instruction_type(op->imm) & LIST)) return 0;
+    switch (op->op) {
+    case APPEND: case SET: case EXTEND: case INSERT: case REVERSE: case SORT: case PAR_UNIQUE:
+        return op->dst;
+    case POP: case REMOVE: return op->a;
+    case PAR_FOR: case PAR_STORE: return op->dst;
+    default: return 0;
+    }
+}
+
+static bool value_defines(Instruction *op, int slot) {
+    if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE ||
+        op->op == DROP || list_owner_mutation(op) == slot || !op->dst) return false;
+    return slot >= op->dst && slot - op->dst < instruction_output_slots(op);
+}
+
+static bool list_owner_copy(Instruction *op, int slot) {
+    return op->op == COPY && op->dst == slot && op->a && !op->b && !op->c &&
+           ((Type)op->imm & LIST) && !pointer_type((Type)op->imm) && !table_type((Type)op->imm);
+}
+
+static int value_block(Graph *g, int pc) {
+    int low = 0, high = g->count;
+    while (low + 1 < high) {
+        int middle = low + (high - low) / 2;
+        if (g->blocks[middle].begin <= pc) low = middle;
+        else high = middle;
+    }
+    return low;
+}
+
+/* Resolve possible reaching formal owners, stopping at new values,
+ * explicit copies and replaced bindings. Content mutations preserve
+ * the logical owner even if the allocation has to grow. */
+static uint64_t value_owner_origins(Graph *g, Instance *fn, int pc, int slot) {
+    prepare_origin_inputs(g);
+    Work work = {0};
+    Token *site = g->code[pc]->token;
+    pending_fact(&work, value_block(g, pc), slot, pc, site);
+    uint64_t origins = 0;
+    size_t steps = 0;
+    while (work.queue) {
+        Fact *f = work.queue;
+        work.queue = f->next;
+        int block = f->pc, source = f->first;
+        bool killed = false;
+        for (int before = f->second; before > g->blocks[block].begin;) {
+            Instruction *op = g->code[--before];
+            if (++steps > 200000) error(site, "value owner write analysis limit reached, simplify the aliases");
+            if (op->inactive) continue;
+            if (op->op == DROP && op->dst == source) { killed = true; break; }
+            if (!value_defines(op, source)) continue;
+            if (!list_owner_copy(op, source)) { killed = true; break; }
+            source = op->a;
+        }
+        if (killed) continue;
+        if (!block) {
+            int parameter = dynamic_owner_parameter_at(fn, source);
+            if (parameter >= 0) origins |= table_origin_bit((unsigned)parameter);
+        }
+        for (Incoming *link = g->table_inputs[block]; link; link = link->next)
+            pending_fact(&work, link->predecessor, source, g->blocks[link->predecessor].end, site);
+    }
+    return origins;
+}
+
+static uint64_t value_owner_writes(ValueOwnerBody *body, ValueOwnerSummaries *summaries) {
+    Instance *fn = body->fn;
+    Graph *g = &body->graph;
+    int length = g->blocks[g->count-1].end;
+    uint64_t result = body->writes;
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *op = g->code[pc];
+        if (op->inactive) continue;
+        int mutated = list_owner_mutation(op);
+        if (mutated) result |= value_owner_origins(g, fn, pc, mutated);
+        ValueOwnerBody *callee = op->op == INVOKE && !op->dispatch ?
+                                 value_owner_summary(summaries, op->callee) : NULL;
+        if (!callee) continue;
+        uint64_t writes = callee->writes;
+        while (writes) {
+            unsigned j = (unsigned)__builtin_ctzll(writes);
+            writes &= writes - 1;
+            int source = op->a + table_parameter_slot(op->callee, j) - 1;
+            result |= value_owner_origins(g, fn, pc, source);
+        }
+    }
+    return result;
+}
+
+static bool value_owner_used(Instruction *op, int slot) {
+    if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) return false;
+    int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+             op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+    int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+    return list_owner_mutation(op) == slot ||
+           (op->a && slot >= op->a && slot - op->a < instruction_input_slots(op)) ||
+           (op->b && slot >= op->b && slot - op->b < bn) ||
+           (op->c && slot >= op->c && slot - op->c < cn);
+}
+
+static void owner_enqueue(int pc, int length, bool *seen, int *queue, int *end) {
+    if (pc < 0 || pc >= length || seen[pc]) return;
+    seen[pc] = true;
+    queue[(*end)++] = pc;
+}
+
+static void owner_successors(Graph *g, int pc, int length, bool *seen, int *queue, int *end) {
+    Instruction *op = g->code[pc];
+    if (op->inactive || (falls_through(op->op) && op->direction != ONLY_JUMP))
+        owner_enqueue(pc + 1, length, seen, queue, end);
+    if (!op->inactive && op->target && op->op != LABEL && op->direction != ONLY_NEXT)
+        owner_enqueue(g->blocks[op->target->block].begin, length, seen, queue, end);
+}
+
+/* Check use of the exact binding, not a later reinitialization of the
+ * same slot. Include every continuation, including handled failures. */
+static bool owner_used_after(Graph *g, int call, int slot, bool *seen, int *queue) {
+    int length = g->blocks[g->count-1].end;
+    memset(seen, 0, (size_t)length);
+    int end = 0;
+    owner_successors(g, call, length, seen, queue, &end);
+    for (int j = 0; j < end; ++j) {
+        int pc = queue[j];
+        Instruction *op = g->code[pc];
+        if (!op->inactive) {
+            if (value_owner_used(op, slot)) return true;
+            if ((op->op == DROP && op->dst == slot) || value_defines(op, slot)) continue;
+        }
+        owner_successors(g, pc, length, seen, queue, &end);
+    }
+    return false;
+}
+
+/* At joins, walk the two aliases backwards along the same predecessor
+ * edges. Following independent sets of origins could conflate two
+ * mutually exclusive aliases. A clone, snapshot, redefinition or
+ * drop ends that pair's provenance on the particular path. */
+static bool owner_pairs_overlap(Graph *g, Work *work, Token *site) {
+    if (!work->queue) return false;
+    prepare_origin_inputs(g);
+    size_t steps = 0;
+    while (work->queue) {
+        Fact *f = work->queue;
+        work->queue = f->next;
+        int block = f->pc, a = f->first, b = f->second;
+        bool killed = false;
+        if (a == b) return true;
+        for (int before = f->key; before > g->blocks[block].begin;) {
+            Instruction *op = g->code[--before];
+            if (++steps > 200000) error(site, "value owner alias analysis limit reached, use copy(argument)");
+            if (op->inactive) continue;
+            bool drop = op->op == DROP;
+            bool left = value_defines(op, a) || (drop && op->dst == a);
+            bool right = value_defines(op, b) || (drop && op->dst == b);
+            OwnerPairStep step = value_owner_pair_step(&a, &b, left, right,
+                list_owner_copy(op, a), list_owner_copy(op, b), op->a);
+            if (step == OWNER_PAIR_KILLED) { killed = true; break; }
+            if (step == OWNER_PAIR_SAME) return true;
+        }
+        if (!killed)
+            for (Incoming *link = g->table_inputs[block]; link; link = link->next)
+                pending_key_fact(work, link->predecessor, a, b, g->blocks[link->predecessor].end, site);
+    }
+    return false;
+}
+
+/* Argument lowering preserves evaluation order with intermediate COPYs.
+ * Reconstruct single-block owner generations, including sibling aliases,
+ * neither following explicit CLONEs nor conflating a reinitialized slot
+ * with the old value. Across joins, check paired reaching definitions.
+ * A later read of any surviving alias prohibits moving the original. */
+static bool live_owner_argument(Graph *g, Instance *fn, int call, int packet) {
+    size_t *origin = allocate((size_t)fn->slots * sizeof(*origin));
+    size_t next = (size_t)fn->slots;
+    for (int j = 1; j < fn->slots; ++j) origin[j] = (size_t)j;
+    int begin = g->blocks[value_block(g, call)].begin;
+    for (int pc = begin; pc < call; ++pc) {
+        Instruction *op = g->code[pc];
+        if (op->inactive || !op->dst || op->dst >= fn->slots) continue;
+        if (op->op == DROP) {
+            origin[op->dst] = 0;
+            continue;
+        }
+        if (list_owner_copy(op, op->dst)) {
+            origin[op->dst] = origin[op->a];
+            continue;
+        }
+        for (int j = op->dst; j < fn->slots && j - op->dst < instruction_output_slots(op); ++j)
+            if (value_defines(op, j)) origin[j] = next++;
+    }
+    size_t owner = origin[packet];
+    if (!owner) return false;
+    int length = g->blocks[g->count-1].end;
+    bool *seen = allocate((size_t)length);
+    int *queue = allocate((size_t)length * sizeof(*queue));
+    bool *copies = allocate((size_t)fn->slots);
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *op = g->code[pc];
+        if (op->inactive || !list_owner_copy(op, op->dst)) continue;
+        copies[op->a] = copies[op->dst] = true;
+    }
+    Work pairs = {0};
+    int block = value_block(g, call);
+    for (int j = 1; j < fn->slots; ++j) {
+        bool immediate = origin[j] == owner;
+        if ((!immediate && (!block || !copies[j])) || j == packet) continue;
+        if (!owner_used_after(g, call, j, seen, queue)) continue;
+        if (immediate) return true;
+        pending_key_fact(&pairs, block, packet, j, call, g->code[call]->token);
+    }
+    return owner_pairs_overlap(g, &pairs, g->code[call]->token);
+}
+
+void check_mutating_value_calls(Program *program) {
+    /* First compute the mutation summary for closed ordinary void
+     * functions, including direct forwarding and recursion. Other
+     * result/call shapes retain their existing checker until their
+     * result-slot and alias proofs are complete. */
+    size_t count = 0, capacity = 16;
+    for (Instance *fn = program->instances; fn; fn = fn->next) ++count;
+    while (capacity < 2 * (count + 1)) capacity *= 2;
+    ValueOwnerSummaries summaries = {allocate(capacity * sizeof(ValueOwnerBody *)), capacity - 1};
+    ValueOwnerLabel *saved = NULL;
+    bool any = false;
+    for (Instance *fn = program->instances; fn; fn = fn->next) {
+        if (!fn->first || fn->result != VOID || fn->receiver_result ||
+            fn->function->receiver || fn->function->captures || fn->function->parallel) continue;
+        bool candidates = false;
+        for (int j = 0; j < fn->function->count; ++j)
+            candidates |= dynamic_owner_parameter(fn, (unsigned)j);
+        if (!candidates) continue;
+        bool mutating = false;
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (list_owner_mutation(op) || (op->op == INVOKE && !op->dispatch && op->callee &&
+                op->callee->result == VOID)) { mutating = true; break; }
+        if (!mutating) continue;
+        ValueOwnerBody *body = allocate(sizeof(*body));
+        *body = (ValueOwnerBody){fn, value_owner_graph(fn, &saved), 0};
+        *value_owner_entry(&summaries, fn) = body;
+        any = true;
+    }
+    if (!any) return;
+    bool changed;
+    do {
+        changed = false;
+        for (Instance *fn = program->instances; fn; fn = fn->next) {
+            ValueOwnerBody *body = value_owner_summary(&summaries, fn);
+            if (!body) continue;
+            uint64_t writes = value_owner_writes(body, &summaries);
+            changed |= writes != body->writes;
+            body->writes = writes;
+        }
+    } while (changed);
+    for (Instance *fn = program->instances; fn; fn = fn->next) {
+        bool calls = false;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            ValueOwnerBody *callee = op->op == INVOKE && !op->dispatch ?
+                                     value_owner_summary(&summaries, op->callee) : NULL;
+            if (callee && callee->writes) { calls = true; break; }
+        }
+        if (!calls) continue;
+        Graph graph_body = value_owner_graph(fn, &saved);
+        Graph *g = &graph_body;
+        int length = g->blocks[g->count-1].end;
+        for (int pc = 0; pc < length; ++pc) {
+            Instruction *op = g->code[pc];
+            ValueOwnerBody *callee = op->op == INVOKE && !op->inactive && !op->dispatch ?
+                                     value_owner_summary(&summaries, op->callee) : NULL;
+            if (!callee) continue;
+            uint64_t writes = callee->writes;
+            while (writes) {
+                unsigned j = (unsigned)__builtin_ctzll(writes);
+                writes &= writes - 1;
+                int packet = op->a + table_parameter_slot(op->callee, j) - 1;
+                if (live_owner_argument(g, fn, pc, packet))
+                    error(op->token, "mutating value parameter '%s' of '%s' requires copy(argument) when the original owner is still used",
+                          op->callee->function->params[j].name->text, op->callee->function->name->text);
+            }
+        }
+    }
+    for (ValueOwnerLabel *entry = saved; entry; entry = entry->next)
+        entry->label->block = entry->block;
 }
 
 static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans, Work *list_loans) {

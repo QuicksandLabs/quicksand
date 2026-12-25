@@ -56,6 +56,27 @@ main() {
                         needs = "growable" if "+=" in write else "mutable"
                         self.assertIn(f"relay({needs}(str) x)".encode(), cached)
 
+    def test_mutating_void_owner_callee_requires_copy_on_cached_caller(self):
+        template="""
+noinline edit(list(int) xs) { %s print(xs) }
+noinline relay(list(int) xs) { edit(xs) }
+main() {
+    values=[1,2]
+    relay(%s)
+    print(values)
+}
+"""
+        self.source(template % ("","values"))
+        self.assertEqual(self.command("run","-j4").stdout,b"[1, 2]\n[1, 2]\n")
+        self.source(template % ("xs.append(9);","values"))
+        cached=self.command("check","-j4",status=1).stderr
+        cold=self.command("check","--no-cache","-j1",status=1).stderr
+        self.assertIn(b"requires copy(argument)",cached)
+        self.assertEqual(cached,cold)
+        self.source(template % ("xs.append(9);","copy(values)"))
+        self.assertEqual(self.command("run","-j4").stdout,b"[1, 2, 9]\n[1, 2]\n")
+        self.assertEqual(self.command("run","--no-cache","-j1").stdout,b"[1, 2, 9]\n[1, 2]\n")
+
     def test_layout_invalidation_through_forwarders(self):
         for suffix, expected in [
             ("", "10 20 30 40"),

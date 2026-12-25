@@ -38,6 +38,56 @@ a[0].reverse()
 print(a, b)
 """, "[[[3, 4], [1, 2, 77]], [[5], [6, 14], [1, 2]]] [[[1, 2], [3, 4]], [[5], [6, 7]]]\n")
 
+    def test_mutating_void_value_parameter_requires_explicit_copy_of_live_owner(self):
+        mutate="""noinline mutate(list(int) values) {
+    values.append(9)
+    print(values)
+}
+"""
+        self.reject(mutate+"xs=[1,2]\nmutate(xs)\nprint(xs)\n","requires copy(argument)")
+        self.reject(mutate+"xs=[1,2]\nys=xs\nmutate(ys)\nprint(xs)\n","requires copy(argument)")
+        self.reject(mutate+"xs=[1,2]\nys=xs\nmutate(xs)\nprint(ys)\n","requires copy(argument)")
+        self.reject(mutate+"""
+noinline run(bool flag) {
+    xs=[1,2]
+    ys=xs
+    if flag { print(0) }
+    mutate(xs)
+    print(ys)
+}
+run(true)
+""","requires copy(argument)")
+        self.reject(mutate+"""
+noinline relay(list(int) values) { mutate(values) }
+xs=[1,2]
+relay(xs)
+print(xs)
+""","requires copy(argument)")
+        self.output(mutate+"xs=[1,2]\nmutate(copy(xs))\nprint(xs)\n","[1, 2, 9]\n[1, 2]\n")
+        self.output(mutate.replace("list(int)","copy list(int)")+
+                    "xs=[1,2]\nmutate(xs)\nprint(xs)\n","[1, 2, 9]\n[1, 2]\n")
+        self.output(mutate+"xs=[1,2]\nmutate(xs)\n","[1, 2, 9]\n")
+        self.output("""
+noinline mutate(list(int) values) {
+    values=copy(values)
+    values.append(9)
+    print(values)
+}
+xs=[1,2]
+mutate(xs)
+print(xs)
+""","[1, 2, 9]\n[1, 2]\n")
+        self.output("""
+noinline mutate(list(int) values) {
+    values=[3]
+    values.append(9)
+    print(values)
+}
+xs=[1,2]
+mutate(xs)
+print(xs)
+""","[3, 9]\n[1, 2]\n")
+
     def test_generic_bindings_and_nested_comprehensions(self):
         self.output("""generic T
 T panic first(list(list(T)) rows) { return rows[0][0] }

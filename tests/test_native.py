@@ -3686,8 +3686,8 @@ run(5)
         self.assertEqual((self.work / "main").read_bytes(), after)
         self.assertEqual(self.command("run").stdout, b"3 2\n")
 
-    def test_borrowed_strided_spans_from_generic_owner(self):
-        self.source("""
+    def test_borrowed_contiguous_spans_after_explicit_owner_copy(self):
+        source="""
 noinline opaque(list(int) values) {
     values.append(99)
     print(values.len())
@@ -3700,11 +3700,13 @@ run(int n, int step) {
     scan(values[-2:])
 }
 run(5,2)
-""")
+"""
+        self.reject(source, "requires copy(argument)")
+        self.source(source.replace("opaque(values)", "opaque(copy(values))"))
         report = self.command("lower").stdout
-        self.assertNotIn(b"noinline opaque, typed argument frame ABI", report)
+        self.assertIn(b"noinline opaque, typed argument frame ABI, private native list argument transfer", report)
         self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", report)
-        self.assertIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertNotIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
         self.assertEqual(self.command("run").stdout, b'6\n[3, 4, 5] 12\n[4, 5] 9\n')
 
     def test_borrowed_mixed_lane_strided_packet(self):
@@ -3770,8 +3772,8 @@ run(2)
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
         self.assertEqual(self.command("run").stdout, b"9 5 [2, 3] [4, 5]\n")
 
-    def test_packed_list_argument_mutation_retains_generic_fallback(self):
-        self.source("""
+    def test_packed_list_argument_mutation_requires_explicit_copy(self):
+        source="""
 noinline change(list(int) values) {
     values.append(7)
     print(values)
@@ -3782,8 +3784,10 @@ run(int n) {
     print(values)
 }
 run(3)
-""")
-        self.assertNotIn(b"noinline change, typed argument frame ABI", self.command("lower").stdout)
+"""
+        self.reject(source, "requires copy(argument)")
+        self.source(source.replace("change(values)", "change(copy(values))"))
+        self.assertIn(b"noinline change, typed argument frame ABI, private native list argument transfer", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 7]\n[3, 4]\n")
 
     def test_owned_packed_list_results_and_caller_copy(self):

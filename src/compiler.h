@@ -1229,6 +1229,7 @@ void prepare_atomics(Program *program);
 void layout_atomics(Program *program);
 void explore_atomics(Program *program, unsigned schedules);
 void infer_table_result_loans(Program *program);
+void check_mutating_value_calls(Program *program);
 void check_flow(Instance *instance);
 void project_lifetimes(Instance *fn);
 void restore_paths(Instance *instance);

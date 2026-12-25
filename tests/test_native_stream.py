@@ -56,29 +56,30 @@ mutate(list(int) xs, int idx) {
     print(xs)
 }
 xs = [1,2,3]
-mutate(xs, 0)
-mutate(xs, -1)
-mutate(xs, 3)
+mutate(copy(xs), 0)
+mutate(copy(xs), -1)
+mutate(copy(xs), 3)
 print(xs)
 """
         self.output(source, "0\n99\n[99, 2, 3]\n-1\nOutOfBounds\n[1, 2, 3]\n"
                             "3\nOutOfBounds\n[1, 2, 3]\n[1, 2, 3]\n")
         lowering = self.command("lower").stdout
         self.assertEqual(lowering.count(b"check OutOfBounds"), 1)
-        self.assertIn(b"movnti, sfence, copy on write  proved OutOfBounds", lowering)
+        self.assertIn(b"movnti, sfence", lowering)
+        self.assertIn(b"proved OutOfBounds", lowering)
         for store in ["xs[4] = marker(88)", "stream(xs[4], marker(88))"]:
             self.source("marker(int n) { print(n); return n }\nxs = [0]\n" + store)
             failed = self.command("run", status=1)
             self.assertIn(b"OutOfBounds", failed.stderr)
             self.assertEqual(failed.stdout, b"")
 
-    def test_strided_views_fields_and_ownership(self):
+    def test_contiguous_views_fields_and_ownership(self):
         self.output("""
 struct Box { list(int) data }
 struct Pair { Box left; Box right }
 xs = [0,1,2,3,4,5,6]
 ys = xs[:]
-pair = Pair(Box(xs[1:5]), Box(ys))
+pair = Pair(Box(xs[1:5]), Box(copy(ys)))
 stream(pair.left.data[2], 19)
 stream(pair.right.data[-1], 21)
 stream(ys[0], 42)
@@ -89,7 +90,10 @@ print(xs, ys, pair.left.data, pair.right.data)
     def test_failed_copy_preserves_destination(self):
         self.output("""
 small(list(int) xs) heap(0) {
-    match stream(xs[1], 5) { err(e) => print(e, xs) }
+    match copy(xs) {
+        err(e) => print(e, xs)
+        ok(v) => print(v)
+    }
 }
 xs = [1,2,3]
 small(xs)

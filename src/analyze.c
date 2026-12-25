@@ -885,6 +885,7 @@ void analyze(Program *program) {
     if (parallel_outputs || cells || tables || text_results || list_results || piece_results || post_flow_arguments || owned_tasks || thread_spans || thread_lists ||
         frame_register_candidates(program)) {
         parallel(program, prepare_instance);
+        check_mutating_value_calls(program);
         if (program->has_native_diagnostics) {
             if (program->has_tasks && (program->has_native_task_outcomes || program->has_native_cleanup_outcomes))
                 connect_tasks(program);
@@ -962,7 +963,10 @@ void analyze(Program *program) {
         prepare_reason_spans(program);
         select_frame_register_results(program);
         parallel(program, finish_instance);
-    } else parallel(program, check_instance);
+    } else {
+        parallel(program, check_instance);
+        check_mutating_value_calls(program);
+    }
     if (program->has_tasks && !program->has_native_task_outcomes && !program->has_native_cleanup_outcomes) connect_tasks(program);
     index_callers(program);
     propagate_ranges(program);
