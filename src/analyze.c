@@ -541,6 +541,30 @@ static unsigned *diagnostic_cleanup_reasons(Program *program, unsigned *ordinals
     return reasons;
 }
 
+static bool select_native_thread_groups(Program *program) {
+    bool any = false, changed;
+    do {
+        changed = false;
+        for (Instance *i = program->instances; i; i = i->next)
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (op->op != GROUP_ENTER) continue;
+                ThreadGroup *group = op->group;
+                bool native = false;
+                for (unsigned j = 0; j < group->count; ++j)
+                    native |= thread_native_diagnostics(group->entries[j]);
+                if (!native) continue;
+                any = true;
+                if (!group->diagnostic_stride) group->diagnostic_stride = 16;
+                for (unsigned j = 0; j < group->count; ++j)
+                    if (!group->entries[j]->native_thread_group) {
+                        group->entries[j]->native_thread_group = true;
+                        changed = true;
+                    }
+            }
+    } while (changed);
+    return any;
+}
+
 static void select_native_diagnostics(Program *program) {
     unsigned *ordinals = program->has_native_task_outcomes ? NULL :
         allocate((program->instance_count + 1u) * sizeof(*ordinals));
@@ -571,7 +595,14 @@ static void select_native_diagnostics(Program *program) {
                 }
             }
             for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && (own || r->cleanup->diagnostic_result_stride) &&
+                if (r->record->worker && thread_native_diagnostics(r->record->worker)) {
+                    unsigned size = diagnostic_worker_stride(r->record->worker);
+                    if (size < 16) size = 16;
+                    if (size > r->diagnostic_stride) r->diagnostic_stride = size;
+                    if (size > stride) stride = size;
+                    if (own > stride) stride = own;
+                    can_secondary = true;
+                } else if (r->cleanup && (own || r->cleanup->diagnostic_result_stride) &&
                     (!cleanup_reasons || cleanup_reasons[r->cleanup->ordinal] || r->cleanup->native_cleanup_entry)) {
                     if (own > stride) stride = own;
                     if (r->cleanup->diagnostic_result_stride > stride) stride = r->cleanup->diagnostic_result_stride;
@@ -579,27 +610,29 @@ static void select_native_diagnostics(Program *program) {
                 }
             for (Instruction *op = i->first; op; op = op->next) {
                 if (op->inactive && op->op != SCHED_CLOSE && op->op != SCHED_OPEN) continue;
-                if (op->op == INVOKE || op->op == TASK_AWAIT || op->op == SCHED_CLOSE || op->op == SCHED_OPEN) {
+                if (op->op == INVOKE || op->op == TASK_AWAIT || op->op == THREAD_JOIN || op->op == SCHED_CLOSE || op->op == SCHED_OPEN ||
+                    ((op->op == GROUP_ENTER || op->op == GROUP_EXIT) && op->group->diagnostic_stride)) {
                     unsigned size = 0;
-                    size_t targets = op->op == SCHED_OPEN ? op->group->count : target_count(op);
+                    size_t targets = (op->op == SCHED_OPEN || op->op == GROUP_ENTER) ? op->group->count : target_count(op);
                     for (size_t j = 0; j < targets; ++j) {
                         if (!budget--) error(op->token, "native diagnostic analysis limit reached");
-                        Instance *callee = op->op == SCHED_OPEN ? op->group->entries[j] : target_at(op, j);
+                        Instance *callee = (op->op == SCHED_OPEN || op->op == GROUP_ENTER) ? op->group->entries[j] : target_at(op, j);
                         unsigned n = op->op == INVOKE ? callee->diagnostic_result_stride : diagnostic_worker_stride(callee);
                         if (n > size) size = n;
                         if (callee->diagnostic_result_stride ||
                             (op->op != INVOKE && callee->diagnostic_scope_stride)) can_secondary = true;
                     }
-                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN) && op->group->count) {
+                    if (op->op == THREAD_JOIN && thread_native_diagnostics(op->callee) && size < 16) size = 16;
+                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == GROUP_EXIT) && op->group->count) {
                         if (own > stride) stride = own;
                         if (own || size) can_secondary = true;
                     }
-                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN) && size > op->group->diagnostic_stride)
+                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == GROUP_EXIT) && size > op->group->diagnostic_stride)
                         op->group->diagnostic_stride = size;
                     if (size) {
                         if (own > stride) stride = own;
                         if (size > stride) stride = size;
-                        if (op->op == TASK_AWAIT) {
+                        if (op->op == TASK_AWAIT || op->op == THREAD_JOIN) {
                             size_t result_bytes = (size_t)op->callee->results * WHOLE_SLOT_SIZE;
                             if (result_bytes > stride) stride = (unsigned)((result_bytes + 15u) & ~(size_t)15u);
                         }
@@ -622,7 +655,7 @@ static void select_native_diagnostics(Program *program) {
                                      i->entry_dispatch || i->pin_slots || i->function->inlining == INLINE_CALL))
             unsupported(i->function->name, "native diagnostic output in this constrained entry");
         for (Instruction *op = i->first; op; op = op->next)
-            if ((op->op == THREAD_START || op->op == PAR_FOR) && op->callee->diagnostic_result_stride)
+            if (op->op == PAR_FOR && op->callee->diagnostic_result_stride)
                 unsupported(op->token, "native typed diagnostic across OS thread entry");
             else if (i->diagnostic_stride && op->tail) unsupported(op->token, "native typed diagnostic across tail transfer");
     }
@@ -904,6 +937,7 @@ void analyze(Program *program) {
             } else if (program->has_native_task_outcomes) propagate_native_outcomes(program, NULL);
             select_native_outcome_text_modes(program);
             select_native_outcome_list_homes(program);
+            select_native_thread_groups(program);
             select_native_diagnostics(program);
             program->has_native_diagnostics = program->has_native_task_outcomes;
             for (Instance *i = program->instances; i && !program->has_native_diagnostics; i = i->next)
@@ -951,6 +985,9 @@ void analyze(Program *program) {
                 for (Instruction *op = i->first; op; op = op->next) {
                     if (op->op == TASK_SPAWN && !op->callee->task_word_packet)
                         unsupported(op->token, "typed task outcomes require native word workers");
+                    if (op->op == THREAD_START && thread_native_diagnostics(op->callee) &&
+                        (!op->callee->thread_word_packet || native_thread_owned_result(op->callee) || native_thread_span_packet(op->callee)))
+                        unsupported(op->token, "native typed threads require plain word packets");
                     if (op->op == THREAD_START && sim_threads(i) && !op->callee->thread_word_packet)
                         unsupported(op->token, "native typed simulation requires native word thread packets");
                     if (op->op == TASK_AWAIT && op->callee->typed_text_unique_result &&

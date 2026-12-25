@@ -5943,7 +5943,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 bool words = op->op == TASK_SPAWN || op->callee->thread_word_packet;
                 unsigned outgoing = words ? (unsigned)typed_argument_bytes(op->op == THREAD_START ?
                     thread_packet_words(op->callee) : (size_t)op->callee->arguments) : 0;
-                if ((op->op == THREAD_START && native_thread_owned_result(op->callee)) ||
+                if ((op->op == THREAD_START && (native_thread_owned_result(op->callee) || thread_native_diagnostics(op->callee))) ||
                     (op->callee->typed_text_unique_result && sim_threads(fn)))
                     outgoing += THREAD_RESULT_ENTRY_BYTES;
                 if (op->op == THREAD_START && op->b) {
@@ -7885,7 +7885,7 @@ static void outgoing_frames(Instance *fn) {
         else if (op->op == THREAD_START)
             bytes = (op->callee->thread_word_packet ? (unsigned)typed_argument_bytes(thread_packet_words(op->callee)) : 0) +
                     (op->b ? THREAD_OPTIONS_BYTES : 0) +
-                    (native_thread_owned_result(op->callee) ? THREAD_RESULT_ENTRY_BYTES : 0);
+                    ((native_thread_owned_result(op->callee) || thread_native_diagnostics(op->callee)) ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) +
                     ((op->callee->typed_text_unique_result || task_native_diagnostics(op->callee)) && sim_threads(fn) ? THREAD_RESULT_ENTRY_BYTES : 0);
@@ -16783,8 +16783,9 @@ void assign_storage(Instance *fn, Program *program) {
         fn->frame_bytes = (unsigned)(offset + 2 * stride + 4 * WHOLE_SLOT_SIZE);
     }
     for (Resource *r = fn->resources; r; r = r->next) {
-        if (!r->cleanup || !r->cleanup->diagnostic_result_stride) continue;
-        unsigned stride = r->cleanup->diagnostic_result_stride, end;
+        unsigned stride = r->record->worker ? r->diagnostic_stride : r->cleanup ? r->cleanup->diagnostic_result_stride : 0;
+        if (!stride) continue;
+        unsigned end;
         if (!native_cleanup_frame_layout(fn->frame_bytes, stride, &r->diagnostic_offset, &end))
             error(r->name, "typed cleanup diagnostic exceeds the native frame limit");
         r->diagnostic_stride = stride;
@@ -16792,8 +16793,9 @@ void assign_storage(Instance *fn, Program *program) {
     }
     if (program->has_native_task_outcomes)
         for (Instruction *op = fn->first; op; op = op->next) {
-            if (op->op != SCHED_OPEN || !op->group->diagnostic_stride) continue;
-            size_t bytes = 4 * (size_t)op->group->diagnostic_stride + (sim_threads(fn) ? 2 * WHOLE_SLOT_SIZE : 0);
+            if ((op->op != SCHED_OPEN && op->op != GROUP_ENTER) || !op->group->diagnostic_stride) continue;
+            size_t bytes = 4 * (size_t)op->group->diagnostic_stride +
+                           (op->op == GROUP_ENTER ? 3 * WHOLE_SLOT_SIZE : sim_threads(fn) ? 2 * WHOLE_SLOT_SIZE : 0);
             size_t offset = (fn->frame_bytes + 15u) & ~(size_t)15u;
             if (bytes > MAX_STACK || offset > MAX_STACK - bytes)
                 error(op->token, "typed scheduler diagnostics exceed the native frame limit");

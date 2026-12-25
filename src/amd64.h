@@ -24,7 +24,7 @@ typedef struct Cold {
 typedef struct NativeCleanupThunk {
     struct NativeCleanupThunk *next;
     Instance *entry;
-    unsigned delta, stride;
+    unsigned delta, stride, helper;
     Label start;
 } NativeCleanupThunk;
 

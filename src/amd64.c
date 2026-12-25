@@ -1452,13 +1452,16 @@ static Label *native_cleanup_thunk(Encoder *e, Instruction *op) {
     if (indirect_table_home(e->function, op->a) || r->diagnostic_offset < source)
         fatal("invalid native cleanup argument layout");
     unsigned delta = r->diagnostic_offset - source;
+    unsigned helper = r->record->worker ? (sim_threads(e->function) ?
+        rt_sim_thread_join_native_outcome_words : rt_thread_join_native_outcome_words) : 0;
     for (NativeCleanupThunk *thunk = e->cleanup_thunks; thunk; thunk = thunk->next)
-        if (thunk->entry == r->cleanup && thunk->delta == delta && thunk->stride == r->diagnostic_stride)
+        if (thunk->entry == r->cleanup && thunk->delta == delta && thunk->stride == r->diagnostic_stride && thunk->helper == helper)
             return &thunk->start;
     NativeCleanupThunk *thunk = allocate(sizeof(*thunk));
     thunk->entry = r->cleanup;
     thunk->delta = delta;
     thunk->stride = r->diagnostic_stride;
+    thunk->helper = helper;
     thunk->next = e->cleanup_thunks;
     e->cleanup_thunks = thunk;
     return &thunk->start;
@@ -1484,9 +1487,14 @@ static void emit_native_cleanup_thunks(Encoder *e) {
         address_bytes(e, SP, AX, 2 * WHOLE_SLOT_SIZE);
         encode(e, 0x48, 0x89);
         address_bytes(e, SP, AX, 3 * WHOLE_SLOT_SIZE);
-        move_scalar(e, 9, SP, false);
-        encode(e, 0x31, 0xc9);
-        call_instance(e, thunk->entry);
+        if (thunk->helper) {
+            move_scalar(e, CX, SP, false);
+            helper(e, thunk->helper);
+        } else {
+            move_scalar(e, 9, SP, false);
+            encode(e, 0x31, 0xc9);
+            call_instance(e, thunk->entry);
+        }
         adjust_frame(e, 4 * WHOLE_SLOT_SIZE, false);
         encode(e, 0x5f, 0x8b, 0x07, 0xc3);
     }
@@ -1631,8 +1639,12 @@ static void typed_task_await(Encoder *e, Instruction *op) {
     if (results) frame_access(e, 0x8d, SI, i->diagnostic_offset);
     else load_constant(e, SI, 0);
     address(e, DX, op->a);
-    load_constant(e, 8, results);
-    invoke_helper(e, op, sim_threads(e->function) ? rt_sim_await_native_outcome_raw : rt_task_await_native_outcome_raw);
+    if (op->op == THREAD_JOIN) {
+        invoke_helper(e, op, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words : rt_thread_join_native_outcome_words);
+    } else {
+        load_constant(e, 8, results);
+        invoke_helper(e, op, sim_threads(e->function) ? rt_sim_await_native_outcome_raw : rt_task_await_native_outcome_raw);
+    }
     Label *success = allocate(sizeof(Label));
     encode(e, 0x85, 0xc0);
     branch(e, 0x84, success);
@@ -4319,7 +4331,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, 6, op->dst);
         address(e, 2, op->a);
-        if (op->resource->record->worker) {
+        if (op->resource->record->worker && !op->resource->diagnostic_stride) {
             encode(e, 0x48, 0x8d, 0x0d);
             Patch *cleanup = patch(e);
             cleanup->helper = true;
@@ -4407,16 +4419,31 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         invoke_helper(e, op, rt_exit_scope);
         return;
-    case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT:
+    case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT: {
         if (op->op == GROUP_EXIT) location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
-        if (op->op == GROUP_ENTER) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
-        invoke_helper(e, op, op->op == GROUP_ENTER ? rt_group_enter :
-                             op->op == GROUP_EXIT ? rt_group_exit : rt_group_add);
-        if (op->op == GROUP_EXIT) check(e, op->target);
+        bool native_group = op->group->diagnostic_stride != 0;
+        if (op->op == GROUP_ENTER && native_group) {
+            unsigned offset = op->group->diagnostic_offset + 4 * op->group->diagnostic_stride;
+            frame_access(e, 0x8d, AX, op->group->diagnostic_offset);
+            frame_access(e, 0x89, AX, offset);
+            load_constant(e, AX, op->group->diagnostic_stride);
+            frame_access(e, 0x89, AX, offset + WHOLE_SLOT_SIZE);
+            encode(e, 0x48, 0x8d, 0x05);
+            runtime_reference(e, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words : rt_thread_join_native_outcome_words);
+            frame_access(e, 0x89, AX, offset + 2 * WHOLE_SLOT_SIZE);
+            frame_access(e, 0x8d, CX, offset);
+        } else if (op->op == GROUP_ENTER) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+        invoke_helper(e, op, op->op == GROUP_ENTER ? (native_group ? rt_group_enter_native_outcomes : rt_group_enter) :
+                             op->op == GROUP_EXIT ? (native_group ? rt_group_exit_native_outcomes : rt_group_exit) : rt_group_add);
+        if (op->op == GROUP_EXIT) {
+            if (native_group) remap_native_diagnostic(e, op);
+            check(e, op->target);
+        }
         return;
+    }
     case PAR_FOR: {
         if (!e->function->reachable || op->inactive) return;
         if (!e->threaded) fatal("parallel code needs a thread-capable image");
@@ -4719,7 +4746,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         size_t words = thread_packet_words(worker);
         unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_bytes(words) : 0;
         unsigned descriptor = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
-        unsigned reserve = descriptor + (native_thread_owned_result(worker) ? THREAD_RESULT_ENTRY_BYTES : 0);
+        bool typed_failure = thread_native_diagnostics(worker);
+        unsigned reserve = descriptor + ((native_thread_owned_result(worker) || typed_failure) ? THREAD_RESULT_ENTRY_BYTES : 0);
         if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native thread arguments");
         adjust_frame(e, reserve, true);
@@ -4769,11 +4797,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = op->callee;
-        if (native_thread_owned_result(worker)) {
+        if (typed_failure || native_thread_owned_result(worker)) {
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, CX, descriptor);
-            encode(e, 0x48, 0x8d, 0x05);
-            runtime_reference(e, native_thread_list_result(worker) ? rt_thread_transfer_unique_list : rt_task_transfer_unique_text);
+            if (typed_failure) native_plan_address(e, AX, worker, false);
+            else {
+                encode(e, 0x48, 0x8d, 0x05);
+                runtime_reference(e, native_thread_list_result(worker) ? rt_thread_transfer_unique_list : rt_task_transfer_unique_text);
+            }
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, AX, descriptor + WHOLE_SLOT_SIZE);
             encode(e, 0x48, 0x8d);
@@ -4795,7 +4826,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x4c, 0x8d);
             address_bytes(e, SP, 9, arguments);
         } else encode(e, 0x45, 0x31, 0xc9);
-        if (worker->typed_list_take_arguments)
+        if (typed_failure) helper(e, sim_threads(e->function) ? rt_sim_thread_start_native_outcome_words : rt_thread_start_native_outcome_words);
+        else if (worker->typed_list_take_arguments)
             helper(e, rt_thread_start_taken_span_words);
         else if (native_thread_span_packet(worker))
             helper(e, e->typed_thread_results ? rt_thread_start_typed_span_words : rt_thread_start_span_words);
@@ -4807,6 +4839,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     case THREAD_JOIN: {
+        if (thread_native_diagnostics(op->callee)) { typed_task_await(e, op); return; }
         if (op->callee->thread_word_packet && native_thread_owned_result(op->callee)) {
             if (op->dst) {
                 Storage out = e->function->storage[op->dst];

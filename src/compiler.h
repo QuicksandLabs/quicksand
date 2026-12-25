@@ -814,7 +814,7 @@ struct Instance {
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
     unsigned diagnostic_offset, diagnostic_target_offset, diagnostic_raw_bytes, diagnostic_stride, diagnostic_scope_stride, diagnostic_result_stride;
-    bool outcome_register, outcome_leaf, native_cleanup_entry, native_cell_pointers, has_scalar_slices, has_row_slices;
+    bool outcome_register, outcome_leaf, native_cleanup_entry, native_thread_group, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
@@ -879,6 +879,10 @@ static inline bool typed_outcome_return(const Instance *i) {
 
 static inline bool task_native_diagnostics(const Instance *i) {
     return typed_outcome_return(i) || i->diagnostic_result_stride || i->diagnostic_scope_stride;
+}
+
+static inline bool thread_native_diagnostics(const Instance *i) {
+    return i->native_thread_group || task_native_diagnostics(i);
 }
 
 static inline bool typed_outcome_body(const Instance *i) {

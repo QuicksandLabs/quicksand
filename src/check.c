@@ -128,12 +128,12 @@ static bool note_typed_outcome(Check *s, Token *site, OutcomeAlternative item) {
 }
 
 static bool deferred_outcome_edge(const Instruction *op) {
-    return op->op == INVOKE || op->op == TASK_AWAIT || op->op == SCHED_CLOSE || op->op == SCHED_OPEN;
+    return op->op == INVOKE || op->op == TASK_AWAIT || op->op == THREAD_JOIN || op->op == GROUP_EXIT || op->op == SCHED_CLOSE || op->op == SCHED_OPEN;
 }
 
 static bool deferred_outcome_use(Check *s, Instruction *op) {
     return deferred_outcome_edge(op) &&
-           (s->program->has_tasks || s->program->has_failure_destroyers || (op->callee && op->callee->active));
+           (s->program->has_tasks || s->program->has_native_task_outcomes || s->program->has_failure_destroyers || (op->callee && op->callee->active));
 }
 
 static OutcomeUse *outcome_use(Check *s, Instruction *op) {
@@ -188,7 +188,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
                 unhandled_typed |= typed_bits;
         } else legacy = i->reasons & ((1u << E_CUSTOM) | (1u << P_CUSTOM));
     }
-    if ((i->op == INVOKE || i->op == TASK_AWAIT) && i->callee) {
+    if ((i->op == INVOKE || i->op == TASK_AWAIT || i->op == THREAD_JOIN) && i->callee) {
         Instance *callee = i->callee;
         if (typed_outcome_return(callee)) {
             if (i->dispatch || callee->function->inlining == INLINE_CALL)
@@ -197,13 +197,13 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
             if (!row.count) row = callee->function->outcome_row;
             for (size_t j = 0; j < row.count; ++j) {
                 OutcomeAlternative item = row.items[j];
-                if (!item.payload) continue;
+                if (!item.payload || (i->op == THREAD_JOIN && item.family == PANIC)) continue;
                 unsigned marker = typed_outcome_marker(item.family);
                 typed_bits |= marker;
                 if (!note_typed_outcome(s, i->token, item)) unhandled_typed |= marker;
             }
         }
-        legacy = callee->legacy_custom_mask;
+        legacy = callee->legacy_custom_mask & (i->op == THREAD_JOIN ? ERROR_MASK : UINT32_MAX);
     }
     if (s->typed_handled.count && deferred_outcome_use(s, i)) outcome_use(s, i);
     i->reasons |= typed_bits;
@@ -253,13 +253,13 @@ void propagate_native_outcomes(Program *program, const unsigned *cleanup_reasons
                     Instance *callee = op->op == SCHED_OPEN ? op->group->entries[j] : target_at(op, j);
                     OutcomeRow row = callee->outcome_result;
                     if (!row.count && typed_outcome_return(callee)) row = callee->function->outcome_row;
-                    legacy |= callee->legacy_custom_mask & (cleanup ? PANIC_MASK : UINT32_MAX);
+                    legacy |= callee->legacy_custom_mask & (cleanup ? PANIC_MASK : (op->op == THREAD_JOIN || op->op == GROUP_EXIT) ? ERROR_MASK : UINT32_MAX);
                     size_t cost = 1 + row.count;
                     if (cost > budget) error(op->token, "typed outcome analysis limit reached");
                     budget -= cost;
                     for (size_t k = 0; k < row.count; ++k) {
                         OutcomeAlternative item = row.items[k];
-                        if (!item.payload || (cleanup && item.family != PANIC)) continue;
+                        if (!item.payload || (cleanup && item.family != PANIC) || ((op->op == THREAD_JOIN || op->op == GROUP_EXIT) && item.family == PANIC)) continue;
                         uint16_t prior_tag;
                         if (use && (use->untyped & item.family) &&
                             !outcome_row_tag(use->before_untyped, item, &prior_tag))

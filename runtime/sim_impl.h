@@ -637,18 +637,24 @@ TaskWord rt_sim_await_word_raw(State *s, uint64_t *handle) {
     return (TaskWord){bits, status};
 }
 
-int rt_sim_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const ThreadOptions *options) {
-    if (!s->simulation) return failure(s, E_DENIED);
+static inline uint64_t sim_thread_limit(State *s, uint64_t layout, const ThreadOptions *options) {
+    if (!s->simulation) { failure(s, E_DENIED); return 0; }
     uint64_t limit = layout >> 32;
     if (options) {
-        if (options->name_bytes >= 16) return failure(s, E_LONG);
+        if (options->name_bytes >= 16) { failure(s, E_LONG); return 0; }
         for (uint64_t j = 0; j < options->name_bytes; ++j)
-            if (!options->name[j]) return failure(s, E_ENCODING);
+            if (!options->name[j]) { failure(s, E_ENCODING); return 0; }
         if (options->stack) limit = options->stack;
         uint64_t core = options->core;
-        if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) return failure(s, E_DENIED);
+        if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) { failure(s, E_DENIED); return 0; }
     }
-    if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
+    if (!limit || limit > MAX_STACK) { failure(s, E_MEMORY); return 0; }
+    return limit;
+}
+
+int rt_sim_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry, uint64_t layout, const ThreadOptions *options) {
+    uint64_t limit = sim_thread_limit(s, layout, options);
+    if (!limit) return (int)s->tag;
     bool words = ((unsigned)layout & TASK_WORDS) != 0;
     bool typed = words && ((unsigned)layout & TASK_STATE);
     return sim_spawn(s, handle, args, entry, (unsigned)layout & ~TASK_WORDS, (unsigned)limit, words, typed, true SIM_DEFAULT_OUTCOME);
@@ -667,3 +673,30 @@ int rt_sim_join(State *s, void *out, uint64_t *handle) {
     s->secondary = (Diagnostic){0};
     return failure(s, E_PANICKED);
 }
+
+#ifdef QS_SIM_NATIVE_OUTCOMES
+int rt_sim_thread_start_native_outcome_words(State *s, uint64_t *handle, const uint64_t *args,
+                                            const NativeDiagnosticEntry *entry, uint64_t layout,
+                                            const ThreadOptions *options) {
+    uint64_t limit = sim_thread_limit(s, layout, options);
+    if (!limit) return (int)s->tag;
+    if (!entry || !entry->entry || !entry->plan) return failure(s, E_DENIED);
+    return sim_spawn(s, handle, args, (SimEntry){.word = (WordEntry)entry->entry},
+                     (unsigned)layout & ~TASK_WORDS, (unsigned)limit, true, false, true, entry->plan);
+}
+
+int rt_sim_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,
+                                           const NativeDiagnosticTarget *target) {
+    Simulation *pool = s->simulation;
+    SimTask *task = (SimTask *)(uintptr_t)*handle;
+    if (!pool || !task || task->parent != pool->current || !task->outcome) return failure(s, E_DENIED);
+    unsigned line = s->line;
+    int status = sim_await_object(s, out, task, target);
+    *handle = 0;
+    if (status != PANIC) return status;
+    s->line = line;
+    release_reason_payload(&s->secondary.reason);
+    s->secondary = (Diagnostic){0};
+    return failure(s, E_PANICKED);
+}
+#endif

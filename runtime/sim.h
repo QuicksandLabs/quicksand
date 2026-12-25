@@ -39,6 +39,10 @@ int rt_sim_spawn_native_owned_words_raw(State *, uint64_t *, const uint64_t *, c
 int rt_sim_await_native_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
 int rt_sim_await_native_unique_text_raw(State *, unsigned char **, uint64_t *);
 TaskWord rt_sim_await_native_word_raw(State *, uint64_t *);
+int rt_thread_start_native_outcome_words(State *, uint64_t *, const uint64_t *, const NativeDiagnosticEntry *, uint64_t, const ThreadOptions *);
+int rt_thread_join_native_outcome_words(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *);
+int rt_sim_thread_start_native_outcome_words(State *, uint64_t *, const uint64_t *, const NativeDiagnosticEntry *, uint64_t, const ThreadOptions *);
+int rt_sim_thread_join_native_outcome_words(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *);
 int rt_sim_native_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_sim_native_join(State *, void *, uint64_t *);
 int rt_sim_open(State *s, Duty *node, uint64_t count, uint64_t schema, unsigned slot);

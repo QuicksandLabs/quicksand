@@ -445,7 +445,6 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         returned = pointer_call(s, n, instance, args, origins, thread || virtual_call || s->becoming == n);
     if (thread) {
         if (typed_outcome_return(instance)) {
-            if (thread->kind != SPAWN) unsupported(n->token, "typed outcome across OS thread entry");
             s->program->has_native_task_outcomes = true;
         }
         if (virtual_call || borrowed) error(n->token, "worker requires a concrete entry without borrowed views");
