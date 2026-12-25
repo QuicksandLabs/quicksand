@@ -93,6 +93,20 @@ int64 err panic run(int n) {
 }
 print(run(read_int(stdin)))
 """, f"{sum(3*len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-piece-rebind-origins": Case("""
+noinline work(int i) {
+    source=str(i)+",x"
+    other=str(i+1)+",y"
+    parts=source.split(",")
+    old=parts[0]
+    parts=other.split(",")
+    return old.len()+parts[0].len()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-returned-piece-span-call": Case("""
 noinline parts(str text) {return text.split(",")}
 noinline measure(str text) {return text.len()}

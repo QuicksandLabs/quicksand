@@ -3,13 +3,13 @@
 #include "../../runtime/unique_packed.c"
 
 extern unsigned nondet_unsigned(void);
-static Allocation *objects[3];
-static unsigned released[3];
+static Allocation *objects[4];
+static unsigned released[4];
 
 void reclaim_local(Allocation *owner) {
     unsigned j=0;
-    while (j<3 && owner!=objects[j]) ++j;
-    assert(j<3 && !released[j]);
+    while (j<4 && owner!=objects[j]) ++j;
+    assert(j<4 && !released[j]);
     ++released[j];
 }
 
@@ -82,4 +82,40 @@ static void two_sources(void) {
     for (unsigned j=0;j<3;++j) assert(released[j]==1 && objects[j]->references==41+j);
 }
 
-int main(void) {single_source();two_sources();return 0;}
+/* Rebinding a dead piece-array home to a freshly produced array does
+ * not invalidate an already extracted pointer to the first backing
+ * string. The arrays are independent; the two backing owners remain
+ * live until the last reads, on either success or a propagated failure. */
+static void independent_rebind(void) {
+    _Alignas(Allocation) unsigned char storage[4][sizeof(Allocation)+32]={{0}};
+    for (unsigned j=0;j<4;++j) {
+        objects[j]=(Allocation *)(void *)storage[j];
+        objects[j]->references=51+j;
+        released[j]=0;
+    }
+    unsigned char *a=objects[0]->data,*b=objects[1]->data;
+    a[TEXT_PREFIX]='a';b[TEXT_PREFIX]='b';
+    PackedList first={objects[2],1}, second={0};
+    TextBytes *cell=(TextBytes *)(void *)objects[2]->data;
+    *cell=(TextBytes){(uintptr_t)(a+TEXT_PREFIX),1};
+    TextBytes old=*cell;
+    rt_drop_unique_packed(&first);
+    bool allocation_failed=(nondet_unsigned()&1)!=0;
+    if (!allocation_failed) {
+        second=(PackedList){objects[3],1};
+        TextBytes *next=(TextBytes *)(void *)objects[3]->data;
+        *next=(TextBytes){(uintptr_t)(b+TEXT_PREFIX),1};
+        TextBytes current=*next;
+        rt_drop_unique_packed(&second);
+        assert(released[2]==1 && released[3]==1 && !released[0] && !released[1]);
+        assert(old.length==1 && current.length==1 && *(const unsigned char *)old.address=='a' &&
+               *(const unsigned char *)current.address=='b');
+    }
+    rt_drop_unique_packed(&second);
+    rt_drop_unique_whole_text(&a);
+    rt_drop_unique_whole_text(&b);
+    assert(released[0]==1 && released[1]==1 && released[2]==1 && released[3]==!allocation_failed);
+    for (unsigned j=0;j<4;++j) assert(objects[j]->references==51+j);
+}
+
+int main(void) {single_source();two_sources();independent_rebind();return 0;}

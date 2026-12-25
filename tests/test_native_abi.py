@@ -1652,6 +1652,60 @@ print(wide(12,0),part(99,1))
             self.command("build",*flags)
             self.assertEqual((self.work/"main").read_bytes(),cold)
 
+    def test_dead_piece_list_rebindings_keep_separate_backing_origins(self):
+        self.source("""
+noinline raw() {
+    a=str(read_int(stdin))+",a"
+    b=str(read_int(stdin))+",b"
+    c=str(read_int(stdin))+",c"
+    p=a.split(",")
+    old=p[0]
+    p=b.split(",")
+    previous=p[0]
+    p=c.split(",")
+    print(old,previous,p[0],p[1])
+}
+noinline wide() {
+    a=utf16(read_line(stdin))
+    b=utf16(read_line(stdin))
+    p=a.lines()
+    old=p[0]
+    p=b.lines()
+    print(old,p[-1])
+}
+raw()
+wide()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            data="12\n345\n6789\n😀\u0085a\nβ\u0085z\n".encode()
+            self.assertEqual(self.command("run",*flags,stdin=data).stdout,"12 345 6789 c\n😀 z\n".encode())
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_split_unique_view_list_header",listing)
+            self.assertIn(b"<rt_lines_unique_view_list_header16>",listing)
+            for helper in (b"<rt_get_view_list>",b"<rt_get_view_span>",b"<rt_copy_view_list>",b"<rt_drop_view_list>",b"<rt_copy_whole_text>"):
+                self.assertNotIn(helper,listing)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+noinline select(int n,int index) {
+    a=str(n)+",x"
+    b=str(n+1)+",y"
+    p=a.split(",")
+    old=p[0]
+    p=b.split(",")
+    return old.len()+p[index].len()
+}
+match select(4,9) {ok(v)=>print(v);panic(p)=>print(p)}
+print(select(4,0))
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfBounds\n2\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_split_unique_view_list_header",listing)
+        self.assertNotIn(b"<rt_get_view_list>",listing)
+        self.assertNotIn(b"<rt_drop_view_list>",listing)
+
     def test_view_list_escape_and_replacement_preserve_sources(self):
         self.source("""
 noinline piece(int n) {
@@ -1680,8 +1734,11 @@ print(old,parts[0])
 """)
         self.assertEqual(self.command("run", stdin=b"123\n456\n").stdout, b"123 456\n")
         asm=self.command("build", "--no-cache", "--asm").stdout
-        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertIn(b"<rt_split_unique_view_list_header", asm)
+        self.assertNotIn(b"<rt_get_view_list>", asm)
         self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.assertNotIn(b"<rt_drop_view_list>", asm)
+        self.assertNotIn(b"<rt_copy_whole_text>", asm)
         self.source("""
 first=str(read_int(stdin))+",old"
 other=str(read_int(stdin))+"new"

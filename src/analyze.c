@@ -1635,6 +1635,83 @@ static void close_text_view_aliases(Program *p, Instance *i) {
     }
 }
 
+/* Rebinding an already dead local piece-list slot need not join the
+ * two backing-text generations into one physical layout group. Keep
+ * the second unique array in its fresh producer home; redirect its
+ * closed local reads and death there instead of moving it into the
+ * older dead slot. This is ordinary last-use coalescing, with no new
+ * storage, ownership metadata, or change to the source-level checks. */
+static bool coalesce_piece_rebind(Instance *i, Instruction **link, size_t *budget) {
+    Instruction *copy=*link,*drop=copy->next;
+    if (copy->op!=COPY || !text_piece_result_type((Type)copy->imm) ||
+        copy->a<=i->arguments || copy->dst<=i->arguments || copy->a==copy->dst ||
+        copy->target || copy->reasons || copy->pins || copy->resource || copy->native || copy->inactive ||
+        copy->b || copy->c || !drop || drop->op!=DROP || drop->dst!=copy->a ||
+        drop->target || drop->reasons || drop->pins || drop->resource || drop->inactive ||
+        drop->profile!=copy->profile) return false;
+    int source=copy->a, old=copy->dst;
+    Instruction *old_death=NULL,*producer=NULL;
+    for (Instruction *op=i->first;op && op!=copy;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op==DROP && op->dst==old) old_death=op;
+        else if (state_reads(op,old) || state_defines(op,old)) old_death=NULL;
+        if (state_defines(op,source)) {
+            if (producer || op->op==DROP) return false;
+            producer=op;
+        }
+    }
+    if (!old_death || !producer || producer->op!=STRING_OP ||
+        ((producer->imm&255)!=SPLIT && (producer->imm&255)!=LINES)) return false;
+    Instruction *reads[64],*death=NULL;
+    unsigned used=0;
+    bool ended=false;
+    for (Instruction *op=drop->next;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (state_reads(op,source) || state_defines(op,source)) return false;
+        if (ended || (!state_reads(op,old) && !state_defines(op,old))) continue;
+        if (op->op==DROP && op->dst==old && !op->target && !op->reasons &&
+            !op->pins && !op->resource && !op->inactive && op->profile==copy->profile) {
+            death=op;
+            ended=true;
+            continue;
+        }
+        if (used==64 || op->a!=old || state_defines(op,old) || instruction_input_slots(op)!=1 ||
+            op->b==old || op->c==old || op->pins || op->resource || op->tail || op->inactive ||
+            op->profile!=copy->profile || path_indices(op)) return false;
+        bool read=op->op==LENGTH ||
+            ((op->op==GET || op->op==CHECK_INDEX) && (instruction_type(op->imm)&LIST) &&
+              string(element(instruction_type(op->imm)))) ||
+            (op->op==STRING_OP && (op->imm&255)==JOIN);
+        if (!read) return false;
+        reads[used++]=op;
+    }
+    if (!death || !used) return false;
+    *link=drop->next;
+    for (unsigned j=0;j<used;++j) reads[j]->a=source;
+    death->dst=source;
+    return true;
+}
+
+static void coalesce_piece_rebinds(Program *p, Instance *i) {
+    if (p->arch!=ARCH_AMD64 || p->coverage || p->testing || i->pointers ||
+        i->resources || i->needs_cleanup || i->pin_slots || i->has_handlers ||
+        i->external_variant || i->recursive) return;
+    // No explicit entry into or exit from a producer/loan interval.
+    // Failed operations exit the frame with its single current owner.
+    for (Instruction *op=i->first;op;op=op->next)
+        if (op->target || op->tail || op->pins || op->resource || op->inactive ||
+            op->op==LABEL || op->op==JUMP || op->op==ENTER_SCOPE || op->op==EXIT_SCOPE ||
+            op->op==THREAD_START || op->op==TASK_SPAWN)
+            return;
+    size_t budget=250000;
+    for (Instruction **at=&i->first;*at && budget;) {
+        if (coalesce_piece_rebind(i,at,&budget)) continue;
+        at=&(*at)->next;
+    }
+}
+
 /* A flattened concatenation reads a contiguous packet of headers.
  * Several fields may borrow the same original whole string. When the
  * last direct source read currently transfers the owner to a packet
@@ -2438,6 +2515,7 @@ static void prepare_instance(Program *program, Instance *i) {
         collapse_native_read_aliases(program, i);
         close_linear_list_transfers(program, i);
         close_text_view_aliases(program, i);
+        coalesce_piece_rebinds(program, i);
         close_join_argument_loans(program, i);
         defer_native_owner_aliases(program, i);
     }
