@@ -1275,6 +1275,11 @@ static void instance_key(Program *p, Instance *i) {
         if (op->op == TASK_SPAWN && op->callee->task_word_packet && op->callee->task_reason_owned)
             hash_string(&h, "task-owned-reason-state");
         size_t count = target_count(op);
+        if (op->proven_sum_count) {
+            hash_string(&h, "proven-small-sum-extent");
+            hash_bytes(&h, &index, sizeof(index));
+            hash_bytes(&h, &op->proven_sum_count, sizeof(op->proven_sum_count));
+        }
         if (!count && !op->discharged && !op->narrow) continue;
         if (op->op == THREAD_START || op->op == PAR_FOR)
             hash_bytes(&h, &op->callee->stack_bound, sizeof(op->callee->stack_bound));
@@ -1308,6 +1313,10 @@ static void instance_key(Program *p, Instance *i) {
                 (uint64_t)op->dst | ((uint64_t)op->a << 16) | ((uint64_t)op->b << 32) | ((uint64_t)op->c << 48)
             };
             hash_bytes(&h, identity, sizeof(identity));
+            if (op->proven_sum_count) {
+                hash_string(&h, "proven-small-sum-extent");
+                hash_bytes(&h, &op->proven_sum_count, sizeof(op->proven_sum_count));
+            }
             if (op->native_cell) {
                 hash_bytes(&h, &op->scratch, sizeof(op->scratch));
                 hash_bytes(&h, &op->cell_extent, sizeof(op->cell_extent));

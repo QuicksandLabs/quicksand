@@ -12,9 +12,18 @@ static inline uint32_t small_fixed_span_count(Instance *i, int slot) {
     return count <= (i->function->optimize_size ? 4u : 8u) ? count : 0;
 }
 
+static inline int small_inline_sum_count(Instance *i, Instruction *op) {
+    uint32_t fixed = small_fixed_span_count(i, op->a);
+    if (fixed) return (int)fixed;
+    Storage s = i->storage[op->a];
+    if (!op->proven_sum_count || !(s.list_home || s.slice_home || s.fixed_array)) return -1;
+    int count = op->proven_sum_count - 1;
+    return count <= (i->function->optimize_size ? 4 : 8) ? count : -1;
+}
+
 static inline bool inline_fixed_sum_supported(Instance *i, Instruction *op) {
     return op->op == REDUCE && (op->imm >> 8) == SUM && !op->b && !op->c &&
-           !op->pins && integer(element(instruction_type(op->imm))) && small_fixed_span_count(i, op->a);
+           !op->pins && integer(element(instruction_type(op->imm))) && small_inline_sum_count(i, op) >= 0;
 }
 
 static inline bool inline_fixed_search_supported(Instance *i, Instruction *op) {

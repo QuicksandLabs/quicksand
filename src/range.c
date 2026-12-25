@@ -5,6 +5,7 @@
 #include "numeric.h"
 #include "pipeline.h"
 #include "rows.h"
+#include "slice_layout.h"
 #include <stdlib.h>
 
 typedef struct {
@@ -98,10 +99,19 @@ static RangeFact formatted_length(RangeFact value, Type type) {
 }
 
 static RangeFact view_length(RangeFact *values, Instruction *op) {
-    int64_t maximum = length_of(values[op->a]).hi;
+    RangeFact length = length_of(values[op->a]);
+    int64_t maximum = length.hi;
     RangeFact start = values[op->b], end = values[op->b + 1];
     if (!(op->imm & (REL_END | OMIT_END)) && end.hi >= 0 && end.hi < maximum) maximum = end.hi;
     if ((op->imm & RELATIVE) && start.lo < 0 && start.lo > -maximum) maximum = -start.lo;
+    Type type = instruction_type(op->imm), item = element(type);
+    if (type & LIST && list_depth(type) == 1 &&
+        (integer(item) || floating(item) || unqualified(item) == BOOL) && !op->contract) {
+        SliceExtent extent = contiguous_window_extent((uint32_t)length.lo, (uint32_t)length.hi,
+            start.lo, start.hi, end.lo, end.hi, (unsigned)op->imm);
+        if (extent.maximum < maximum) maximum = extent.maximum;
+        if (extent.minimum <= maximum) return interval(extent.minimum, maximum);
+    }
     return interval(0, maximum);
 }
 
@@ -489,6 +499,12 @@ static unsigned transfer(Analysis *a, Instruction *op) {
     }
     case REDUCE: {
         Type type = element(instruction_type(op->imm));
+        if (!a->audit && !a->packs_only && a->replay && integer(type) &&
+            (instruction_type(op->imm) & LIST) && (op->imm >> 8) == SUM && !op->b && !op->c) {
+            RangeFact count = length_of(values[op->a]);
+            if (count.lo == count.hi && count.hi <= 8)
+                op->proven_sum_count = (uint8_t)(count.hi + 1);
+        }
         if (!a->audit && !a->packs_only && a->replay && (type & WRAP) && (op->imm >> 8) == SUM &&
             length_of(values[op->a]).hi < WIDE_SUM_BYTES / element_bytes(type))
             op->narrow = true;
@@ -876,6 +892,8 @@ static void discharge(Analysis *a, Instance *i) {
 }
 
 static bool analyze_ranges(Analysis *a, Instance *i) {
+    if (!a->audit && !a->packs_only)
+        for (size_t pc = 0; pc < a->count; ++pc) a->code[pc]->proven_sum_count = 0;
     size_t count = (a->blocks + 2) * a->slots + a->params;
     RangeFact local[96];
     RangeFact *storage = count <= 96 ? local : calloc(count, sizeof(*storage));
@@ -885,6 +903,8 @@ static bool analyze_ranges(Analysis *a, Instance *i) {
     a->outgoing = storage + (a->blocks + 2) * a->slots;
     for (size_t n = 0; n < a->blocks; ++n) a->block[n].entry = storage + (n + 2) * a->slots;
     bool complete = solve(a, i);
+    if (!complete && !a->audit && !a->packs_only)
+        for (size_t pc = 0; pc < a->count; ++pc) a->code[pc]->proven_sum_count = 0;
     if (complete && !a->audit) {
         publish_packs(a);
         if (!a->packs_only) {
@@ -960,7 +980,7 @@ void prove_ranges(Program *p, Instance *i) {
             a.params += (size_t)op->callee->arguments;
         }
         if (((op->native || row_operation(op)) && (op->reasons & PANIC_MASK)) ||
-            (op->op == REDUCE && (op->imm & WRAP)) ||
+            (op->op == REDUCE && ((op->imm & WRAP) || (op->imm >> 8) == SUM)) ||
             text_kernel(op) || probes_table(op->op))
             candidate = true;
         if (++a.count > MAX_TOKENS) return;

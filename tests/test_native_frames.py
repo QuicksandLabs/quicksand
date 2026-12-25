@@ -385,10 +385,13 @@ int main(void) {
             self.skipTest("a C compiler is unavailable")
         for mixed in (False, True):
             with self.subTest(mixed=mixed):
+                # The private entry is called below with arbitrary indices.
+                # Keep that input unconstrained at the actual source call.
                 self.source("""noinline access_at(list(int) values, int index) { return values[index] }
 values = [3,10,19]
-print(access_at(values[:],0))
-""" + ("print(access_at(values,0))\n" if mixed else ""))
+index = read_int(stdin)
+print(access_at(values[:],index))
+""" + ("print(access_at(values,index))\n" if mixed else ""))
                 report = self.command("lower").stdout
                 self.assertIn(b"packed list arguments", report)
                 self.assertNotIn(b"packed dynamic length/stride", report)

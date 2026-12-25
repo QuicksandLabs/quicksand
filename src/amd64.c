@@ -1052,8 +1052,13 @@ static void fixed_scalar_reverse(Encoder *e, Instruction *op) {
 // Accumulate at the element's actual width, and check every intermediate
 // addition just as the checked scalar span kernel does.
 static bool inline_fixed_sum(Encoder *e, Instruction *op, Type item) {
-    uint32_t count = small_fixed_span_count(e->function, op->a);
     if (!inline_fixed_sum_supported(e->function, op)) return false;
+    uint32_t count = (uint32_t)small_inline_sum_count(e->function, op);
+    if (!count) {
+        load_constant(e, AX, 0);
+        store_scalar(e, op->dst, AX);
+        return true;
+    }
     unsigned width = element_bytes(item);
     bool checked = (op->reasons & (1u << P_OVERFLOW)) != 0;
     bool uns = unsigned_type(unqualified(item));

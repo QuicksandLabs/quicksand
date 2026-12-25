@@ -841,3 +841,27 @@ work()
             self.assertEqual(report.count(b"register span result"),4)
             self.assertEqual(report.count(b"register span result, 2-word register arguments"),3)
             self.assertEqual(report,self.command("lower","--no-cache",*flags).stdout)
+
+    def test_exact_returned_rest_extent_sum_keeps_checked_overflow_and_empty_identity(self):
+        source="""
+noinline trim(int8 ...xs) { return xs[1:] }
+noinline sample(int8 v) { return trim(0,v,1).sum() }
+noinline empty(int ...xs) { return xs[99:] }
+noinline empty_sum() { return empty(1,2,3).sum() }
+print(sample(20),empty_sum())
+match sample(127) { ok(v)=>print(v) panic(e)=>print(e) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"21 0\nIntegerOverflow\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"inline proven extent (2 elements)",report)
+        self.assertIn(b"inline proven extent (0 elements)",report)
+        dynamic=source.replace("trim(0,v,1)","trim(0,v,1,2)")
+        self.source(dynamic)
+        self.assertEqual(self.command("run").stdout,b"23 0\nIntegerOverflow\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"inline proven extent (3 elements)",report)
+        self.assertEqual(report,self.command("lower","--no-cache").stdout)
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"21 0\nIntegerOverflow\n")
+        self.assertIn(b"inline proven extent (2 elements)",self.command("lower").stdout)

@@ -4599,7 +4599,8 @@ scan(1000)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_view_borrowed_words>", listing)
         self.assertRegex(listing, rb"<rt_(?:wrap|narrow)_packed8>")
-        self.assertIn(b"<rt_sum_packed_i8>", listing)
+        self.assertNotIn(b"<rt_sum_packed_i8>", listing)
+        self.assertIn(b"inline proven extent", self.command("lower").stdout)
         self.assertIn(b"<rt_sum_packed_f32>", listing)
 
     def test_static_strided_slices_keep_typed_layout(self):
@@ -4646,8 +4647,10 @@ scan(1000)
         modular = (sum(range(2, 1001)) + 128) % 256 - 128
         self.assertEqual(self.command("run").stdout, f"{modular} [] 1000\nIntegerOverflow\n[1.25, 2.5, -0.5, 4.0] 7.25\n".encode())
         asm = self.command("build", "--asm", "--no-cache").stdout
-        for name in (b"rt_wrap_packed8", b"rt_sum_packed_i8", b"rt_sum_packed_f32"):
+        for name in (b"rt_wrap_packed8", b"rt_sum_packed_f32"):
             self.assertIn(b"<" + name + b">", asm)
+        self.assertNotIn(b"<rt_sum_packed_i8>", asm)
+        self.assertIn(b"inline proven extent (4 elements)", self.command("lower").stdout)
 
     def test_packed_frame_without_duties_omits_cleanup_runtime(self):
         self.output("""

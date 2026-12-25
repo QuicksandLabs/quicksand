@@ -27,6 +27,21 @@ static inline __attribute__((always_inline)) Reason contiguous_window(uint32_t l
     return R_OK;
 }
 
+/* Extrema of a contiguous window over inclusive length/endpoint intervals.
+ * Clamping is monotone in both its inputs, even for relative endpoints.
+ * Independent extrema conservatively cover any correlations. */
+typedef struct { uint32_t minimum, maximum; } SliceExtent;
+
+static inline SliceExtent contiguous_window_extent(uint32_t min_length, uint32_t max_length,
+        int64_t min_start, int64_t max_start, int64_t min_end, int64_t max_end, unsigned flags) {
+    uint32_t first_min = flags & OMIT_START ? 0 : contiguous_bound(min_start, min_length, flags & RELATIVE);
+    uint32_t first_max = flags & OMIT_START ? 0 : contiguous_bound(max_start, max_length, flags & RELATIVE);
+    uint32_t end_min = flags & OMIT_END ? min_length : contiguous_bound(min_end, min_length, flags & REL_END);
+    uint32_t end_max = flags & OMIT_END ? max_length : contiguous_bound(max_end, max_length, flags & REL_END);
+    return (SliceExtent){end_min > first_max ? end_min - first_max : 0,
+                         end_max > first_min ? end_max - first_min : 0};
+}
+
 /*@ requires width == 1 || width == 2 || width == 4 || width == 8;
     requires offset <= MAX_HEAP;
     requires first * width <= MAX_HEAP - offset;

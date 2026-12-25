@@ -670,7 +670,9 @@ void native_report(Program *p, Instance *i) {
                 name = format("typed contiguous scalar list %s", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             if (op->op == REDUCE && i->storage[op->a].fixed_array)
                 name = format("%s, direct fixed-array span", name);
-            if (inline_fixed_search_supported(i, op) || inline_fixed_sum_supported(i, op))
+            if (inline_fixed_sum_supported(i, op) && !small_fixed_span_count(i, op->a))
+                name = format("%s, inline proven extent (%d elements)", name, small_inline_sum_count(i, op));
+            else if (inline_fixed_search_supported(i, op) || inline_fixed_sum_supported(i, op))
                 name = format("%s, inline fixed extent", name);
             if (packed_comparison(op) && (i->storage[op->a].fixed_array || i->storage[op->b].fixed_array))
                 name = "direct fixed-array comparison";

@@ -29,6 +29,27 @@ int main(void) {
     assert(offset <= (uint64_t)full_length * (unsigned)full_width);
     assert(count * (unsigned)full_width <= (uint64_t)full_length * (unsigned)full_width - offset);
 
+    // Establish that the interval projection contains every successful
+    // contiguous-window length, including relative and omitted endpoints.
+    uint32_t minimum_length = nondet_uint32_t(), maximum_length = nondet_uint32_t();
+    uint32_t actual_length = nondet_uint32_t();
+    int64_t minimum_start = (int8_t)nondet_uint32_t(), maximum_start = (int8_t)nondet_uint32_t();
+    int64_t minimum_end = (int8_t)nondet_uint32_t(), maximum_end = (int8_t)nondet_uint32_t();
+    int64_t actual_start = (int8_t)nondet_uint32_t(), actual_end = (int8_t)nondet_uint32_t();
+    unsigned range_flags = nondet_unsigned() & (OMIT_START | OMIT_END | RELATIVE | REL_END);
+    if (minimum_length <= actual_length && actual_length <= maximum_length &&
+        minimum_start <= actual_start && actual_start <= maximum_start &&
+        minimum_end <= actual_end && actual_end <= maximum_end) {
+        SliceExtent extent = contiguous_window_extent(minimum_length, maximum_length,
+            minimum_start, maximum_start, minimum_end, maximum_end, range_flags);
+        SliceWindow actual;
+        if (contiguous_window(actual_length, actual_start, actual_end, range_flags, &actual) == R_OK) {
+            assert(extent.minimum <= actual.length && actual.length <= extent.maximum);
+            if (minimum_length == maximum_length && minimum_start == maximum_start && minimum_end == maximum_end)
+                assert(extent.minimum == actual.length && extent.maximum == actual.length);
+        }
+    }
+
     uint32_t length = nondet_uint32_t() & (2 * WINDOW_LIMIT - 1);
     if (length > WINDOW_LIMIT) return 0;
     int64_t lo = (int8_t)nondet_uint32_t(), hi = (int8_t)nondet_uint32_t();
