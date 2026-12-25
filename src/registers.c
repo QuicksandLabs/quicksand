@@ -4386,7 +4386,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             continue;
         }
         if (op->native && !path_indices(op)) {
-            if ((op->op == APPEND || (op->op == SET && !(op->imm & STREAM_STORE))) && numeric_list && !op->contract) {
+            if ((op->op == APPEND || (op->op == SET && (!(op->imm & STREAM_STORE) || op->native_stream_owner))) &&
+                numeric_list && !op->contract) {
                 mark_list_width(&ranges[op->dst], width);
                 pin_layout(ranges, op->a, 1, true);
                 pin_layout(ranges, op->b, 1, true);
@@ -8919,7 +8920,8 @@ static void forward_scalar_slice_aliases(Instance *fn, size_t budget) {
     }
 }
 
-static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget, bool scalar_pins, bool fixed_owner) {
+static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget, bool scalar_pins, bool fixed_owner,
+                                bool stream_owners) {
     if (slices_only)
         for (Instruction *op = fn->first; op; op = op->next) op->native_fixed_owner = false;
     bool found = false, row_cells = false;
@@ -9151,7 +9153,8 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
             }
         }
         if (!b && !c && (op->op == APPEND || op->op == SET) && dst && !a &&
-            scalar_list_type(instruction_type(op->imm)) && !op->contract && !(op->imm & STREAM_STORE)) continue;
+            scalar_list_type(instruction_type(op->imm)) && !op->contract &&
+            (!(op->imm & STREAM_STORE) || (stream_owners && stream_type(instruction_type(op->imm))))) continue;
         if (row_cells && !b && !c) {
             if (dst && !a && row_mutation(op->op)) continue;
             if (a && !dst && (op->op == ROW_REMOVE || op->op == ROW_EXTEND)) continue;
@@ -9179,6 +9182,10 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         for (Instruction *op = fn->first; op; op = op->next)
             if (heap_fixed_scalar(op) && fixed_sources[text_origin_root(groups, op->dst)])
                 op->native_fixed_owner = true;
+    if (stream_owners)
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (op->op == SET && (op->imm & STREAM_STORE) &&
+                text_origin_marked(groups, op->dst)) op->native_stream_owner = true;
     if (alias_drops) apply_text_owner_drops(fn,alias_drops,operations,false);
     if (slices_only && slices) {
         bool *heap=allocate((size_t)fn->slots), *blocked=allocate((size_t)fn->slots);
@@ -9217,6 +9224,26 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
 
 static void clear_snapshot_plan(Instance *i);
 
+/* Streaming stores must never fall through to a compact shared
+ * mutation helper (which would be a cached store, not movnti). Admit
+ * this representation only if the same closed layout proof selects
+ * a unique owner or inline array for every marked streaming store. */
+static bool scalar_stream_plan_valid(Instance *i) {
+    bool any = false;
+    for (Instruction *op = i->first; op; op = op->next) any |= op->native_stream_owner;
+    if (!any) return true;
+    Storage *layout = unique_list_result_layout(i);
+    bool valid = layout != NULL;
+    for (Instruction *op = i->first; valid && op; op = op->next)
+        if (op->native_stream_owner) {
+            Storage home = layout[op->dst];
+            valid = home.fixed_array || (home.list_home && home.packed && home.unique_owner &&
+                                         !home.borrowed_list && !home.slice_home);
+        }
+    reset_argument_storage(i);
+    return valid;
+}
+
 /* Inline expansion and unrolling expose real local owner groups that
  * are not visible at the original call sites. Re-run the same static
  * slice analysis on that final instruction graph before frame layout.
@@ -9233,7 +9260,8 @@ bool select_expanded_scalar_slices(Program *p, Instance *body) {
             op->op==SCHED_OPEN || op->op==GROUP_ENTER || op->op==OPEN_NODES) return false;
     }
     if (!any) return false;
-    if (!cell_sources_stable(body,true,p->proof_budget,scalar_pins,false)) {
+    if (!cell_sources_stable(body,true,p->proof_budget,scalar_pins,false,!scalar_pins) ||
+        !scalar_stream_plan_valid(body)) {
         clear_snapshot_plan(body);
         return false;
     }
@@ -9268,7 +9296,7 @@ static bool pointer_cells_eligible(Program *p, Instance *i) {
     if (i->pointers && (i->external_imports || i->external_variant || i->exported)) return false;
     for (Instruction *op = i->first; op; op = op->next)
         if (op->op == POINTER_VIEW && projected_width(op->imm)) { plan_rows(i); break; }
-    if (!cell_sources_stable(i, false, p->proof_budget, false, false)) return false;
+    if (!cell_sources_stable(i, false, p->proof_budget, false, false, false)) return false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||
             op->op == ARENA_RESET || (op->op >= NODE_NEW && op->op <= NODE_WRITE_VALUE)) return false;
@@ -9391,6 +9419,7 @@ static void clear_snapshot_plan(Instance *i) {
         }
         op->slice_plan = SLICE_LEGACY;
         op->cell_read_alias = false;
+        op->native_stream_owner = false;
         op->native_fixed_owner = false;
         kept |= op->reasons & ~op->handled;
     }
@@ -9433,7 +9462,8 @@ void select_native_cells(Program *p) {
             if (op->op==ACQUIRE || op->op==ENTER_SCOPE || op->op==EXIT_SCOPE ||
                 op->op==SCHED_OPEN || op->op==GROUP_ENTER || op->op==OPEN_NODES) {scoped=true;break;}
         if (scoped) continue;
-        if (!cell_sources_stable(i, true, p->proof_budget, false, aggregate_pointers)) { clear_snapshot_plan(i); continue; }
+        if (!cell_sources_stable(i, true, p->proof_budget, false, aggregate_pointers, true) ||
+            !scalar_stream_plan_valid(i)) { clear_snapshot_plan(i); continue; }
         for (Instruction *op = i->first; op; op = op->next)
             if (op->slice_plan == SLICE_COPY) {
                 op->reasons |= 1u << E_MEMORY;
@@ -14166,7 +14196,7 @@ void select_native_list_take_calls(Program *p) {
                     *saved = (TakeSaved){.next = plan->saved, .op = op, .before = *op};
                     plan->saved = saved;
                 }
-                if (cell_sources_stable(i, true, p->proof_budget, false, false)) {
+                if (cell_sources_stable(i, true, p->proof_budget, false, false, false)) {
                     plan->next = reproved;
                     reproved = plan;
                     reproved_this = true;
@@ -16320,6 +16350,12 @@ void assign_storage(Instance *fn, Program *program) {
             }
     for (Instruction *op = fn->first; op; op = op->next) {
         int source = nested_list_store_operand(op);
+        if (op->native_stream_owner) {
+            Storage home = fn->storage[op->dst];
+            if (!home.fixed_array && (!home.list_home || !home.packed || !home.unique_owner ||
+                home.borrowed_list || home.slice_home))
+                fatal("statically unique streaming store escaped its native scalar home");
+        }
         if (source && native_nested_list_home(fn->storage[op->dst])) {
             Storage child = fn->storage[source];
             if (!child.list_home || !child.unique_owner || child.borrowed_list || child.slice_home)

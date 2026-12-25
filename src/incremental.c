@@ -1261,6 +1261,10 @@ static void instance_key(Program *p, Instance *i) {
             hash_string(&h, "native-lazy-fixed-array");
             hash_bytes(&h, &index, sizeof(index));
         }
+        if (op->native_stream_owner) {
+            hash_string(&h, "native-unique-stream-owner");
+            hash_bytes(&h, &index, sizeof(index));
+        }
         if (op->native_fixed_owner) {
             hash_string(&h, "native-unique-fixed-array");
             hash_bytes(&h, &index, sizeof(index));
@@ -1363,6 +1367,7 @@ static void instance_key(Program *p, Instance *i) {
                 (uint64_t)op->dst | ((uint64_t)op->a << 16) | ((uint64_t)op->b << 32) | ((uint64_t)op->c << 48)
             };
             hash_bytes(&h, identity, sizeof(identity));
+            if (op->native_stream_owner) hash_string(&h, "native-unique-stream-owner");
             if (op->proven_sum_count) {
                 hash_string(&h, "proven-small-sum-extent");
                 hash_bytes(&h, &op->proven_sum_count, sizeof(op->proven_sum_count));

@@ -3563,6 +3563,19 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)visit(i)}
 print(total)
 """,f"{sum(len(str(i+9))+len(str(i))+len(str(i+1)) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-streaming-scalar-snapshot": Case("""
+noinline measure(int n) {
+    xs=[1,2,3,4]
+    ys=xs[:]
+    stream(ys[0],n)
+    stream(xs[-1],n+1)
+    return sum(xs)+sum(ys)
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i)}
+print(total)
+""",f"{loops*(loops+1)+16*loops}\n".encode(),f"{loops}\n".encode()),
         "native-nested-child-snapshot": Case("""
 noinline measure(int n) {
     a=[[n,n+1],[n+2,n+3],[n+4,n+5],[n+6,n+7]]

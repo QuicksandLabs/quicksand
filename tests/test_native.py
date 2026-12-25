@@ -1937,6 +1937,49 @@ print(ys,xs)
         self.assertEqual(self.command("run").stdout,b"[1, 2] [[1, 2], [3, 4]]\n")
         self.assertNotIn(b"<rt_snapshot_unique_span>",self.command("build","--asm").stdout)
 
+    def test_native_streaming_scalar_snapshots_and_record_fields(self):
+        for type in ("int","uint32","int64","uint64","float","double"):
+            self.source(f"""
+list({type}) xs=[1,2,3,4]
+ys=xs[1:3]
+stream(ys[0],99)
+stream(xs[-1],42)
+print(xs,ys)
+""")
+            expect=(b"[1.0, 2.0, 3.0, 42.0] [99.0, 3.0]\n" if type in ("float","double") else
+                    b"[1, 2, 3, 42] [99, 3]\n")
+            for target in ("v1","v3"):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run","--no-cache",*flags).stdout,expect)
+                self.assertEqual(self.command("run",*flags).stdout,expect)
+                report=self.command("lower",*flags).stdout
+                self.assertIn(b"movnti, sfence, statically unique owner",report)
+                self.assertEqual(report,self.command("lower","--no-cache",*flags).stdout)
+                asm=self.command("build","--asm","--no-cache",*flags).stdout
+                for native in (b"<rt_snapshot_unique_span>",b"movnti",b"sfence"):
+                    self.assertIn(native,asm)
+                for generic in (b"<rt_view_words>",b"<rt_stream_bits>",b"<rt_stream>",b"<rt_drop>"):
+                    self.assertNotIn(generic,asm)
+        self.source("""
+struct Box { list(int) data }
+struct Pair { Box left; Box right }
+xs = [0,1,2,3,4,5,6]
+ys = xs[:]
+pair = Pair(Box(xs[1:5]), Box(copy(ys)))
+stream(pair.left.data[2], 19)
+stream(pair.right.data[-1], 21)
+stream(ys[0], 42)
+stream(ys[1], ys[0])
+print(xs, ys, pair.left.data, pair.right.data)
+""")
+        expect=b"[0, 1, 2, 3, 4, 5, 6] [42, 42, 2, 3, 4, 5, 6] [1, 2, 19, 4] [0, 1, 2, 3, 4, 5, 21]\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expect)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",asm)
+        self.assertNotIn(b"<rt_view_words>",asm)
+        self.assertNotIn(b"<rt_stream_bits>",asm)
+        self.assertNotIn(b"<rt_drop>",asm)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

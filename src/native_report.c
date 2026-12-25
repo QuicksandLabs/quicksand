@@ -689,7 +689,8 @@ void native_report(Program *p, Instance *i) {
                 name = "direct fixed-array sort, native scalar cells and optional scratch";
             else if (op->op == SET && i->storage[op->dst].list_home && i->storage[op->dst].unique_owner &&
                      !native_nested_list_home(i->storage[op->dst]))
-                name = "native indexed store, statically unique owner";
+                name = op->imm & STREAM_STORE ? "movnti, sfence, statically unique owner" :
+                       "native indexed store, statically unique owner";
             int searched = packed_search_list(op);
             if (searched && i->storage[searched].fixed_array)
                 name = format("direct fixed-array %s", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
