@@ -1804,7 +1804,7 @@ twice(fn(int) -> int panic f, int v) {
 
 generic T
 chain(list(fn(T) -> T panic) fs, fn(T) -> T panic last, T x) {
-    mut list(fn(T) -> T panic) all = fs
+    mut list(fn(T) -> T panic) all = []; for f in fs { all.append(f) }
     all.append(last)
     mut v = x
     for f in all {

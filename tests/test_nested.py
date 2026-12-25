@@ -134,6 +134,32 @@ run(0)
         self.output(source.replace("relay(values,fail)", "relay(copy(values),fail)"),
                     "7 [1, 2]\n3\n")
 
+    def test_mutating_plain_product_result_requires_explicit_copy_of_live_owner(self):
+        source="""
+dataclass Pair { int count; int first }
+noinline tuple_edit(list(int) values) {
+    values.append(9)
+    return values.len(), values[0]
+}
+noinline record_edit(list(int) values) {
+    values.append(9)
+    return Pair(values.len(),values[0])
+}
+noinline relay(list(int) values) { return record_edit(values) }
+"""
+        for function, read, output in (("tuple_edit","print(r.0,r.1,values)","3 1 [1, 2]\n"),
+                ("record_edit","print(r.count,r.first,values)","3 1 [1, 2]\n"),
+                ("relay","print(r.count,r.first,values)","3 1 [1, 2]\n")):
+            self.reject(source+f"values=[1,2]\nr={function}(values)\n{read}\n",
+                        "requires copy(argument)")
+            self.output(source+f"values=[1,2]\nr={function}(copy(values))\n{read}\n",output)
+        self.output("""
+noinline edit(list(int) values) { values.append(9); return values }
+values=[1,2]
+other=edit(values)
+print(values,other)
+""", "[1, 2] [1, 2, 9]\n")
+
     def test_mutating_void_forwarder_preserves_field_on_typed_error(self):
         source="""
 dataclass Rejected { int code }

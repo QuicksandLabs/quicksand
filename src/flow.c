@@ -851,7 +851,7 @@ void infer_table_result_loans(Program *program) {
     } while (changed);
 }
 
-/* A call with an independent scalar or void result that edits an owning
+/* A call with an independent scalar, plain product or void result that edits an owning
  * dynamic list needs an owner, not a shared read-only borrow. Unlike
  * x=f(x), it cannot write the
  * changed value into a caller result. A live original must be copied
@@ -901,9 +901,24 @@ static ValueOwnerBody *value_owner_summary(ValueOwnerSummaries *summaries, Insta
     return fn ? *value_owner_entry(summaries, fn) : NULL;
 }
 
+/* A closed product of independent scalars cannot carry the mutated
+ * collection owner back in a result slot either. Do not classify borrowed
+ * views, closures, resources, or products containing an owner this way. */
+static bool independent_owner_result_type(Type type) {
+    Type result = unit_storage(type);
+    if (result == VOID || integer(result) || floating(result) || unqualified(result) == BOOL)
+        return true;
+    Record *r = record(type);
+    if (!r || !r->count || !(r->tuple || r->plain || r->dataclass) || r->tag_type ||
+        r->view_of || r->worker || r->task || r->capability || r->callable || r->pool ||
+        r->destroyers || r->constrained || r->invariants || r->dynamic) return false;
+    for (int j = 0; j < r->count; ++j)
+        if (r->fields[j].shape || !independent_owner_result_type(r->fields[j].type)) return false;
+    return true;
+}
+
 static bool independent_owner_call_result(Instance *fn) {
-    Type result = unit_storage(fn->result);
-    return result == VOID || integer(result) || floating(result) || unqualified(result) == BOOL;
+    return independent_owner_result_type(fn->result);
 }
 
 static bool dynamic_owner_parameter(Instance *fn, unsigned j) {
@@ -1288,7 +1303,7 @@ static void check_dynamic_owner_alias_mutations(Program *program) {
 
 void check_mutating_value_calls(Program *program) {
     check_dynamic_owner_alias_mutations(program);
-    /* First compute the mutation summary for closed ordinary scalar/void
+    /* First compute the mutation summary for closed ordinary independent-result
      * functions, including direct forwarding and recursion. Other
      * result/call shapes retain their existing checker until their
      * result-slot and alias proofs are complete. */
