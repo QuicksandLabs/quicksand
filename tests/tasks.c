@@ -13,6 +13,7 @@
 #include <time.h>
 
 void rt_catch(State *s, Value *dst);
+void native_outcome_task_matrix(State *, unsigned, Duty *);
 int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem);
 
 enum { VALUE_TASK = (1u << 16) | 1, TOTAL = 16001 };
@@ -1255,6 +1256,7 @@ void task_tests(State *s, unsigned workers) {
     check_unique_text_results(s, workers, &node);
     check_mixed_unique_text_results(s, workers, &node);
     check_native_outcomes(s, workers, &node);
+    native_outcome_task_matrix(s, workers, &node);
     assert(!frame.duties);
     s->frame = NULL;
 }

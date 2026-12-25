@@ -35,7 +35,14 @@ void release(Value v) {
 }
 
 __attribute__((noinline)) void rt_release_reason_payload(const ReasonPayload *reason) {
+#ifdef QS_TEST_NATIVE_REASON_RELEASE
+    // The direct C test executable links every runtime variant, unlike
+    // a Quicksand image whose reason release relocation is specialized.
+    // Exercise the actual inclusive native cleanup helper in that test.
+    rt_release_reason_owned_recursive_collection_rows_native(reason);
+#else
     release_legacy_reason(reason);
+#endif
 }
 
 void rt_release_reason_owned_native(const ReasonPayload *reason) {

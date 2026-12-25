@@ -197,6 +197,10 @@ void parallel_tests(void) {
         writes(&s);
         assert(s.thread_bytes && s.parallel);
         s.stop_parallel(&s);
+        // Expanded native outcome scheduler matrix opens more pools.
+        // The intentional spawn-failure cap belongs to the separate
+        // tests above and below, not this successful stress workload.
+        limit=1000;
         task_tests(&s, workers);
         if (workers == 3) {
             Frame frame = {.stack_limit = MAX_STACK};
