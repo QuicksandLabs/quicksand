@@ -126,6 +126,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->reason_mask = 0;
     instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
+    instance->tail_outcomes = NULL;
     instance->outcome_uses = NULL;
     instance->outcome_text_slots = instance->outcome_list_slots = instance->outcome_header_slots = NULL;
     instance->native_reason_span_slots = instance->native_unique_text_slots = NULL;
@@ -508,6 +509,74 @@ static void check_outcomes(Program *program) {
     }
 }
 
+/* All sibling jumps in a connected native component share the caller's
+ * payload address and row-local tags. Keep the physical union separate
+ * from each function's semantic result row. */
+static unsigned tail_root(unsigned *parents, unsigned j) {
+    while (parents[j] != j) {
+        parents[j] = parents[parents[j]];
+        j = parents[j];
+    }
+    return j;
+}
+
+static void prepare_typed_tail_rows(Program *p) {
+    if (p->arch != ARCH_AMD64 || !p->has_typed_failures) return;
+    bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) any |= i->tail_slots != 0;
+    if (!any) return;
+    unsigned count = p->instance_count, n = 0;
+    unsigned *parents = allocate(count * sizeof(*parents));
+    unsigned *ordinals = allocate(count * sizeof(*ordinals));
+    OutcomeRow *rows = allocate(count * sizeof(*rows));
+    bool *member = allocate(count * sizeof(*member));
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (n >= count) fatal("invalid native tail component inventory");
+        ordinals[n] = i->ordinal;
+        parents[n] = n;
+        i->ordinal = n++;
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->tail == TAIL_CALL && !op->inactive) {
+                unsigned a = i->ordinal, b = op->callee->ordinal;
+                member[a] = member[b] = true;
+                parents[tail_root(parents, a)] = tail_root(parents, b);
+            }
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!member[i->ordinal]) continue;
+        OutcomeRow *row = rows + tail_root(parents, i->ordinal);
+        OutcomeRow local = i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
+        for (size_t j = 0; j < local.count; ++j) {
+            OutcomeAlternative item = local.items[j];
+            uint16_t tag;
+            if (!item.payload || outcome_row_tag(*row, item, &tag)) continue;
+            if (outcome_row_family_count(*row, item.family) >= OUTCOME_LIMIT)
+                error(i->function->name, "too many alternatives in native tail component");
+            OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
+            if (row->count) memcpy(items, row->items, row->count * sizeof(*items));
+            items[row->count] = item;
+            *row = (OutcomeRow){items, row->count + 1};
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        OutcomeRow *row = rows + tail_root(parents, i->ordinal);
+        if (member[i->ordinal] && row->count) {
+            bool supported = i->arguments == i->function->count && i->results == 1 &&
+                (i->result == VOID || i->result == NEVER || integer(unit_storage(i->result)) ||
+                 floating(i->result) || unqualified(i->result) == BOOL) &&
+                !i->resources && !i->pointers && !i->pin_slots && !i->external_variant &&
+                !i->exported && !i->entry_dispatch;
+            for (int j = 0; j < i->function->count; ++j)
+                supported &= integer(unit_storage(i->args[j])) || floating(i->args[j]) ||
+                             unqualified(i->args[j]) == BOOL;
+            if (!supported) unsupported(i->function->name, "native typed sibling tail requires a scalar call packet");
+            i->tail_outcomes = row;
+        }
+        i->ordinal = ordinals[i->ordinal];
+    }
+}
+
 static unsigned diagnostic_row_stride(OutcomeRow row) {
     size_t bytes = 0;
     for (size_t j = 0; j < row.count; ++j) {
@@ -675,13 +744,13 @@ static void select_native_diagnostics(Program *program) {
     if (ordinals)
         for (Instance *i = program->instances; i; i = i->next) i->ordinal = ordinals[i->ordinal];
     for (Instance *i = program->instances; i; i = i->next) {
-        if (i->diagnostic_stride && (i->tail_slots || i->exported || i->external_variant ||
+        if (i->diagnostic_stride && ((i->tail_slots && !i->tail_outcomes) || i->exported || i->external_variant ||
                                      i->entry_dispatch || i->function->inlining == INLINE_CALL))
             unsupported(i->function->name, "native diagnostic output in this constrained entry");
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == PAR_FOR && op->callee->diagnostic_result_stride)
                 unsupported(op->token, "native typed diagnostic across OS thread entry");
-            else if (i->diagnostic_stride && op->tail == TAIL_CALL) unsupported(op->token, "native typed diagnostic across sibling tail transfer");
+            else if (i->diagnostic_stride && op->tail == TAIL_CALL && !i->tail_outcomes) unsupported(op->token, "native typed diagnostic across sibling tail transfer");
     }
 }
 
@@ -690,6 +759,7 @@ static void prepare_outcome_layout(Program *program, Instance *i) {
         i->function->inlining == INLINE_CALL))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (program->arch != ARCH_AMD64) return;
+    if (i->tail_outcomes) { i->outcome_register = false; return; }
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
         bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
@@ -903,6 +973,7 @@ void analyze(Program *program) {
                 break;
             }
     if (program->has_tasks) resolve_tasks(program);
+    prepare_typed_tail_rows(program);
     if (program->has_native_task_outcomes && program->has_failure_destroyers)
         program->has_native_cleanup_outcomes = true;
     for (Instance *i = program->instances; program->arch == ARCH_AMD64 && i && !program->has_native_managed_outcomes; i = i->next) {
@@ -960,6 +1031,9 @@ void analyze(Program *program) {
                             program->has_native_task_outcomes = true;
                 }
             } else if (program->has_native_task_outcomes) propagate_native_outcomes(program, NULL);
+            // Worker/cleanup rows can grow after the initial type pass.
+            // Recompute the private ABI union before sizing diagnostics.
+            prepare_typed_tail_rows(program);
             select_native_outcome_text_modes(program);
             select_native_outcome_list_homes(program);
             select_native_thread_groups(program);

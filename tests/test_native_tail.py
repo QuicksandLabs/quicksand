@@ -405,3 +405,53 @@ exit_now() { panic("end") }
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+    def test_sibling_typed_packet_does_not_widen_semantic_effects(self):
+        self.source("""struct A { int n }
+struct B { long x; long y }
+noinline int err(A) panic leaf(int n) {
+    if n==1 { return err(A(n)) }
+    return n
+}
+noinline int panic plain(int n) { return n+1 }
+noinline int err(A | B) panic top(int n) {
+    if n==2 { return err(B(n,222)) }
+    if n==3 { become plain(n) }
+    become leaf(n)
+}
+for n in 0..4 {
+    match top(n) { ok(v)=>print("top",v) err(A a)=>print("A",a.n) err(B b)=>print("B",b.x,b.y) err(e)=>print(e) panic(p)=>print(p) }
+    match leaf(n) { ok(v)=>print("leaf",v) err(A a)=>print("A",a.n) err(e)=>print(e) panic(p)=>print(p) }
+    print(plain(n))
+}
+""")
+        expected = b"top 0\nleaf 0\n1\nA 1\nA 1\n2\nB 2 222\nleaf 2\n3\ntop 4\nleaf 3\n4\ntop 4\nleaf 4\n5\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertIn(b"\nrt_native_outcome_tail_begin:", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run", "--no-cache").stdout, expected)
+
+    def test_sibling_tail_moves_owned_failure_payloads(self):
+        self.source("""struct Bad { str text; int code }
+struct Wide { list(int) values; long n }
+noinline int err(Bad | Wide | OutOfMemory) panic odd(int n, int code) {
+    if n<=0 {
+        if code==1 { return err(Bad("static",code)) }
+        if code==2 { return err(Wide([1,2,code],999)) }
+        return code+10
+    }
+    become even(n-1,code)
+}
+noinline int err(Bad | Wide | OutOfMemory) panic even(int n,int code) {
+    if n<=0 {
+        if code==1 { return err(Bad(f"dynamic {code}",code)) }
+        if code==2 { return err(Wide([3,4,code],888)) }
+        return code+20
+    }
+    become odd(n-1,code)
+}
+for code in 0..3 {
+    match even(100000,code) { ok(v)=>print("even",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) panic(p)=>print(p) }
+    match odd(100000,code) { ok(v)=>print("odd",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) panic(p)=>print(p) }
+}
+""")
+        self.assertEqual(self.command("run").stdout, b"even 20\nodd 10\nbad dynamic 1 1\nbad static 1\nwide [3, 4, 2] 888\nwide [1, 2, 2] 999\neven 23\nodd 13\n")

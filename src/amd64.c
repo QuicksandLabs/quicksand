@@ -84,7 +84,7 @@ typedef struct RowLiteral {
 } RowLiteral;
 
 enum {
-    PAGE = 4096, TAIL_PREFIX = 18, RUNTIME_FETCH_ALIGNMENT = 8, RUNTIME_ALIGN_THRESHOLD = 64
+    PAGE = 4096, TAIL_PREFIX = 18, NATIVE_OUTCOME_TAIL_PREFIX = 22, RUNTIME_FETCH_ALIGNMENT = 8, RUNTIME_ALIGN_THRESHOLD = 64
 };
 
 static void padding(Buffer *b, size_t alignment) {
@@ -589,11 +589,15 @@ void call_instance(Encoder *e, Instance *i) {
     patch(e)->instance = i;
 }
 
+static unsigned tail_prefix(const Instance *i) {
+    return i->tail_outcomes ? NATIVE_OUTCOME_TAIL_PREFIX : TAIL_PREFIX;
+}
+
 void jump_instance(Encoder *e, Instance *i) {
     byte(e, 0xe9);
     Patch *p = patch(e);
     p->instance = i;
-    if (!e->scalar && i->tail_slots) p->data = TAIL_PREFIX;
+    if (!e->scalar && i->tail_slots) p->data = tail_prefix(i);
 }
 
 static void address(Encoder *e, unsigned reg, int slot) {
@@ -740,6 +744,11 @@ void compact_scalar_failure(Encoder *e, Token *site, Reason reason) {
     branch(e, 0, e->leave);
 }
 
+static unsigned tail_exchange_offset(const Instance *i) {
+    return FRAME_HEADER + (typed_outcome_indirect(i) ? 16 : 0) +
+           (i->diagnostic_result_stride ? 16 : 0);
+}
+
 static void tail_call(Encoder *e, Instruction *op) {
     Instance *i = e->function;
     unsigned count = (unsigned)op->callee->arguments;
@@ -751,19 +760,22 @@ static void tail_call(Encoder *e, Instruction *op) {
             op->callee->typed_register_result) fatal("mixed native tail packet");
         for (unsigned j = 0; j < count; ++j) {
             load_scalar(e, AX, op->a + (int)j);
-            frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+            frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange_offset(i));
             encode(e, 0x48, 0x89);
             address_bytes(e, CX, AX, (unsigned)typed_argument_offset(j));
         }
         context(e);
-        encode(e, 0x48, 0x89, 0xe6);
-        load_constant(e, DX, i->full_slots);
-        helper(e, rt_word_tail_leave);
+        if (i->tail_outcomes && !i->full_slots) helper(e, rt_leave_empty);
+        else {
+            encode(e, 0x48, 0x89, 0xe6);
+            load_constant(e, DX, i->full_slots);
+            helper(e, rt_word_tail_leave);
+        }
     } else {
         context(e);
         encode(e, 0x48, 0x89, 0xe6);
         load_constant(e, DX, i->full_slots);
-        frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+        frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange_offset(i));
         address(e, 8, op->a);
         load_constant(e, 9, count);
         helper(e, rt_tail_leave);
@@ -771,9 +783,17 @@ static void tail_call(Encoder *e, Instruction *op) {
     check(e, e->leave);
     context(e);
     result_address(e);
-    frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+    frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange_offset(i));
     if (i->typed_plain_packet) encode(e, 0x48, 0x89, 0xca);
     else encode(e, 0x48, 0x8d, 0x51, SLOT_SIZE);
+    if (i->tail_outcomes) {
+        if (i->tail_outcomes != op->callee->tail_outcomes) fatal("inconsistent native tail row");
+        frame_access(e, 0x8b, 8, i->frame_bytes + FRAME_HEADER);
+        if (op->callee->diagnostic_result_stride) {
+            if (!i->diagnostic_result_stride) fatal("native tail lacks diagnostic destination");
+            frame_access(e, 0x8b, 9, i->frame_bytes + FRAME_HEADER + 16);
+        }
+    }
     adjust_frame(e, i->frame_bytes + frame_header(i, false), false);
     restore_registers(e, i);
     jump_instance(e, op->callee);
@@ -1263,6 +1283,7 @@ static void native_plan_address(Encoder *e, unsigned reg, Instance *i, bool acti
 }
 
 static OutcomeRow native_outcome_result(Instance *i) {
+    if (i->tail_outcomes) return *i->tail_outcomes;
     return i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
 }
 
@@ -1549,7 +1570,10 @@ static void publish_called_outcome(Encoder *e, Instruction *op) {
 
 static void typed_call_destination(Encoder *e, Instance *callee) {
     if (callee->diagnostic_result_stride) diagnostic_destination(e, 9);
-    if (!typed_outcome_return(callee)) return;
+    if (!typed_outcome_return(callee)) {
+        if (callee->tail_outcomes) load_constant(e, 8, 0);
+        return;
+    }
     if (!e->function->outcome_active.count) fatal("typed call lacks caller-owned native payload storage");
     store_outcome_tag(e, 0);
     if (typed_outcome_indirect(callee)) frame_access(e, 0x8d, 8, e->function->outcome_payload_offset);
@@ -1597,7 +1621,8 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
     }
     for (size_t j = 0; j < row.count; ++j) {
         OutcomeAlternative item = row.items[j];
-        if (!item.payload) continue;
+        uint16_t active;
+        if (!item.payload || (callee->tail_outcomes && !outcome_row_tag(e->function->outcome_active, item, &active))) continue;
         uint16_t tag;
         if (!outcome_row_tag(row, item, &tag)) fatal("invalid callee outcome row");
         Label *next = allocate(sizeof(Label));
@@ -5547,11 +5572,21 @@ static void function(Encoder *e, Instance *i) {
     if (leaf && !i->static_stack) leaf_guard(e, budget);
     if (i->tail_slots) {
         size_t first = e->code.size;
-        encode(e, 0x41, 0xb8);
-        word(e, i->tail_slots);
-        encode(e, 0x48, 0x8d, 0x0d, 5, 0, 0, 0, 0xe9);
-        runtime_reference(e, i->typed_plain_packet ? rt_word_tail_begin : rt_tail_begin);
-        if (e->code.size - first != TAIL_PREFIX) fatal("invalid tail entry offset");
+        if (i->tail_outcomes) {
+            // The original R8/R9 payload destinations remain in their
+            // native ABI registers; the seventh C argument is capacity.
+            byte(e, 0x68);
+            word(e, i->tail_slots);
+            encode(e, 0x48, 0x8d, 0x0d, 10, 0, 0, 0, 0xe8);
+            runtime_reference(e, rt_native_outcome_tail_begin);
+            encode(e, 0x48, 0x83, 0xc4, 8, 0xc3);
+        } else {
+            encode(e, 0x41, 0xb8);
+            word(e, i->tail_slots);
+            encode(e, 0x48, 0x8d, 0x0d, 5, 0, 0, 0, 0xe9);
+            runtime_reference(e, i->typed_plain_packet ? rt_word_tail_begin : rt_tail_begin);
+        }
+        if (e->code.size - first != tail_prefix(i)) fatal("invalid tail entry offset");
     }
     if (saved_frame_base(i)) byte(e, 0x53);
     if (!leaf_state_in_di(i)) encode(e, 0x41, 0x54);
@@ -5568,11 +5603,14 @@ static void function(Encoder *e, Instance *i) {
         load_constant(e, SI, budget);
         adjust_frame(e, header, true);
         if (typed_outcome_indirect(i)) {
-            if (i->tail_slots) fatal("typed outcome cannot use a tail frame");
+            if (i->tail_slots && !i->tail_outcomes) fatal("typed outcome cannot use a legacy tail frame");
             encode(e, 0x4c, 0x89);
             address_bytes(e, SP, 8, FRAME_HEADER);
         }
-        if (i->tail_slots) encode(e, 0x48, 0x89, 0x4c, 0x24, FRAME_HEADER);
+        if (i->tail_slots) {
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, CX, tail_exchange_offset(i));
+        }
         if (i->diagnostic_result_stride) {
             encode(e, 0x4c, 0x89);
             address_bytes(e, SP, 9, FRAME_HEADER + (typed_outcome_indirect(i) ? 16 : 0));
@@ -5608,7 +5646,7 @@ static void function(Encoder *e, Instance *i) {
             load_constant(e, DX, i->arguments);
             load_constant(e, CX, i->full_slots);
             if (i->tail_slots) {
-                frame_access(e, 0x8b, 8, i->frame_bytes + FRAME_HEADER);
+                frame_access(e, 0x8b, 8, i->frame_bytes + tail_exchange_offset(i));
                 helper(e, rt_tail_enter);
             } else helper(e, i->receiver_result ? rt_take_arguments : rt_enter);
             if (text_slots) {
@@ -5835,7 +5873,7 @@ static void function(Encoder *e, Instance *i) {
 enum { PATCH_DATA, PATCH_HELPER, PATCH_CALL };
 
 static bool restore_fragment(Encoder *part, Instance *i) {
-    if (i->diagnostic_stride || i->native_cleanup_entry) return false;
+    if (i->diagnostic_stride || i->native_cleanup_entry || i->tail_outcomes) return false;
     if (!i->reuse || !i->reuse->code.size) return false;
     Reader r = reader(i->reuse->code);
     if (read_number(&r, 7) != (unsigned)(part->scalar | (part->tagged << 1) | (part->compact_call << 2))) return false;
@@ -5865,7 +5903,7 @@ static bool restore_fragment(Encoder *part, Instance *i) {
             if (!next) return false;
             Instruction *op = calls[--next];
             p->instance = op->op == ACQUIRE ? op->resource->cleanup : op->callee;
-            if (!part->scalar && op->tail == TAIL_CALL && p->instance->tail_slots) p->data = TAIL_PREFIX;
+            if (!part->scalar && op->tail == TAIL_CALL && p->instance->tail_slots) p->data = tail_prefix(p->instance);
         } else if (kind == PATCH_HELPER) {
             p->helper = true;
             p->data = read_number(&r, RT_COUNT - 1);

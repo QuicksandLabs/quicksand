@@ -780,6 +780,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->profile = instance->profile;
     body->outcome_active = instance->outcome_active;
     body->outcome_result = instance->outcome_result;
+    body->tail_outcomes = instance->tail_outcomes;
     body->outcome_register = instance->outcome_register;
     body->outcome_leaf = instance->outcome_leaf;
     body->typed_return_mask = instance->typed_return_mask;

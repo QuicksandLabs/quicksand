@@ -201,7 +201,7 @@ static void measure(Program *program, Instance **queue) {
             size_t cost = combine(frames, node.children > node.extra ? node.children : node.extra);
             if (peak < cost) peak = cost;
         }
-        size_t bound = head->tail_slots ? combine(head->typed_plain_packet ? word_tail_bytes(head->tail_slots) :
+        size_t bound = head->tail_slots ? combine(head->typed_plain_packet ? word_tail_bytes(head->tail_slots) + (head->tail_outcomes ? 16 : 0) :
                                                    tail_bytes(head->tail_slots), peak) : peak;
         for (Instance *i = head; i; i = following(chains, i)) {
             if (head->tail_slots && i->typed_plain_packet != head->typed_plain_packet)

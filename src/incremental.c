@@ -1223,6 +1223,16 @@ static void instance_shape(Program *p, Instance *i) {
     bool writes_receiver = i->receiver_result != UNKNOWN;
     hash_bytes(&h, &writes_receiver, sizeof(writes_receiver));
     hash_bytes(&h, &i->tail_slots, sizeof(i->tail_slots));
+    if (i->tail_outcomes) {
+        hash_string(&h, "native-sibling-outcome-packet");
+        for (size_t j = 0; j < i->tail_outcomes->count; ++j) {
+            OutcomeAlternative item = i->tail_outcomes->items[j];
+            hash_bytes(&h, &item.family, sizeof(item.family));
+            hash_string(&h, type_string(item.payload));
+            Record *r = record(item.payload);
+            if (r) hash_bytes(&h, &r->module->fingerprint, sizeof(r->module->fingerprint));
+        }
+    }
     hash_bytes(&h, &i->effects, sizeof(i->effects));
     p->incremental->shapes[i->ordinal] = hash_end(&h);
 }

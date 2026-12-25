@@ -158,3 +158,89 @@ void err panic tasks() {
         self.assertNotIn(b"\nrt_tail_begin:", listing)
         self.source(source + 'test "native tail worker" (sched=Sim(threads=3)) { tasks() }\n')
         self.assertIn(b"PASS native tail worker", self.command("test").stdout)
+
+    def test_sibling_tail_worker_uses_one_native_outcome_packet(self):
+        source = """#import <thread>
+#from <sched> import Scheduler
+struct Bad { str text; int code }
+struct Wide { long values; long n }
+noinline int err(Bad | Wide | OutOfMemory) panic odd(int n, int code) {
+    if n<=0 {
+        if code==1 { return err(Bad("static",code)) }
+        if code==2 { return err(Wide(100+code,999)) }
+        return code+10
+    }
+    become even(n-1,code)
+}
+noinline int err(Bad | Wide | OutOfMemory) panic even(int n,int code) {
+    if n<=0 {
+        if code==1 { return err(Bad(f"dynamic {code}",code)) }
+        if code==2 { return err(Wide(200+code,888)) }
+        return code+20
+    }
+    become odd(n-1,code)
+}
+
+void err panic workers() {
+    apply(sched=Scheduler(threads=2)) {
+        for code in 0..3 {
+            a=spawn even(100000,code)
+            second=spawn odd(100000,code)
+            match await a { ok(v)=>print("even",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) panic(p)=>print(p) }
+            match await second { ok(v)=>print("odd",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) panic(p)=>print(p) }
+        }
+    }
+    for code in 0..3 {
+        a=thread.start(even,100000,code)
+        second=thread.start(odd,100000,code)
+        match thread.join(a) { ok(v)=>print("even",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) }
+        match thread.join(second) { ok(v)=>print("odd",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) }
+    }
+}
+"""
+        self.source(source + "workers()\n")
+        self.outputs({0: 'even 20\nodd 10\nbad dynamic 1 1\nbad static 1\nwide 202 888\nwide 102 999\neven 23\nodd 13\n' * 2})
+        self.identical_builds()
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_native_outcome_tail_begin:", listing)
+        self.assertIn(b"\nrt_task_spawn_native_outcome_raw:", listing)
+        self.assertIn(b"\nrt_thread_start_native_outcome_words:", listing)
+        self.assertNotIn(b"\nrt_tail_begin:", listing)
+        self.source(source + 'test "native sibling tail" (sched=Sim(threads=3)) { workers() }\n')
+        self.assertIn(b"PASS native sibling tail", self.command("test").stdout)
+
+    def test_optional_results_and_tail_calls_end_in_the_task(self):
+        self.source("""#from <sched> import Scheduler
+struct Bad { int code; str text }
+noinline int? err work(int n) {
+    if n == 1 { return none }
+    if n == 2 { return err(Bad(n, "two")) }
+    return n
+}
+int err panic odd(int n) {
+    if n == 0 { return err(Bad(n, "ran out")) }
+    become even(n - 1)
+}
+int err panic even(int n) {
+    if n == 0 { return 7 }
+    become odd(n - 1)
+}
+n = read_int(stdin)
+apply (sched=Scheduler(threads=2)) {
+    a = spawn work(n)
+    b = spawn even(100000 + n)
+    match await a {
+        ok(v) => print("ok", v)
+        none => print("none")
+        err(Bad x) => print("bad", x.code, x.text)
+        err(e) => print("err", e)
+    }
+    match await b {
+        ok(v) => print("ok", v)
+        err(Bad x) => print("bad", x.code, x.text)
+        err(e) => print("err", e)
+        panic(p) => print("panic", p)
+    }
+}
+""")
+        self.outputs({0: "ok 0\nok 7\n", 1: "none\nbad 0 ran out\n", 2: "bad 2 two\nok 7\n"})

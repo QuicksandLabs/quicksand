@@ -2423,10 +2423,11 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
     bool text_result = allow_text && whole_text_return(i);
     bool self_loop = i->tail_loop && typed_outcome_body(i) && !worker_text_mask(i) &&
                      !text_result && !i->tail_slots;
+    bool siblings = i->tail_outcomes && !worker_text_mask(i) && !text_result;
     if (owning && (!text_result || worker_text_mask(i))) return false;
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
-        i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || ((i->recursive || i->tail_loop) && !self_loop) ||
-        i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
+        i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || ((i->recursive || i->tail_loop) && !self_loop && !siblings) ||
+        (i->tail_slots && !siblings) || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
         (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result) ||
         value_slots(i->result) != i->results || (i->results > 1 && typed_outcome_body(i)))
@@ -2441,8 +2442,9 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
     if (slots != i->arguments) return false;
     bool result = i->result == NEVER;
     for (Instruction *op = i->first; op; op = op->next) {
-        if (self_loop && op->op == FINISH && op->tail == TAIL_RESULT) continue;
-        if (op->pins || (op->tail && !(self_loop && op->tail == TAIL_LOOP && op->callee == i)) ||
+        if ((self_loop || siblings) && op->op == FINISH && op->tail == TAIL_RESULT) continue;
+        if (op->pins || (op->tail && !(self_loop && op->tail == TAIL_LOOP && op->callee == i) &&
+            !(siblings && op->tail == TAIL_CALL && op->callee->tail_outcomes == i->tail_outcomes)) ||
             (self_loop && op->callee == i && op->tail != TAIL_LOOP) ||
             inline_call(op) || op->op == PIN || op->op == UNPIN || op->op == ARRAY_STORAGE ||
             (op->op == LABEL && expand_loop(op->target))) return false;
@@ -2712,7 +2714,8 @@ static void select_worker_word_packets(Program *p) {
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *target = target_at(op, j);
                 if (!target->compact_visit) continue;
-                if (op->tail == TAIL_LOOP && target == i) continue;
+                if ((op->tail == TAIL_LOOP && target == i) ||
+                    (op->tail == TAIL_CALL && i->tail_outcomes && target->tail_outcomes == i->tail_outcomes)) continue;
                 if ((!simulation_only || sim_threads(i)) && !op->dispatch &&
                     (op->op == TASK_SPAWN || op->op == THREAD_START))
                     target->compact_visit |= op->op == TASK_SPAWN ? PACKET_TASK : PACKET_THREAD;
@@ -3217,6 +3220,16 @@ void select_typed_arguments(Program *p) {
     select_typed_arguments_inner(p);
     select_worker_word_packets(p);
     select_parallel_word_packets(p);
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->tail_outcomes) {
+            i->typed_arguments = i->typed_plain_packet = true;
+            i->typed_register_arguments = 0;
+            i->typed_register_result = i->native_frame_register_result = false;
+            reset_argument_storage(i);
+        }
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == INVOKE && op->callee->tail_outcomes) { reset_argument_storage(i); break; }
 }
 
 /* Select a closed direct-call component. A whole-text field is a static

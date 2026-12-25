@@ -812,6 +812,7 @@ struct Instance {
     const char *principal_gap;
     unsigned outcomes, reason_mask;
     OutcomeRow outcome_result, outcome_active;
+    OutcomeRow *tail_outcomes; /* shared physical ABI row, not a source effect row */
     OutcomeUse *outcome_uses;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
@@ -889,11 +890,11 @@ static inline bool thread_native_diagnostics(const Instance *i) {
 }
 
 static inline bool typed_outcome_body(const Instance *i) {
-    return i->outcome_active.count || typed_outcome_return(i) || i->diagnostic_stride;
+    return i->outcome_active.count || typed_outcome_return(i) || i->tail_outcomes || i->diagnostic_stride;
 }
 
 static inline bool typed_outcome_indirect(const Instance *i) {
-    return typed_outcome_return(i) && !i->outcome_register;
+    return (typed_outcome_return(i) || i->tail_outcomes) && !i->outcome_register;
 }
 
 static inline bool typed_outcome_frame(const Instance *i) {

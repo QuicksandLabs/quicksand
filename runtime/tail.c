@@ -67,3 +67,22 @@ int rt_word_tail_leave(State *s, Value *frame, size_t slots) {
     if (s->tag) return (int)s->tag;
     return slots ? rt_leave_plain(s, frame, slots) : rt_leave_empty(s);
 }
+
+
+// The exchange holds only native argument words. The payload and
+// diagnostic destinations are borrowed from the original caller and
+// bypass the entire sibling chain unchanged.
+int rt_native_outcome_tail_begin(State *s, uint64_t *dst, const uint64_t *args,
+                                 NativeOutcomeTailEntry fn, unsigned char *payload,
+                                 const NativeDiagnosticTarget *diagnostics, unsigned slots) {
+    if (!slots || slots > MAX_STACK / sizeof(uint64_t)) return failure(s, P_STACK);
+    size_t capacity = typed_argument_bytes(slots - 1);
+    size_t bytes = word_tail_bytes(slots) + 16;
+    int status = rt_stack_probe(s, bytes);
+    if (status) return status;
+    s->stack += bytes;
+    uint64_t *exchange = __builtin_alloca(capacity);
+    status = fn(s, dst, args, exchange, payload, diagnostics);
+    s->stack -= bytes;
+    return status;
+}

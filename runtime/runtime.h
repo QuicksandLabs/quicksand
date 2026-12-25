@@ -168,6 +168,7 @@ typedef int (*RawThreadJoin)(State *, void *, uint64_t *);
 _Static_assert(sizeof(ThreadEntry) == sizeof(Entry), "thread entry register ABI");
 typedef int (*TailEntry)(State *, Value *, Value *, Value *);
 typedef int (*WordTailEntry)(State *, uint64_t *, const uint64_t *, uint64_t *);
+typedef int (*NativeOutcomeTailEntry)(State *, uint64_t *, const uint64_t *, uint64_t *, unsigned char *, const NativeDiagnosticTarget *);
 
 #ifdef QS_THREADS
 typedef int (*ThreadSpawn)(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
@@ -665,6 +666,7 @@ int rt_leave_view_lists_plain(State *s, Value *frame, size_t slots, size_t views
 int rt_leave_view_lists_whole(State *s, Value *frame, size_t slots, size_t whole, size_t views);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
 int rt_word_tail_begin(State *s, uint64_t *dst, const uint64_t *args, WordTailEntry fn, unsigned slots);
+int rt_native_outcome_tail_begin(State *, uint64_t *, const uint64_t *, NativeOutcomeTailEntry, unsigned char *, const NativeDiagnosticTarget *, unsigned);
 int rt_word_tail_leave(State *s, Value *frame, size_t slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void begin_cleanup(State *s, CleanupState *saved);
