@@ -2183,6 +2183,33 @@ static bool local_text_step(Instruction *op) {
     }
 }
 
+/* An extracted text view may be observed by a direct function without
+ * escaping the caller. Keep its backing owner live through that actual
+ * read, not merely through packet formation. This is a frontend
+ * lifetime fact; native argument selection independently proves the
+ * resulting pointer/count ABI. */
+static bool local_text_call_read(Instruction *op, int slot) {
+    Instance *callee=op->callee;
+    if (!callee || op->dispatch || op->tail || op->writes_receiver || inline_call(op) ||
+        callee->resources || callee->pointers || callee->external_imports || callee->external_variant ||
+        callee->function->receiver || callee->function->captures || callee->receiver_result ||
+        callee->text_result_aliases || callee->result_text_view)
+        return false;
+    Type result=callee->result;
+    if (!(result==VOID || result==NEVER || integer(result) || floating(result) || unqualified(result)==BOOL))
+        return false;
+    int base=0;
+    for (int j=0;j<callee->function->count;++j) {
+        Param param=callee->function->params[j];
+        Type type=callee->args[j];
+        if (base==slot && string(type))
+            return !param.copy && !param.reference && !param.captured && !param.rest &&
+                   (callee->text_access?callee->text_access[j]:param.text_access)==TEXT_READ;
+        base+=value_slots(type);
+    }
+    return false;
+}
+
 static void add_text_anchor(int *first, TextAnchor **extra, int owner) {
     if (!*first) { *first = owner; return; }
     if (*first == owner) return;
@@ -2240,7 +2267,8 @@ static void local_text_anchors(Graph *g, Instance *fn) {
         uint64_t call_sources = any_text_result_loan_sources(op);
         if (op->op == INVOKE)
             for (int j = 0; j < call_inputs(op); ++j)
-                if (anchors[op->a + j] && !text_result_loan_has_source(op, call_sources, op->a + j)) return;
+                if (anchors[op->a + j] && !text_result_loan_has_source(op, call_sources, op->a + j) &&
+                    !(kinds[op->a+j]==LOCAL_TEXT_VIEW && local_text_call_read(op,j))) return;
         if (op->dst && defs[op->dst] != 1) {
             if (op->a && anchors[op->a]) return;
             for (uint64_t bits = call_sources; bits; bits &= bits - 1)

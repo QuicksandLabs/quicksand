@@ -4273,7 +4273,7 @@ show(p[0])
 print(parts(s)[1])
 """)
         self.assertEqual(self.command("run",stdin=b"abc,def\n").stdout,b"abc\ndef\n")
-        self.assertNotIn(b"noinline parts, typed argument frame ABI",self.command("lower").stdout)
+        self.assertIn(b"noinline parts, typed argument frame ABI, unique caller-borrowed text piece result",self.command("lower").stdout)
         self.source("""
 noinline parts(tainted str text) {return text.split(",")}
 s=read_line(stdin)

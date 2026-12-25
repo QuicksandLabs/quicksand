@@ -1828,6 +1828,32 @@ static void native_wide_views(State *s) {
     assert(!read_unit16(whole_text_chars(header) + 12));
     rt_drop_unique_whole_text(&header);
     assert(!s->heap);
+    // A large interior UTF-16 span survives a moved backing allocation,
+    // with byte offsets distinct from code-unit lengths. Failure must
+    // leave the complete original generation accessible.
+    size_t count = DIRECT_THRESHOLD/2 + 200, limit = *heap_limit(s);
+    assert(reserve_unique_whole_text16(s, &header, count, count));
+    memcpy(header,&count,TEXT_PREFIX);
+    for (size_t j=0;j<count;++j) store_unit16(whole_text_chars(header)+2*j,'x');
+    store_unit16(whole_text_chars(header)+2,0xd801);
+    store_unit16(whole_text_chars(header)+4,0xdc28);
+    store_unit16(whole_text_chars(header)+2*count,0);
+    TextBytes same={(uintptr_t)(whole_text_chars(header)+2),count-1};
+    unsigned char *old=header;
+    size_t used=s->heap;
+    *heap_limit(s)=used;
+    assert(rt_unique_extend_wide_spans(s,&header,&same,1)==ERROR && s->problem==E_MEMORY);
+    assert(header==old && s->heap==used && whole_text_length(header)==count);
+    assert(read_unit16(whole_text_chars(header)+2)==0xd801 && read_unit16(whole_text_chars(header)+4)==0xdc28);
+    rt_catch(s,NULL);
+    *heap_limit(s)=limit;
+    assert(rt_unique_extend_wide_spans(s,&header,&same,1)==OK && whole_text_length(header)==2*count-1);
+    assert(read_unit16(whole_text_chars(header)+2*count)==0xd801);
+    assert(read_unit16(whole_text_chars(header)+2*(count+1))==0xdc28);
+    assert(read_unit16(whole_text_chars(header)+2*(2*count-2))=='x');
+    assert(!read_unit16(whole_text_chars(header)+2*(2*count-1)));
+    rt_drop_unique_whole_text(&header);
+    assert(!s->heap);
 }
 
 static void native_wide_predicates(State *s) {

@@ -3,12 +3,13 @@
 #include "../../runtime/unique_packed.c"
 
 extern unsigned nondet_unsigned(void);
-static Allocation *objects[2];
-static unsigned released[2];
+static Allocation *objects[3];
+static unsigned released[3];
 
 void reclaim_local(Allocation *owner) {
-    unsigned j=owner==objects[1];
-    assert(owner==objects[j] && !released[j]);
+    unsigned j=0;
+    while (j<3 && owner!=objects[j]) ++j;
+    assert(j<3 && !released[j]);
     ++released[j];
 }
 
@@ -17,11 +18,12 @@ void reclaim_local(Allocation *owner) {
  * backing owner must still live. Both normal and failed calls clean up
  * unique owners once. The compiler separately proves the view's origin
  * and liveness interval across the actual call graph. */
-int main(void) {
+static void single_source(void) {
     _Alignas(Allocation) unsigned char storage[2][sizeof(Allocation)+32]={{0}};
     for (unsigned j=0;j<2;++j) {
         objects[j]=(Allocation *)(void *)storage[j];
         objects[j]->references=31+j;
+        released[j]=0;
     }
     unsigned char *source=objects[0]->data;
     unsigned char *data=source+TEXT_PREFIX;
@@ -52,3 +54,32 @@ int main(void) {
     assert(released[0]==1 && released[1]==!split_failed);
     assert(objects[0]->references==31 && objects[1]->references==32);
 }
+
+/* Either caller argument may supply a returned piece. The cell and
+ * borrowed call carry just its actual pointer and count. Both possible
+ * owners remain valid through the call; neither needs a selector or a
+ * reference-count operation. */
+static void two_sources(void) {
+    _Alignas(Allocation) unsigned char storage[3][sizeof(Allocation)+32]={{0}};
+    for (unsigned j=0;j<3;++j) {
+        objects[j]=(Allocation *)(void *)storage[j];
+        objects[j]->references=41+j;
+        released[j]=0;
+    }
+    unsigned char *first=objects[0]->data,*second=objects[1]->data;
+    first[TEXT_PREFIX]='a';second[TEXT_PREFIX]='b';
+    bool choose_second=(nondet_unsigned()&1)!=0;
+    bool fail=(nondet_unsigned()&1)!=0;
+    PackedList list={objects[2],1};
+    TextBytes *cell=(TextBytes *)(void *)objects[2]->data;
+    *cell=(TextBytes){(uintptr_t)((choose_second?second:first)+TEXT_PREFIX),1};
+    TextBytes span=*cell;
+    rt_drop_unique_packed(&list);
+    assert(released[2]==1 && !released[0] && !released[1]);
+    if (!fail) assert(span.length==1 && *(const unsigned char *)span.address==(choose_second?'b':'a'));
+    rt_drop_unique_whole_text(&first);
+    rt_drop_unique_whole_text(&second);
+    for (unsigned j=0;j<3;++j) assert(released[j]==1 && objects[j]->references==41+j);
+}
+
+int main(void) {single_source();two_sources();return 0;}
