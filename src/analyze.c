@@ -1257,15 +1257,15 @@ static void state_enqueue(TextStateNode *nodes, size_t count, size_t pc, unsigne
  * proved dead at each layout-changing assignment. Repeating this
  * transaction builds a bounded product of independent origins. */
 static bool specialize_text_owner_states(Program *p, Instance *i) {
-    if (p->arch != ARCH_AMD64 || !p->has_native_managed_outcomes || i->resources || i->needs_cleanup ||
+    if (p->arch != ARCH_AMD64 || !p->has_native_managed_outcomes ||
         i->pointers || i->directives || i->pin_slots || i->has_handlers || i->external_imports ||
         i->external_variant || i->function->inlining == INLINE_CALL || i->recursive) return false;
     size_t count = 0, budget = 5000000;
     bool typed_catch = false;
     for (Instruction *op = i->first; op; op = op->next) {
         ++count;
-        if (op->pins || op->resource || op->tail || op->dispatch || op->contract || op->inactive ||
-            op->receiver || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+        if (op->pins || op->tail || op->dispatch || op->contract || op->inactive ||
+            op->receiver || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == PAR_FOR || op->op == TRIAL ||
             op->op == COV_SAMPLE || op->op == PROOF_SITE || op->op == PROOF_OLD || op->op == THREAD_START ||
             op->op == TASK_SPAWN || op->op == THREAD_JOIN || op->op == TASK_AWAIT || (op->op == LABEL && (loop_directive(op->target) || op->target->resume || op->imm)) ||
@@ -1495,6 +1495,15 @@ static bool specialize_text_owner_states(Program *p, Instance *i) {
         unsigned state = (unsigned)(at % 2);
         if (state_fallthrough(nodes[pc].original)) state_enqueue(nodes,count,pc+1,nodes[pc].next_state[state],queue,&tail);
         if (nodes[pc].target) state_enqueue(nodes,count,nodes[pc].target,state,queue,&tail);
+    }
+    // Resource identities remain tied to their original instruction.
+    // A destroyer may consume its input before any mixed text exists,
+    // but do not clone or relocate an acquisition or cleanup duty.
+    for (pc = 1; pc <= count; ++pc) {
+        Instruction *op = nodes[pc].original;
+        if ((op->resource || op->op == ACQUIRE || op->op == CONSUME ||
+             op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) && nodes[pc].reachable[1])
+            return false;
     }
     if (!tail || tail > count * 2 || tail <= count/2) return false;
     bool changed_lane = false;

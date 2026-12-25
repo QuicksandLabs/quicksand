@@ -64,6 +64,45 @@ match use(n) { ok(v) => print("ok", v) err(Bad b) => print(b.code, b.why) err(e)
 
 
 
+    def test_failure_used_inside_a_destroyer(self):
+        source = self.transaction.replace("CLEANUP", "id") + """struct Inner { str text }
+struct Probe { int id }
+probe(int n) {
+    if n > 3 { err(Inner("in" + str(n))) }
+    return n
+}
+linear(finish, fail=undo) struct Step { int id }
+finish(Step s) { id = destruct s; print("finish", id) }
+undo(Step s) {
+    id = destruct s
+    match print("undo", match probe(id) { ok(v) => str(v) err(Inner i) => i.text err(e) => e }) { err(_) => {} }
+}
+use(int n) {
+    s = Step(n)
+    if n > 3 { err(Bad(n, "x" + str(n))) }
+    finish(s)
+    return n
+}
+n = read_int(stdin)
+match use(n) { ok(v) => print("ok", v) err(Bad b) => print(b.code, b.why) err(e) => print(e) }
+"""
+        self.source(source)
+        self.outputs({1: "finish 1\nok 1\n", 7: "undo in7\n7 x7\n"})
+
+
+        self.source(source.replace('probe(int n) {', 'probe(int n) {\n    if n == 5 { err("fallback") }'))
+        self.outputs({5: "undo fallback\n5 x5\n", 7: "undo in7\n7 x7\n"})
+        self.identical_builds()
+        self.source(source.split("n = read_int(stdin)")[0] + """test "cleanup" {
+    match use(1) { ok(v) => assert v==1 err(_) => assert false }
+    match use(7) { ok(_) => assert false err(Bad b) => assert b.why=="x7" err(_) => assert false }
+}
+""")
+        expected=b"finish 1\nundo in7\nPASS cleanup\n"
+        self.assertIn(expected, self.command("test").stdout)
+        self.assertIn(expected, self.command("cover").stdout)
+
+
     def test_panicking_cleanup_replaces_an_error(self):
         body = self.transaction.replace("CLEANUP", "100 / (id - 5)")
         self.source(body + """use(int n) {
