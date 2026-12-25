@@ -633,3 +633,22 @@ match fail(other) {ok(v)=>print(v) err(Bad b)=>print(b.message)}
             with self.subTest(target=target):
                 result = self.command("build","--target="+target,status=1)
                 self.assertIn(b"typed string outcome without a proven static whole header",result.stderr)
+
+    def test_self_tail_loop_passes_scalar_payloads(self):
+        self.output("""struct Bad { int code; long n }
+noinline int err(Bad) panic step(int n, int code) {
+    if n<=0 {
+        if code==1 { return err(Bad(code,111)) }
+        return code
+    }
+    become step(n-1, code)
+}
+for i in 0..2 {
+    match step(100000,i) {
+        ok(v)=>print("ok",v)
+        err(Bad b)=>print(b.code,b.n)
+        err(e)=>print(e)
+        panic(p)=>print(p)
+    }
+}
+""", "ok 0\n1 111\nok 2\n")

@@ -265,7 +265,9 @@ static int sim_case(State *s, Value *out, Value *args) {
     Duty node = {0};
     assert(!rt_sim_open(s, &node, 16, 0, SLOT));
     assert(s->simulation && frame.duties);
-    Allocation *scheduler_storage = (Allocation *)((unsigned char *)node.payload - offsetof(Allocation, data));
+    // The root duty names its lexical scope, an interior object. The
+    // simulation itself is still the unique allocation being reclaimed.
+    Allocation *scheduler_storage = (Allocation *)((unsigned char *)s->simulation - offsetof(Allocation, data));
     scheduler_storage->references = 0;
     uint64_t handles[SIM_WORKERS] = {0};
     for (unsigned j = 0; j < SIM_WORKERS; ++j) {
@@ -288,6 +290,17 @@ static int sim_case(State *s, Value *out, Value *args) {
         release(result);
     }
     assert(*trial_clock((Trial *)s->targets[SLOT]) == 7);
+    // Closing a nested scheduler drains only its own tasks, frees its
+    // unique scope and leaves the root scheduler active.
+    size_t before_nested = s->heap;
+    Duty nested = {0};
+    assert(!rt_sim_enter(s, &nested, 2));
+    Allocation *nested_storage = (Allocation *)((unsigned char *)nested.payload - offsetof(Allocation, data));
+    nested_storage->references = 0;
+    uint64_t nested_handle = 0, nested_input = 7;
+    assert(!rt_sim_spawn_words_raw(s, &nested_handle, &nested_input, sim_word_void, 1, 65536));
+    assert(!rt_sim_close(s, &nested));
+    assert(s->simulation && frame.duties && s->heap == before_nested);
     sim_word_cases(s);
     sim_owned_text_cases(s);
     assert(!rt_sim_close(s, &node));

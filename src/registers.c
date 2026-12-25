@@ -2421,10 +2421,12 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
                                 r->record->callable || r->destroyer_input))
             native_duties = false;
     bool text_result = allow_text && whole_text_return(i);
+    bool self_loop = i->tail_loop && typed_outcome_body(i) && !worker_text_mask(i) &&
+                     !text_result && !i->tail_slots;
     if (owning && (!text_result || worker_text_mask(i))) return false;
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
-        i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || i->recursive ||
-        i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
+        i->pointers || ((i->resources || i->needs_cleanup) && !native_duties) || i->arrays || i->scalar_locals || ((i->recursive || i->tail_loop) && !self_loop) ||
+        i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS ||
         (i->result != VOID && i->result != NEVER && !task_word_type(i->result) && !text_result) ||
         value_slots(i->result) != i->results || (i->results > 1 && typed_outcome_body(i)))
@@ -2439,7 +2441,10 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool
     if (slots != i->arguments) return false;
     bool result = i->result == NEVER;
     for (Instruction *op = i->first; op; op = op->next) {
-        if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN || op->op == ARRAY_STORAGE ||
+        if (self_loop && op->op == FINISH && op->tail == TAIL_RESULT) continue;
+        if (op->pins || (op->tail && !(self_loop && op->tail == TAIL_LOOP && op->callee == i)) ||
+            (self_loop && op->callee == i && op->tail != TAIL_LOOP) ||
+            inline_call(op) || op->op == PIN || op->op == UNPIN || op->op == ARRAY_STORAGE ||
             (op->op == LABEL && expand_loop(op->target))) return false;
         if (op->op == FINISH && i->result == NEVER) return false;
         if (op->op == FINISH && !op->a && i->result == VOID) result = true;
@@ -2707,6 +2712,7 @@ static void select_worker_word_packets(Program *p) {
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *target = target_at(op, j);
                 if (!target->compact_visit) continue;
+                if (op->tail == TAIL_LOOP && target == i) continue;
                 if ((!simulation_only || sim_threads(i)) && !op->dispatch &&
                     (op->op == TASK_SPAWN || op->op == THREAD_START))
                     target->compact_visit |= op->op == TASK_SPAWN ? PACKET_TASK : PACKET_THREAD;
@@ -6300,6 +6306,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 else fn->storage[op->dst].text_home = TEXT_HOME_OWNED;
                 combined_text = true;
             } else if (whole_copy(fn, op) && (whole_owner ||
+                       fn->storage[op->a].text_home == TEXT_HOME_LITERAL ||
+                       fn->storage[op->a].text_home == TEXT_HOME_STATIC ||
                        (worker_literals && text_origin_marked(worker_literals, op->dst)) ||
                        (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->dst]) ||
                        (fn->outcome_text_slots && fn->outcome_text_slots[op->dst]))) {

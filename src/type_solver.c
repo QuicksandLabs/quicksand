@@ -1053,6 +1053,12 @@ static bool payload_observation_only(const TypeSolver *s, TypeTermId id, TypeTer
     for (unsigned e = slot->outgoing; e; e = s->edges[e].next_out)
         if (s->nodes[s->edges[e].upper].term.kind != PRINTABLE_SHAPE) return false;
     for (const TypeOperation *op = s->operations; op; op = op->next) {
+        /* Every permitted nominal failure record and legacy reason
+         * formats as whole str; concrete arm specialization checks
+         * printable fields and encoding before lowering the operation.
+         * This is an observation, not selection of a payload layout. */
+        if (op->left == id && op->formatting && !op->binary &&
+            (!op->cast_target || op->cast_target == STR)) continue;
         if (op->left == id || (op->binary && op->right == id)) return false;
         for (unsigned j = 0; op->arguments && j < op->count; ++j)
             if (op->arguments[j] == id) return false;

@@ -123,3 +123,38 @@ print(repeat())
         self.assertIn(b"\nrt_release_reason_native_only:", listing)
         self.assertNotIn(b"\nrt_catch:", listing)
         self.identical_builds()
+
+    def test_self_tail_loop_preserves_owned_failures_across_workers(self):
+        source = """#import <thread>
+#from <sched> import Scheduler
+struct Bad { str text; int code }
+noinline int err(Bad | OutOfMemory) panic step(int n, int code) {
+    if n<=0 {
+        if code==1 { return err(Bad("static",code)) }
+        if code==2 { return err(Bad(f"dynamic {code}",code)) }
+        return code
+    }
+    become step(n-1, code)
+}
+void err panic tasks() {
+    apply(sched=Scheduler(threads=2)) {
+        for i in 0..3 {
+            t=spawn step(100000,i)
+            match await t { ok(v)=>print("ok",v) err(Bad b)=>print(b.text,b.code) err(e)=>print(e) panic(p)=>print(p) }
+        }
+    }
+    for i in 0..3 {
+        t=thread.start(step,100000,i)
+        match thread.join(t) { ok(v)=>print("ok",v) err(Bad b)=>print(b.text,b.code) err(e)=>print(e) }
+    }
+}
+"""
+        self.source(source + "tasks()\n")
+        self.outputs({0: "ok 0\nstatic 1\ndynamic 2 2\nok 3\n" * 2})
+        self.identical_builds()
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_task_spawn_native_outcome_raw:", listing)
+        self.assertIn(b"\nrt_thread_start_native_outcome_words:", listing)
+        self.assertNotIn(b"\nrt_tail_begin:", listing)
+        self.source(source + 'test "native tail worker" (sched=Sim(threads=3)) { tasks() }\n')
+        self.assertIn(b"PASS native tail worker", self.command("test").stdout)

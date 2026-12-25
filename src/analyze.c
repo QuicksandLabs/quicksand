@@ -128,6 +128,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->outcome_active = (OutcomeRow){0};
     instance->outcome_uses = NULL;
     instance->outcome_text_slots = instance->outcome_list_slots = instance->outcome_header_slots = NULL;
+    instance->native_reason_span_slots = instance->native_unique_text_slots = NULL;
     instance->diagnostic_stride = instance->diagnostic_result_stride = instance->diagnostic_scope_stride = 0;
     instance->typed_return_mask = instance->legacy_custom_mask = 0;
     instance->outcome_register = instance->outcome_leaf = instance->native_cell_pointers = instance->has_scalar_slices = false;
@@ -674,13 +675,13 @@ static void select_native_diagnostics(Program *program) {
     if (ordinals)
         for (Instance *i = program->instances; i; i = i->next) i->ordinal = ordinals[i->ordinal];
     for (Instance *i = program->instances; i; i = i->next) {
-        if (i->diagnostic_stride && (i->tail_slots || i->tail_loop || i->exported || i->external_variant ||
+        if (i->diagnostic_stride && (i->tail_slots || i->exported || i->external_variant ||
                                      i->entry_dispatch || i->function->inlining == INLINE_CALL))
             unsupported(i->function->name, "native diagnostic output in this constrained entry");
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == PAR_FOR && op->callee->diagnostic_result_stride)
                 unsupported(op->token, "native typed diagnostic across OS thread entry");
-            else if (i->diagnostic_stride && op->tail) unsupported(op->token, "native typed diagnostic across tail transfer");
+            else if (i->diagnostic_stride && op->tail == TAIL_CALL) unsupported(op->token, "native typed diagnostic across sibling tail transfer");
     }
 }
 
