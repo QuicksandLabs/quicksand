@@ -6552,3 +6552,33 @@ print(a)
         listing=self.command("build","--asm","--no-cache").stdout
         self.assertNotIn(b"<rt_view_borrowed_contiguous32>",listing)
         self.assertNotIn(b"<rt_view_words>",listing)
+
+    def test_reprove_scalar_owner_slices_after_native_copy_parameter_selection(self):
+        source="""
+noinline opaque(list(int) values) { values.append(99); print(values.len()) }
+noinline scan(list(int) values) { print(values, values.sum()) }
+run(int n,int step) {
+    values=[i for i in 1..n]
+    opaque(copy(values))
+    scan(values[step:])
+    scan(values[-2:])
+}
+run(5,2)
+"""
+        for text in (source, source+"""
+noinline relay(list(int) values) { opaque(copy(values)); print(values) }
+relay([7,8])
+""", source):
+            self.source(text)
+            rejected=text!=source
+            expected=b"6\n[3, 4, 5] 12\n[4, 5] 9\n"+(b"3\n[7, 8]\n" if rejected else b"")
+            self.assertEqual(self.command("run").stdout,expected)
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"private native list argument transfer"),0 if rejected else 1)
+            self.assertEqual(report.count(b"16-byte statically selected borrowed scalar snapshot"),0 if rejected else 2)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if not rejected:
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_clone_unique_packed>",listing)
+                self.assertNotIn(b"<rt_view_words>",listing)
+                self.assertNotIn(b"<rt_clone>",listing)

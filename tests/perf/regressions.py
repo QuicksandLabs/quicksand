@@ -119,6 +119,18 @@ int64 total=0
 for i in 1..n { total+=iteration(i) }
 print(total)
 """, f"{loops*(loops+1)+3*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-copy-owner-followed-by-slices": Case("""
+noinline consume(list(int) xs) { xs.append(99); return xs.len() }
+noinline scan(list(int) xs) { return xs.sum() }
+noinline iteration(int i) {
+    values=[i+j for j in 1..4]
+    return consume(copy(values))+scan(values[1:])+scan(values[-2:])
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=iteration(i) }
+print(total)
+""", f"{5*loops*(loops+1)//2+21*loops}\n".encode(), f"{loops}\n".encode()),
         "native-mutating-slice-parameter": Case("""
 noinline edit(list(int) xs,int n) {
     xs[0]=n

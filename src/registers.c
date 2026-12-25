@@ -13009,6 +13009,15 @@ void select_native_list_take_calls(Program *p) {
         Instruction *view;
         Instance *caller, *callee;
     } TakeSlice;
+    typedef struct TakeSaved {
+        struct TakeSaved *next;
+        Instruction *op, before;
+    } TakeSaved;
+    typedef struct TakeReproof {
+        struct TakeReproof *next;
+        Instance *caller;
+        TakeSaved *saved;
+    } TakeReproof;
     bool any = false;
     for (Instance *i = p->instances; i; i = i->next) {
         uint64_t take = candidate_list_take_signature(p, i);
@@ -13021,6 +13030,7 @@ void select_native_list_take_calls(Program *p) {
     if (!any) return;
     for (unsigned pass = 0; pass < 8; ++pass) {
         TakeSlice *tentative = NULL;
+        TakeReproof *reproved = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (i->typed_list_take_arguments) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
@@ -13062,8 +13072,47 @@ void select_native_list_take_calls(Program *p) {
                     view->slice_plan = SLICE_COPY;
                 }
             }
+            // A caller may have lost its otherwise-native slice plan
+            // solely because a copied local owner was passed through a
+            // previously generic call. Once every taking edge has an
+            // independent producer, re-run the same closed slice proof
+            // with the provisional native argument ABI. This is a
+            // transaction: if any taking signature is later rejected,
+            // restore every instruction before trying the remaining set.
+            bool reprove = tentative == earlier && i->has_scalar_slices && !i->pointers &&
+                           !i->resources && !i->needs_cleanup && !i->has_handlers &&
+                           !i->external_imports && !i->external_variant && !i->exported &&
+                           !i->directives && !i->pin_slots && !i->typed_list_arguments &&
+                           !i->typed_table_arguments && !i->typed_text_arguments &&
+                           !typed_product_result_mask(i) && !i->typed_text_result && !i->typed_list_result;
+            bool legacy = false, taking = false, reproved_this = false;
+            for (Instruction *op = i->first; reprove && op; op = op->next) {
+                if (op->op == VIEW && !op->contract && scalar_list_type(instruction_type(op->imm)) &&
+                    op->slice_plan == SLICE_LEGACY) legacy = true;
+                if (!list_take_edge(op)) continue;
+                taking = true;
+                for (uint64_t bits = op->callee->typed_list_take_arguments; bits; bits &= bits - 1) {
+                    Instruction *origin = private_owner_packet(i, op, op->a + (int)__builtin_ctzll(bits));
+                    if (!origin || origin->op == VIEW) reprove = false;
+                }
+            }
+            if (reprove && taking && legacy) {
+                TakeReproof *plan = allocate(sizeof(*plan));
+                plan->caller = i;
+                for (Instruction *op = i->first; op; op = op->next) {
+                    TakeSaved *saved = allocate(sizeof(*saved));
+                    *saved = (TakeSaved){.next = plan->saved, .op = op, .before = *op};
+                    plan->saved = saved;
+                }
+                if (cell_sources_stable(i, true, p->proof_budget, false, false)) {
+                    plan->next = reproved;
+                    reproved = plan;
+                    reproved_this = true;
+                } else for (TakeSaved *saved = plan->saved; saved; saved = saved->next)
+                    *saved->op = saved->before;
+            }
             Storage *layout = unique_list_result_layout(i);
-            if (tentative != earlier) {
+            if (tentative != earlier || reproved_this) {
                 bool valid = layout != NULL;
                 // Check all selected ranges, including earlier plans,
                 // so a speculative copy cannot strand another span.
@@ -13075,9 +13124,13 @@ void select_native_list_take_calls(Program *p) {
                             (op->slice_plan == SLICE_COPY ? unique_list_result_home(layout, op->dst) :
                              destination.list_home && destination.borrowed_list);
                 }
-                if (!valid)
+                if (!valid) {
                     for (TakeSlice *plan = tentative; plan != earlier; plan = plan->next)
                         plan->callee->compact_visit |= TAKE_BLOCKED;
+                    if (reproved_this)
+                        for (Instruction *op = i->first; op; op = op->next)
+                            if (list_take_edge(op)) op->callee->compact_visit |= TAKE_BLOCKED;
+                }
             }
             if (i->typed_list_take_arguments) {
                 for (uint64_t bits = i->typed_list_take_arguments; bits; bits &= bits - 1)
@@ -13115,6 +13168,17 @@ void select_native_list_take_calls(Program *p) {
             i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = false;
             i->typed_list_arguments = i->typed_list_take_arguments = 0;
             changed = true;
+        }
+        for (TakeReproof *plan = reproved; plan; plan = plan->next) {
+            if (changed) {
+                for (TakeSaved *saved = plan->saved; saved; saved = saved->next) *saved->op = saved->before;
+            } else {
+                for (Instruction *op = plan->caller->first; op; op = op->next)
+                    if (op->slice_plan == SLICE_COPY) {
+                        op->reasons |= 1u << E_MEMORY;
+                        plan->caller->reason_mask |= op->reasons & ~op->handled;
+                    }
+            }
         }
         for (TakeSlice *plan = tentative; plan; plan = plan->next) {
             if (changed) plan->view->slice_plan = SLICE_LEGACY;
