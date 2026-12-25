@@ -1494,6 +1494,44 @@ match lookup(text,1) {ok(n)=>print(n) panic(e)=>print(e)}
         self.assertNotIn(b"<rt_get_view_span>", asm)
         self.assertNotIn(b"<rt_get_view_list>", asm)
 
+    def test_independent_piece_transform_results_use_native_owners(self):
+        self.source("""
+noinline part(int n,int index) {
+    source=str(n)+",abc"
+    parts=source.split(",")
+    return copy(parts[index])
+}
+noinline wide(int n,int index) {
+    source=utf16(str(n)+",𐐨")
+    parts=source.split(utf16(","))
+    return copy(parts[index])
+}
+noinline upper(int n) {
+    source=str(n)+",abc"
+    parts=source.split(",")
+    return parts[-1].upper()
+}
+match part(123,9) {ok(v)=>print(v);panic(p)=>print(p)}
+print(part(123,0),wide(456,1),upper(7))
+print(wide(12,0),part(99,1))
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,"OutOfBounds\n123 𐐨 ABC\n12 abc\n".encode())
+            report=self.command("lower",*flags).stdout
+            for name in (b"part",b"wide",b"upper"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI, whole-text result, statically unique result owner",report)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_split_unique_view_list_header",b"<rt_unique_clone_native_text>",
+                           b"<rt_unique_clone_native_text16>",b"<rt_unique_case_native_byte>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_get_view_list>",b"<rt_get_view_span>",b"<rt_drop_view_list>",
+                           b"<rt_copy_whole_text>",b"<rt_clone>",b"<rt_case>"):
+                self.assertNotIn(helper,asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+
     def test_view_list_escape_and_replacement_preserve_sources(self):
         self.source("""
 noinline piece(int n) {
@@ -1507,9 +1545,11 @@ print(first,second)
 """)
         self.assertEqual(self.command("run").stdout, b"123 456\n")
         asm=self.command("build", "--no-cache", "--asm").stdout
-        self.assertIn(b"<rt_split_view_list", asm)
-        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertIn(b"<rt_split_unique_view_list_header", asm)
+        self.assertIn(b"<rt_unique_clone_native_text>", asm)
+        self.assertNotIn(b"<rt_get_view_list>", asm)
         self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.assertNotIn(b"<rt_clone>", asm)
         self.source("""
 source=str(read_int(stdin))+",x"
 other=str(read_int(stdin))+",y"

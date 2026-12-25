@@ -1213,6 +1213,33 @@ static bool local_piece_join(Instance *i, Instruction *op, const Storage *layout
            op->dst > i->arguments && op->dst < i->slots;
 }
 
+/* A text transform creates a distinct owning header. Requiring native
+ * output therefore does not require native input: the typed kernel can
+ * read any contiguous span, including a still-generic piece view.
+ * In the other direction a native input must have a typed consumer.
+ * Close this one-way constraint after ordinary alias groups and initial
+ * ABI roots are known, in linear graph time. */
+static void propagate_text_transform_layout(Instance *i, TextOrigin *groups) {
+    size_t count=0;
+    for (Instruction *op=i->first;op;op=op->next)
+        if (native_text_transform(i,op)) ++count;
+    if (!count) return;
+    size_t slots=(size_t)i->slots;
+    ArgumentLayout *layouts=allocate(slots*sizeof(*layouts));
+    ArgumentDependency *edges=allocate((count+1)*sizeof(*edges));
+    size_t *queue=allocate(slots*sizeof(*queue)), used=0;
+    for (int j=1;j<i->slots;++j)
+        layouts[j].enabled=groups[j].parent==j && groups[j].whole;
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (!native_text_transform(i,op)) continue;
+        int a=text_origin_root(groups,op->a), b=text_origin_root(groups,op->dst);
+        if (a!=b) require_argument_layout(layouts,edges,++used,(size_t)a,(size_t)b);
+    }
+    propagate_argument_layout_state(layouts,edges,slots,queue,true);
+    for (int j=1;j<i->slots;++j)
+        if (groups[j].parent==j && layouts[j].enabled) groups[j].whole=true;
+}
+
 static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, bool text_views,
                               bool local_views, unsigned char *layout_kinds, bool *literal_spans, bool dynamic_pieces) {
     uint64_t mask = i->typed_text_arguments;
@@ -1246,7 +1273,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
             whole_owner = false;
-        if (native_text_transform(i, op) || native_repeat(i, op)) text_origin_link(groups, op->dst, op->a);
+        if (native_repeat(i, op)) text_origin_link(groups, op->dst, op->a);
         if (whole_binary_text(i, op)) {
             text_origin_link(groups, op->dst, op->a);
             text_origin_link(groups, op->dst, op->b);
@@ -1318,6 +1345,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             aliases[text_origin_root(aliases, op->a)].result = true;
         }
     }
+    propagate_text_transform_layout(i,groups);
     for (int j = 1; j <= i->arguments; ++j)
         if (text_argument_member(groups, j) && !candidate_text_slot(i, j)) return false;
     unsigned char *literal_origins = piece_layout ?

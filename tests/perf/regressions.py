@@ -93,6 +93,17 @@ int64 err panic run(int n) {
 }
 print(run(read_int(stdin)))
 """, f"{sum(3*len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-independent-piece-result": Case("""
+noinline piece(int n) {
+    source=str(n)+",x"
+    parts=source.split(",")
+    return copy(parts[0])
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=piece(i).len()}
+print(total)
+""", f"{sum(len(str(j)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-staged-text-view": Case("""
 noinline work(int i) {
     first=str(i)+"x"

@@ -83,21 +83,29 @@ static inline void require_argument_layout(ArgumentLayout *layouts, ArgumentDepe
     layouts[required].head = edge;
 }
 
-static inline size_t close_argument_layouts(ArgumentLayout *layouts, const ArgumentDependency *edges,
-                                            size_t count, size_t *queue) {
+/* Propagate either selected state through the same directed dependency
+ * graph. Each node is queued at most once. ABI rejection propagates
+ * false; independent native-transform consumers propagate true. */
+static inline size_t propagate_argument_layout_state(ArgumentLayout *layouts, const ArgumentDependency *edges,
+                                                      size_t count, size_t *queue, bool selected) {
     size_t begin = 0, end = 0;
     for (size_t j = 0; j < count; ++j)
-        if (!layouts[j].enabled) queue[end++] = j;
+        if (layouts[j].enabled == selected) queue[end++] = j;
     while (begin < end) {
         ArgumentLayout *layout = layouts + queue[begin++];
         for (size_t e = layout->head; e; e = edges[e].next) {
             size_t j = edges[e].dependent;
-            if (!layouts[j].enabled) continue;
-            layouts[j].enabled = false;
+            if (layouts[j].enabled == selected) continue;
+            layouts[j].enabled = selected;
             queue[end++] = j;
         }
     }
     return end;
+}
+
+static inline size_t close_argument_layouts(ArgumentLayout *layouts, const ArgumentDependency *edges,
+                                            size_t count, size_t *queue) {
+    return propagate_argument_layout_state(layouts,edges,count,queue,false);
 }
 
 #endif

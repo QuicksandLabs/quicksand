@@ -29,15 +29,17 @@ int main(void) {
         for (size_t i = 0; i < N; ++i)
             for (size_t j = 0; j < N; ++j)
                 reach[i][j] |= reach[i][k] && reach[k][j];
-    size_t disabled = close_argument_layouts(layouts, edges, N, queue);
+    bool selected = nondet_bool();
+    size_t closed = selected ? propagate_argument_layout_state(layouts, edges, N, queue, true) :
+                               close_argument_layouts(layouts, edges, N, queue);
     size_t expected = 0;
     for (size_t j = 0; j < N; ++j) {
-        bool enabled = true;
+        bool enabled = !selected;
         for (size_t i = 0; i < N; ++i)
-            if (!available[i] && reach[i][j]) enabled = false;
+            if (available[i] == selected && reach[i][j]) enabled = selected;
         assert(enabled == layouts[j].enabled);
-        expected += !enabled;
+        expected += enabled == selected;
     }
-    assert(disabled == expected);
+    assert(closed == expected);
     return 0;
 }
