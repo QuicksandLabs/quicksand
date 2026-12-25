@@ -186,6 +186,25 @@ Ref collection(Check *s, Node *n, Type expected) {
     Ref result = reference(dst, base.type);
     if (string(base.type)) return immutable_text_view(s, result, base);
     inherit_text_view_origins(&result, base);
+    // For small dynamically bounded fixed arrays on AMD64 use the
+    // ordinary loan analysis for the intermediate span, then fill the
+    // final scalar payload. The extent check precedes every element
+    // read; a larger or smaller range is still an OutOfBounds panic.
+    // The RISC backends already lower this to a direct span-copy loop.
+    if (fixed && fixed->node==n && base.type==fixed->type && base.shape && !known &&
+        s->program->arch==ARCH_AMD64 && !s->program->coverage && !s->program->testing &&
+        fixed->shape<=MAX_ARGS &&
+        2*fixed->shape+5<=(unsigned)(MAX_SLOTS-s->instance->slots)) {
+        require_shape(s,n->token,(Param){.shape=fixed->shape},&result,NULL);
+        int first=slots(s,n->token,(int)fixed->shape);
+        Type item=element(base.type);
+        for (unsigned j=0;j<fixed->shape;++j) {
+            Ref index=constant(s,n->token,I64,j);
+            fallible(s,emit(s,n->token,GET,first+(int)j,result.slot,index.slot,list_info(base.type)),PANIC);
+        }
+        fixed->handled=true;
+        return fixed_storage(s,n->token,reference(first,item),fixed->type,fixed->shape,fixed->policy,ARRAY_VALUES);
+    }
     return result;
 }
 

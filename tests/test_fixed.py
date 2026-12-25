@@ -1183,3 +1183,32 @@ print(x.value.bytes, x.value.text, x.name, xs[0].value.bytes, xs[0].name)
         ]:
             with self.subTest(expression=expression):
                 self.reject(prefix + expression, reason)
+
+
+class FixedRangeStorage(CompilerCase):
+    def test_dynamic_small_fixed_range_copies_without_allocation(self):
+        self.source("""
+noinline read_range(int start,int stop,int n) heap(0, static) {
+    int values[12]=[n,n+1,n+2,n+3,n+4,n+5,n+6,n+7,n+8,n+9,n+10,n+11]
+    int saved[8]=values[start:stop]
+    values[2]=99
+    return saved.sum(),values[2]
+}
+print(read_range(2,10,1))
+match read_range(2,9,1) { ok(v) => print(v) panic(e) => print(e) }
+match read_range(2,11,1) { ok(v) => print(v) panic(e) => print(e) }
+""")
+        expected=b"(52, 99)\nOutOfBounds\nOutOfBounds\n"
+        for target in ("v1","v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run","--target="+target).stdout,expected)
+                lower=self.command("lower","--target="+target).stdout
+                self.assertEqual(lower.count(b"descriptor-free frame"),2)
+                self.assertIn(b"statically selected borrowed scalar snapshot",lower)
+                listing=self.command("build","--asm","--no-cache","--target="+target).stdout
+                self.assertNotIn(b"<rt_view_words>",listing)
+                self.assertNotIn(b"<rt_array>",listing)
+                self.assertNotIn(b"<rt_snapshot_unique_span>",listing)
+                image=(self.work/"main").read_bytes()
+                self.command("build","--target="+target)
+                self.assertEqual((self.work/"main").read_bytes(),image)

@@ -1931,6 +1931,17 @@ int64 total=0
 for i in 1..{loops} {{ total+=scan(i) }}
 print(total)
 """, f"{3*loops*(loops+1)//2+24*loops}\n".encode()),
+        "native-dynamic-fixed-range-copy": Case(f"""
+noinline scan(int n,int start) {{
+    int values[12]=[n,n+1,n+2,n+3,n+4,n+5,n+6,n+7,n+8,n+9,n+10,n+11]
+    int saved[8]=values[start:start+8]
+    values[2]=99
+    return (int64)saved.sum()+values[2]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=scan(i,i%3) }}
+print(total)
+""", f"{4*loops*(loops+1)+8*(3*(loops//3)+(loops%3)*(loops%3+1)//2)+127*loops}\n".encode()),
         "native-fixed-scalar-range-copy": Case(f"""
 noinline scan(int n) {{
     int values[8]=[n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
