@@ -3240,6 +3240,13 @@ int xs[{4096+min(size,65536)}]
 par for i in 0..{4095+min(size,65536)} {{xs[i]=i%17}}
 print(xs[1:4])
 """,b"[1, 2, 3]\n"),
+        "native-parallel-disjoint-read-write": Case(f"""
+a=[i%17 for i in 0..{size+4095}]
+b=[i%11 for i in 0..{size+4095}]
+out=[0 for i in 0..{size+4095}]
+par for i in 0..{size+4095} {{out[i]=a[i]*2+b[i]}}
+print(out[0],out[-1])
+""",f"0 {2*((size+4095)%17)+(size+4095)%11}\n".encode()),
         "parallel-mixed-scalar-array": Case(f"""
 noinline work(int n,int factor) {{
     int64 total=10

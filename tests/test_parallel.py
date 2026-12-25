@@ -351,6 +351,34 @@ par for i in 0..8999 {xs[i]=i+1}
 print(before,xs[:3])
 ""","[0, 0, 0] [1, 2, 3]\n")
 
+    def test_native_parallel_read_captures_and_disjoint_output(self):
+        self.source("""
+a=[i%17 for i in 0..8999]
+b=[i%11 for i in 0..8999]
+out=[0 for i in 0..8999]
+par for i in 0..8999 {out[i]=a[i]*2+b[i]}
+print(out[0],out[1],out[-1],out.sum())
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"0 3 13 188921\n")
+        self.assertIn(b"native disjoint output span",self.command("lower").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_thread_parallel_output_words>",listing)
+        self.assertNotIn(b"<rt_thread_parallel>",listing)
+        source="""
+x=[i%17 for i in 0..8999]
+y=copy(x)
+par for i in 0..8999 {x[i]+=y[i]}
+print(x[1],y[1],x[-1],y[-1])
+"""
+        for text in (source,source.replace("copy(x)","x[:]"),source):
+            self.source(text)
+            explicit=text==source
+            self.assertEqual(self.command("run","--no-cache").stdout,b"2 1 12 6\n")
+            self.assertEqual(self.command("run").stdout,b"2 1 12 6\n")
+            report=self.command("lower").stdout
+            if explicit: self.assertIn(b"native disjoint output span",report)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+
     def test_invalid_headers_and_dependencies(self):
         examples = [
             ("par for i in [1,2,3] { assert i>0 }",

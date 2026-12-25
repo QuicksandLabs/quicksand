@@ -423,7 +423,8 @@ static bool list_preserving_mutation(Instruction *op) {
     Type type = instruction_type(op->imm);
     return scalar_list_type(type) && !path_indices(op) && !op->contract &&
            (op->op == APPEND || op->op == SET || op->op == SORT || op->op == REVERSE ||
-            op->op == EXTEND || op->op == INSERT || op->op == PAR_STORE || op->op == PAR_UNIQUE);
+            op->op == EXTEND || op->op == INSERT || op->op == PAR_STORE || op->op == PAR_UNIQUE ||
+            (op->op == PAR_FOR && (op->imm & LIST)));
 }
 
 static bool packed_list_result_kind(Instance *i, unsigned depth) {
@@ -3940,7 +3941,7 @@ static bool private_stack_span_packet(Instance *fn, PacketUse *uses, Instruction
 static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bool text) {
     bool calls = false;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (borrowed_argument_edge(op) && op->callee->typed_arguments &&
+        if ((borrowed_argument_edge(op) || parallel_output_edge(op)) && op->callee->typed_arguments &&
             ((lists && op->callee->typed_list_arguments) || (text && op->callee->typed_text_spans))) calls = true;
     if (!calls || fn->pointers || fn->resources) return;
     PacketUse *uses = allocate((size_t)fn->slots * sizeof(*uses));
@@ -3955,7 +3956,7 @@ static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bo
             !packet_use_range(uses, fn->slots, op->c, third, op, false)) return;
     }
     for (Instruction *call = fn->first; call; call = call->next) {
-        if (!borrowed_argument_edge(call) || !call->callee->typed_arguments ||
+        if (!(borrowed_argument_edge(call) || parallel_output_edge(call)) || !call->callee->typed_arguments ||
             (!(lists && call->callee->typed_list_arguments) && !(text && call->callee->typed_text_spans))) continue;
         for (int j = 0; j < call_inputs(call); ++j) {
             bool span = text && typed_text_span_argument(call->callee, j);
@@ -4210,7 +4211,13 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         if (parallel_output_edge(op)) {
             mark_list_width(&ranges[op->dst], width);
             layout_root(ranges, op->dst);
-            for (int j = 0; j < call_inputs(op); ++j) pin_layout(ranges, op->a + j, 1, true);
+            for (int j = 0; j < call_inputs(op); ++j) {
+                int slot = op->a + j;
+                if (typed_list_argument(op->callee, j)) {
+                    mark_list_width(&ranges[slot], typed_list_width(op->callee, j));
+                    layout_root(ranges, slot);
+                } else pin_layout(ranges, slot, 1, true);
+            }
             continue;
         }
         if (op->op == PAR_STORE && fn->parallel_output_packet && candidate_list_slot(fn, op->dst)) {
@@ -7316,7 +7323,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, b
                     (op->op == PRINT && !(op->imm & END_PRINT) && scalar_list_type(instruction_type(op->imm))) ||
                     (op->op == COPY && op->cell_read_alias && fn->storage[op->dst].borrowed_list);
         if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
-        if (borrowed_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
+        if ((borrowed_argument_edge(op) || parallel_output_edge(op)) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
             op->a > 0 && op->a < fn->slots && input <= fn->slots - op->a) {
             for (int j = 0; j < input; ++j)
                 if (!typed_list_argument(op->callee, j)) fixed_block_range(groups, fn->slots, op->a + j, 1);
@@ -9494,7 +9501,7 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         if (op->op == STACK_ARGS && fn->storage[op->dst].borrowed_list && op->spreads)
             for (unsigned j = 0; j < stack_count(op->imm) && j < 64; ++j)
                 if (op->spreads & (UINT64_C(1) << j)) packed_loan_use(loans, op->a + (int)j, pc);
-        if ((borrowed_argument_edge(op) && op->callee->typed_arguments) ||
+        if (((borrowed_argument_edge(op) || parallel_output_edge(op)) && op->callee->typed_arguments) ||
             (native_format_words(op) && fn->storage[op->dst].text_home ==
                 (op->imm>>16?TEXT_HOME_STATIC:TEXT_HOME_OWNED)))
             for (int j = 1; j < instruction_input_slots(op); ++j) packed_loan_use(loans, op->a + j, pc);
@@ -13189,9 +13196,14 @@ static uint64_t parallel_output_signature(Instance *i) {
         i->tail_loop || i->profile || i->exported || i->external_variant || i->entry_dispatch ||
         i->thread_entry || typed_outcome_body(i) || !scalar_list_type(i->args[i->arguments - 1]) ||
         parameter_shape(i, i->arguments - 1)) return 0;
-    for (int j = 0; j + 1 < i->arguments; ++j)
-        if (!abi_scalar(i->args[j])) return 0;
-    return UINT64_C(1) << (i->arguments - 1);
+    uint64_t lists = UINT64_C(1) << (i->arguments - 1);
+    for (int j = 0; j + 1 < i->arguments; ++j) {
+        if (abi_scalar(i->args[j])) continue;
+        if (!scalar_list_type(i->args[j]) || parameter_shape(i, j) || f->params[j].copy || f->params[j].reference)
+            return 0;
+        lists |= UINT64_C(1) << j;
+    }
+    return lists;
 }
 
 bool native_parallel_output_candidates(Program *p) {
@@ -13201,6 +13213,27 @@ bool native_parallel_output_candidates(Program *p) {
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == PAR_FOR && (op->imm & LIST) && parallel_output_signature(op->callee)) return true;
     return false;
+}
+
+/* A second read-only list capture must not denote the mutable output.
+ * Close aliases (including any not-yet-materialized slice) by origin,
+ * and reject unknown returned owners rather than assuming disjointness.
+ * Explicit native copies create a separate origin. */
+static bool parallel_output_captures(Instance *i, Instruction *op, const Storage *layout) {
+    uint64_t captures = op->callee->typed_list_arguments & ~(UINT64_C(1) << (op->callee->arguments - 1));
+    if (!captures) return true;
+    TextOrigin *origins = packed_argument_origins(i);
+    if (!origins || !layout) return false;
+    int output = text_origin_root(origins, op->dst);
+    for (; captures; captures &= captures - 1) {
+        int slot = op->a + (int)__builtin_ctzll(captures);
+        if (slot <= 0 || slot >= i->slots || !text_origin_whole(origins, slot)) return false;
+        int root = text_origin_root(origins, slot);
+        if (root == output || origins[root].result ||
+            (!layout[slot].fixed_array &&
+             !(layout[slot].packed && (layout[slot].list_home || layout[slot].slice_home)))) return false;
+    }
+    return true;
 }
 
 void select_native_parallel_outputs(Program *p) {
@@ -13242,8 +13275,8 @@ void select_native_parallel_outputs(Program *p) {
                         inspected = true;
                     }
                     target->compact_visit |= OUTPUT_SEEN;
-                    if (!layout || (!layout[op->dst].fixed_array && !unique_list_result_home(layout, op->dst)))
-                        target->compact_visit |= OUTPUT_BLOCKED;
+                    if (!layout || (!layout[op->dst].fixed_array && !unique_list_result_home(layout, op->dst)) ||
+                        !parallel_output_captures(i, op, layout)) target->compact_visit |= OUTPUT_BLOCKED;
                 }
             }
             if (inspected) {
