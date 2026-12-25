@@ -13739,11 +13739,41 @@ void select_native_thread_spans(Program *p) {
                 }
             }
             if (!inspect) continue;
+            // The earlier escape pass conservatively promoted an array
+            // whose slice crosses a thread boundary. Keep that allocation
+            // for now, but use the native unique packed owner whenever
+            // the closed slice source proof can account for every use.
+            // This proposal is rolled back with its worker ABI.
+            TextOrigin *array_groups = NULL;
+            for (ThreadSpanView *view = views; view; view = view->next) {
+                if (view->caller != i || !i->arrays) continue;
+                if (!array_groups) {
+                    array_groups = allocate((size_t)i->slots * sizeof(*array_groups));
+                    for (int j = 0; j < i->slots; ++j) array_groups[j].parent = j;
+                    for (Instruction *op = i->first; op; op = op->next)
+                        if (cell_source_copy(op)) text_origin_link(array_groups, op->a, op->dst);
+                }
+                int root = text_origin_root(array_groups, view->view->a);
+                for (Instruction *op = i->first; op; op = op->next) {
+                    if (!heap_fixed_scalar(op) || op->native_fixed_owner ||
+                        text_origin_root(array_groups, op->dst) != root) continue;
+                    ThreadRestPlan *plan = allocate(sizeof(*plan));
+                    *plan = (ThreadRestPlan){.next = plans, .pack = op, .original_pack = *op, .caller = i};
+                    plans = plan;
+                    op->native_fixed_owner = true;
+                }
+            }
             if (caller_borrow && !read_packed_arguments(i, NULL))
                 for (Instruction *op = i->first; op; op = op->next)
                     if (op->op == THREAD_START && native_thread_span_packet(op->callee))
                         op->callee->compact_visit |= THREAD_REST_BLOCKED;
             Storage *layout = thread_span_caller_layout(i, p);
+            for (ThreadRestPlan *plan = plans; plan; plan = plan->next)
+                if (plan->caller == i && plan->pack->native_fixed_owner &&
+                    !unique_list_result_home(layout, plan->pack->dst))
+                    for (Instruction *op = i->first; op; op = op->next)
+                        if (op->op == THREAD_START && native_thread_span_packet(op->callee))
+                            op->callee->compact_visit |= THREAD_REST_BLOCKED;
             for (ThreadSpanView *plan = views; plan; plan = plan->next)
                 if (plan->caller == i &&
                     (!(plan->view->slice_plan == SLICE_COPY ? unique_list_result_home(layout, plan->view->dst) :

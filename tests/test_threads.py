@@ -273,6 +273,36 @@ print(join(t))
         self.assertEqual(self.command("run","--no-cache").stdout,b"0\nTooLong\n2\n")
         self.assertNotIn(b"scalar slice span copied into worker workspace",self.command("lower").stdout)
 
+    def test_native_fixed_array_sources_for_thread_slice_packets(self):
+        source="""
+noinline worker(list(int) xs,int i) {return xs[i]}
+int a[3]=[1,2,3]
+t=thread.start(worker,a[:],1)
+a[1]=9
+u=thread.start(worker,a[1:],0)
+a[1]=3
+print(join(u),join(t),a)
+int zeroes[8]
+v=thread.start(worker,zeroes[2:5],2)
+zeroes[4]=11
+print(join(v),zeroes[4])
+"""
+        fallback=source+"\nprint(worker([5],0))"
+        expected=b"9 2 [1, 3, 3]\n0 11\n"
+        for text in (source,fallback,source):
+            self.source(text)
+            rejected=text==fallback
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+(b"5\n" if rejected else b""))
+            self.assertEqual(self.command("run").stdout,expected+(b"5\n" if rejected else b""))
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"scalar slice span copied into worker workspace"),0 if rejected else 3)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if not rejected:
+                self.assertEqual(report.count(b"statically unique scalar owner"),2)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_view_words>",b"<rt_clone>",b"<rt_set_bits>"):
+                    self.assertNotIn(generic,listing)
+
     def test_native_thread_scope_rest_packets_survive_reuse_of_same_launch_site(self):
         self.source("""
 noinline worker(int ...xs) { print(xs.sum()) }
