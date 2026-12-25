@@ -379,6 +379,35 @@ print(x[1],y[1],x[-1],y[-1])
             if explicit: self.assertIn(b"native disjoint output span",report)
             self.assertEqual(report,self.command("lower","--no-cache").stdout)
 
+    def test_native_single_chunk_parallel_writable_snapshot(self):
+        source="""
+int x[4]=[1,2,3,4]
+y=x[:]
+par for i in 0..3 {y[i]+=9}
+print(x,y)
+"""
+        expected=b"[1, 2, 3, 4] [10, 11, 12, 13]\n"
+        for text in (source,source+"\nz=[1,2,3]\nprint(z)",source):
+            self.source(text)
+            suffix=b"[1, 2, 3]\n" if text!=source else b""
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+suffix)
+            self.assertEqual(self.command("run").stdout,expected+suffix)
+            report=self.command("lower").stdout
+            self.assertIn(b"statically selected independent scalar snapshot",report)
+            self.assertIn(b"single chunk on caller, native disjoint output span",report)
+            self.assertNotIn(b"prepare unique output",report)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            listing=self.command("build","--asm","--no-cache").stdout
+            for generic in (b"<rt_parallel_unique>",b"<rt_thread_parallel>",b"<rt_thread_parallel_output_words>",b"<rt_view_words>"):
+                self.assertNotIn(generic,listing)
+        self.source("""
+int x[4]=[1,2,3,4]
+par for i in 1..3 {x[i]+=x[i]}
+print(x)
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 4, 6, 8]\n")
+        self.assertIn(b"single chunk on caller, native disjoint output span",self.command("lower").stdout)
+
     def test_invalid_headers_and_dependencies(self):
         examples = [
             ("par for i in [1,2,3] { assert i>0 }",

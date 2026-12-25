@@ -216,7 +216,10 @@ static const char *instruction(Program *p, Instruction *op) {
         if (op->tail == TAIL_LOOP) return format("tail loop %s", op->callee->function->name->text);
         if (op->tail == TAIL_CALL) return format("tail jump %s%s", op->callee->function->name->text,
                                                op->callee->typed_plain_packet ? ", native word exchange" : "");
-        if (op->callee->function->parallel) return "parallel counted loop, single chunk on caller";
+        if (op->callee->function->parallel)
+            return op->parallel_owner_slot && op->callee->parallel_output_packet ?
+                "parallel counted loop, single chunk on caller, native disjoint output span" :
+                "parallel counted loop, single chunk on caller";
         if (inline_call(op)) return format("inline %s", op->callee->function->name->text);
         if (op->callee->compact_call) {
             bool aggregate = record(op->callee->result) != NULL;

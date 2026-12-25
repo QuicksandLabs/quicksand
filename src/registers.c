@@ -26,6 +26,7 @@
 #include "static_loan_region.h"
 #include "argument_layout.h"
 #include "arguments.h"
+#include "parallel_loop.h"
 #include "product_packet.h"
 #include "layout_components.h"
 #include "text_result.h"
@@ -337,6 +338,12 @@ static bool parallel_read_argument_edge(Instruction *op) {
  * argument graph. A separate closed owner proof selects this edge. */
 static bool parallel_output_edge(Instruction *op) {
     return op->op == PAR_FOR && (op->imm & LIST) && op->callee->parallel_output_packet;
+}
+
+static int parallel_output_owner(Instruction *op) {
+    if (parallel_output_edge(op)) return op->dst;
+    if (direct_argument_edge(op) && op->callee->parallel_output_packet) return op->parallel_owner_slot;
+    return 0;
 }
 
 static bool borrowed_argument_edge(Instruction *op) {
@@ -4089,6 +4096,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         layout_root(ranges, j);
     }
     for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == KEEP_ALIVE && op->parallel_owner_slot) continue;
         Type type = instruction_type(op->imm);
         int nested_store = nested_list_store_operand(op);
         if (nested_store && native_nested_list_home(fn->storage[op->dst])) {
@@ -7232,9 +7240,11 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, b
     }
     bool *mutated = NULL, *shared_payload = NULL;
     for (Instruction *op = fn->first; op; op = op->next)
-        if ((op->op == SET || op->op == REVERSE || op->op == SORT || parallel_output_edge(op)) && op->dst > fn->arguments) {
+        if (op->op == SET || op->op == REVERSE || op->op == SORT || parallel_output_owner(op)) {
+            int owner = parallel_output_owner(op) ? parallel_output_owner(op) : op->dst;
+            if (owner <= fn->arguments) continue;
             if (!mutated) mutated = allocate((size_t)fn->slots);
-            mutated[text_origin_root(groups, op->dst)] = true;
+            mutated[text_origin_root(groups, owner)] = true;
         }
     for (Instruction *op = fn->first; mutated && op; op = op->next) {
         if (!fixed_array_copy(fn, op) || fixed_array_transfer(fn, op)) continue;
@@ -7290,15 +7300,18 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, b
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool origin_definition = fixed_array_origin(fn, op);
         bool drop = op->op == DROP && !op->target && !op->reasons && !op->pins;
-        bool write = ((op->op == SET && op->native) || op->op==REVERSE || op->op==SORT || parallel_output_edge(op)) && !op->contract &&
-                     !path_indices(op) && !op->c && scalar_list_type(instruction_type(op->imm));
-        if (write && shared_payload && shared_payload[text_origin_root(groups, op->dst)]) write = false;
+        int parallel_owner = parallel_output_owner(op);
+        int write_slot = parallel_owner ? parallel_owner : op->dst;
+        bool write = parallel_owner || ((((op->op == SET && op->native) || op->op==REVERSE || op->op==SORT) &&
+                     !op->contract && !path_indices(op) && !op->c) && scalar_list_type(instruction_type(op->imm)));
+        if (write && shared_payload && shared_payload[text_origin_root(groups, write_slot)]) write = false;
+        if (parallel_owner && !write) fixed_block_range(groups, fn->slots, parallel_owner, 1);
         int searched = packed_search_list(op);
         bool packet_borrow = op->op == COPY && ranges[op->dst].list_projection &&
                              fn->storage[op->dst].borrowed_list;
         if (lives) {
             if (origin_definition) fixed_lifetime_define(lives + op->dst, pc);
-            else if (write) fixed_lifetime_use(lives + op->dst, pc);
+            else if (write) fixed_lifetime_use(lives + write_slot, pc);
             fixed_use_range(lives, fn->slots, op->a, input, pc);
             fixed_use_range(lives, fn->slots, op->b, other, pc);
             fixed_use_range(lives, fn->slots, op->c, third, pc);
@@ -8431,7 +8444,8 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
         }
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int changed = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND || row_mutation(op->op) || (op->op == PAR_FOR && (op->imm & LIST))) changed = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND || row_mutation(op->op) || (op->op == PAR_FOR && (op->imm & LIST)) || op->op == PAR_UNIQUE) changed = op->dst;
+        if (parallel_output_owner(op)) changed = parallel_output_owner(op);
         if (op->op == ROW_REMOVE) changed = op->a;
         bool slice_write = changed && snapshot_operand_root(groups, fn->slots, changed) == destination;
         bool source_write = changed && snapshot_operand_root(groups, fn->slots, changed) == source;
@@ -8612,7 +8626,8 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, const bool 
     for (Instruction *op = fn->first; op; previous = op, op = op->next) {
         ++pc;
         int changed = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND || (op->op == PAR_FOR && (op->imm & LIST))) changed = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND || (op->op == PAR_FOR && (op->imm & LIST)) || op->op == PAR_UNIQUE) changed = op->dst;
+        if (parallel_output_owner(op)) changed = parallel_output_owner(op);
         if (op->op == NEW_LIST || op->op == ARRAY_STORAGE) changed = op->dst;
         if (cell_source_copy(op)) {
             if (live[op->dst]) changed = op->dst;
@@ -9489,7 +9504,8 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
             continue;
         }
         int mutated = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND || parallel_output_edge(op)) mutated = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND) mutated = op->dst;
+        if (parallel_output_owner(op)) mutated = parallel_output_owner(op);
         if (mutated && local_packed_owner(fn->storage[mutated])) {
             PackedLoan *loan = &loans[mutated];
             if (loan->alias || !loan->born || loan->end) loans[mutated].blocked = true;
@@ -9515,7 +9531,8 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
         int mutated = packed_mutation_list(op);
-        if (op->op == APPEND || op->op == SET || op->op == EXTEND || parallel_output_edge(op)) mutated = op->dst;
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND) mutated = op->dst;
+        if (parallel_output_owner(op)) mutated = parallel_output_owner(op);
         if (!mutated || !local_packed_owner(fn->storage[mutated])) continue;
         PackedLoan *owner = &loans[mutated];
         if (packed_loan_mutation_conflicts(owner->first_loan, owner->last_loan, pc))
@@ -9627,6 +9644,7 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
         int nested_store = nested_list_store_operand(op);
         if (nested_store && native_nested_list_home(fn->storage[op->dst]) &&
             local_packed_owner(fn->storage[nested_store])) continue;
+        if (parallel_output_owner(op)) continue;
         bool mutation = plain && !op->c && ((op->native && (op->op == APPEND || op->op == SET)) ||
                         packed_mutation_list(op) || parallel_output_edge(op));
         bool extension = packed_extension(op) && dst &&
@@ -13094,6 +13112,7 @@ typedef struct ParallelOutputView {
     Instance *caller;
     Instruction *view;
     bool stack_source;
+    unsigned mode;
 } ParallelOutputView;
 
 /* Prove the derived range is formed once per use interval and is
@@ -13146,15 +13165,26 @@ static void propose_parallel_output_views(Instance *i, Program *p, ParallelOutpu
     for (Instruction *op = i->first; op; op = op->next)
         if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = i->first; op; op = op->next)
-        if (parallel_output_edge(op)) text_origin_mark(groups, op->dst);
+        if (parallel_output_owner(op)) text_origin_mark(groups, parallel_output_owner(op));
     size_t budget = (size_t)p->proof_budget * 16;
     for (Instruction *view = i->first; view; view = view->next) {
         if (view->op != VIEW || view->slice_plan || view->contract || view->native_slice_result ||
             view->native_slice_argument_copy || (view->reasons & (1u << E_MEMORY)) ||
             !scalar_list_type(instruction_type(view->imm)) || view->a <= i->arguments ||
-            !text_origin_marked(groups, view->a)) continue;
+            view->dst <= i->arguments) continue;
         int source = text_origin_root(groups, view->a), destination = text_origin_root(groups, view->dst);
-        if (source == destination || !parallel_local_snapshot_reads(i, groups, view)) continue;
+        if (source == destination) continue;
+        if (text_origin_marked(groups, view->dst)) {
+            // This slice itself is a writable parallel owner. Its
+            // independent list snapshot must be formed before any
+            // parallel store, not by a runtime uniqueness check.
+            ParallelOutputView *plan = allocate(sizeof(*plan));
+            *plan = (ParallelOutputView){*plans, i, view, false, SLICE_COPY};
+            *plans = plan;
+            view->slice_plan = SLICE_COPY;
+            continue;
+        }
+        if (!text_origin_marked(groups, view->a) || !parallel_local_snapshot_reads(i, groups, view)) continue;
         bool stack_source = false;
         if (snapshot_cfg_copy(i, groups, destination, source, view, NULL, &budget)) {
             // A unique inline scalar array's binding may end before
@@ -13181,7 +13211,7 @@ static void propose_parallel_output_views(Instance *i, Program *p, ParallelOutpu
             stack_source = true;
         }
         ParallelOutputView *plan = allocate(sizeof(*plan));
-        *plan = (ParallelOutputView){*plans, i, view, stack_source};
+        *plan = (ParallelOutputView){*plans, i, view, stack_source, SLICE_BORROW};
         *plans = plan;
         view->slice_plan = SLICE_BORROW;
     }
@@ -13189,7 +13219,7 @@ static void propose_parallel_output_views(Instance *i, Program *p, ParallelOutpu
 
 static uint64_t parallel_output_signature(Instance *i) {
     Function *f = i->function;
-    if (!f->parallel || i->typed_arguments || i->arguments != f->count || i->arguments < 3 ||
+    if (!f->parallel || !f->parallel->output || (f->parallel->flags & PAR_REDUCE) || i->typed_arguments || i->arguments != f->count || i->arguments < 3 ||
         i->arguments > MAX_ARGS || i->results != 1 || i->result != VOID ||
         i->resources || i->needs_cleanup || i->pointers || i->directives || i->pin_slots ||
         i->arrays || i->has_handlers || i->recursive || i->compact_call || i->tail_slots ||
@@ -13211,7 +13241,7 @@ bool native_parallel_output_candidates(Program *p) {
         p->contexts || p->cpu_regions || p->has_tasks) return false;
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == PAR_FOR && (op->imm & LIST) && parallel_output_signature(op->callee)) return true;
+            if (((op->op == PAR_FOR && (op->imm & LIST)) || direct_argument_edge(op)) && parallel_output_signature(op->callee)) return true;
     return false;
 }
 
@@ -13224,7 +13254,7 @@ static bool parallel_output_captures(Instance *i, Instruction *op, const Storage
     if (!captures) return true;
     TextOrigin *origins = packed_argument_origins(i);
     if (!origins || !layout) return false;
-    int output = text_origin_root(origins, op->dst);
+    int output = text_origin_root(origins, parallel_output_owner(op));
     for (; captures; captures &= captures - 1) {
         int slot = op->a + (int)__builtin_ctzll(captures);
         if (slot <= 0 || slot >= i->slots || !text_origin_whole(origins, slot)) return false;
@@ -13236,20 +13266,74 @@ static bool parallel_output_captures(Instance *i, Instruction *op, const Storage
     return true;
 }
 
+typedef struct ParallelSingleOutput {
+    struct ParallelSingleOutput *next;
+    Instance *caller;
+    Instruction *call, *preflight;
+    Instruction original;
+} ParallelSingleOutput;
+
+static Instruction *parallel_single_preflight(Instance *fn, Instruction *call) {
+    if (!direct_argument_edge(call) || call->pins || call->resource || inline_call(call) ||
+        !call->callee->function->parallel || call->callee->arguments < 3) return NULL;
+    int slot = call->a + call->callee->arguments - 1;
+    if (slot <= fn->arguments || slot >= fn->slots) return NULL;
+    Instruction *stage = NULL, *preflight = NULL;
+    for (Instruction *op = fn->first; op && op != call; op = op->next) {
+        if (op->op == PAR_UNIQUE) {
+            preflight = op;
+            stage = NULL;
+        } else if (op->op == COPY && op->dst == slot && preflight && op->a == preflight->dst &&
+                   scalar_list_type((Type)op->imm) && !op->target && !op->reasons && !op->pins && !op->resource) {
+            if (stage) return NULL;
+            stage = op;
+        } else if (preflight && op->op != DROP && op->op < KEEP_ALIVE) {
+            preflight = stage = NULL;
+        }
+    }
+    if (!stage || !preflight || preflight->dst <= fn->arguments || preflight->dst >= fn->slots ||
+        preflight->resource || preflight->pins || !scalar_list_type(instruction_type(preflight->imm)) ||
+        instruction_type(preflight->imm) != instruction_type(stage->imm)) return NULL;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op == stage || op == call || op->op == DROP || op->op >= KEEP_ALIVE) continue;
+        if (packet_writes_slot(op->dst, instruction_output_slots(op), slot) ||
+            packet_writes_slot(op->a, instruction_input_slots(op), slot) || op->b == slot || op->c == slot)
+            return NULL;
+    }
+    return preflight;
+}
+
 void select_native_parallel_outputs(Program *p) {
     if (!native_parallel_output_candidates(p)) return;
     enum { OUTPUT_SEEN = 1, OUTPUT_BLOCKED = 2 };
+    ParallelSingleOutput *singles = NULL;
     for (Instance *from = p->instances; from; from = from->next)
         for (Instruction *op = from->first; op; op = op->next) {
-            if (op->op != PAR_FOR || !(op->imm & LIST)) continue;
+            Instruction *preflight = op->op == INVOKE ? parallel_single_preflight(from, op) : NULL;
+            if (!preflight && (op->op != PAR_FOR || !(op->imm & LIST))) continue;
             Instance *i = op->callee;
-            uint64_t output = parallel_output_signature(i);
-            if (!output) continue;
-            i->typed_arguments = i->parallel_word_packet = i->parallel_output_packet = true;
-            i->typed_list_arguments = output;
-            if (!read_packed_arguments(i, NULL)) {
-                i->typed_arguments = i->parallel_word_packet = i->parallel_output_packet = false;
-                i->typed_list_arguments = 0;
+            if (!i->parallel_output_packet) {
+                uint64_t output = parallel_output_signature(i);
+                if (!output) continue;
+                i->typed_arguments = i->parallel_word_packet = i->parallel_output_packet = true;
+                i->typed_list_arguments = output;
+                if (!read_packed_arguments(i, NULL)) {
+                    i->typed_arguments = i->parallel_word_packet = i->parallel_output_packet = false;
+                    i->typed_list_arguments = 0;
+                    continue;
+                }
+            }
+            if (preflight) {
+                ParallelSingleOutput *plan = allocate(sizeof(*plan));
+                *plan = (ParallelSingleOutput){singles, from, op, preflight, *preflight};
+                singles = plan;
+                op->parallel_owner_slot = (uint16_t)preflight->dst;
+                preflight->op = KEEP_ALIVE;
+                preflight->parallel_owner_slot = op->parallel_owner_slot;
+                preflight->a = preflight->dst;
+                preflight->dst = 0;
+                preflight->target = NULL;
+                preflight->reasons = 0;
             }
         }
     for (unsigned pass = 0; pass < 8; ++pass) {
@@ -13264,8 +13348,9 @@ void select_native_parallel_outputs(Program *p) {
                 for (size_t j = 0; j < target_count(op); ++j) {
                     Instance *target = target_at(op, j);
                     if (!target->parallel_output_packet) continue;
-                    if (!parallel_output_edge(op) || op->pins || op->dispatch || op->resource ||
-                        op->dst <= i->arguments || op->dst >= i->slots) {
+                    int owner = parallel_output_owner(op);
+                    if (!owner || op->pins || op->dispatch || op->resource ||
+                        owner <= i->arguments || owner >= i->slots) {
                         target->compact_visit |= OUTPUT_BLOCKED;
                         continue;
                     }
@@ -13275,21 +13360,26 @@ void select_native_parallel_outputs(Program *p) {
                         inspected = true;
                     }
                     target->compact_visit |= OUTPUT_SEEN;
-                    if (!layout || (!layout[op->dst].fixed_array && !unique_list_result_home(layout, op->dst)) ||
-                        !parallel_output_captures(i, op, layout)) target->compact_visit |= OUTPUT_BLOCKED;
+                    bool valid = layout && (layout[owner].fixed_array || unique_list_result_home(layout, owner)) &&
+                                 parallel_output_captures(i, op, layout);
+                    if (valid && op->op == INVOKE) {
+                        int stage = op->a + target->arguments - 1;
+                        valid = layout[stage].packed && layout[stage].borrowed_list && !layout[stage].slice_home;
+                    }
+                    if (!valid) target->compact_visit |= OUTPUT_BLOCKED;
                 }
             }
             if (inspected) {
                 for (ParallelOutputView *plan = views; plan; plan = plan->next) {
                     if (plan->caller != i) continue;
                     Instruction *view = plan->view;
-                    if (layout && layout[view->dst].packed && layout[view->dst].borrowed_list &&
-                        !layout[view->dst].slice_home &&
-                        (layout[view->a].fixed_array || (!plan->stack_source &&
-                         (unique_list_result_home(layout, view->a) ||
-                          (layout[view->a].packed && layout[view->a].borrowed_list))))) continue;
+                    bool valid = layout && (plan->mode == SLICE_COPY ? unique_list_result_home(layout, view->dst) :
+                            (layout[view->dst].packed && layout[view->dst].borrowed_list && !layout[view->dst].slice_home));
+                    if (valid && (layout[view->a].fixed_array || (!plan->stack_source &&
+                        (unique_list_result_home(layout, view->a) ||
+                         (layout[view->a].packed && layout[view->a].borrowed_list))))) continue;
                     for (Instruction *op = i->first; op; op = op->next)
-                        if (parallel_output_edge(op)) op->callee->compact_visit |= OUTPUT_BLOCKED;
+                        if (parallel_output_owner(op)) op->callee->compact_visit |= OUTPUT_BLOCKED;
                 }
                 reset_argument_storage(i);
             }
@@ -13302,10 +13392,31 @@ void select_native_parallel_outputs(Program *p) {
             i->typed_list_arguments = 0;
             changed = true;
         }
-        if (changed)
-            for (ParallelOutputView *plan = views; plan; plan = plan->next)
-                plan->view->slice_plan = SLICE_LEGACY;
-        if (!changed) return;
+        for (ParallelSingleOutput *plan = singles; plan; plan = plan->next)
+            if (plan->call->parallel_owner_slot && !plan->call->callee->parallel_output_packet) {
+                plan->call->parallel_owner_slot = 0;
+                *plan->preflight = plan->original;
+            }
+        for (ParallelOutputView *plan = views; plan; plan = plan->next) {
+            if (changed) plan->view->slice_plan = SLICE_LEGACY;
+            else if (plan->mode == SLICE_COPY) {
+                plan->view->reasons |= 1u << E_MEMORY;
+                plan->caller->reason_mask |= plan->view->reasons & ~plan->view->handled;
+            }
+        }
+        if (!changed) {
+            // The preflight was only a temporary proof marker during
+            // storage planning. The unique native owner needs no
+            // executable uniqueness operation, nor a marker after flow.
+            for (ParallelSingleOutput *plan = singles; plan; plan = plan->next) {
+                if (!plan->call->parallel_owner_slot) continue;
+                Instruction **link = &plan->caller->first;
+                while (*link && *link != plan->preflight) link = &(*link)->next;
+                if (!*link) fatal("lost native single-chunk preflight");
+                *link = plan->preflight->next;
+            }
+            return;
+        }
     }
 }
 

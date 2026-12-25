@@ -1290,6 +1290,7 @@ static void instance_key(Program *p, Instance *i) {
             hash_bytes(&h, &op->callee->stack_bound, sizeof(op->callee->stack_bound));
         if (op->op == THREAD_START && native_thread_span_packet(op->callee))
             hash_string(&h, p->typed_thread_results ? "native-typed-thread-span-launch" : "native-thread-span-launch");
+        if (op->parallel_owner_slot) hash_bytes(&h, &op->parallel_owner_slot, sizeof(op->parallel_owner_slot));
         if (op->op == PAR_FOR && op->callee->parallel_word_packet)
             hash_string(&h, op->callee->parallel_output_packet ? "native-parallel-output-call" : "native-parallel-word-call");
         hash_bytes(&h, &index, sizeof(index));

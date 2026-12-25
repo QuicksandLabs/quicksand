@@ -3247,6 +3247,17 @@ out=[0 for i in 0..{size+4095}]
 par for i in 0..{size+4095} {{out[i]=a[i]*2+b[i]}}
 print(out[0],out[-1])
 """,f"0 {2*((size+4095)%17)+(size+4095)%11}\n".encode()),
+        "native-single-chunk-snapshot-output": Case(f"""
+noinline work(int i) {{
+    int xs[4]=[i,i+1,i+2,i+3]
+    y=xs[:]
+    par for j in 0..3 {{y[j]+=3}}
+    return y.sum()+xs[0]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=work(i) }}
+print(total)
+""",f"{5*loops*(loops+1)//2+18*loops}\n".encode()),
         "parallel-mixed-scalar-array": Case(f"""
 noinline work(int n,int factor) {{
     int64 total=10
