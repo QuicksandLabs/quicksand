@@ -5164,6 +5164,49 @@ static void typed_register_homes(Encoder *e, Instance *i) {
     }
 }
 
+// RDX/RCX carry the input and the result pointer/count. Only caller
+// scratch registers are used. The existing guard retains the declared
+// bound, but no frame or result-buffer address needs to be materialized.
+static void constant_span_leaf(Encoder *e, ConstantSpanLeaf plan, unsigned budget) {
+    if (!e->function->static_stack) leaf_guard(e, budget);
+    if (plan.sliced) {
+        if (!plan.lo) plan.flags |= OMIT_START;
+        if (plan.flags & OMIT_START) {
+            if (!(plan.flags & OMIT_END)) {
+                load_constant(e, AX, plan.hi);
+                encode(e, 0x48, 0x39, 0xc8);       // cmp rax, rcx
+                encode(e, 0x48, 0x0f, 0x47, 0xc1); // cmova rax, rcx
+                move_scalar(e, CX, AX, false);
+            }
+        } else {
+            load_constant(e, AX, plan.lo);
+            encode(e, 0x48, 0x39, 0xc8);
+            encode(e, 0x48, 0x0f, 0x47, 0xc1);
+            if (plan.flags & OMIT_END) {
+                encode(e, 0x48, 0x29, 0xc1); // sub rcx, rax
+                Label *empty = allocate(sizeof(Label));
+                branch(e, 0x84, empty);
+                encode(e, 0x48, 0x8d, 0x14, (__builtin_ctz(plan.width) << 6) | 2);
+                mark(e, empty);
+            } else {
+                load_constant(e, SI, plan.hi);
+                encode(e, 0x48, 0x39, 0xce);
+                encode(e, 0x48, 0x0f, 0x47, 0xf1);
+                encode(e, 0x48, 0x29, 0xc6); // sub rsi, rax
+                Label *empty = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
+                branch(e, 0x86, empty);
+                encode(e, 0x48, 0x8d, 0x14, (__builtin_ctz(plan.width) << 6) | 2);
+                move_scalar(e, CX, SI, false);
+                branch(e, 0, done);
+                mark(e, empty);
+                load_constant(e, CX, 0);
+                mark(e, done);
+            }
+        }
+    }
+    encode(e, 0x8b, 0x07, 0xc3); // mov eax,[rdi]; ret
+}
+
 static void function(Encoder *e, Instance *i) {
     e->function = i;
     e->encoding = i->function->optimize_size ? ENCODE_SHORT : 0;
@@ -5182,6 +5225,11 @@ static void function(Encoder *e, Instance *i) {
         .depth_reason = f->reason_mask & (1u << E_DEEP) ? E_DEEP : P_DEPTH
     };
     if (budget > MAX_STACK) error(f->name, "frame exceeds native stack budget");
+    ConstantSpanLeaf span;
+    if (e->frame_mode == LEAF_SPILLS && constant_span_leaf_plan(i, &span)) {
+        constant_span_leaf(e, span, budget);
+        return;
+    }
     Label *done = leaf ? NULL : allocate(sizeof(Label));
     e->leave = allocate(sizeof(Label));
     e->status_leave = NULL;

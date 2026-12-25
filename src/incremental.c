@@ -1,3 +1,4 @@
+#include "native_slice_inline.h"
 #include "task_layout.h"
 #include "incremental.h"
 #include "native_ops.h"
@@ -1116,6 +1117,7 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->static_stack) hash_string(&h, "closed-static-stack-unaccounted-native");
     if (i->typed_register_result) hash_string(&h, "typed-register-result-forward");
     if (i->typed_register_span_result) hash_string(&h, "typed-register-span-result");
+    if (constant_span_leaf_plan(native_body(i), NULL)) hash_string(&h, "register-only-constant-span-leaf");
     if (i->native_frame_register_result) hash_string(&h, "native-frame-register-result");
     Instance *reason_body=native_body(i);
     for (int j = 1; j < reason_body->slots; ++j) if (reason_body->storage[j].raw_handle) {

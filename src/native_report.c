@@ -246,7 +246,9 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_register_span_result ? ", register span result" :
                           op->callee->typed_register_result ? ", register scalar result" : "",
                           op->callee->typed_register_arguments == 1 ? ", 1-word register arguments" :
-                          op->callee->typed_register_arguments == 2 ? ", 2-word register arguments" : "",
+                          op->callee->typed_register_arguments == 2 ?
+                              (constant_span_leaf_plan(native_body(op->callee), NULL) ?
+                                  ", 2-word register arguments, register-only constant span leaf" : ", 2-word register arguments") : "",
                           (op->callee->typed_text_unique_result || op->callee->typed_list_unique_result) ? ", statically unique result owner" : "",
                           op->callee->typed_plain_packet && !op->callee->typed_register_result ? ", native word result packet" : "");
         }

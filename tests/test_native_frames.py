@@ -44,6 +44,72 @@ static int call_{name}(State *s, Value *out, Value *args) {{
                 declarations.append(f"extern int {name}(State *, Value *, Value *);\n#define call_{name} {name}")
         return "\n".join(declarations)
 
+    def test_register_only_constant_span_leaf_exact_pointer_count_abi(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        modes=(("identity","int8","[:]"),("prefix","int16","[:3]"),
+               ("suffix","int64","[2:]"),("middle","int","[1:4]"),
+               ("empty","uint16","[9:2]"))
+        source="\n".join(f"noinline {name}({ty} ...xs) {{ return xs{bounds} }}" for name,ty,bounds in modes)+"\n"
+        source+="\n".join(f"print({name}(),{name}(0,1,2,3,4,5,6,7))" for name,_,_ in modes)+"\n"
+        self.source(source)
+        lowering=self.command("lower").stdout
+        self.assertEqual(lowering.count(b"register-only constant span leaf"),10)
+        names=[name for name,_,_ in modes]
+        entries={}
+        for name in names:
+            body=self.leaf(name)
+            self.assertNotRegex(body,r"\b(?:push|pop)\b")
+            self.assertNotIn("[rsp",body)
+            self.assertNotIn("[rbx",body)
+            entries[name]=int(body.split()[0],16)
+        self.native_entries(entries)
+        (self.work / "call_span.S").write_text("""
+.text
+.globl call_span
+.type call_span,@function
+call_span:
+    push %rbx
+    mov %rcx,%rbx
+    mov %rdx,%rcx
+    mov %rsi,%rdx
+    xor %esi,%esi
+    call *%r8
+    mov %rdx,(%rbx)
+    mov %rcx,8(%rbx)
+    pop %rbx
+    ret
+.section .note.GNU-stack,"",@progbits
+""")
+        declarations="\n".join(f"extern void {name}(void);" for name in names)
+        (self.work / "span.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+typedef struct { unsigned char *data; uint64_t length; } Span;
+extern unsigned call_span(State *, void *, uint64_t, Span *, void (*)(void));
+""" + declarations + """
+static unsigned minimum(unsigned a,unsigned b) { return a < b ? a : b; }
+int main(void) {
+    _Alignas(8) unsigned char data[8*8]={0};
+    void (*entries[])(void)={identity,prefix,suffix,middle,empty};
+    unsigned starts[]={0,0,2,1,9}, ends[]={8,3,8,4,2}, widths[]={1,2,8,4,2};
+    for (unsigned f=0; f<5; ++f) for (unsigned n=0; n<=8; ++n) {
+        State state={.stack_limit=MAX_STACK};
+        Span out={0};
+        unsigned first=minimum(starts[f],n), end=minimum(ends[f],n);
+        unsigned count=end > first ? end-first : 0;
+        assert(call_span(&state,data,n,&out,entries[f])==OK);
+        assert(out.length==count && out.data==data+(count?first*widths[f]:0));
+        assert(!state.stack && !state.heap && !state.problem);
+    }
+    return 0;
+}
+""")
+        subprocess.run(["cc","-std=c17","-O2","-Wall","-Wextra","-Werror",
+                        "-I",ROOT/"src","-I",ROOT/"runtime","code.S","call_span.S","span.c","-o","span"],
+                        cwd=self.work,check=True,timeout=15)
+        subprocess.run([self.work/"span"],check=True,timeout=5)
+
     def test_native_stack_guards_and_tail_failures(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")
