@@ -162,6 +162,15 @@ typedef int (*Entry)(State *, Value *, Value *);
 typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
 typedef void (*TaskResultTransfer)(void *, uint64_t *);
 typedef struct { WordEntry entry; TaskResultTransfer transfer; } ThreadResultEntry;
+typedef struct {
+    uintptr_t entry;
+    const NativeDiagnosticPlan *plan;
+    TaskResultTransfer transfer;
+} NativeHeaderResultEntry;
+_Static_assert(sizeof(NativeHeaderResultEntry)==3*WHOLE_SLOT_SIZE &&
+               NATIVE_HEADER_ENTRY_BYTES%16==0 && NATIVE_HEADER_ENTRY_BYTES>=sizeof(NativeHeaderResultEntry),
+               "native header result launch descriptor");
+
 typedef union { Entry value; WordEntry word; const ThreadResultEntry *typed; } ThreadEntry;
 _Static_assert(sizeof(ThreadResultEntry) == THREAD_RESULT_ENTRY_BYTES, "typed thread entry descriptor");
 typedef int (*RawThreadJoin)(State *, void *, uint64_t *);
@@ -556,6 +565,13 @@ int rt_task_spawn_owned_text_raw(State *, uint64_t *, const uint64_t *, WordEntr
 int rt_task_await_unique_text_raw(State *, unsigned char **, uint64_t *);
 void rt_task_transfer_unique_text(void *, uint64_t *) __attribute__((visibility("hidden")));
 void rt_thread_transfer_unique_list(void *, uint64_t *) __attribute__((visibility("hidden")));
+void rt_transfer_owned_header_result(void *,uint64_t *);
+void rt_transfer_header_result_pattern(void *,uint64_t *,unsigned);
+#define QS_HEADER_RESULT_DECLARE(N) void rt_transfer_header_result_except_##N(void *,uint64_t *);
+#include "native_header_result_indices.h"
+QS_NATIVE_HEADER_RESULT_INDICES(QS_HEADER_RESULT_DECLARE)
+#undef QS_HEADER_RESULT_DECLARE
+
 int rt_scheduler_open_typed_drops(State *, Duty *, uint64_t, unsigned);
 int rt_scheduler_close_typed_drops(State *, Duty *);
 int rt_scheduler_open_native_outcomes(State *, Duty *, uint64_t, unsigned, unsigned char *, unsigned);
@@ -576,6 +592,7 @@ void rt_native_outcome_take_header_list(State *, PackedList *, unsigned);
 void rt_native_outcome_take_header_list_except(State *, PackedList *, unsigned, unsigned);
 int rt_task_spawn_native_owned_text_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_spawn_native_owned_list_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
+int rt_task_spawn_native_header_outcome_raw(State *,uint64_t *,const uint64_t *,const NativeHeaderResultEntry *,unsigned);
 int rt_task_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_await_native_outcome_raw(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *, unsigned);
 int rt_task_spawn_typed_mixed_raw(State *, uint64_t *, Value *, Entry, unsigned);

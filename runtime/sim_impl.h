@@ -440,7 +440,7 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
     if (typed) {
         if (!words || (results != 1
 #ifdef QS_SIM_NATIVE_OUTCOMES
-            && !(outcome && outcome->success_drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST && results == 2)
+            && !(outcome && (outcome->success_type & LIST) && results == 2)
 #endif
             ) || !entry.typed || !entry.typed->entry || !entry.typed->transfer)
             return failure(s, E_DENIED);
@@ -545,6 +545,13 @@ int rt_sim_spawn_native_owned_list_outcome_raw(State *s, uint64_t *handle, const
         return failure(s, E_DENIED);
     ThreadResultEntry result = {(WordEntry)entry->entry, rt_thread_transfer_unique_list};
     return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, layout, stack, true, true, false, entry->plan);
+}
+int rt_sim_spawn_native_header_outcome_raw(State *s,uint64_t *handle,const uint64_t *args,
+                                            const NativeHeaderResultEntry *entry,unsigned layout,unsigned stack) {
+    if (!entry || !entry->entry || !entry->plan || !entry->transfer || !native_header_success(entry->plan) ||
+        entry->plan->register_result || task_result_count(layout,true)!=2) return failure(s,E_DENIED);
+    ThreadResultEntry result={(WordEntry)entry->entry,entry->transfer};
+    return sim_spawn(s,handle,args,(SimEntry){.typed=&result},layout,stack,true,true,false,entry->plan);
 }
 #endif
 
@@ -727,6 +734,18 @@ int rt_sim_thread_start_native_owned_list_outcome_words(State *s, uint64_t *hand
     ThreadResultEntry result = {(WordEntry)entry->entry, rt_thread_transfer_unique_list};
     return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, (unsigned)layout & ~TASK_WORDS,
                      (unsigned)limit, true, true, true, entry->plan);
+}
+
+int rt_sim_thread_start_native_header_outcome_words(State *s,uint64_t *handle,const uint64_t *args,
+                                                     const NativeHeaderResultEntry *entry,uint64_t layout,
+                                                     const ThreadOptions *options) {
+    uint64_t limit=sim_thread_limit(s,layout,options);
+    if (!limit) return (int)s->tag;
+    if (!entry || !entry->entry || !entry->plan || !entry->transfer || !native_header_success(entry->plan) ||
+        entry->plan->register_result || task_result_count((unsigned)layout & ~TASK_WORDS,true)!=2) return failure(s,E_DENIED);
+    ThreadResultEntry result={(WordEntry)entry->entry,entry->transfer};
+    return sim_spawn(s,handle,args,(SimEntry){.typed=&result},(unsigned)layout & ~TASK_WORDS,
+                     (unsigned)limit,true,true,true,entry->plan);
 }
 
 int rt_sim_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,

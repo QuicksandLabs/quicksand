@@ -374,7 +374,7 @@ int rt_thread_start_native_outcome_words(State *s, uint64_t *handle, const uint6
 }
 
 static inline __attribute__((always_inline)) int join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,
-                                         const NativeDiagnosticTarget *target, bool managed) {
+                                         const NativeDiagnosticTarget *target, bool managed, bool header_result) {
     Worker *w = (Worker *)(uintptr_t)*handle;
     wait_thread(w);
     State *child = &w->local;
@@ -382,9 +382,17 @@ static inline __attribute__((always_inline)) int join_native_outcome_words(State
     bool complete = __atomic_load_n(&w->complete, __ATOMIC_ACQUIRE);
     bool panicked = !complete || child->tag == PANIC;
     bool adopted = !panicked && adopt_heap(s, child);
-    TaskResultTransfer transfer = managed ? native_worker_transfer(worker_plan(w)) : NULL;
+    const NativeDiagnosticPlan *plan=worker_plan(w);
+    bool header=header_result && native_header_success(plan);
+    TaskResultTransfer transfer=managed && !header ? native_worker_transfer(plan) : NULL;
     uint64_t *words = worker_word_values(w, true) + worker_arguments(w);
-    if (transfer) transfer(adopted && !child->tag ? out : NULL, words);
+    void *destination=adopted && !child->tag ? out : NULL;
+    if (header) {
+        unsigned kind=plan->success_drop_kind;
+        if (kind==NATIVE_DIAGNOSTIC_DROP_LIST) rt_thread_transfer_unique_list(destination,words);
+        else if (kind==NATIVE_DIAGNOSTIC_DROP_HEADER_LIST) rt_transfer_owned_header_result(destination,words);
+        else rt_transfer_header_result_pattern(destination,words,kind-NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE);
+    } else if (transfer) transfer(destination,words);
     if (adopted && child->tag) {
         if (copy_native_reason(&child->reason, target ? target->primary : NULL, target ? target->primary_bytes : 0) &&
             copy_native_reason(&child->secondary.reason, target ? target->secondary : NULL, target ? target->secondary_bytes : 0)) {
@@ -399,7 +407,7 @@ static inline __attribute__((always_inline)) int join_native_outcome_words(State
             status = 0;
         } else status = E_DENIED;
     } else if (adopted) {
-        if (out && !transfer) for (unsigned j = 0; j < w->results; ++j) out[j] = words[j];
+        if (out && !transfer && !header) for (unsigned j = 0; j < w->results; ++j) out[j] = words[j];
         status = 0;
     } else if (!panicked) status = E_MEMORY;
     release_reason_payload(&child->reason);
@@ -412,12 +420,17 @@ static inline __attribute__((always_inline)) int join_native_outcome_words(State
 
 int rt_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,
                                        const NativeDiagnosticTarget *target) {
-    return join_native_outcome_words(s, out, handle, target, false);
+    return join_native_outcome_words(s, out, handle, target, false,false);
 }
 
 int rt_thread_join_native_managed_outcome_words(State *s, uint64_t *out, uint64_t *handle,
                                                const NativeDiagnosticTarget *target) {
-    return join_native_outcome_words(s, out, handle, target, true);
+    return join_native_outcome_words(s, out, handle, target, true,false);
+}
+
+int rt_thread_join_native_header_outcome_words(State *s,uint64_t *out,uint64_t *handle,
+                                                const NativeDiagnosticTarget *target) {
+    return join_native_outcome_words(s,out,handle,target,true,true);
 }
 
 static inline __attribute__((always_inline)) int collect(State *s, Worker *w, void *out, bool words, bool typed) {

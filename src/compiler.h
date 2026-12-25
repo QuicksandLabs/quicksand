@@ -847,12 +847,14 @@ struct Instance {
     uint64_t tail_text_cells; /* component-wide typed exchange owner cells */
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
+    uint64_t typed_header_arguments;
     uint64_t typed_list_take_arguments; /* static transfer of a private native list home */
     uint64_t typed_text_take_arguments; /* private header owners moved after frame entry */
     uint64_t outcome_text_borrow_arguments; /* caller owners proved live through local catches */
     bool *outcome_call_owned_text_slots;
     uint64_t outcome_list_take_arguments; /* statically taken scalar-list failure fields */
     bool outcome_list_result; /* closed native owning scalar-list success with typed failures */
+    uint8_t outcome_header_result; /* static, owning or fixed-literal native header success */
     uint8_t *outcome_call_owned_list_slots;
     bool *outcome_list_borrow_slots;
     int *outcome_local_list_anchors, *outcome_list_borrow_anchors;
@@ -869,7 +871,7 @@ struct Instance {
     bool *worker_owned_text_slots, *worker_borrowed_text_slots;
     bool worker_text_return, worker_return_prior_arguments;
     uint8_t *outcome_text_slots, *outcome_list_slots, *outcome_header_slots;
-    bool *row_header_borrows;
+    bool *row_header_borrows, *header_argument_slots;
     bool *native_reason_span_slots, *native_unique_text_slots;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, nested_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
@@ -898,11 +900,11 @@ static inline bool native_thread_list_result(const Instance *i) {
 
 static inline bool native_worker_list_result(const Instance *i) {
     return (i->task_word_packet || i->thread_word_packet) &&
-           (i->outcome_list_result || (i->typed_list_result && i->typed_list_unique_result));
+           (i->outcome_list_result || i->outcome_header_result || (i->typed_list_result && i->typed_list_unique_result));
 }
 
 static inline bool native_thread_owned_result(const Instance *i) {
-    return i->typed_text_unique_result || native_thread_list_result(i);
+    return i->typed_text_unique_result || native_thread_list_result(i) || (i->thread_word_packet && i->outcome_header_result);
 }
 
 static inline unsigned worker_packet_results(const Instance *i) {
@@ -977,7 +979,7 @@ static inline bool typed_result_packet(const Instance *i) {
 }
 
 static inline uint64_t typed_pair_arguments(Instance *i) {
-    return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments | i->typed_list_take_arguments, i->typed_text_spans);
+    return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments | i->typed_list_take_arguments, i->typed_text_spans) | i->typed_header_arguments;
 }
 
 static inline bool native_thread_span_packet(const Instance *i) {
@@ -990,6 +992,10 @@ static inline uint64_t thread_launch_pair_arguments(Instance *i) {
 
 static inline size_t thread_packet_words(Instance *i) {
     return typed_argument_packet_word(thread_launch_pair_arguments(i), (size_t)i->arguments);
+}
+
+static inline bool typed_header_argument(Instance *i,int index) {
+    return i->typed_arguments && (unsigned)index<64 && (i->typed_header_arguments & (UINT64_C(1)<<index));
 }
 
 static inline bool typed_list_argument(Instance *i, int index) {

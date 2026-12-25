@@ -2801,8 +2801,10 @@ static void unique_header_lists(State *s) {
         assert(mixed.allocation==held_mixed && mixed.length==length && s->heap==live);
         rt_catch(s,NULL);
         *heap_limit(s)=prior;
-        rt_move_header_list_except(&destination,&mixed,1);
-        assert(!mixed.allocation && !mixed.length && destination.length==length);
+        uint64_t packet[]={(uintptr_t)mixed.allocation,mixed.length};
+        mixed=(PackedList){0};
+        rt_transfer_header_result_except_1(&destination,packet);
+        assert(!packet[0] && !packet[1] && !mixed.allocation && !mixed.length && destination.length==length);
         if (length>1) {
             memcpy(&cell,destination.allocation->data+sizeof(cell),sizeof(cell));
             assert(cell==(unsigned char *)&fixed);
@@ -2812,8 +2814,10 @@ static void unique_header_lists(State *s) {
             assert(whole_text_length(joined)==15 && !memcmp(whole_text_chars(joined),"[own, abc, own]",15));
             rt_drop_unique_whole_text(&joined);
         }
-        rt_drop_header_list_except(&destination,1);
-        assert(s->heap==baseline);
+        packet[0]=(uintptr_t)destination.allocation; packet[1]=destination.length;
+        destination=(PackedList){0};
+        rt_transfer_header_result_except_1(NULL,packet);
+        assert(!packet[0] && !packet[1] && s->heap==baseline);
     }
 
     PackedList updated = {0};

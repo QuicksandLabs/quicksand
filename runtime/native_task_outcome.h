@@ -18,6 +18,13 @@ static inline size_t task_native_bytes(const NativeDiagnosticPlan *plan) {
                   4 * diagnostic_stride(plan->scope_bytes) : 0;
 }
 
+static inline bool native_header_success(const NativeDiagnosticPlan *plan) {
+    unsigned kind=plan->success_drop_kind;
+    return list_depth(plan->success_type)==1 && string(element(plan->success_type)) && !text_view_type(element(plan->success_type)) && (kind==NATIVE_DIAGNOSTIC_DROP_LIST ||
+        kind==NATIVE_DIAGNOSTIC_DROP_HEADER_LIST ||
+        (kind>=NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE && kind<NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_END));
+}
+
 static inline TaskResultTransfer native_worker_transfer(const NativeDiagnosticPlan *plan) {
     if (!plan) return NULL;
     switch (plan->success_drop_kind) {

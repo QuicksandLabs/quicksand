@@ -201,6 +201,20 @@ static unsigned runtime_closure(const RuntimeImage *image, const Encoder *e, con
     return count;
 }
 
+#include "native_header_result_indices.h"
+#define HEADER_RESULT_ID(N) rt_transfer_header_result_except_##N,
+static const unsigned header_result_transfers[]={QS_NATIVE_HEADER_RESULT_INDICES(HEADER_RESULT_ID)};
+#undef HEADER_RESULT_ID
+
+static unsigned native_header_result_transfer(const Instance *i) {
+    unsigned mode=i->outcome_header_result;
+    if (mode==OUTCOME_TEXT_STATIC) return rt_thread_transfer_unique_list;
+    if (mode==OUTCOME_TEXT_OWNED) return rt_transfer_owned_header_result;
+    if (mode>=HEADER_PATTERN_BASE && mode-HEADER_PATTERN_BASE<sizeof(header_result_transfers)/sizeof(*header_result_transfers))
+        return header_result_transfers[mode-HEADER_PATTERN_BASE];
+    fatal("invalid native header success cleanup layout");
+}
+
 static unsigned native_outcome_release_helper(Program *p, bool native_only) {
     if (p->has_native_owned_row_outcomes)
         return native_only ? rt_release_reason_header_rows_native_only : rt_release_reason_owned_header_rows_native;
@@ -1574,7 +1588,8 @@ static Label *native_cleanup_thunk(Encoder *e, Instruction *op) {
         fatal("invalid native cleanup argument layout");
     unsigned delta = r->diagnostic_offset - source;
     unsigned helper = r->record->worker ? (sim_threads(e->function) ?
-        rt_sim_thread_join_native_outcome_words : native_thread_owned_result(r->record->worker) ?
+        rt_sim_thread_join_native_outcome_words : r->record->worker->outcome_header_result ?
+        rt_thread_join_native_header_outcome_words : native_thread_owned_result(r->record->worker) ?
         rt_thread_join_native_managed_outcome_words : rt_thread_join_native_outcome_words) : 0;
     for (NativeCleanupThunk *thunk = e->cleanup_thunks; thunk; thunk = thunk->next)
         if (thunk->entry == r->cleanup && thunk->delta == delta && thunk->stride == r->diagnostic_stride && thunk->helper == helper)
@@ -1774,8 +1789,10 @@ static void typed_task_await(Encoder *e, Instruction *op) {
     bool owned = op->callee->typed_text_unique_result || native_worker_list_result(op->callee);
     if (owned && op->dst) {
         Storage home = i->storage[op->dst];
-        if (!home.unique_owner || (native_worker_list_result(op->callee) ?
-            (!home.list_home || home.borrowed_list || home.slice_home) : home.text_home != TEXT_HOME_OWNED))
+        if (op->callee->outcome_header_result ?
+            (!home.header_list_home || home.header_list_alias) :
+            (!home.unique_owner || (native_worker_list_result(op->callee) ?
+             (!home.list_home || home.borrowed_list || home.slice_home) : home.text_home != TEXT_HOME_OWNED)))
             fatal("invalid native managed worker result");
         address(e, SI, op->dst);
     } else if (results && !owned) frame_access(e, 0x8d, SI, i->diagnostic_offset);
@@ -1783,6 +1800,7 @@ static void typed_task_await(Encoder *e, Instruction *op) {
     address(e, DX, op->a);
     if (op->op == THREAD_JOIN) {
         invoke_helper(e, op, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words :
+                      op->callee->outcome_header_result ? rt_thread_join_native_header_outcome_words :
                       owned ? rt_thread_join_native_managed_outcome_words : rt_thread_join_native_outcome_words);
     } else {
         load_constant(e, 8, results);
@@ -2630,7 +2648,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e,op->target);
         return;
     }
-    if (e->function->storage[op->dst].header_list_home && op->op != CATCH) {
+    if (e->function->storage[op->dst].header_list_home && op->op != CATCH &&
+        !(op->callee && op->callee->outcome_header_result &&
+          (op->op==INVOKE || op->op==THREAD_JOIN || op->op==TASK_AWAIT))) {
         bool static_cells = e->function->storage[op->dst].header_list_static;
         unsigned literal = static_cells ? 0 : e->function->storage[op->dst].header_literal;
         if (e->function->storage[op->dst].header_list_alias) {
@@ -4452,6 +4472,24 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 }
             }
             mark(e, discard);
+        } else if (op->a && e->function->outcome_header_result) {
+            Storage source=e->function->storage[op->a];
+            unsigned mode=e->function->outcome_header_result;
+            if (!source.header_list_home || source.header_list_alias ||
+                (source.header_list_static!=(mode==OUTCOME_TEXT_STATIC)) ||
+                source.header_literal!=(mode>=HEADER_PATTERN_BASE ? mode-HEADER_PATTERN_BASE+1 : 0))
+                fatal("native header success escaped its static layout");
+            result_address(e);
+            encode(e,0x48,0x85,0xf6);
+            Label *discard=allocate(sizeof(Label));
+            branch(e,0x84,discard);
+            encode(e,0x48,0x89,0xf7);
+            address(e,SI,op->a);
+            if (source.header_literal) {
+                load_constant(e,DX,source.header_literal-1);
+                helper(e,rt_move_header_list_except);
+            } else helper(e,source.header_list_static ? rt_move_unique_packed : rt_move_header_list);
+            mark(e,discard);
         } else if (op->a && (e->function->typed_list_result || e->function->typed_table_result || e->function->typed_piece_result)) {
             Storage source = e->function->storage[op->a];
             if (e->function->typed_piece_result) {
@@ -4680,10 +4718,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, AX, op->group->diagnostic_stride);
             frame_access(e, 0x89, AX, offset + WHOLE_SLOT_SIZE);
             encode(e, 0x48, 0x8d, 0x05);
-            bool managed = false;
-            for (unsigned j = 0; j < op->group->count; ++j)
+            bool managed = false, headers=false;
+            for (unsigned j = 0; j < op->group->count; ++j) {
                 managed |= native_thread_owned_result(op->group->entries[j]);
+                headers |= op->group->entries[j]->outcome_header_result!=0;
+            }
             runtime_reference(e, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words :
+                              headers ? rt_thread_join_native_header_outcome_words :
                               managed ? rt_thread_join_native_managed_outcome_words : rt_thread_join_native_outcome_words);
             frame_access(e, 0x89, AX, offset + 2 * WHOLE_SLOT_SIZE);
             frame_access(e, 0x8d, CX, offset);
@@ -4919,7 +4960,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned packet_reserve = 0, argument_bytes = 0;
         if (worker->task_word_packet) {
             argument_bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments);
-            packet_reserve = argument_bytes + (simulated && (worker->typed_text_unique_result || typed_failure) ? THREAD_RESULT_ENTRY_BYTES : 0);
+            packet_reserve = argument_bytes + (worker->outcome_header_result ? NATIVE_HEADER_ENTRY_BYTES :
+                simulated && (worker->typed_text_unique_result || typed_failure) ? THREAD_RESULT_ENTRY_BYTES : 0);
             if (packet_reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid scalar task packet");
             adjust_frame(e, packet_reserve, true);
             e->temporary_stack = packet_reserve;
@@ -4941,7 +4983,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = worker;
-        if (simulated && typed_failure) {
+        if (typed_failure && worker->outcome_header_result) {
+            encode(e,0x48,0x89);
+            address_bytes(e,SP,CX,argument_bytes);
+            native_plan_address(e,AX,worker,false);
+            encode(e,0x48,0x89);
+            address_bytes(e,SP,AX,argument_bytes+WHOLE_SLOT_SIZE);
+            encode(e,0x48,0x8d,0x05);
+            runtime_reference(e,native_header_result_transfer(worker));
+            encode(e,0x48,0x89);
+            address_bytes(e,SP,AX,argument_bytes+2*WHOLE_SLOT_SIZE);
+            encode(e,0x48,0x8d);
+            address_bytes(e,SP,CX,argument_bytes);
+        } else if (simulated && typed_failure) {
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, CX, argument_bytes);
             native_plan_address(e, AX, worker, false);
@@ -4966,7 +5020,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
             load_constant(e, 9, stack);
         }
-        if (typed_failure && !simulated) {
+        if (typed_failure && !simulated && !worker->outcome_header_result) {
             native_plan_address(e, 9, worker, false);
         } else if (!simulated && (e->word_tasks == TASK_RUNTIME_TYPED_DROPS ||
                            e->word_tasks == TASK_RUNTIME_WORD_TYPED_DROPS ||
@@ -4978,7 +5032,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         if (!e->function->storage[op->dst].raw_handle) fatal("boxed task handle reached native spawn");
-        size_t helper = typed_failure ? (simulated ?
+        size_t helper = typed_failure && worker->outcome_header_result ?
+            (simulated ? rt_sim_spawn_native_header_outcome_raw : rt_task_spawn_native_header_outcome_raw) :
+            typed_failure ? (simulated ?
             (worker->typed_text_unique_result ? rt_sim_spawn_native_owned_text_outcome_raw :
              native_worker_list_result(worker) ? rt_sim_spawn_native_owned_list_outcome_raw : rt_sim_spawn_native_outcome_raw) :
             (worker->typed_text_unique_result ? rt_task_spawn_native_owned_text_outcome_raw :
@@ -5003,7 +5059,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_bytes(words) : 0;
         unsigned descriptor = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
         bool typed_failure = thread_native_diagnostics(worker);
-        unsigned reserve = descriptor + ((native_thread_owned_result(worker) || typed_failure) ? THREAD_RESULT_ENTRY_BYTES : 0);
+        unsigned reserve = descriptor + (worker->outcome_header_result && sim_threads(e->function) ? NATIVE_HEADER_ENTRY_BYTES :
+            (native_thread_owned_result(worker) || typed_failure) ? THREAD_RESULT_ENTRY_BYTES : 0);
         if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native thread arguments");
         adjust_frame(e, reserve, true);
@@ -5063,6 +5120,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, AX, descriptor + WHOLE_SLOT_SIZE);
+            if (worker->outcome_header_result && sim_threads(e->function)) {
+                encode(e,0x48,0x8d,0x05);
+                runtime_reference(e,native_header_result_transfer(worker));
+                encode(e,0x48,0x89);
+                address_bytes(e,SP,AX,descriptor+2*WHOLE_SLOT_SIZE);
+            }
             encode(e, 0x48, 0x8d);
             address_bytes(e, SP, CX, descriptor);
         }
@@ -5082,7 +5145,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x4c, 0x8d);
             address_bytes(e, SP, 9, arguments);
         } else encode(e, 0x45, 0x31, 0xc9);
-        if (typed_failure) helper(e, sim_threads(e->function) ?
+        if (typed_failure && worker->outcome_header_result && sim_threads(e->function))
+            helper(e,rt_sim_thread_start_native_header_outcome_words);
+        else if (typed_failure) helper(e, sim_threads(e->function) ?
             (worker->typed_text_unique_result ? rt_sim_thread_start_native_owned_text_outcome_words :
              native_worker_list_result(worker) ? rt_sim_thread_start_native_owned_list_outcome_words : rt_sim_thread_start_native_outcome_words) :
             rt_thread_start_native_outcome_words);
@@ -5194,6 +5259,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 for (int j = 0; j < op->callee->arguments; ++j) {
                     int slot = op->a + j;
                     unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(op->callee), (size_t)j);
+                    if (typed_header_argument(op->callee,j)) {
+                        if (!e->function->storage[slot].header_list_home) fatal("native header list argument lacks a proven packet");
+                        unsigned source=displacement(e,slot);
+                        frame_access(e,0x8b,AX,source);
+                        frame_access(e,0x8b,DX,source+WHOLE_SLOT_SIZE);
+                        encode(e,0x48,0x89);
+                        address_bytes(e,SP,AX,offset);
+                        encode(e,0x48,0x89);
+                        address_bytes(e,SP,DX,offset+WHOLE_SLOT_SIZE);
+                        continue;
+                    }
                     if (typed_list_argument(op->callee, j) && !typed_list_take_argument(op->callee, j)) {
                         bool fixed = typed_fixed_argument(op->callee, j);
                         if (fixed) borrowed_span_pointer(e, slot);
@@ -5226,7 +5302,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     encode(e, 0x48, 0x8d);
                     address_bytes(e, SP, SI, argument_bytes);
                 } else if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result ||
-                            op->callee->typed_piece_result || typed_result_packet(op->callee)) && !op->dst)
+                            op->callee->typed_piece_result || op->callee->outcome_header_result || typed_result_packet(op->callee)) && !op->dst)
                     load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
@@ -5645,7 +5721,7 @@ static void typed_register_homes(Encoder *e, Instance *i) {
         size_t word = typed_argument_packet_word(pairs, (size_t)j - 1);
         if (word >= i->typed_register_arguments) fatal("invalid typed register home");
         unsigned src = incoming[word];
-        if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1)) {
+        if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1) || typed_header_argument(i,j-1)) {
             frame_access(e, 0x89, src, displacement(e, j));
             if (!typed_fixed_argument(i, j - 1)) {
                 if (word + 1 >= i->typed_register_arguments) fatal("invalid typed register span");
@@ -5882,7 +5958,7 @@ static void function(Encoder *e, Instance *i) {
                 if (slot.length_reg) move_scalar(e, slot.length_reg, CX, false);
                 continue;
             }
-            if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1)) {
+            if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1) || typed_header_argument(i,j-1)) {
                 encode(e, 0x48, 0x8b);
                 address_bytes(e, base, AX, offset);
                 frame_access(e, 0x89, AX, displacement(e, j));
@@ -6525,6 +6601,9 @@ static Buffer native_outcome_plan_for(Instance *i, bool active, Type physical_ty
                            .count = (uint16_t)count, .register_result = i->outcome_register,
                            .success_drop_kind = active ? NATIVE_DIAGNOSTIC_DROP_NONE :
                                i->typed_text_unique_result ? NATIVE_DIAGNOSTIC_DROP_TEXT :
+                               i->outcome_header_result ? (i->outcome_header_result==OUTCOME_TEXT_STATIC ? NATIVE_DIAGNOSTIC_DROP_LIST :
+                               i->outcome_header_result==OUTCOME_TEXT_OWNED ? NATIVE_DIAGNOSTIC_DROP_HEADER_LIST :
+                               NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE+i->outcome_header_result-HEADER_PATTERN_BASE) :
                                native_worker_list_result(i) ? NATIVE_DIAGNOSTIC_DROP_LIST : NATIVE_DIAGNOSTIC_DROP_NONE};
     Buffer blob = {0};
     append(&blob, &plan, sizeof(plan));

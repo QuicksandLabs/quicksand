@@ -80,6 +80,7 @@ static int reserve(Expansion *e, Token *site, int count) {
 
 static void remember_slot_modes(Expansion *e, const Instance *source, int first, int count, int offset) {
     if (!source->outcome_text_slots && !source->outcome_list_slots && !source->outcome_header_slots &&
+        !source->header_argument_slots && !source->row_header_borrows &&
         !source->worker_owned_text_slots) return;
     if (first < 0 || count < 0 || first + count > source->slots || first + offset < 0 ||
         first + offset + count > e->output->body.slots) fatal("invalid expanded native slot modes");
@@ -101,6 +102,8 @@ static void apply_slot_modes(Expansion *e) {
         COPY_MODES(outcome_text_slots, uint8_t);
         COPY_MODES(outcome_list_slots, uint8_t);
         COPY_MODES(outcome_header_slots, uint8_t);
+        COPY_MODES(header_argument_slots, bool);
+        COPY_MODES(row_header_borrows, bool);
         COPY_MODES(worker_owned_text_slots, bool);
         COPY_MODES(worker_borrowed_text_slots, bool);
 #undef COPY_MODES
@@ -812,6 +815,8 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_text_take_arguments = instance->typed_text_take_arguments;
     body->typed_fixed_arguments = instance->typed_fixed_arguments;
     body->typed_table_arguments = instance->typed_table_arguments;
+    body->typed_header_arguments = instance->typed_header_arguments;
+    body->outcome_header_result = instance->outcome_header_result;
     body->sizes = instance->sizes;
     body->typed_list_result = instance->typed_list_result;
     body->typed_piece_result = instance->typed_piece_result;

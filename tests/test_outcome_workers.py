@@ -95,6 +95,50 @@ test "real" { check(2); check(1) }
         self.assertIn(b"PASS simulated", result.stdout)
         self.assertIn(b"PASS real", result.stdout)
 
+    def test_worker_is_also_an_ordinary_function(self):
+        self.source("""#import <thread>
+struct Big { long a; long b; long c; long d; long e; long f; long g; str text; list(str) names; double z }
+struct Small { unsigned char k; short m }
+noinline list(str) err(Big | Small | OutOfMemory) panic work(int n, str s) {
+    if n == 1 { return err(Big(1, 2, 3, 4, 5, 6, 7, s + "!", [s, "x"], 2.5)) }
+    if n == 2 { return err(Small(200, (short) -7)) }
+    return [s, s + "?"]
+}
+noinline int err(Small) panic other(int n) {
+    if n > 1 { return err(Small((unsigned char) n, 4)) }
+    return n
+}
+show(result) { print("ok", result) }
+n = read_int(stdin)
+t = thread.start(work, n, "started", name="named", stack=256KiB)
+match thread.join(t) {
+    ok(v) => show(v)
+    err(Big b) => print("big", b.a + b.g, b.text, b.names, b.z)
+    err(Small x) => print("small", x.k, x.m)
+    err(e) => print("err", e)
+}
+match work(n, "called") {
+    ok(v) => show(v)
+    err(Big b) => print("big", b.a + b.g, b.text, b.names, b.z)
+    err(Small x) => print("small", x.k, x.m)
+    err(e) => print("err", e)
+}
+u = thread.start(other, n)
+match thread.join(u) {
+    ok(v) => show(v)
+    err(Small x) => print("other", x.k, x.m)
+    err(e) => print("err", e)
+}
+""")
+        self.outputs({0: "ok [started, started?]\nok [called, called?]\nok 0\n",
+                      1: "big 8 started! [started, x] 2.5\nbig 8 called! [called, x] 2.5\nok 1\n",
+                      2: "small 200 -7\nsmall 200 -7\nother 2 4\n"})
+        self.identical_builds()
+        listing=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"rt_thread_join_native_header_outcome_words",b"rt_move_header_list_except",b"rt_print_header_list"):
+            self.assertIn(b"\n"+helper+b":",listing)
+        self.assertNotIn(b"\nrt_copy:",listing)
+
     def test_uncaught_failure_reaches_main_and_the_report(self):
         self.source(self.worker + """int err main() {
     t = thread.start(work, 0)
@@ -675,6 +719,34 @@ test "real" (sched=Scheduler(threads=2)) { check(2); check(1) }
         result = self.command("test")
         self.assertIn(b"PASS simulated", result.stdout)
         self.assertIn(b"PASS real", result.stdout)
+
+    def test_native_header_success_moves_and_discards_in_both_schedulers(self):
+        self.source("""#from <sched> import Scheduler
+struct Bad { str why }
+noinline list(str) err(Bad | OutOfMemory) panic work(int n) {
+    if n==1 { err(Bad(f"bad {n}")) }
+    return [f"x{n}", "literal", f"y{n}"]
+}
+void err panic check(int n) {
+    t=spawn work(n)
+    match await t {
+        ok(v)=> {
+            assert v.len()==3
+            assert v[0]=="x2"
+            assert v[1]=="literal"
+            assert v[2]=="y2"
+        }
+        err(Bad b)=>assert b.why=="bad 1"
+        err(_)=>assert false
+        panic(_)=>assert false
+    }
+}
+test "simulated" (sched=Sim(threads=2)) { check(2); check(1); spawn work(2) }
+test "real" (sched=Scheduler(threads=2)) { check(2); check(1); spawn work(2) }
+""")
+        result=self.command("test")
+        self.assertIn(b"PASS simulated",result.stdout)
+        self.assertIn(b"PASS real",result.stdout)
 
     def test_later_handles_stay_usable_after_a_caught_failure(self):
         self.source(self.worker + """struct Wide { long a; long b; long c; long d; list(str) names; double z }
