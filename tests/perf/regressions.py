@@ -93,6 +93,21 @@ int64 err panic run(int n) {
 }
 print(run(read_int(stdin)))
 """, f"{sum(3*len(str(j))+len(str(j+1)) for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-returned-owner-text-transforms": Case("""
+noinline make(str a,str b) {return a+b}
+noinline relay(str a,str b) {return make(a,b)}
+noinline work(int i) {
+    text=relay(str(i),"xyz")
+    upper=text.upper()
+    reversed=text.reversed()
+    wide=utf16(text)
+    return text.len()+upper.len()+reversed.len()+wide.len()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(4*(len(str(i))+3) for i in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-mixed-origin-pieces": Case(f"""
 noinline work(int n,bool dynamic) {{
     mut str text="xa,b,cy"

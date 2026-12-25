@@ -1665,6 +1665,48 @@ static void native_text_copies(State *s) {
     }
 }
 
+/* A returned unique header can be read by any independent transform.
+ * Nothing may consume or retain that header, even when replacement of
+ * an already owned destination fails under its exact heap ceiling. */
+static void independent_native_text_transforms(State *s) {
+    static const unsigned char raw[] = {'a','b','C','d'};
+    static const unsigned char upper[] = {'A','B','C','D'};
+    static const unsigned char reversed[] = {'d','C','b','a'};
+    unsigned char *source=NULL,*caps=NULL,*back=NULL,*wide=NULL;
+    assert(rt_unique_clone_native_text(s,&source,raw,sizeof(raw))==OK);
+    unsigned char *original=source;
+    const unsigned char *data=whole_text_chars(source);
+    assert(rt_unique_case_native_byte(s,&caps,data,sizeof(raw),true)==OK);
+    assert(rt_unique_reverse_native_byte(s,&back,data,sizeof(raw))==OK);
+    assert(rt_unique_transcode_native(s,&wide,data,sizeof(raw),UTF16)==OK);
+    assert(source==original && whole_text_length(source)==4 && !memcmp(data,raw,4));
+    assert(source!=caps && source!=back && source!=wide && caps!=back && caps!=wide && back!=wide);
+    assert(whole_text_length(caps)==4 && !memcmp(whole_text_chars(caps),upper,4));
+    assert(whole_text_length(back)==4 && !memcmp(whole_text_chars(back),reversed,4));
+    assert(whole_text_length(wide)==4);
+    for (size_t j=0;j<4;++j) assert(read_unit16(whole_text_chars(wide)+2*j)==raw[j]);
+    unsigned char *old_caps=caps,*old_back=back,*old_wide=wide;
+    size_t used=s->heap,limit=*heap_limit(s);
+    *heap_limit(s)=used;
+    assert(rt_unique_case_native_byte(s,&caps,data,sizeof(raw),false)==ERROR && s->problem==E_MEMORY);
+    assert(caps==old_caps && s->heap==used && !memcmp(whole_text_chars(caps),upper,4));
+    rt_catch(s,NULL);
+    assert(rt_unique_reverse_native_byte(s,&back,data,sizeof(raw))==ERROR && s->problem==E_MEMORY);
+    assert(back==old_back && s->heap==used && !memcmp(whole_text_chars(back),reversed,4));
+    rt_catch(s,NULL);
+    assert(rt_unique_transcode_native(s,&wide,data,sizeof(raw),UTF16)==ERROR && s->problem==E_MEMORY);
+    assert(wide==old_wide && s->heap==used);
+    rt_catch(s,NULL);
+    *heap_limit(s)=limit;
+    assert(source==original && whole_text_length(source)==4 && !memcmp(data,raw,4));
+    for (size_t j=0;j<4;++j) assert(read_unit16(whole_text_chars(wide)+2*j)==raw[j]);
+    rt_drop_unique_whole_text(&source);
+    // Independent products remain readable after the source dies.
+    assert(!memcmp(whole_text_chars(caps),upper,4) && !memcmp(whole_text_chars(back),reversed,4));
+    rt_drop_unique_whole_text(&caps);rt_drop_unique_whole_text(&back);rt_drop_unique_whole_text(&wide);
+    assert(!s->heap);
+}
+
 static void native_text_edits(State *s) {
     unsigned char *ascii = NULL;
     assert(rt_clone_native_text(s, &ascii, (const unsigned char *)"abc", 3) == OK);
@@ -5880,6 +5922,7 @@ int main(void) {
     native_cases(&s);
     native_reversals(&s);
     native_text_copies(&s);
+    independent_native_text_transforms(&s);
     native_text_edits(&s);
     native_wide_count(&s);
     native_validation(&s);

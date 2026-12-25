@@ -14884,9 +14884,12 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
             groups[op->dst].defined = true;
             continue;
         }
-        // Independent explicit clones read an owned header without
-        // making the new generation part of the returned owner's group.
-        if (!dst && a && !b && !c && text_clone_shape(op)) continue;
+        // Independent native text transforms read an owned header
+        // without linking their new generation to the returned owner.
+        // In-place transforms and validation moves still need the
+        // destination in the same complete ownership proof.
+        if (!dst && a && !b && !c && input == 1 && output == 1 &&
+            op->a != op->dst && native_text_transform(i, op)) continue;
         if (whole_text_read(i, op) && !dst) continue;
         if (a && !dst && !b && !c && borrowed_views && text_view_shape(op) &&
             borrowed_views[op->dst]) continue;

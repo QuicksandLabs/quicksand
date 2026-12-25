@@ -1707,6 +1707,89 @@ print(wide(12,0),part(99,1))
             self.command("build",*flags)
             self.assertEqual((self.work/"main").read_bytes(),cold)
 
+    def test_returned_owner_can_feed_independent_text_transforms(self):
+        self.source("""
+noinline make(str a,str b) {return a+b}
+noinline relay(str a,str b) {return make(a,b)}
+noinline work(str a,str b) {
+    text=relay(a,b)
+    upper=text.upper()
+    reversed=text.reversed()
+    wide=utf16(text)
+    print(text,upper,reversed,wide,sep="|")
+}
+work("ab","cd")
+""")
+        for target in ("--target=v1","--target=v3"):
+            self.assertEqual(self.command("run",target).stdout,b"abcd|ABCD|dcba|abcd\n")
+            report=self.command("lower",target).stdout
+            self.assertEqual(report.count(b"statically unique result owner"),2)
+            asm=self.command("build","--asm","--no-cache",target).stdout
+            for helper in (b"<rt_unique_case_native_byte>",b"<rt_unique_reverse_native_byte>",
+                           b"<rt_unique_transcode_native>",b"<rt_drop_unique_whole_text>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",target)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+
+    def test_native_text_transform_result_failure_cleans_independent_owners(self):
+        self.source("""
+noinline make(str a,str b) {return a+b}
+noinline work(str a,str b) {
+    text=make(a,b)
+    upper=text.upper()
+    reversed=text.reversed()
+    wide=utf16(text)
+    return text.len()+upper.len()+reversed.len()+wide.len()
+}
+small() heap(32) {
+    match work("ab","cd") {ok(v)=>print(v);err(e)=>print(e)}
+}
+large() heap(160) {
+    match work("ab","cd") {ok(v)=>print(v);err(e)=>print(e)}
+}
+small()
+large()
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\n16\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_drop_unique_whole_text>",asm)
+        for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
+
+    def test_native_returned_utf16_clone_read_and_transcode(self):
+        self.source("""
+noinline inspect(tainted utf16 text) {
+    print(text,text.len(),text.count(utf16("𐐨")),sep="|")
+}
+noinline cut(tainted str line) {
+    wide=utf16(line)
+    return copy(wide[1:3])
+}
+consume() {
+    line=read_line(stdin)
+    wide=utf16(line)
+    view=wide[1:3]
+    inspect(view)
+    saved=cut(line)
+    inspect(saved)
+    print(str(saved),wide)
+}
+consume()
+""")
+        self.assertEqual(self.command("run",stdin="a𐐨b\n".encode()).stdout,
+                         "𐐨|2|1\n𐐨|2|1\n𐐨 a𐐨b\n".encode())
+        report=self.command("lower").stdout
+        self.assertIn(b"whole-text result, statically unique result owner",report)
+        asm=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"<rt_unique_clone_native_text16>",b"<rt_unique_transcode_native>",
+                       b"<rt_move_unique_whole_text>",b"<rt_drop_unique_whole_text>"):
+            self.assertIn(helper,asm)
+        for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
+
     def test_dead_piece_list_rebindings_keep_separate_backing_origins(self):
         self.source("""
 noinline raw() {
