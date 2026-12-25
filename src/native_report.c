@@ -571,6 +571,11 @@ void native_report(Program *p, Instance *i) {
             else if (op->op == ROW_EXTEND) name = "extend native unique rows";
         }
 
+        if (i->storage && native_nested_header_home(i->storage[op->dst])) {
+            if (op->op==NEW_LIST) name="16-byte native nested header owner, 16-byte child packets";
+            else if (op->op==APPEND) name="move native whole-header child packet";
+            else if (op->op==CLONE) name="explicit independent nested header copy";
+        }
         if (op->native_header_slice_source) name = "16-byte independent native header-list range snapshot";
         if (op->native_outcome_row_slice) name = "16-byte independent native row snapshot, typed header layout";
         else if (op->row_slice_plan == SLICE_COPY) name = "16-byte independent native row snapshot, source layout preserved";

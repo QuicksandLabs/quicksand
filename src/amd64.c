@@ -216,6 +216,13 @@ static unsigned native_header_result_transfer(const Instance *i) {
 }
 
 static unsigned native_outcome_release_helper(Program *p, bool native_only) {
+    if (p->has_native_recursive_row_outcomes) {
+        if (p->has_native_nested_header_outcomes)
+            return native_only ? rt_release_reason_recursive_collection_rows_native_only : rt_release_reason_owned_recursive_collection_rows_native;
+        return native_only ? rt_release_reason_recursive_rows_native_only : rt_release_reason_owned_recursive_rows_native;
+    }
+    if (p->has_native_nested_header_outcomes)
+        return native_only ? rt_release_reason_nested_header_rows_native_only : rt_release_reason_owned_nested_header_rows_native;
     if (p->has_native_owned_row_outcomes)
         return native_only ? rt_release_reason_header_rows_native_only : rt_release_reason_owned_header_rows_native;
     if (p->has_native_pattern_outcomes) {
@@ -236,6 +243,8 @@ static unsigned native_outcome_release_helper(Program *p, bool native_only) {
 }
 
 static unsigned native_outcome_launch_helper(Program *p, bool detected) {
+    if (p->has_native_nested_header_outcomes)
+        return detected ? rt_typed_nested_header_launch_detected : rt_typed_nested_header_launch;
     if (p->has_native_row_outcomes) return detected ? rt_typed_row_launch_detected : rt_typed_row_launch;
     if (p->has_native_header_outcomes)
         return p->has_native_nested_outcomes ?
@@ -1441,7 +1450,8 @@ static void move_outcome_fields_mask(Encoder *e, Type type, int slot, unsigned r
             if (headers ? !home.header_list_home || home.header_list_alias :
                 !home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home ||
                 (nested_scalar_list_type(type) != (native_nested_list_home(home) != UNKNOWN)) ||
-                (native_outcome_row_list(type) && !unique_row_home(home)))
+                (native_outcome_row_list(type) && !unique_row_home(home)) ||
+                (nested_header_list_type(type) && !native_nested_header_home(home)))
                 fatal("typed outcome field lacks native unique list storage");
             if (mode == PAYLOAD_FROM_SLOTS) {
                 unsigned source = displacement(e, slot);
@@ -1456,11 +1466,18 @@ static void move_outcome_fields_mask(Encoder *e, Type type, int slot, unsigned r
                 context(e);
                 address(e, SI, slot);
                 load_constant(e, DX, relative);
-                if (native_outcome_row_list(type) && native_row_owns_headers(native_row_layout(home))) {
+                if (nested_header_list_type(type)) {
+                    if (!native_nested_header_home(home)) fatal("typed nested-header payload lacks static layout");
                     row_literal_data(e,home.row_layout);
                     move_scalar(e,CX,DX,false);
                     load_constant(e,DX,relative);
-                    helper(e,rt_native_outcome_take_header_rows);
+                    helper(e,rt_native_outcome_take_nested_header_rows);
+                } else if (native_outcome_row_list(type) && native_row_owns_headers(native_row_layout(home))) {
+                    row_literal_data(e,home.row_layout);
+                    move_scalar(e,CX,DX,false);
+                    load_constant(e,DX,relative);
+                    helper(e,native_recursive_row_layout(native_row_layout(home)) ?
+                           rt_native_outcome_take_recursive_rows : rt_native_outcome_take_header_rows);
                 } else if (headers && !home.header_list_static && home.header_literal) {
                     load_constant(e,CX,home.header_literal-1);
                     helper(e,rt_native_outcome_take_header_list_except);
@@ -2330,6 +2347,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->reasons) check(e, op->target);
         return;
     }
+    if (op->native_empty_row_copy) {
+        Storage home=e->function->storage[op->dst];
+        if (op->op!=COPY || !unique_row_home(home) || !native_recursive_row_layout(native_row_layout(home)))
+            fatal("empty recursive row moved outside its native packet");
+        unsigned dst=displacement(e,op->dst);
+        encode(e,0x31,0xc0);
+        frame_access(e,0x89,AX,dst);
+        frame_access(e,0x89,AX,dst+8);
+        return;
+    }
     if (op->native_owner_move && op->op!=VIEW) {
         Storage dst = e->function->storage[op->dst], src = e->function->storage[op->a];
         if (op->op != COPY || !dst.list_home || !src.list_home || !dst.unique_owner || !src.unique_owner ||
@@ -2378,13 +2405,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         bool anchored = row_read && row_anchor_home(home);
         unsigned leading = anchored ? 16 : 0;
         unsigned count = (unsigned)row_slots(op, row_read ? 0 : 1);
-        unsigned reserve = (unsigned)typed_argument_bytes(count) + leading;
+        unsigned first=row_column(op)<0 ? 0 : (unsigned)op->contract->fields[row_column(op)].offset;
+        const RowLayout *physical=(const RowLayout *)layout;
+        bool recursive=native_recursive_row_layout(physical);
+        if (recursive && (!row_read || op->op!=ROW_GET || anchored || row_span_home(home)))
+            fatal("unproved recursive row operation");
+        unsigned reserve=(unsigned)typed_argument_bytes(native_row_packet_words(physical,first,count))+leading;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native row field packet");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (row_write) for (unsigned j = 0; j < count; ++j) {
-            int first=row_column(op)<0 ? 0 : op->contract->fields[row_column(op)].offset;
             if (string(op->contract->flat[first+j])) whole_text_pointer(e,AX,op->a+(int)j);
             else load_scalar(e, AX, op->a + (int)j);
             encode(e, 0x48, 0x89);
@@ -2419,7 +2450,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 encode(e, 0x48, 0x89, 0xe2);
             }
             load_constant(e, 9, (unsigned)op->imm);
-            invoke_helper(e, op, row_read ? (op->op == ROW_REMOVE ? rt_remove_unique_row :
+            invoke_helper(e, op, row_read ? (recursive ? rt_read_recursive_row : op->op == ROW_REMOVE ? rt_remove_unique_row :
                                             row_span_home(home) ? rt_read_aos_row_span : rt_read_unique_row) :
                                            (op->op == ROW_INSERT ? rt_insert_unique_row : rt_write_unique_row));
         }
@@ -2432,10 +2463,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 branch(e, 0, op->target);
                 mark(e, ok);
             }
-            for (unsigned j = 0; j < count; ++j) {
-                encode(e, 0x48, 0x8b);
-                address_bytes(e, SP, AX, leading + j * sizeof(uint64_t));
-                store_scalar(e, op->dst + (int)j, AX);
+            unsigned word_index=0;
+            for (unsigned j=0;j<count;++j) {
+                int slot=op->dst+(int)j;
+                unsigned words=(row_leaves(physical)[first+j].shape&NATIVE_ROW_CHILD_SELF) ? 2 : 1;
+                for (unsigned k=0;k<words;++k) {
+                    encode(e,0x48,0x8b);
+                    address_bytes(e,SP,AX,leading+word_index++*sizeof(uint64_t));
+                    if (words==2) {
+                        if (!e->function->storage[slot].borrowed_list)
+                            fatal("recursive child read must borrow its owner packet");
+                        frame_access(e,0x89,AX,displacement(e,slot)+k*sizeof(uint64_t));
+                    } else store_scalar(e,slot,AX);
+                }
             }
         }
         adjust_frame(e, reserve, false);
@@ -2464,7 +2504,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         (op->op == ROW_NEW || op->op == ROW_APPEND || op->op == ROW_CLEAR || op->op == ROW_REVERSE)) {
         const char *raw = e->function->storage[op->dst].row_layout;
         const RowLayout *layout = (const RowLayout *)raw;
-        unsigned reserve = op->op == ROW_APPEND ? (unsigned)typed_argument_bytes((unsigned)row_slots(op, 1)) : 0;
+        bool recursive=native_recursive_row_layout(layout);
+        unsigned reserve=op->op==ROW_APPEND ? (unsigned)typed_argument_bytes(native_row_packet_words(layout,0,(unsigned)row_slots(op,1))) : 0;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native row argument packet");
         bool owned_headers=native_row_owns_headers(layout);
@@ -2479,11 +2520,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
-        if (op->op == ROW_APPEND) for (unsigned j = 0; j < layout->slots; ++j) {
-            if (string(op->contract->flat[j])) whole_text_pointer(e,AX,op->a+(int)j);
-            else load_scalar(e, AX, op->a + (int)j);
-            encode(e, 0x48, 0x89);
-            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+        if (op->op==ROW_APPEND) {
+            unsigned word_index=0;
+            for (unsigned j=0;j<layout->slots;++j) {
+                int slot=op->a+(int)j;
+                unsigned words=(row_leaves(layout)[j].shape&NATIVE_ROW_CHILD_SELF) ? 2 : 1;
+                for (unsigned k=0;k<words;++k) {
+                    if (words==2) {
+                        if (!unique_row_home(e->function->storage[slot])) fatal("recursive row append needs a unique child");
+                        frame_access(e,0x8b,AX,displacement(e,slot)+k*sizeof(uint64_t));
+                    } else if (string(op->contract->flat[j])) whole_text_pointer(e,AX,slot);
+                    else load_scalar(e,AX,slot);
+                    encode(e,0x48,0x89);
+                    address_bytes(e,SP,AX,word_index++*sizeof(uint64_t));
+                }
+            }
         }
         if (op->reasons) location(e, op->token);
         runtime_context(e, op);
@@ -2491,10 +2542,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         row_literal_data(e, raw);
         if (op->op == ROW_NEW) {
             load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, owned_headers ? rt_new_native_header_rows : rt_new_unique_rows);
+            invoke_helper(e, op, recursive ? rt_new_recursive_rows : owned_headers ? rt_new_native_header_rows : rt_new_unique_rows);
         } else if (op->op == ROW_APPEND) {
             encode(e, 0x48, 0x89, 0xe1);
-            invoke_helper(e, op, rt_push_unique_rows);
+            invoke_helper(e, op, recursive ? rt_push_recursive_rows : rt_push_unique_rows);
         } else invoke_helper(e, op, rt_reverse_unique_rows);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
@@ -2502,6 +2553,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->op==ROW_APPEND && owned_headers) {
             for (unsigned j=0;j<layout->slots;++j) {
                 int slot=op->a+(int)j;
+                if (row_leaves(layout)[j].shape&NATIVE_ROW_CHILD_SELF) {
+                    unsigned from=displacement(e,slot);
+                    load_constant(e,AX,0);
+                    frame_access(e,0x89,AX,from);
+                    frame_access(e,0x89,AX,from+WHOLE_SLOT_SIZE);
+                    continue;
+                }
                 if (!string(op->contract->flat[j])) continue;
                 Storage source=e->function->storage[slot];
                 if (source.text_home!=TEXT_HOME_OWNED) continue;
@@ -2511,6 +2569,34 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 store_scalar(e,slot,AX);
             }
         }
+        return;
+    }
+    if (native_nested_header_home(e->function->storage[op->dst]) &&
+        (op->op==NEW_LIST || op->op==APPEND || op->op==CLONE)) {
+        Storage home=e->function->storage[op->dst];
+        if (!home.unique_owner || home.borrowed_list) fatal("nested header allocation lacks unique owner");
+        location(e,op->token);
+        runtime_context(e,op);
+        address(e,SI,op->dst);
+        if (op->op==NEW_LIST) {
+            row_literal_data(e,home.row_layout);
+            load_constant(e,CX,list_reserve((unsigned)op->imm));
+            invoke_helper(e,op,rt_new_nested_header_rows);
+        } else if (op->op==APPEND) {
+            Storage child=e->function->storage[op->a];
+            if (!child.header_list_home || child.header_list_alias)
+                fatal("nested header child lacks native owner");
+            address(e,DX,op->a);
+            invoke_helper(e,op,rt_push_nested_list);
+        } else {
+            if (!native_nested_header_home(e->function->storage[op->a]))
+                fatal("nested header clone lacks native source");
+            row_literal_data(e,home.row_layout);
+            move_scalar(e,CX,DX,false);
+            address(e,DX,op->a);
+            invoke_helper(e,op,rt_clone_nested_header_rows);
+        }
+        check(e,op->target);
         return;
     }
     if (native_nested_list_home(e->function->storage[op->dst]) && op->op != CATCH) {
@@ -2980,7 +3066,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             row_literal_data(e,home.row_layout);
             move_scalar(e,SI,DX,false);
         }
-        invoke_helper(e, op, headers ? rt_drop_native_header_rows : home.unique_owner ? rt_drop_unique_packed : rt_drop_packed);
+        invoke_helper(e, op, headers ? (native_nested_header_home(home) ? rt_drop_nested_header_rows :
+                        native_recursive_row_layout(native_row_layout(home)) ? rt_drop_recursive_rows : rt_drop_native_header_rows) :
+                      home.unique_owner ? rt_drop_unique_packed : rt_drop_packed);
         return;
     }
     if (op->op == COPY && (e->function->storage[op->dst].list_home || e->function->storage[op->a].list_home)) {
@@ -2995,7 +3083,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         bool headers=e->function->row_plan && unique_row_home(e->function->row_plan[op->dst]) &&
             native_row_owns_headers(native_row_layout(e->function->row_plan[op->dst]));
         if (headers) row_literal_data(e,destination.row_layout);
-        invoke_helper(e, op, headers ? rt_move_native_header_rows :
+        invoke_helper(e, op, headers ? (native_nested_header_home(destination) ? rt_move_nested_header_rows :
+                        native_recursive_row_layout(native_row_layout(destination)) ? rt_move_recursive_rows : rt_move_native_header_rows) :
                              destination.unique_owner ? rt_move_unique_packed : (transfer ? rt_move_packed : rt_copy_packed));
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -4196,6 +4285,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->a);
         invoke_helper(e, op, wide_string(element(instruction_type(op->imm))) ? rt_print_header_list16 : rt_print_header_list);
         check(e, op->target);
+        return;
+    }
+    if (op->op==PRINT && native_nested_header_home(e->function->storage[op->a])) {
+        location(e,op->token);
+        runtime_context(e,op);
+        address(e,SI,op->a);
+        invoke_helper(e,op,wide_string(list_leaf(instruction_type(op->imm))) ?
+                      rt_print_nested_header_list16 : rt_print_nested_header_list);
+        check(e,op->target);
         return;
     }
     if (op->op == PRINT && native_nested_list_home(e->function->storage[op->a])) {
@@ -6085,7 +6183,8 @@ static void function(Encoder *e, Instance *i) {
                     if (unique_row_home(i->row_plan[j]) && native_row_owns_headers(native_row_layout(i->row_plan[j]))) {
                         row_literal_data(e,i->row_plan[j].row_layout);
                         move_scalar(e,SI,DX,false);
-                        helper(e,rt_drop_native_header_rows);
+                        helper(e,native_nested_header_home(i->row_plan[j]) ? rt_drop_nested_header_rows :
+                            native_recursive_row_layout(native_row_layout(i->row_plan[j])) ? rt_drop_recursive_rows : rt_drop_native_header_rows);
                     } else helper(e,rt_drop_unique_packed);
                 }
             }
@@ -6562,12 +6661,15 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
                         const char *name, bool hidden, const uint8_t *physical_modes) {
     hidden |= (type & TAINT) != 0;
     if (native_outcome_list_payload(type)) {
-        RootField field = {.name = hidden ? "" : name, .type = native_outcome_row_list(type) ? UNKNOWN : type, .offset = offset,
+        RootField field = {.name = hidden ? "" : name, .type = (native_outcome_row_list(type) || nested_header_list_type(type)) ? UNKNOWN : type, .offset = offset,
                            .drop_kind = native_outcome_list_borrowed(nominal, logical) ? NATIVE_DIAGNOSTIC_DROP_NONE :
                 nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST :
                 (native_header_list_type(type) && native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED) ?
                     NATIVE_DIAGNOSTIC_DROP_HEADER_LIST : NATIVE_DIAGNOSTIC_DROP_LIST};
-        if (native_outcome_row_list(type)) {
+        if (nested_header_list_type(type)) {
+            field.row_layout=(const RowLayout *)native_outcome_nested_header_layout(nominal,logical);
+            field.drop_kind=NATIVE_DIAGNOSTIC_DROP_HEADER_ROWS;
+        } else if (native_outcome_row_list(type)) {
             const RowLayout *layout=(const RowLayout *)record(element(type))->outcome_row_layout;
             if (native_row_owns_headers(layout)) {
                 field.row_layout=layout;

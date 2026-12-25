@@ -100,6 +100,10 @@ static inline const RowLayout *native_row_layout(Storage slot) {
     return row_span_home(slot) ? slot.row_borrow->layout : (const RowLayout *)slot.row_layout;
 }
 
+static inline bool native_nested_header_home(Storage slot) {
+    return native_row_home(slot) && !row_span_home(slot) && native_nested_header_layout(native_row_layout(slot));
+}
+
 static inline bool row_anchor_home(Storage slot) {
     return row_span_home(slot) && native_row_layout(slot)->block != 1;
 }

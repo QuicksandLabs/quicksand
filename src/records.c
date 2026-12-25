@@ -326,7 +326,8 @@ bool native_outcome_row_list(Type type) {
     // is proved. Nested managed fields need their own layout proof.
     for (int j=0;j<r->count;++j) {
         Field field=r->fields[j];
-        if (field.shape || !(plain_outcome_payload(field.type) ||
+        bool self=list_depth(field.type)==1 && element(field.type)==item;
+        if (field.shape || !(plain_outcome_payload(field.type) || self ||
             (string(field.type) && !text_view_type(field.type)))) return false;
     }
     return true;

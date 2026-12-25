@@ -468,7 +468,7 @@ struct Instruction {
     uint64_t outcome_local_loans; // compile-time borrowed fields of a locally caught FAIL
     bool native_static_reason; /* closed immortal diagnostic header */
     bool native_text_last_use; /* nonadjacent native ownership move after sole-use proof */
-    bool native_outcome_list_owner, native_outcome_row_slice;
+    bool native_outcome_list_owner, native_outcome_row_slice, native_empty_row_copy;
     uint8_t native_header_slice_source, native_header_slice_result;
     bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed, native_thread_whole_span;
     union {
@@ -679,10 +679,17 @@ static inline bool native_header_list_type(Type type) {
     return list_depth(type) == 1 && !pointer_type(type) && !table_type(type) && string(element(type)) && !text_view_type(element(type));
 }
 
+static inline bool nested_header_list_type(Type type) {
+    Type leaf=list_leaf(type);
+    return list_depth(type)==2 && !pointer_type(type) && !table_type(type) &&
+        string(leaf) && !text_view_type(leaf);
+}
+
 bool native_outcome_row_list(Type type);
 
 static inline bool native_outcome_list_payload(Type type) {
-    return native_outcome_scalar_list(type) || nested_scalar_list_type(type) || native_header_list_type(type) || native_outcome_row_list(type);
+    return native_outcome_scalar_list(type) || nested_scalar_list_type(type) || nested_header_list_type(type) ||
+        native_header_list_type(type) || native_outcome_row_list(type);
 }
 
 /* A scalar mutation of a depth-two list is a direct operation on
@@ -867,7 +874,7 @@ struct Instance {
     bool native_frame_register_result; /* scalar result saved across full resource frames */
     Dispatch *entry_dispatch;
     Resource *resources;
-    Storage *storage, *row_plan;
+    Storage *storage, *row_plan, *nested_header_plan;
     const char **outcome_row_sources; /* compiler-only source packet row layouts */
     int *whole_text_borrows;
     struct WholeTextLoanPlan *whole_text_plan;
@@ -1137,7 +1144,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_row_outcomes, has_native_owned_row_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_native_pattern_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_row_outcomes, has_native_owned_row_outcomes, has_native_nested_header_outcomes, has_native_recursive_row_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_native_pattern_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     bool has_typed_failures; // some err or panic can carry a record
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset, native_root_stack_extra;
@@ -1340,6 +1347,7 @@ void select_native_outcome_list_homes(Program *program);
 void select_native_outcome_list_entries(Program *program);
 unsigned native_outcome_text_mode(Type nominal, int slot);
 unsigned native_outcome_header_literal(Type nominal, int slot);
+const char *native_outcome_nested_header_layout(Type nominal,int slot);
 unsigned provisional_outcome_text_mode(Type nominal, unsigned variant, int slot);
 bool native_owned_text_source(Instruction *op);
 bool native_outcome_list_borrowed(Type nominal, int slot);

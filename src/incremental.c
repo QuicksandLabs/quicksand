@@ -1205,6 +1205,11 @@ static void instance_shape(Program *p, Instance *i) {
                         hash_bytes(&h,&j,sizeof(j));
                         hash_field(&h,layout,row_layout_size(layout->count,layout->slots));
                     }
+                } else if (nested_header_list_type(r->flat[j])) {
+                    const RowLayout *layout=(const RowLayout *)native_outcome_nested_header_layout(r->type,j);
+                    hash_string(&h,"native-nested-header-outcome-layout");
+                    hash_bytes(&h,&j,sizeof(j));
+                    hash_field(&h,layout,row_layout_size(layout->count,layout->slots));
                 } else if (native_header_list_type(r->flat[j])) {
                     unsigned modes[]={(unsigned)j,native_outcome_text_mode(r->type,j),native_outcome_header_literal(r->type,j)};
                     hash_string(&h,"native-outcome-header-layout");
@@ -1321,6 +1326,10 @@ static void instance_key(Program *p, Instance *i) {
     unsigned index = 0;
     for (Instruction *op = i->first; op; op = op->next, ++index) {
         if (!op->native || op->reasons || op->inactive || op->target || op->callee) unlocated = false;
+        if (op->native_empty_row_copy) {
+            hash_string(&h,"native-empty-recursive-row-copy");
+            hash_bytes(&h,&index,sizeof(index));
+        }
         if (op->native_header_slice_source) {
             unsigned range[]={index,op->native_header_slice_source,op->native_header_slice_result};
             hash_string(&h,"native-header-snapshot-mode");

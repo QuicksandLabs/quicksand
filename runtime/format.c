@@ -263,6 +263,27 @@ int rt_print_header_list(State *s, const PackedList *list) {
     return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
 }
 
+int rt_print_nested_header_list(State *s,const PackedList *list) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output={.out=buffer,.capacity=sizeof(buffer),.print=true};
+    start_output(s);
+    bool ok=add_print_bytes(&output,"[",1);
+    for (size_t i=0;ok && i<list->length;++i) {
+        if (i && !add_print_bytes(&output,", ",2)) { ok=false;break; }
+        NestedCell child=nested_cells(*list)[i];
+        ok=add_print_bytes(&output,"[",1);
+        for (size_t j=0;ok && j<child.length;++j) {
+            if (j && !add_print_bytes(&output,", ",2)) { ok=false;break; }
+            unsigned char *header;
+            __builtin_memcpy(&header,child.allocation->data+j*sizeof(header),sizeof(header));
+            size_t n=whole_text_length(header);
+            if (n) ok=add_print_bytes(&output,(const char *)whole_text_chars(header),n);
+        }
+        ok=ok && add_print_bytes(&output,"]",1);
+    }
+    return print_result(s,ok && add_print_bytes(&output,"]",1) && flush(&output));
+}
+
 static inline __attribute__((always_inline)) bool append_packed_cells(Writer *output, const unsigned char *cursor,
                                                                         size_t count, Type item, RealText real) {
     bool ok = add_print_bytes(output, "[", 1);

@@ -2876,6 +2876,47 @@ static void unique_header_lists(State *s) {
     rt_drop_unique_packed(&snapshot);
     assert(s->heap==baseline);
 
+    _Alignas(RowLayout) unsigned char nested_metadata[sizeof(RowLayout)+sizeof(RowColumn)+sizeof(RowLeaf)]={0};
+    RowLayout *nested=(RowLayout *)(void *)nested_metadata;
+    *nested=(RowLayout){.block=1,.pitch=16,.count=1,.slots=1,.quantum=8};
+    nested->columns[0]=(RowColumn){0,16,0,1,8};
+    RowLeaf *child_leaf=(RowLeaf *)(void *)(nested->columns+1);
+    *child_leaf=(RowLeaf){U64,0,0,NATIVE_ROW_HEADER_OWNER|NATIVE_ROW_CHILD_HEADER|
+        NATIVE_CHILD_HEADER_STATIC|(NATIVE_CHILD_HEADER_OWNED<<8)|(1u<<16)};
+    PackedList nested_words={0},nested_copy={0},child={0};
+    assert(!rt_new_nested_header_rows(s,&nested_words,nested,2));
+    assert(!rt_unique_clone_native_text(s,&a,(const unsigned char *)"abc",3));
+    assert(!rt_push_header_list(s,&child,&a));
+    assert(!rt_push_nested_list(s,&nested_words,&child) && !child.allocation && !child.length);
+    assert(!rt_push_static_header_list(s,&child,(unsigned char *)&fixed));
+    assert(!rt_push_nested_list(s,&nested_words,&child) && !child.allocation && !child.length);
+    assert(!rt_clone_nested_header_rows(s,&nested_copy,&nested_words,nested));
+    PackedList originals[2],copies[2];
+    memcpy(originals,nested_words.allocation->data,sizeof(originals));
+    memcpy(copies,nested_copy.allocation->data,sizeof(copies));
+    for (unsigned j=0;j<2;++j) {
+        unsigned char *from,*to;
+        assert(originals[j].allocation!=copies[j].allocation && originals[j].length==copies[j].length);
+        memcpy(&from,originals[j].allocation->data,sizeof(from));
+        memcpy(&to,copies[j].allocation->data,sizeof(to));
+        assert((from==to)==(j==1));
+        if (!j) { whole_text_chars(to)[0]='X';assert(whole_text_chars(from)[0]=='a'); }
+    }
+    held_heap=s->heap;
+    Allocation *nested_before=nested_copy.allocation;
+    *heap_limit(s)=held_heap;
+    assert(rt_clone_nested_header_rows(s,&nested_copy,&nested_words,nested)==ERROR &&
+        nested_copy.allocation==nested_before && s->heap==held_heap);
+    rt_catch(s,NULL);
+    *heap_limit(s)=held_heap+allocated_bytes(nested_copy.allocation)+allocated_bytes(copies[0].allocation);
+    assert(rt_clone_nested_header_rows(s,&nested_copy,&nested_words,nested)==ERROR &&
+        nested_copy.allocation==nested_before && s->heap==held_heap);
+    rt_catch(s,NULL);
+    *heap_limit(s)=prior;
+    rt_drop_nested_header_rows(&nested_words,nested);
+    rt_drop_nested_header_rows(&nested_copy,nested);
+    assert(s->heap==baseline);
+
     PackedList updated = {0};
     assert(!rt_new_header_list(s, &updated, 2));
     assert(!rt_unique_clone_native_text(s, &a, (const unsigned char *)"old", 3));
@@ -5219,6 +5260,43 @@ static void unique_static_header_rows(State *s, unsigned block) {
     assert(!s->heap);
 }
 
+static void recursive_native_rows(State *s,unsigned block,unsigned depth) {
+    size_t baseline=s->heap;
+    _Alignas(RowLayout) unsigned char metadata[sizeof(RowLayout)+3*sizeof(RowColumn)+3*sizeof(RowLeaf)]={0};
+    RowLayout *layout=(RowLayout *)(void *)metadata;
+    unsigned span=block?block:1;
+    *layout=(RowLayout){.block=block,.pitch=40*span,.count=3,.slots=3,.quantum=8};
+    layout->columns[0]=(RowColumn){0,16,0,1,8};
+    layout->columns[1]=(RowColumn){16*span,16,1,1,8};
+    layout->columns[2]=(RowColumn){32*span,8,2,1,8};
+    RowLeaf *leaves=(RowLeaf *)(void *)(layout->columns+3);
+    leaves[0]=(RowLeaf){U64,0,0,NATIVE_ROW_HEADER_OWNER|NATIVE_ROW_CHILD_SELF};
+    leaves[1]=(RowLeaf){U64,1,0,NATIVE_ROW_HEADER_OWNER|NATIVE_ROW_CHILD_SELF};
+    leaves[2]=(RowLeaf){U64,2,0,NATIVE_ROW_HEADER_OWNER};
+    PackedList tree={0};
+    for (unsigned j=0;j<depth;++j) {
+        PackedList side={0},parent={0};
+        unsigned char *raw=NULL,*other=NULL;
+        assert(!rt_unique_clone_native_text(s,&raw,(const unsigned char *)"root",4));
+        assert(!rt_new_recursive_rows(s,&side,layout,1));
+        if (j%2) {
+            assert(!rt_unique_clone_native_text(s,&other,(const unsigned char *)"side",4));
+            assert(!rt_push_recursive_rows(s,&side,layout,(uint64_t[]){0,0,0,0,(uintptr_t)other}));
+        }
+        // Alternate descent through each of two fields. Some sibling
+        // children have reserved but empty allocations; some own a row.
+        uint64_t row[5]={(uintptr_t)tree.allocation,tree.length,(uintptr_t)side.allocation,side.length,(uintptr_t)raw};
+        if (j%2) { row[0]=(uintptr_t)side.allocation;row[1]=side.length;row[2]=(uintptr_t)tree.allocation;row[3]=tree.length; }
+        assert(!rt_push_recursive_rows(s,&parent,layout,row));
+        uint64_t roundtrip[5]={0};
+        assert(!rt_read_recursive_row(s,roundtrip,&parent,0,layout,0));
+        assert(!memcmp(row,roundtrip,sizeof(row)));
+        tree=parent;
+    }
+    rt_drop_recursive_rows(&tree,layout);
+    assert(!tree.allocation && !tree.length && s->heap==baseline);
+}
+
 static void unique_owned_header_rows(State *s,unsigned block) {
     _Alignas(RowLayout) unsigned char metadata[sizeof(RowLayout)+3*sizeof(RowColumn)+3*sizeof(RowLeaf)]={0};
     RowLayout *layout=(RowLayout *)(void *)metadata;
@@ -5726,6 +5804,9 @@ int main(void) {
     unique_owned_header_rows(&s, 1);
     unique_owned_header_rows(&s, 0);
     unique_owned_header_rows(&s, 4);
+    recursive_native_rows(&s,1,50000);
+    recursive_native_rows(&s,0,200);
+    recursive_native_rows(&s,4,200);
     packed_list_layout(&s);
     scalar_list_search();
     scalar_list_mutations();

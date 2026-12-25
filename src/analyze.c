@@ -138,7 +138,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->typed_text_take_arguments = 0;
     instance->typed_header_arguments = instance->typed_row_arguments = 0;
     instance->outcome_row_sources = NULL;
-    instance->row_plan = NULL;
+    instance->row_plan = instance->nested_header_plan = NULL;
     instance->outcome_call_owned_text_slots = NULL;
     instance->outcome_list_take_arguments = 0;
     instance->outcome_call_list_slots = NULL;

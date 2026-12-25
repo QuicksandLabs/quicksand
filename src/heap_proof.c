@@ -739,6 +739,10 @@ static bool transfer(Proof *p, Instruction *op) {
         return true;
     }
     case ROW_APPEND: case ROW_SET: case ROW_INSERT:
+        // Child allocations moved into recursive rows are not covered by
+        // the outer capacity bound. Do not issue a static certificate.
+        if (p->instance->storage && native_row_home(p->instance->storage[op->dst]) &&
+            native_recursive_row_layout(native_row_layout(p->instance->storage[op->dst]))) return false;
         for (int j = row_slots(op, 1); j; --j) forget(a + j - 1);
         if (p->collections[op->dst].append == op) return true;
         return (op->op == ROW_SET && dst->plain_row) || resize_list(p, dst, op->contract->type | LIST, op->op != ROW_SET);
@@ -778,6 +782,7 @@ static bool transfer(Proof *p, Instruction *op) {
         return make_list(p, dst, count, element_bytes(element(type)), filled);
     }
     case APPEND: case INSERT:
+        if (nested_header_list_type(type)) return false;
         forget(op->op == INSERT ? b : a);
         if (p->collections[op->dst].append == op) return true;
         if (op->contract) return resize_views(p, dst, 1);
@@ -852,6 +857,7 @@ static bool transfer(Proof *p, Instruction *op) {
         *dst = (Slot){.extent = a->extent, .layout = a->layout, .plain_row = a->plain_row};
         return true;
     case CLONE:
+        if (nested_header_list_type((Type)op->imm)) return false;
         if (!a->extent) return false;
         if (table_type((Type)op->imm)) {
             if (!a->table) return false;

@@ -11,6 +11,9 @@
 #ifndef QS_DIAGNOSTIC_LISTS
 #define QS_DIAGNOSTIC_LISTS 1
 #endif
+#ifndef QS_DIAGNOSTIC_NESTED_HEADER_LISTS
+#define QS_DIAGNOSTIC_NESTED_HEADER_LISTS 0
+#endif
 #ifndef QS_DIAGNOSTIC_NESTED_LISTS
 #define QS_DIAGNOSTIC_NESTED_LISTS QS_DIAGNOSTIC_LISTS
 #endif
@@ -99,6 +102,28 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         shown = true;
         native_diagnostic_piece(out, base + f.name_offset, f.name_length);
         native_diagnostic_piece(out, "=", 1);
+        #if QS_DIAGNOSTIC_NESTED_HEADER_LISTS
+        if (f.drop_kind==NATIVE_DIAGNOSTIC_DROP_HEADER_ROWS &&
+            native_nested_header_layout(native_diagnostic_row_layout(base,f))) {
+            const RowLayout *layout=native_diagnostic_row_layout(base,f);
+            bool wide=(row_leaves(layout)[0].shape&NATIVE_ROW_HEADER_WIDE)!=0;
+            PackedList list=native_outcome_list_field(packet,f.offset);
+            native_diagnostic_piece(out,"[",1);
+            for (size_t j=0;j<list.length;++j) {
+                if (j) native_diagnostic_piece(out,", ",2);
+                NestedCell cell=nested_cells(list)[j];
+                PackedList child={cell.allocation,cell.length};
+                native_diagnostic_piece(out,"[",1);
+                for (size_t part=0;part<child.length;++part) {
+                    if (part) native_diagnostic_piece(out,", ",2);
+                    native_diagnostic_header_text(out,header_cell(child,part),wide);
+                }
+                native_diagnostic_piece(out,"]",1);
+            }
+            native_diagnostic_piece(out,"]",1);
+            continue;
+        }
+        #endif
         #if QS_DIAGNOSTIC_HEADER_LISTS
         // Printing a string-list packet depends on its element type,
         // not on which statically selected destructor owns its cells.

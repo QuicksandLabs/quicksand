@@ -31,12 +31,47 @@ enum { ROW_DEFAULT, ROW_AOS, ROW_SOA, ROW_SIMD, ROW_LINE, ROW_BLOCK };
 #define NATIVE_ROW_HEADER_WIDE UINT32_C(0x40000000)
 #define NATIVE_ROW_HEADER_LITERAL_MASK UINT32_C(0x3fffffff)
 
+/* A nested header list is a native two-word child packet at each row.
+ * Its immutable physical descriptor can select a single exceptional
+ * child position with a different homogeneous header cleanup layout. */
+#define NATIVE_ROW_CHILD_HEADER UINT32_C(0x20000000)
+#define NATIVE_ROW_CHILD_SELF UINT32_C(0x10000000)
+enum { NATIVE_CHILD_HEADER_STATIC=1, NATIVE_CHILD_HEADER_OWNED=2, NATIVE_CHILD_HEADER_PATTERN_BASE=8 };
+static inline unsigned nested_header_default_mode(uint32_t shape) { return shape&255u; }
+static inline unsigned nested_header_special_mode(uint32_t shape) { return (shape>>8)&255u; }
+static inline unsigned nested_header_special_position(uint32_t shape) { return (shape>>16)&255u; }
+static inline unsigned nested_header_mode_at(uint32_t shape,size_t index) {
+    unsigned special=nested_header_special_position(shape);
+    return special && index==special-1 ? nested_header_special_mode(shape) : nested_header_default_mode(shape);
+}
+
+
 static inline size_t row_layout_size(unsigned count, unsigned slots) {
     return sizeof(RowLayout) + count * sizeof(RowColumn) + slots * sizeof(RowLeaf);
 }
 
 static inline const RowLeaf *row_leaves(const RowLayout *layout) {
     return (const RowLeaf *)(const void *)(layout->columns + layout->count);
+}
+
+static inline bool native_nested_header_layout(const RowLayout *layout) {
+    return layout && layout->count==1 && layout->slots==1 &&
+        (row_leaves(layout)[0].shape & NATIVE_ROW_CHILD_HEADER);
+}
+
+static inline bool native_recursive_row_layout(const RowLayout *layout) {
+    if (!layout) return false;
+    const RowLeaf *leaves=row_leaves(layout);
+    for (unsigned j=0;j<layout->slots;++j)
+        if (leaves[j].shape&NATIVE_ROW_CHILD_SELF) return true;
+    return false;
+}
+
+static inline unsigned native_row_packet_words(const RowLayout *layout,unsigned first,unsigned count) {
+    const RowLeaf *leaves=row_leaves(layout);
+    unsigned words=count;
+    for (unsigned j=0;j<count;++j) words+=(leaves[first+j].shape&NATIVE_ROW_CHILD_SELF)!=0;
+    return words;
 }
 
 static inline bool native_row_owns_headers(const RowLayout *layout) {
@@ -50,7 +85,7 @@ static inline bool native_row_owns_headers(const RowLayout *layout) {
 /* Convert a validated logical row layout to a physically packed native
  * header layout. The caller proves header origins and selects destruction;
  * this function changes only static layout metadata, not runtime rows. */
-static inline bool native_header_row_repack(RowLayout *layout) {
+static inline bool native_row_repack(RowLayout *layout,Type self) {
     RowLeaf *leaves=(RowLeaf *)(void *)(layout->columns+layout->count);
     if (!layout->count || !layout->slots || layout->inline_bytes || !layout->managed) return false;
     unsigned managed=0, align=1;
@@ -62,10 +97,13 @@ static inline bool native_header_row_repack(RowLayout *layout) {
             column->first>=layout->slots || column->slots>layout->slots-column->first) return false;
         for (unsigned k=0;k<column->slots;++k) {
             RowLeaf *leaf=leaves+column->first+k;
-            if (!string(leaf->type)) continue;
-            if (text_view_type(leaf->type) || column->slots!=1 || leaf->offset || leaf->shape) return false;
+            bool child=self && list_depth(leaf->type)==1 && element(leaf->type)==self;
+            if (!string(leaf->type) && !child) continue;
+            if ((!child && text_view_type(leaf->type)) || column->slots!=1 || leaf->offset || leaf->shape) return false;
             leaf->type=U64;
-            column->width=column->alignment=8;
+            column->alignment=8;
+            column->width=child ? 16 : 8;
+            if (child) leaf->shape=NATIVE_ROW_HEADER_OWNER|NATIVE_ROW_CHILD_SELF;
             ++managed;
         }
         if (column->alignment>align) align=column->alignment;
@@ -81,6 +119,10 @@ static inline bool native_header_row_repack(RowLayout *layout) {
     layout->quantum=(uint16_t)align;
     layout->managed=0;
     return true;
+}
+
+static inline bool native_header_row_repack(RowLayout *layout) {
+    return native_row_repack(layout,UNKNOWN);
 }
 
 static inline size_t row_payload(const RowLayout *layout, size_t capacity) {

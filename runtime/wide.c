@@ -1,3 +1,5 @@
+#include "runtime.h"
+#include "nested_list_cells.h"
 #include "header_list_api.h"
 
 void rt_text16(State *s, Value *dst, const unsigned char *text, Value *unused, uint64_t length) {
@@ -111,6 +113,31 @@ int rt_print_header_list16(State *s, const PackedList *list) {
     return ok ? OK : failure(s, E_WRITE);
 #endif
 }
+int rt_print_nested_header_list16(State *s,const PackedList *list) {
+#ifdef QS_THREADS
+    start_output(s);
+#endif
+    bool ok=rt_output_zf(1,(const unsigned char *)"[",1)>0;
+    for (size_t i=0;ok && i<list->length;++i) {
+        if (i && rt_output_zf(1,(const unsigned char *)", ",2)<=0) { ok=false;break; }
+        NestedCell child=nested_cells(*list)[i];
+        ok=rt_output_zf(1,(const unsigned char *)"[",1)>0;
+        for (size_t j=0;ok && j<child.length;++j) {
+            if (j && rt_output_zf(1,(const unsigned char *)", ",2)<=0) { ok=false;break; }
+            unsigned char *header;
+            __builtin_memcpy(&header,child.allocation->data+j*sizeof(header),sizeof(header));
+            ok=print_text16_span(whole_text_chars(header),whole_text_length(header));
+        }
+        ok=ok && rt_output_zf(1,(const unsigned char *)"]",1)>0;
+    }
+    ok=ok && rt_output_zf(1,(const unsigned char *)"]",1)>0;
+#ifdef QS_THREADS
+    return print_result(s,ok);
+#else
+    return ok ? OK : failure(s,E_WRITE);
+#endif
+}
+
 
 bool print_wide(Value v, Type type) {
     if (!(type & LIST)) return print_text16_span(data(v), (size_t)v.length);

@@ -231,6 +231,93 @@ match check(ts,n) {
 print(ts)
 """, "cannot prove heap(0, static)")
 
+    def test_nested_wide_and_recursive_elements(self):
+        self.source("""struct Tree { int v; list(Tree) kids }
+struct Bad { list(list(int)) grid; list(list(str)) words; list(utf16) wide; Tree root; list((int, str)) pairs }
+check(int n) {
+    list(Tree) leaf = []
+    if n > 3 {
+        root = Tree(1, [Tree(n, leaf), Tree(3, leaf)])
+        err(Bad([[n, 1], [2], []], [["a" + str(n)], ["b", "c"]], [utf16("né" + str(n))], root,
+                [(1, "a"), (n, "b" + str(n))]))
+    }
+    return n
+}
+n = read_int(stdin)
+match check(n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => {
+        print(b.grid, b.words, b.wide)
+        print(b.root.kids.len(), b.root.kids[0].v, b.root.kids[1].kids.len())
+        for id, name in b.pairs { print(id, name) }
+    }
+    err(e) => print(e)
+}
+""")
+        self.outputs({1: "ok 1\n", 7: "[[7, 1], [2], []] [[a7], [b, c]] [né7]\n2 7 0\n1 a\n7 b7\n"})
+        listing=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"rt_new_recursive_rows",b"rt_push_recursive_rows",b"rt_read_recursive_row",b"rt_native_outcome_take_recursive_rows"):
+            self.assertIn(b"\n"+helper+b":",listing)
+        for helper in (b"rt_copy",b"rt_clone",b"rt_copy_packed",b"rt_drop_packed"):
+            self.assertNotIn(b"\n"+helper+b":",listing)
+        self.identical_builds()
+
+    def test_nested_header_native_child_packets_and_independent_clone(self):
+        source = """struct Bad { list(list(str)) words }
+check(int n) {
+    if n>3 { err(Bad([["a"+str(n)],["b","c"]])) }
+    return n
+}
+n=read_int(stdin)
+match check(n) {
+    ok(v)=>print("ok",v)
+    err(Bad b)=>print(b.words)
+    err(e)=>print(e)
+}
+"""
+        for case,expected in (
+            (source,"[[a7], [b, c]]\n"),
+            (source.replace('[["a"+str(n)],["b","c"]]','[["a","x"],["b","c"]]'),"[[a, x], [b, c]]\n"),
+            (source.replace("list(list(str))","list(list(utf16))")
+                   .replace('[["a"+str(n)],["b","c"]]','[[utf16("é"+str(n))],[utf16("友"),utf16("𐐨")]]'),
+             "[[é7], [友, 𐐨]]\n"),
+            (source.replace("err(Bad b)=>print(b.words)","err(Bad b)=>{ c=copy(b.words); print(c,b.words) }"),
+             "[[a7], [b, c]] [[a7], [b, c]]\n"),
+        ):
+            with self.subTest(expected=expected):
+                self.source(case)
+                self.outputs({1:"ok 1\n",7:expected})
+                listing=self.command("build","--asm","--no-cache").stdout
+                for helper in (b"rt_new_nested_header_rows",b"rt_push_nested_list",b"rt_native_outcome_take_nested_header_rows"):
+                    self.assertIn(b"\n"+helper+b":",listing)
+                for helper in (b"rt_copy",b"rt_clone",b"rt_copy_packed",b"rt_drop_packed"):
+                    self.assertNotIn(b"\n"+helper+b":",listing)
+                self.identical_builds()
+        self.source(source[:source.index("n=read_int")]+"print(check(read_int(stdin)))\n")
+        self.uncaught(7,"err at line 3: Bad {words=[[a7], [b, c]]}\n")
+
+    def test_nested_header_failure_releases_every_completed_child(self):
+        self.source("""struct Bad { list(list(str)) words }
+int err(Bad | OutOfMemory) check(int n) heap(4096) {
+    if n>0 { err(Bad([["a"+str(n)],["b","c"]])) }
+    return n
+}
+int64 panic work(int n) heap(32768) {
+    int64 total=0
+    for i in 0..n {
+        match check(i) {
+            ok(v)=>total+=v
+            err(Bad b)=>total+=b.words.len()
+            err(e)=>panic(e)
+        }
+    }
+    return total
+}
+print(work(read_int(stdin)))
+""")
+        self.outputs({100001:"200002\n"})
+        self.identical_builds()
+
     def test_empty_lists_stay_usable(self):
         self.source("""struct Part { int id; str name }
 struct Bad { list(Part) parts; list(int) xs; list(str) ts; int n }

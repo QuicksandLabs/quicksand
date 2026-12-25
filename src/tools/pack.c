@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { MAX_OBJECT = 8 << 20, MAX_SECTIONS = 4096, MAX_HELPERS = MAX_SECTIONS };
+enum { MAX_OBJECT = 8 << 20 };
 
 typedef struct {
     uint32_t offset, length, first, count, alignment, id, label;
@@ -23,10 +23,10 @@ typedef struct {
     size_t size;
     unsigned char *object;
     Elf64_Ehdr header;
-    Elf64_Shdr sections[MAX_SECTIONS];
-    Section blocks[MAX_SECTIONS];
-    Helper helpers[MAX_HELPERS];
-    unsigned count, packed;
+    Elf64_Shdr *sections;
+    Section *blocks;
+    Helper *helpers;
+    unsigned helper_capacity, count, packed;
 } Image;
 
 static void require(int ok, const char *what) {
@@ -61,7 +61,16 @@ static void symbols(Image *image, unsigned table) {
     Elf64_Shdr *s = section(image, table);
     Elf64_Shdr *strings = section(image, s->sh_link);
     const char *names = bytes(image, strings->sh_offset, strings->sh_size);
-    for (unsigned j = 1; j < s->sh_size / sizeof(Elf64_Sym); ++j) {
+    unsigned symbols=(unsigned)(s->sh_size/sizeof(Elf64_Sym));
+    require(symbols<=UINT_MAX-image->count,"helper count");
+    unsigned capacity=image->count+symbols;
+    if (capacity>image->helper_capacity) {
+        Helper *helpers=realloc(image->helpers,(size_t)capacity*sizeof(*helpers));
+        require(helpers!=NULL,"no memory for runtime helpers");
+        image->helpers=helpers;
+        image->helper_capacity=capacity;
+    }
+    for (unsigned j = 1; j < symbols; ++j) {
         Elf64_Sym sym = symbol(image, table, j);
         require(sym.st_shndx != SHN_UNDEF, "unresolved symbol");
         if (ELF64_ST_BIND(sym.st_info) != STB_GLOBAL) continue;
@@ -71,7 +80,7 @@ static void symbols(Image *image, unsigned table) {
         if (strncmp(name, "rt_", 3)) continue;
         require(sym.st_value == 0 && (section(image, sym.st_shndx)->sh_flags & SHF_EXECINSTR),
                 "runtime entry must start a function section");
-        require(image->count < MAX_HELPERS, "helper count");
+        require(image->count < image->helper_capacity, "helper count");
         image->helpers[image->count++] = (Helper){name, sym.st_shndx};
     }
     qsort(image->helpers, image->count, sizeof(Helper), order);
@@ -93,9 +102,16 @@ static Image *load(const char *path) {
     require(!memcmp(h->e_ident, ELFMAG, SELFMAG) && h->e_ident[EI_CLASS] == ELFCLASS64 &&
             h->e_ident[EI_DATA] == ELFDATA2LSB && h->e_machine == EM_X86_64 && h->e_type == ET_REL,
             "expected a Linux amd64 relocatable file");
-    require(h->e_shnum && h->e_shnum <= MAX_SECTIONS && h->e_shentsize == sizeof(Elf64_Shdr), "section table");
+    // Ordinary ELF64 section numbering already bounds section and
+    // helper block IDs. Size storage from the validated object instead
+    // of imposing an unrelated 4096-section compiler build ceiling.
+    require(h->e_shnum && h->e_shnum<SHN_LORESERVE && h->e_shentsize == sizeof(Elf64_Shdr), "section table");
     size_t n = h->e_shnum * sizeof(Elf64_Shdr);
-    memcpy(image->sections, bytes(image, h->e_shoff, n), n);
+    const void *table=bytes(image,h->e_shoff,n);
+    image->sections=malloc(n);
+    image->blocks=calloc(h->e_shnum,sizeof(*image->blocks));
+    require(image->sections && image->blocks,"no memory for section table");
+    memcpy(image->sections,table,n);
     Elf64_Shdr *names = section(image, h->e_shstrndx);
     require(names->sh_type == SHT_STRTAB, "section name table");
     const char *strings = bytes(image, names->sh_offset, names->sh_size);
@@ -158,8 +174,9 @@ static unsigned store(Storage *s, const unsigned char *data, unsigned length) {
 }
 
 static void pack(Image **images, unsigned count) {
-    unsigned capacity = 1;
-    while (capacity < count * MAX_SECTIONS * 4) capacity *= 2;
+    unsigned capacity=1,sections=0;
+    for (unsigned j=0;j<count;++j) sections+=images[j]->header.e_shnum;
+    while (capacity<sections*4) capacity*=2;
     Storage s = {calloc(capacity, sizeof(Chunk)), capacity - 1, 1, count * MAX_OBJECT};
     require(!!s.chunks, "no memory for runtime data");
     puts("static const unsigned char runtime_data[] = {0,");
@@ -242,6 +259,12 @@ static void emit(Image *image, const char *name, int baseline) {
 }
 
 static void match_helpers(Image *image, const Image *reference, unsigned features) {
+    if (image->helper_capacity<reference->count) {
+        Helper *helpers=realloc(image->helpers,(size_t)reference->count*sizeof(*helpers));
+        require(helpers!=NULL,"no memory for matched runtime helpers");
+        image->helpers=helpers;
+        image->helper_capacity=reference->count;
+    }
     unsigned rest = image->count;
     for (unsigned i = reference->count; i; --i) {
         const char *name = reference->helpers[i - 1].name;
@@ -277,6 +300,9 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < COUNT; ++i) {
         emit(images[i], names[i], !(i % 2));
         free(images[i]->object);
+        free(images[i]->sections);
+        free(images[i]->blocks);
+        free(images[i]->helpers);
         free(images[i]);
     }
     return ferror(stdout) || fflush(stdout);

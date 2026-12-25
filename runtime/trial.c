@@ -3,6 +3,7 @@
 #include "sim.h"
 #include "unicode.h"
 #define QS_DIAGNOSTIC_ROW_LISTS 1
+#define QS_DIAGNOSTIC_NESTED_HEADER_LISTS 1
 #include "native_diagnostic_report.h"
 #include "outcome_entry.h"
 

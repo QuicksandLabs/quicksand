@@ -67,12 +67,50 @@ int rt_push_unique_rows(State *s, PackedList *list, const RowLayout *layout, con
     return OK;
 }
 
+int rt_push_recursive_rows(State *s,PackedList *list,const RowLayout *layout,const uint64_t *input) {
+    if (reserve_rows(s,list,layout,1)) return ERROR;
+    size_t capacity=plain_row_capacity(layout,payload_bytes(list->allocation));
+    const RowLeaf *leaves=row_leaves(layout);
+    for (unsigned j=0;j<layout->slots;++j) {
+        const RowLeaf *leaf=leaves+j;
+        unsigned char *cell=list->allocation->data+
+            plain_row_column(layout,capacity,list->length,leaf->column)+leaf->offset;
+        if (leaf->shape&NATIVE_ROW_CHILD_SELF) {
+            __builtin_memcpy(cell,input,sizeof(PackedList));
+            input+=2;
+        } else store_scalar_cell(cell,*input++,leaf->type);
+    }
+    ++list->length;
+    return OK;
+}
+
 static bool row_position(const PackedList *list, uint64_t raw, unsigned flags, size_t *out) {
     int64_t index = signed_bits(raw + (flags & RELATIVE ? list->length : 0));
     if (index < 0 || (uint64_t)index >= list->length) return false;
     *out = (size_t)index;
     return true;
 }
+int rt_read_recursive_row(State *s,uint64_t *output,const PackedList *list,uint64_t raw,
+                          const RowLayout *layout,unsigned flags) {
+    size_t row;
+    if (!row_position(list,raw,flags,&row)) return failure(s,P_INDEX);
+    size_t capacity=plain_row_capacity(layout,payload_bytes(list->allocation));
+    const RowLeaf *leaves=row_leaves(layout);
+    unsigned column=flags/ROW_COLUMN;
+    unsigned first=column ? layout->columns[column-1].first : 0;
+    unsigned count=column ? layout->columns[column-1].slots : layout->slots;
+    for (unsigned j=0;j<count;++j) {
+        const RowLeaf *leaf=leaves+first+j;
+        const unsigned char *cell=list->allocation->data+
+            plain_row_column(layout,capacity,row,leaf->column)+leaf->offset;
+        if (leaf->shape&NATIVE_ROW_CHILD_SELF) {
+            __builtin_memcpy(output,cell,sizeof(PackedList));
+            output+=2;
+        } else *output++=scalar_cell_bits(cell,leaf->type);
+    }
+    return OK;
+}
+
 
 static void read_cells(uint64_t *dst, const PackedList *list, size_t row,
                        const RowLayout *layout, unsigned column) {

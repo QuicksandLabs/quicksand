@@ -656,6 +656,13 @@ void rt_release_reason_owned_pattern_header_native(const ReasonPayload *);
 void rt_release_reason_nested_pattern_header_native_only(const ReasonPayload *);
 void rt_release_reason_owned_nested_pattern_header_native(const ReasonPayload *);
 void rt_release_reason_header_rows_native_only(const ReasonPayload *);
+void rt_release_reason_nested_header_rows_native_only(const ReasonPayload *);
+void rt_release_reason_owned_nested_header_rows_native(const ReasonPayload *);
+void rt_release_reason_recursive_rows_native_only(const ReasonPayload *);
+void rt_release_reason_owned_recursive_rows_native(const ReasonPayload *);
+void rt_release_reason_recursive_collection_rows_native_only(const ReasonPayload *);
+void rt_release_reason_owned_recursive_collection_rows_native(const ReasonPayload *);
+
 void rt_release_reason_owned_header_rows_native(const ReasonPayload *);
 #define release_reason_payload rt_release_reason_payload
 static inline void replace_reason_payload(ReasonPayload *slot, ReasonPayload reason) {
@@ -948,6 +955,26 @@ int rt_insert_unique_row(State *, PackedList *, const uint64_t *, uint64_t, cons
 int rt_remove_unique_row(State *, uint64_t *, PackedList *, uint64_t, const RowLayout *, unsigned);
 int rt_clone_unique_rows(State *, PackedList *, const PackedList *, const RowLayout *);
 void release_native_header_rows(PackedList, const RowLayout *);
+void release_nested_header_rows(PackedList,const RowLayout *);
+void release_recursive_rows(PackedList,const RowLayout *);
+void release_recursive_or_header_rows(PackedList,const RowLayout *);
+void release_recursive_collection_rows(PackedList,const RowLayout *);
+void rt_drop_recursive_rows(PackedList *,const RowLayout *);
+void rt_move_recursive_rows(PackedList *,PackedList *,const RowLayout *);
+int rt_new_recursive_rows(State *,PackedList *,const RowLayout *,size_t);
+int rt_push_recursive_rows(State *,PackedList *,const RowLayout *,const uint64_t *);
+int rt_read_recursive_row(State *,uint64_t *,const PackedList *,uint64_t,const RowLayout *,unsigned);
+void rt_native_outcome_take_recursive_rows(State *,PackedList *,unsigned,const RowLayout *);
+
+void release_native_collection_rows(PackedList,const RowLayout *);
+void rt_drop_nested_header_rows(PackedList *,const RowLayout *);
+void rt_move_nested_header_rows(PackedList *,PackedList *,const RowLayout *);
+int rt_new_nested_header_rows(State *,PackedList *,const RowLayout *,unsigned);
+int rt_clone_nested_header_rows(State *,PackedList *,const PackedList *,const RowLayout *);
+int rt_print_nested_header_list(State *,const PackedList *);
+int rt_print_nested_header_list16(State *,const PackedList *);
+void rt_native_outcome_take_nested_header_rows(State *,PackedList *,unsigned,const RowLayout *);
+
 void rt_drop_native_header_rows(PackedList *, const RowLayout *);
 void rt_move_native_header_rows(PackedList *, PackedList *, const RowLayout *);
 int rt_new_native_header_rows(State *, PackedList *, const RowLayout *, size_t);
