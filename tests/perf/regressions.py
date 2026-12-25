@@ -54,6 +54,16 @@ result=choose(a,b,flag)
 print(result.len())
 """
     return {
+        "native-rebound-parameter-subviews": Case("""
+noinline trim(list(int) xs, int rounds) heap(0, static) {
+    let original=xs
+    for i in 0..rounds { xs=xs[1:] }
+    return original.len(), xs.len(), xs[0]
+}
+n=read_int(stdin)
+xs=[i for i in 1..n]
+print(trim(xs,floordiv(n,2)))
+""", f"({size}, {size-size//2-1}, {size//2+2})\n".encode(), f"{size}\n".encode()),
         "native-allocation-scope": Case("""
 noinline region(int n) {
     apply (alloc = pool(1024)) {

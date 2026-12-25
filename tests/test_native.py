@@ -6070,3 +6070,107 @@ show(1)
             listing=self.command("build","--asm","--no-cache",*flags).stdout
             self.assertIn(b"<rt_format_native_list_fixed_plain>",listing)
             self.assertNotIn(b"<rt_view_words>",listing)
+
+    def test_rebind_borrowed_list_parameter_across_branches_and_backedges(self):
+        source = """
+noinline inspect(list(int) xs, list(int) ys, int rounds, bool choose) heap(0, static) {
+    let original = xs
+    if choose { xs = ys[1:] }
+    else { xs = xs[1:] }
+    for i in 0..rounds {
+        if xs.len() > 1 { xs = xs[1:] }
+    }
+    print(original, xs, xs.sum(), xs.len())
+}
+mut a=[1,2,3,4,5]
+mut b=[10,20,30,40,50]
+inspect(a,b,1,false)
+inspect(a,b,2,true)
+inspect(a,b,40,true)
+a[0]=99
+b[0]=88
+print(a,b)
+"""
+        expected = (b"[1, 2, 3, 4, 5] [4, 5] 9 2\n[1, 2, 3, 4, 5] [50] 50 1\n"
+                    b"[1, 2, 3, 4, 5] [50] 50 1\n[99, 2, 3, 4, 5] [88, 20, 30, 40, 50]\n")
+        for target in ("v1", "v3"):
+            flags = ("--target=" + target,)
+            self.source(source)
+            self.assertEqual(self.command("run", *flags).stdout, expected)
+            report = self.command("lower", *flags).stdout
+            self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments", report)
+            self.assertEqual(report.count(b"16-byte borrowed subview, static element width 4"), 3)
+            listing = self.command("build", "--asm", "--no-cache", *flags).stdout
+            self.assertIn(b"<rt_view_borrowed_contiguous32>", listing)
+            self.assertNotIn(b"<rt_view_words>", listing)
+            self.assertNotIn(b"<rt_copy_packed>", listing)
+
+    def test_rebound_parameter_bounds_and_mutation_are_not_elided(self):
+        self.source("""
+noinline shortened(list(int) xs, int k) {
+    if k < 0 { return 0 }
+    if k >= xs.len() { return 0 }
+    xs=xs[1:]
+    return xs[k]
+}
+noinline empty(list(int) xs) {
+    n=xs.len()
+    xs=xs[:0]
+    if n>0 { print(xs[0]) }
+}
+a=[1,2,3]
+print(shortened(a,0))
+match shortened(a,2) { ok(v)=>print(v) panic(e)=>print(e) }
+match empty(a) { ok(_)=>assert false panic(e)=>print(e) }
+print(a)
+""")
+        self.assertEqual(self.command("run").stdout, b"2\nOutOfBounds\nOutOfBounds\n[1, 2, 3]\n")
+        report = self.command("lower").stdout
+        for name in (b"shortened", b"empty"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+        self.assertEqual(report.count(b"16-byte borrowed subview, static element width 4"), 2)
+        self.source("""
+noinline changed(list(int) xs) { xs=xs[1:]; xs.append(99); print(xs) }
+noinline fresh(list(int) xs) { xs=[10,20]; print(xs) }
+a=[1,2,3]
+changed(a)
+fresh(a)
+print(a)
+""")
+        self.assertEqual(self.command("run").stdout, b"[2, 3, 99]\n[10, 20]\n[1, 2, 3]\n")
+        report = self.command("lower").stdout
+        for name in (b"changed", b"fresh"):
+            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+
+    def test_rebound_parameter_uses_fixed_source_extent_without_borrowed_owner(self):
+        source = """
+noinline read(list(int) xs, int ys[3], bool choose) heap(0, static) {
+    if choose { xs=ys[:] }
+    xs=xs[1:]
+    print(xs,ys)
+}
+int ys[3]=[4,5,6]
+a=[1,2,3,4]
+read(a,ys,true)
+read(a,ys,false)
+print(a,ys)
+"""
+        expected = b"[5, 6] [4, 5, 6]\n[2, 3, 4] [4, 5, 6]\n[1, 2, 3, 4] [4, 5, 6]\n"
+        previous = None
+        for program in (source, source.replace("xs=xs[1:]", "xs=xs[:0]"), source):
+            self.source(program)
+            if program == source:
+                self.assertEqual(self.command("run").stdout, expected)
+            else:
+                self.assertEqual(self.command("run").stdout,
+                                 b"[] [4, 5, 6]\n[] [4, 5, 6]\n[1, 2, 3, 4] [4, 5, 6]\n")
+            report = self.command("lower").stdout
+            self.assertIn(b"noinline read, typed argument frame ABI, packed list arguments", report)
+            self.command("build", "-j4")
+            image = (self.work / "main").read_bytes()
+            self.command("build", "--no-cache", "-j1")
+            self.assertEqual((self.work / "main").read_bytes(), image)
+            if program == source:
+                if previous is not None:
+                    self.assertEqual(image, previous)
+                previous = image

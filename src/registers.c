@@ -1585,10 +1585,28 @@ static bool list_read_operation(Instruction *op, int slot) {
            !op->b && !op->c && (integer(element(type)) || floating(element(type)));
 }
 
+/* A dynamic list parameter denotes a call-local pointer/count binding.
+ * Rebinding that binding to a subview of a caller-owned source does not
+ * write or release the payload. Fixed array parameters and flattened
+ * record fields keep their existing representation restrictions. */
+static bool rebindable_list_parameter(Instance *i, int slot) {
+    if (!candidate_list_slot(i, slot)) return false;
+    int remaining = slot - 1;
+    for (int j = 0; j < i->function->count; ++j) {
+        Type type = i->args[j];
+        int width = value_slots(type);
+        if (remaining < width)
+            return width == 1 && scalar_list_type(type) && !parameter_shape(i, j);
+        remaining -= width;
+    }
+    return false;
+}
+
 static bool borrowed_list_copy(Instance *i, Instruction *op) {
     return op->op == COPY && scalar_list_type((Type)op->imm) &&
            (op->a > i->arguments || candidate_list_slot(i, op->a)) && op->a < i->slots &&
-           op->dst > i->arguments && op->dst < i->slots && !op->b && !op->c && !op->target && !op->reasons;
+           (op->dst > i->arguments || rebindable_list_parameter(i, op->dst)) &&
+           op->dst < i->slots && !op->b && !op->c && !op->target && !op->reasons;
 }
 
 static bool borrowed_list_view(Instance *i, Instruction *op) {
@@ -3855,10 +3873,12 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         }
         if (((op->op == COPY && !op->target && !op->reasons) || op->op == CLONE) && numeric_list &&
             (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
-            op->dst > fn->arguments && !op->b && !op->c) {
+            (op->dst > fn->arguments || (borrowed_list_copy(fn, op) &&
+             rebindable_list_parameter(fn, op->dst))) && !op->b && !op->c) {
             link_layout(ranges, op->a, op->dst);
             mark_list_width(&ranges[op->a], width);
             mark_list_width(&ranges[op->dst], width);
+            if (op->dst <= fn->arguments) ranges[op->dst].snapshot_length = true;
             continue;
         }
         if (op->op == INVOKE && op->callee->typed_arguments &&
