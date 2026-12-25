@@ -81,7 +81,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->stack_args = NULL;
     instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
     instance->tail_slots = 0;
-    instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_text_unique_result = instance->typed_list_result = instance->typed_list_unique_result = instance->typed_piece_result = instance->compact_raw_known = instance->compact_raw_safe = instance->accounted_calls = instance->static_stack = instance->typed_register_result = instance->task_word_packet = instance->task_reason_values = instance->task_reason_owned = instance->thread_word_packet = false;
+    instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_text_unique_result = instance->typed_list_result = instance->typed_list_unique_result = instance->typed_list_borrowed_result = instance->typed_piece_result = instance->compact_raw_known = instance->compact_raw_safe = instance->accounted_calls = instance->static_stack = instance->typed_register_result = instance->task_word_packet = instance->task_reason_values = instance->task_reason_owned = instance->thread_word_packet = false;
     instance->native_frame_register_result = false;
     instance->typed_register_arguments = 0;
     instance->typed_table_result = TABLE_RESULT_NONE;
@@ -936,6 +936,7 @@ void analyze(Program *program) {
             if (native_unique_list_result_candidates(program)) select_native_unique_list_results(program);
         }
         select_native_list_take_calls(program);
+        select_native_rest_borrow_results(program);
         if (owned_tasks) select_native_owned_worker_packets(program);
         if (program->has_native_task_outcomes) {
             for (Instance *i = program->instances; i; i = i->next)

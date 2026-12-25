@@ -626,6 +626,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_list_result = instance->typed_list_result;
     body->typed_piece_result = instance->typed_piece_result;
     body->typed_list_unique_result = instance->typed_list_unique_result;
+    body->typed_list_borrowed_result = instance->typed_list_borrowed_result;
     body->typed_table_result = instance->typed_table_result;
     body->profile = instance->profile;
     Expansion e = {.output = output,

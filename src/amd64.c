@@ -4010,7 +4010,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (e->function->typed_piece_result) {
                 if (!source.view_list_home || !source.view_list_borrowed_source ||
                     !source.view_list_unique || source.view_list_alias) fatal("invalid native piece result");
-            } else if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed collection result");
+            } else if (!source.list_home || source.borrowed_list != e->function->typed_list_borrowed_result || source.slice_home)
+                fatal("invalid packed collection result");
             if (e->function->typed_list_unique_result && !source.unique_owner)
                 fatal("native scalar list result is not a unique owner");
             if (e->function->typed_table_result && !table_result_matches(e->function, source))
@@ -4020,6 +4021,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x48, 0x85, 0xf6);
             Label *discard = allocate(sizeof(Label));
             branch(e, 0x84, discard);
+            if (e->function->typed_list_borrowed_result) {
+                borrowed_span_words(e, op->a, source.slice_width);
+                encode(e, 0x48, 0x89, 0x06);
+                encode(e, 0x48, 0x89, 0x56, 0x08);
+                mark(e, discard);
+                if (op->pins) preserve_pins(e, op->pins, true);
+                branch(e, 0, e->leave);
+                return;
+            }
             encode(e, 0x48, 0x89, 0xf7);
             address(e, SI, op->a);
             if (e->function->typed_table_result == TABLE_RESULT_OWNED_TEXT) {

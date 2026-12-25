@@ -1153,6 +1153,7 @@ static void instance_shape(Program *p, Instance *i) {
             hash_bytes(&h, &i->typed_table_result, sizeof(i->typed_table_result));
     }
     hash_bytes(&h, &i->typed_list_result, sizeof(i->typed_list_result));
+    if (i->typed_list_borrowed_result) hash_string(&h, "native-list-borrow-result");
     hash_bytes(&h, &i->typed_piece_result, sizeof(i->typed_piece_result));
     if (i->immortal_text_arguments) {
         hash_string(&h,"immortal-text-arguments");

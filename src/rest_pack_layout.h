@@ -14,4 +14,13 @@ static inline bool mixed_rest_pack_bytes(size_t capacity, size_t width, size_t *
     return *bytes <= MAX_STACK;
 }
 
+// A local borrowed result has one stack-packet formation, followed by
+// its call and all result reads. Entry may reach the formation but may
+// not jump past it. An edge inside this interval may leave it forward;
+// it may not cross a formation again before the result's final read.
+static inline bool rest_result_edge_safe(size_t producer, size_t last, size_t at, size_t target) {
+    return !(target > producer && target <= last) &&
+           !(at >= producer && at <= last && target <= producer);
+}
+
 #endif

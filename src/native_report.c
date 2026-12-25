@@ -231,6 +231,7 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
                           op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",
+                          op->callee->typed_list_borrowed_result ? ", native caller-borrowed list result" :
                           op->callee->typed_list_result ? ", packed list result" : "",
                           typed_product_result_mask(op->callee) ? (op->callee->typed_product_lists ? ", flat native unique packed-list product result" :
                           op->callee->typed_product_owned ? ", flat native scalar/unique-text product result" :

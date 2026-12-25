@@ -24,6 +24,7 @@
 #include "snapshot_graph.h"
 #include "static_loan_region.h"
 #include "argument_layout.h"
+#include "arguments.h"
 #include "product_packet.h"
 #include "layout_components.h"
 #include "text_result.h"
@@ -1622,7 +1623,7 @@ static bool borrowed_list_view(Instance *i, Instruction *op) {
     return op->op == VIEW && op->slice_plan != SLICE_COPY && scalar_list_type(instruction_type(op->imm)) &&
            (op->a > i->arguments || candidate_list_slot(i, op->a)) &&
            op->a < i->slots && op->dst > i->arguments && op->dst < i->slots &&
-           op->b > i->arguments && op->b < i->slots - 2 && !op->c;
+           op->b > i->arguments && op->b < i->slots - 1 && !op->c;
 }
 
 static bool packed_argument_range(Instance *i, TextOrigin *groups, int first, int count) {
@@ -1701,6 +1702,10 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
         if (packed_argument_range(i, groups, op->dst, instruction_output_slots(op))) {
             if (!groups || (!borrowed_list_copy(i, op) && !borrowed_list_view(i, op)) || !a || b) return false;
             groups[op->dst].defined = true;
+            continue;
+        }
+        if (i->typed_list_borrowed_result && op->op == FINISH) {
+            if (!a || b || instruction_input_slots(op) != 1 || op->split_result) return false;
             continue;
         }
         if (!a && !b) continue;
@@ -3824,10 +3829,10 @@ static void typed_list_parameter_layout(Instance *fn, Storage *slot, int index) 
 }
 
 static void mark_borrowed_list_origins(Instance *fn, Range *ranges) {
-    if (!fn->typed_list_arguments) return;
     bool aliases = false;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (borrowed_list_view(fn,op) || borrowed_list_copy(fn,op)) aliases=true;
+        if ((fn->typed_list_arguments && (borrowed_list_view(fn,op) || borrowed_list_copy(fn,op))) ||
+            (list_result_call(op) && op->callee->typed_list_borrowed_result)) aliases=true;
     if (!aliases) return;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
@@ -3837,6 +3842,8 @@ static void mark_borrowed_list_origins(Instance *fn, Range *ranges) {
             text_origin_link(groups, op->dst, op->a);
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_list_argument(fn, j - 1) && !typed_list_take_argument(fn, j - 1)) text_origin_mark(groups, j);
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (list_result_call(op) && op->callee->typed_list_borrowed_result) text_origin_mark(groups, op->dst);
     for (int j = 1; j < fn->slots; ++j)
         if (text_origin_marked(groups, j)) ranges[j].list_borrowed = true;
 }
@@ -3995,6 +4002,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             } else if (list_result_call(op)) {
                 Range *r = &ranges[op->dst];
                 r->list_create = true;
+                r->list_borrowed = op->callee->typed_list_borrowed_result;
+                if (r->list_borrowed) r->snapshot_length = true;
                 mark_list_width(r, element_bytes(element(op->callee->result)));
                 layout_root(ranges, op->dst);
             } else pin_layout(ranges, op->dst, call_outputs(op), true);
@@ -7143,7 +7152,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             break;
         case FINISH:
             if (op->a && fn->typed_text_result && whole_storage(fn, op->a)) break;
-            if (op->a && fn->typed_list_result && fn->storage[op->a].list_home && !fn->storage[op->a].borrowed_list) break;
+            if (op->a && fn->typed_list_result && fn->storage[op->a].list_home &&
+                fn->storage[op->a].borrowed_list == fn->typed_list_borrowed_result) break;
             if (op->a && fn->typed_table_result && native_table_home(fn->storage[op->a]) && fn->storage[op->a].unique_owner) break;
             if (op->a && (!op->native || op->split_result || !scalar(instruction_type(op->imm)))) return false;
             break;
@@ -12879,6 +12889,222 @@ void select_native_list_take_calls(Program *p) {
     }
 }
 
+/* A scalar rest packet lives in the caller's accounted frame, at a
+ * separate offset for each STACK_ARGS instruction. Return a span of
+ * that packet only when its complete use graph is local and read-only.
+ * No heap ownership crosses the call; no runtime owner tag is needed. */
+static bool rest_borrow_result_signature(Program *p, Instance *i) {
+    Function *f = i->function;
+    if (i == p->main || i->typed_arguments || i->typed_list_result || typed_product_result_mask(i) ||
+        i->arguments != 1 || f->count != 1 || !f->params[0].rest || f->params[0].copy ||
+        !scalar_list_type(i->args[0]) || i->result != i->args[0] || i->resources || i->needs_cleanup ||
+        i->pointers || i->has_handlers || i->directives || i->pin_slots || i->recursive ||
+        i->compact_call || i->scalar_locals || i->tail_slots || i->tail_loop || i->exported ||
+        i->external_variant || i->entry_dispatch || i->thread_entry || i->receiver_result ||
+        i->profile || f->receiver || f->captures || f->test || f->inlining == INLINE_CALL ||
+        typed_outcome_body(i)) return false;
+    bool returned = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op == INVOKE || op->op == THREAD_START || op->op == TASK_SPAWN ||
+            op->pins || op->resource || inline_call(op) || op->tail ||
+            (op->op == VIEW && op->slice_plan)) return false;
+        if (op->op == FINISH && op->a) returned = true;
+    }
+    return returned;
+}
+
+static bool rest_borrow_edge(Instruction *op) {
+    return direct_argument_edge(op) && !op->pins && !op->resource &&
+           !inline_call(op) && op->callee->typed_list_borrowed_result;
+}
+
+static bool rest_borrow_home(const Storage *layout, int slot) {
+    return layout && layout[slot].list_home && layout[slot].borrowed_list &&
+           layout[slot].packed && !layout[slot].slice_home;
+}
+
+static bool generated_rest_clone(Instance *i, Instruction *pack, Instruction *call) {
+    Instruction *clone = pack->next;
+    if (!(pack->imm & PACK_OWNED) || !clone || clone->op != CLONE ||
+        clone->a != pack->dst || clone->dst != pack->dst || clone->imm != stack_type(pack) ||
+        clone->b || clone->c || clone->pins || clone->resource || clone->inactive ||
+        clone->reasons != (1u << E_MEMORY) || clone->token != pack->token) return false;
+    for (StackUse *use = i->stack_args; use; use = use->next)
+        if (use->pack == pack && use->call == call && clone->target == use->target &&
+            clone->handled == use->handled) return true;
+    return false;
+}
+
+static Instruction *local_rest_borrow(Instance *i, Instruction *call) {
+    if (call->a <= i->arguments || call->a >= i->slots ||
+        (call->dst && (call->dst <= i->arguments || call->dst >= i->slots))) return NULL;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+    int source = text_origin_root(groups, call->a);
+    int result = call->dst ? text_origin_root(groups, call->dst) : 0;
+    if (!source || source == result) return NULL;
+    for (int j = 1; j <= i->arguments; ++j)
+        if (text_origin_root(groups, j) == source || text_origin_root(groups, j) == result) return NULL;
+    size_t producer = 0, call_at = 0, last = 0, pc = 0;
+    Instruction *pack = NULL;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
+        if (op->op == LABEL) op->target->position = pc;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int sizes[] = {instruction_output_slots(op), instruction_input_slots(op),
+            op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+            op->b && vector_op(op) ? vector_slots(op, 2) : 1,
+            path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1};
+        int starts[] = {op->dst, op->a, op->b, op->c};
+        unsigned input = 0, output = 0;
+        for (unsigned k = 0; k < 4; ++k) {
+            if (take_group_range(groups, i->slots, source, starts[k], sizes[k])) input |= 1u << k;
+            if (result && take_group_range(groups, i->slots, result, starts[k], sizes[k])) output |= 1u << k;
+        }
+        if (!input && !output) continue;
+        if (op->pins || op->resource || op->inactive) return NULL;
+        if (op == call) {
+            if (input != 2 || output != (result ? 1u : 0u) || !producer || call_at) return NULL;
+            call_at = last = pc;
+            continue;
+        }
+        if (input) {
+            if (call_at || output) return NULL;
+            if (op->op == STACK_ARGS && input == 1 && !producer &&
+                !op->contract && scalar_list_type(instruction_type(op->imm))) {
+                if ((op->imm & PACK_OWNED) && !generated_rest_clone(i, op, call)) return NULL;
+                producer = pc;
+                pack = op;
+            } else if (producer && input == 3 && op == pack->next && generated_rest_clone(i, pack, call)) {
+                // The escape pass promoted this exact temporary before
+                // the interprocedural result lifetime was available.
+                continue;
+            } else if (!producer || input != 3 || !cell_source_copy(op)) return NULL;
+        } else {
+            if (!call_at) return NULL;
+            if (output != 3 || !cell_source_copy(op)) {
+                if (output != 2 || !list_read_operation(op, op->a)) return NULL;
+            }
+            last = pc;
+        }
+    }
+    if (!producer || !call_at) return NULL;
+    // The packet may be built repeatedly, but every edge entering the
+    // use interval must start before its fresh formation. In particular
+    // a loop cannot overwrite the stack packet while a previously
+    // returned result can still be read.
+    pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
+        if (!op->target || op->op == LABEL) continue;
+        if (!rest_result_edge_safe(producer, last, pc, op->target->position)) return NULL;
+    }
+    return pack;
+}
+
+void select_native_rest_borrow_results(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
+        p->has_tasks || p->threaded || p->contexts || p->cpu_regions) return;
+    enum { REST_SEEN = 1, REST_BLOCKED = 2 };
+    typedef struct RestPromotion {
+        struct RestPromotion *next;
+        Instruction *pack, *clone, original;
+        Instance *caller;
+    } RestPromotion;
+    bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!rest_borrow_result_signature(p, i)) continue;
+        i->typed_arguments = i->typed_list_result = i->typed_list_borrowed_result = true;
+        i->typed_list_arguments = 1;
+        if (!read_packed_arguments(i, NULL)) {
+            i->typed_arguments = i->typed_list_result = i->typed_list_borrowed_result = false;
+            i->typed_list_arguments = 0;
+            continue;
+        }
+        any = true;
+    }
+    if (!any) return;
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        RestPromotion *promotions = NULL;
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->typed_list_borrowed_result) i->compact_visit = 0;
+        for (Instance *i = p->instances; i; i = i->next) {
+            bool inspect = i->typed_list_borrowed_result;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && r->cleanup->typed_list_borrowed_result)
+                    r->cleanup->compact_visit |= REST_BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (rest_borrow_edge(op)) inspect = true;
+                else for (size_t k = 0; k < target_count(op); ++k) {
+                    Instance *callee = target_at(op, k);
+                    if (callee->typed_list_borrowed_result) callee->compact_visit |= REST_BLOCKED;
+                }
+            }
+            if (!inspect) continue;
+            // Reopen only the compiler-generated escape promotion
+            // of an exactly identified stack packet. Preserve the
+            // original instructions until every direct result edge is
+            // proved. A rejected component restores them unchanged.
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (!rest_borrow_edge(op)) continue;
+                Instruction *pack = local_rest_borrow(i, op);
+                if (!pack || !(pack->imm & PACK_OWNED)) continue;
+                RestPromotion *plan = allocate(sizeof(*plan));
+                *plan = (RestPromotion){.next = promotions, .pack = pack, .clone = pack->next,
+                                       .original = *pack->next, .caller = i};
+                promotions = plan;
+                pack->imm &= ~((uint64_t)PACK_OWNED);
+                plan->clone->op = COPY;
+                plan->clone->native = false;
+                plan->clone->reasons = 0;
+                plan->clone->target = NULL;
+            }
+            Storage *layout = unique_list_result_layout(i);
+            if (i->typed_list_borrowed_result) {
+                if (!rest_borrow_home(layout, 1)) i->compact_visit |= REST_BLOCKED;
+                for (Instruction *op = i->first; op; op = op->next)
+                    if (op->op == FINISH && op->a && !rest_borrow_home(layout, op->a))
+                        i->compact_visit |= REST_BLOCKED;
+            }
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (!rest_borrow_edge(op)) continue;
+                Instance *callee = op->callee;
+                callee->compact_visit |= REST_SEEN;
+                if (i->typed_list_arguments || i->typed_table_arguments || i->typed_text_arguments ||
+                    typed_product_result_mask(i) || i->typed_text_result || i->typed_list_result ||
+                    !rest_borrow_home(layout, op->a) || (op->dst && !rest_borrow_home(layout, op->dst)) ||
+                    !local_rest_borrow(i, op)) callee->compact_visit |= REST_BLOCKED;
+            }
+            reset_argument_storage(i);
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->typed_list_borrowed_result || (i->compact_visit == REST_SEEN && pass < 7)) continue;
+            i->typed_arguments = i->typed_list_result = i->typed_list_borrowed_result = false;
+            i->typed_list_arguments = 0;
+            changed = true;
+        }
+        for (RestPromotion *plan = promotions; plan; plan = plan->next) {
+            if (changed) {
+                plan->pack->imm |= PACK_OWNED;
+                *plan->clone = plan->original;
+            } else {
+                // The self-copy was only a dry-layout stand-in. The
+                // actual native packet has no promotion or destruction.
+                plan->pack->next = plan->clone->next;
+                unsigned kept = 0;
+                for (Instruction *op = plan->caller->first; op; op = op->next)
+                    kept |= op->reasons & ~op->handled;
+                if (!(kept & (1u << E_MEMORY)) && !plan->caller->resources && !plan->caller->needs_cleanup)
+                    plan->caller->reason_mask &= ~(1u << E_MEMORY);
+            }
+        }
+        if (!changed) return;
+    }
+}
+
 void select_native_unique_list_results(Program *p) {
     enum { RESULT_SEEN = 1, RESULT_BLOCKED = 2 };
     for (Instance *i = p->instances; i; i = i->next)
@@ -13813,9 +14039,11 @@ void assign_storage(Instance *fn, Program *program) {
             !fn->storage[slot].unique_owner) fatal("whole text result escaped its proven unique owner");
     }
     for (Instruction *op = fn->first; op; op = op->next) {
-        int slot = fn->typed_list_result && op->op == FINISH ? op->a : list_result_call(op) ? op->dst : 0;
-        if (slot && (!fn->storage[slot].list_home || fn->storage[slot].borrowed_list || fn->storage[slot].slice_home))
-            fatal("packed list result escaped its owned layout");
+        bool list_return = fn->typed_list_result && op->op == FINISH;
+        int slot = list_return ? op->a : list_result_call(op) ? op->dst : 0;
+        bool borrowed_result = slot && (list_return ? fn : op->callee)->typed_list_borrowed_result;
+        if (slot && (!fn->storage[slot].list_home || fn->storage[slot].borrowed_list != borrowed_result || fn->storage[slot].slice_home))
+            fatal("packed list result escaped its statically selected layout");
         if (slot && (fn->typed_list_result && op->op == FINISH ? fn->typed_list_unique_result :
                      op->callee->typed_list_unique_result) && !fn->storage[slot].unique_owner)
             fatal("packed list result escaped its statically unique owner");

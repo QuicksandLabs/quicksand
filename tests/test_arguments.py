@@ -328,7 +328,8 @@ first(...args) { return args.0 }
             with self.subTest(result=result):
                 self.fails(prefix + f"""
 get(int ...xs) {{ return {result} }}
-exercise() heap(0) {{ print(get(1, 2, 3)) }}
+noinline relay() {{ return get(1, 2, 3) }}
+exercise() heap(0) {{ print(relay()) }}
 exercise()
 """, "OutOfMemory", "err")
 
@@ -568,3 +569,55 @@ worker(R ...rows) { return rows[0].n[0], rows[-1].x }
 a = thread.start(worker, R("ok", [7]), R("end", [9]))
 print(join(a))
 """, "(7, end)\n")
+
+
+    def test_rest_result_uses_caller_stack_until_final_read(self):
+        for target in ("v1","v3"):
+            self.source("""
+noinline get(int ...xs) { return xs[:] }
+noinline trim(int ...xs) { return xs[1:] }
+noinline work(int n) heap(0, static) {
+    total=0
+    for i in 1..n { total+=trim(i,i+1,i+2).sum() }
+    return total
+}
+noinline exercise() heap(0, static) { print(get(1,2,3),work(10)) }
+exercise()
+""")
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"[1, 2, 3] 140\n")
+            report=self.command("lower",*flags).stdout
+            self.assertEqual(report.count(b"native caller-borrowed list result"),2)
+            self.assertEqual(report.count(b"native pointer/count pack"),2)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_stack_args>",b"<rt_view_words>",b"<rt_clone>",b"<rt_copy_packed>",b"<rt_result>",b"<rt_enter>"):
+                self.assertNotIn(helper,listing)
+
+    def test_rest_borrow_result_cache_rejects_actual_frame_escape(self):
+        source="""
+noinline get(int ...xs) { return xs[1:] }
+noinline relay() { print(get(1,2,3)) }
+relay()
+"""
+        escape=source.replace("print(get(1,2,3))","return get(1,2,3)").replace("relay()\n","print(relay())\n")
+        for text in (source,escape,source):
+            self.source(text)
+            self.assertEqual(self.command("run").stdout,b"[2, 3]\n")
+            report=self.command("lower").stdout
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            self.assertEqual(report.count(b"native caller-borrowed list result"),1 if text==source else 0)
+
+    def test_rest_borrow_result_survives_callee_scalar_read_loop_expansion(self):
+        self.source("""
+noinline trim(int ...xs) {
+    total=0
+    unroll(2) for x in xs { total+=x }
+    if total>0 { return xs[1:] }
+    return xs[:1]
+}
+print(trim(1,2,3),trim(-1,-2,-3))
+""")
+        self.assertEqual(self.command("run").stdout,b"[2, 3] [-1]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"unroll(2)",report)
+        self.assertEqual(report.count(b"native caller-borrowed list result"),2)
