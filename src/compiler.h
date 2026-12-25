@@ -884,6 +884,7 @@ struct Instance {
     bool worker_text_return, worker_return_prior_arguments;
     uint8_t *outcome_text_slots, *outcome_list_slots, *outcome_header_slots;
     bool *row_header_borrows, *header_argument_slots;
+    bool *immortal_header_list_slots; /* closed source construction and read-only list parameter */
     bool *native_reason_span_slots, *native_unique_text_slots;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, nested_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;

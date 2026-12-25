@@ -752,6 +752,12 @@ static bool immortal_text_argument_group(Instance *i, TextOrigin *groups, int ro
 
 static bool worker_literal_result(Instruction *op, bool proposed);
 
+static bool immortal_header_get(Instance *i,Instruction *op) {
+    return op->op==GET && native_header_list_type(instruction_type(op->imm)) &&
+        op->a>0 && op->a<i->slots && i->immortal_header_list_slots &&
+        i->immortal_header_list_slots[op->a] && !op->c && !path_indices(op);
+}
+
 static bool classify_caller_literals(Instance *i, TextOrigin *groups, unsigned char *kinds,
                                     bool worker_sites, bool proposed) {
     memset(kinds, 0, (size_t)i->slots);
@@ -764,7 +770,7 @@ static bool classify_caller_literals(Instance *i, TextOrigin *groups, unsigned c
             for (int j = 0; j < count; ++j) text_origin_classify(groups, kinds, op->a + j, OTHER_TEXT_ORIGIN);
         }
         if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || text_alias_shape(op)) continue;
-        bool literal = op->op == TEXT || op->op == TEXT16 || (worker_sites && worker_literal_result(op, proposed));
+        bool literal = op->op == TEXT || op->op == TEXT16 || immortal_header_get(i,op) || (worker_sites && worker_literal_result(op, proposed));
         int count = instruction_output_slots(op);
         if (op->dst <= 0 || op->dst >= i->slots || count < 0 || count > i->slots - op->dst) return false;
         for (int j = 0; j < count; ++j)
@@ -1076,7 +1082,7 @@ static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         if (candidate_whole_copy(i, op) || candidate_text_view(i, op, text_views)) continue;
-        bool literal = op->op == TEXT || op->op == TEXT16 ||
+        bool literal = op->op == TEXT || op->op == TEXT16 || immortal_header_get(i,op) ||
             (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_STATIC ||
                                      (op->callee->typed_text_result == TEXT_HOME_SPAN && !op->callee->text_result_aliases)));
         unsigned char kind = literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN;
@@ -1110,7 +1116,7 @@ static bool *external_piece_sources(Instance *i, bool text_views, uint64_t allow
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON ||
             op->op >= KEEP_ALIVE || candidate_whole_copy(i, op) || candidate_text_view(i, op, text_views)) continue;
-        bool literal = op->op == TEXT || op->op == TEXT16 ||
+        bool literal = op->op == TEXT || op->op == TEXT16 || immortal_header_get(i,op) ||
             (text_result_call(op) && (op->callee->typed_text_result == TEXT_HOME_STATIC ||
              (op->callee->typed_text_result == TEXT_HOME_SPAN && !op->callee->text_result_aliases)));
         int count = instruction_output_slots(op);
@@ -1367,7 +1373,8 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                     if (!source_kind) { result_kind = 0; break; }
                     if (source_kind == 2 || source_kind == 3) result_kind = 3;
                 }
-                unsigned char kind = (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons ? 1 :
+                unsigned char kind = immortal_header_get(i,op) ? 1 :
+                                     (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons ? 1 :
                                      whole_owner && result_sources ? result_kind :
                                      text_result_call(op) && (whole_owner || op->callee->typed_text_result == TEXT_HOME_OWNED) ?
                                          ((op->callee->typed_text_result == TEXT_HOME_STATIC || op->callee->typed_text_result == TEXT_HOME_SPAN) ? 1 :
@@ -2136,7 +2143,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
             }
         } else if (text_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
-        } else if (op->op == TEXT || op->op == TEXT16 || native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) ||
+        } else if (op->op == TEXT || op->op == TEXT16 || immortal_header_get(i,op) || native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) ||
                    (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) || native_format_shape_words(op) ||
                    (op->op == CONCAT && !op->imm && !op->c) ||
                    whole_binary_text(i, op) || whole_join_parts(i, op)) {
@@ -6369,6 +6376,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->a].pinned = true;
                 Range *r = &ranges[op->dst];
                 r->text_use = r->text_literal = true;
+                if (immortal_header_get(fn,op)) fn->storage[op->dst].text_home=TEXT_HOME_STATIC;
                 text_slot_width(fn, ranges, op->dst, (unsigned)text_width(element(instruction_type(op->imm))));
                 touch(&ranges[op->b], pc, block, weight, false);
             } else if (header_search_list(op) && fn->storage[header_search_list(op)].header_list_home) {
@@ -18843,7 +18851,7 @@ static bool header_argument_copy(Instruction *op) {
  * inferred from the expected failure field. Only a single exact literal
  * position is admitted for mixed native lists. The storage proof later
  * validates all packet aliases, mutations and calls independently. */
-static unsigned local_header_source_mode(Instance *i,int slot) {
+static unsigned local_header_source_mode_impl(Instance *i,int slot,bool commit) {
     if (slot<=i->arguments || slot>=i->slots) return 0;
     if (i->outcome_header_slots && i->outcome_header_slots[slot]) return i->outcome_header_slots[slot];
     size_t n=(size_t)i->slots,count=0;
@@ -18897,9 +18905,12 @@ static unsigned local_header_source_mode(Instance *i,int slot) {
         if (facts.unknown || __builtin_popcountll(facts.literals)!=1 || (facts.literals & facts.owners)) return 0;
         mode=HEADER_PATTERN_BASE+(unsigned)__builtin_ctzll(facts.literals);
     }
-    for (int j=i->arguments+1;j<i->slots;++j)
+    if (commit) for (int j=i->arguments+1;j<i->slots;++j)
         if (text_origin_root(groups,j)==root) seed_header_success_slot(i,j,mode);
     return mode;
+}
+static unsigned local_header_source_mode(Instance *i,int slot) {
+    return local_header_source_mode_impl(i,slot,true);
 }
 
 static bool constant_slice_bound(Instance *i,int slot,int64_t *value) {
@@ -19204,12 +19215,161 @@ static void select_native_nested_header_outcomes(Program *p) {
     }
 }
 
+/* Prove a closed static-header source and read-only list-call component
+ * before choosing the ordinary text argument ABI. This is independent
+ * of typed failure field storage: indexing a caller's immutable literal
+ * header array produces an immortal whole-header pointer, not a retained
+ * Value or a copied string. A single list parameter may coexist with
+ * ordinary scalar parameters; every incoming edge must establish it.
+ */
+static TextOrigin *static_header_packet_group(Instance *i,int slot) {
+    TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
+    for (int j=0;j<i->slots;++j) groups[j].parent=j;
+    for (Instruction *op=i->first;op;op=op->next)
+        if (header_argument_copy(op)) text_origin_link(groups,op->a,op->dst);
+    text_origin_mark(groups,slot);
+    return groups;
+}
+static bool closed_static_header_packet(Instance *i,TextOrigin *groups,Instance *callee,int parameter,
+                                       bool argument,size_t *budget) {
+    bool reads=false;
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
+        bool d=text_argument_range(groups,i->slots,op->dst,instruction_output_slots(op));
+        bool a=text_argument_range(groups,i->slots,op->a,instruction_input_slots(op));
+        int bn=op->op==VIEW ? 2 : op->op==DB_WRITE ? (int)op->imm : op->op==THREAD_START ? 3 :
+            op->b && vector_op(op) ? vector_slots(op,2) : 1;
+        int cn=path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op,3) : 1;
+        bool b=text_argument_range(groups,i->slots,op->b,bn),c=text_argument_range(groups,i->slots,op->c,cn);
+        if (!d && !a && !b && !c) continue;
+        if (b || c || op->pins || op->resource || op->inactive || op->tail) return false;
+        if (d && a && header_argument_copy(op) && op->dst>i->arguments) continue;
+        if (d && !a && op->op==DROP) continue;
+        if (!argument && d && !a && ((op->op==NEW_LIST && op->owned_text_elements) ||
+            (op->op==APPEND && op->owned_text_elements))) continue;
+        if (!d && a && instruction_input_slots(op)==1 &&
+            (op->op==LENGTH || op->op==CHECK_INDEX || (op->op==PRINT && !(op->imm&END_PRINT)))) continue;
+        if (argument && !d && a && op->op==GET && native_header_list_type(instruction_type(op->imm)) &&
+            !op->c && !path_indices(op)) { reads=true; continue; }
+        if (!argument && !d && a && direct_argument_edge(op) && op->callee==callee &&
+            text_origin_marked(groups,op->a+parameter) && !inline_call(op)) {
+            for (int j=0;j<instruction_input_slots(op);++j)
+                if (text_origin_marked(groups,op->a+j)!=(j==parameter)) return false;
+            continue;
+        }
+        return false;
+    }
+    return !argument || reads;
+}
+static bool closed_static_header_element_reads(Instance *i,size_t *budget) {
+    TextOrigin *origins=NULL;
+    unsigned char *kinds=caller_literal_origins(i,&origins,false,false);
+    if (!kinds) return false;
+    for (Instruction *op=i->first;op;op=op->next) if (immortal_header_get(i,op)) {
+        if (!text_origin_literal(origins,kinds,op->dst)) return false;
+        text_origin_mark(origins,op->dst);
+    }
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op==IF_TAG || op->op==IF_REASON || op->op>=KEEP_ALIVE) continue;
+        bool d=text_argument_range(origins,i->slots,op->dst,instruction_output_slots(op));
+        bool a=text_argument_range(origins,i->slots,op->a,instruction_input_slots(op));
+        int bn=op->op==VIEW ? 2 : op->op==DB_WRITE ? (int)op->imm : op->op==THREAD_START ? 3 :
+            op->b && vector_op(op) ? vector_slots(op,2) : 1;
+        int cn=path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op,3) : 1;
+        bool b=text_argument_range(origins,i->slots,op->b,bn),c=text_argument_range(origins,i->slots,op->c,cn);
+        if (!d && !a && !b && !c) continue;
+        if (c || op->pins || op->resource || op->tail || op->writes_receiver) return false;
+        if (d && !a && !b && (immortal_header_get(i,op) || op->op==TEXT || op->op==TEXT16 || op->op==DROP)) continue;
+        if (d && a && !b && op->op==COPY && string((Type)op->imm) && !text_view_type((Type)op->imm)) continue;
+        if (!d && (a || b) && whole_text_read(i,op)) continue;
+        if (!d && a && !b && direct_argument_edge(op) && op->callee->arguments==op->callee->function->count) {
+            bool valid=true;
+            for (int j=0;j<instruction_input_slots(op);++j) if (text_origin_marked(origins,op->a+j)) {
+                Type type=packet_argument_type(op->callee,j);
+                if (!string(type) || text_view_type(type) || op->callee->function->params[j].copy ||
+                    (op->callee->text_access && op->callee->text_access[j]!=TEXT_READ)) valid=false;
+            }
+            if (valid) continue;
+        }
+        return false;
+    }
+    return true;
+}
+static void select_immortal_header_arguments(Program *p) {
+    if (p->arch!=ARCH_AMD64 || !p->has_native_managed_outcomes || p->library || p->querying) return;
+    size_t budget=5000000;
+    for (Instance *i=p->instances;i && budget;i=i->next) {
+        Function *f=i->function;
+        if (i->immortal_header_list_slots || i->typed_header_arguments || !i->arguments ||
+            i->arguments>64 || i->arguments!=f->count || i->exported || f->addresses ||
+            i->external_imports || i->external_variant || i->entry_dispatch || i->recursive ||
+            i->directives || i->pin_slots || i->resources || i->needs_cleanup || i->pointers ||
+            f->receiver || f->captures || f->rest || f->inlining==INLINE_CALL ||
+            !abi_scalar(i->result)) continue;
+        // This path handles simple closed read-only collection packets.
+        int parameter=-1;
+        bool valid=true;
+        for (int j=0;j<i->arguments;++j) {
+            Type type=packet_argument_type(i,j);
+            if (native_header_list_type(type) && !parameter_shape(i,j) && !f->params[j].reference && !f->params[j].copy) {
+                if (parameter>=0) valid=false;
+                parameter=j;
+            } else if (!abi_scalar(type)) valid=false;
+        }
+        if (!valid || parameter<0) continue;
+        TextOrigin *groups=static_header_packet_group(i,parameter+1);
+        if (!closed_static_header_packet(i,groups,NULL,parameter,true,&budget)) continue;
+        struct Source { Instance *caller; int slot; TextOrigin *group; } sources[64];
+        unsigned count=0;
+        for (Instance *caller=p->instances;caller && valid;caller=caller->next) {
+            for (Instruction *op=caller->first;valid && op;op=op->next) {
+                if (!budget) {valid=false;break;}
+                --budget;
+                for (size_t edge=0;edge<target_count(op);++edge) if (target_at(op,edge)==i) {
+                    if (caller==i || !direct_argument_edge(op) || inline_call(op) || op->pins ||
+                        op->resource || !op->a || op->a+parameter>=caller->slots || count==64) {valid=false;break;}
+                    int slot=op->a+parameter;
+                    if (local_header_source_mode_impl(caller,slot,false)!=OUTCOME_TEXT_STATIC) {valid=false;break;}
+                    TextOrigin *source=static_header_packet_group(caller,slot);
+                    if (!closed_static_header_packet(caller,source,i,parameter,false,&budget)) {valid=false;break;}
+                    sources[count++]=(struct Source){caller,slot,source};
+                }
+            }
+        }
+        if (!valid || !count) continue;
+        bool *candidate=allocate((size_t)i->slots);
+        for (int j=1;j<i->slots;++j) candidate[j]=text_origin_marked(groups,j);
+        i->immortal_header_list_slots=candidate;
+        if (!closed_static_header_element_reads(i,&budget)) {
+            i->immortal_header_list_slots=NULL;
+            continue;
+        }
+        i->typed_header_arguments=UINT64_C(1)<<parameter;
+        i->typed_arguments=true;
+        i->header_argument_slots=allocate((size_t)i->slots);
+        for (int j=1;j<i->slots;++j) i->header_argument_slots[j]=candidate[j];
+        for (unsigned k=0;k<count;++k) {
+            Instance *caller=sources[k].caller;
+            if (!caller->immortal_header_list_slots) caller->immortal_header_list_slots=allocate((size_t)caller->slots);
+            for (int j=1;j<caller->slots;++j) if (text_origin_marked(sources[k].group,j)) {
+                seed_header_success_slot(caller,j,OUTCOME_TEXT_STATIC);
+                caller->immortal_header_list_slots[j]=true;
+            }
+        }
+    }
+}
+
 /* A closed ordinary call may borrow a native header list packet. The
  * callee may read its pointer/count and form read-only aliases, but it
  * cannot mutate, return, retain, or pass the owner to an unknown call. */
 static void select_native_header_borrow_arguments(Program *p) {
     for (Instance *i=p->instances;i;i=i->next) {
         Function *f=i->function;
+        if (i->typed_header_arguments && i->immortal_header_list_slots) continue;
         if (!i->arguments || i->arguments>64 || i->arguments!=f->count || i->exported ||
             i->external_imports || i->external_variant || i->entry_dispatch || i->recursive ||
             i->directives || i->pin_slots || i->resources || i->needs_cleanup || i->pointers ||
@@ -19372,6 +19532,7 @@ static void select_native_header_success_modes(Program *p) {
 
 void select_native_outcome_text_modes(Program *program) {
     if (!program->has_native_managed_outcomes) return;
+    select_immortal_header_arguments(program);
     prove_immortal_text_arguments(program);
     select_outcome_text_takes(program);
     select_local_outcome_loans(program);
@@ -20134,7 +20295,9 @@ void assign_storage(Instance *fn, Program *program) {
     if (fn->header_argument_slots)
         for (int j=1;j<fn->slots;++j) if (fn->header_argument_slots[j]) {
             fn->storage[j].header_list_home=fn->storage[j].header_list_alias=true;
+            fn->storage[j].header_list_static=fn->immortal_header_list_slots && fn->immortal_header_list_slots[j];
             ranges[j].pinned=true;
+            header_lists|=fn->storage[j].header_list_static;
         }
     if (fn->row_header_borrows)
         for (int j=fn->arguments+1;j<fn->slots;++j)
@@ -20324,7 +20487,8 @@ void assign_storage(Instance *fn, Program *program) {
     }
     if (header_lists) for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == GET && fn->storage[op->a].header_list_home &&
-            fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
+            fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER &&
+            !(immortal_header_get(fn,op) && fn->storage[op->dst].text_home==TEXT_HOME_STATIC))
             fatal("native header list read escaped its borrowed header");
         if ((op->op == POP || op->op == REMOVE) && fn->storage[op->a].header_list_home) {
             Storage destination = fn->storage[op->dst];

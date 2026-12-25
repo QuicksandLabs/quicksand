@@ -2953,7 +2953,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (op->op == GET && e->function->storage[op->a].header_list_home) {
-        if (e->function->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
+        if (e->function->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER &&
+            !(e->function->storage[op->a].header_list_static && e->function->storage[op->dst].text_home==TEXT_HOME_STATIC))
             fatal("invalid header list read destination");
         machine_op(e, op);
         return;

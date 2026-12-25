@@ -1307,6 +1307,10 @@ static void instance_key(Program *p, Instance *i) {
     hash_bytes(&h, &p->library, sizeof(p->library));
     hash_bytes(&h, &p->proof_budget, sizeof(p->proof_budget));
     hash_bytes(&h, &p->written_budget, sizeof(p->written_budget));
+    if (i->immortal_header_list_slots) {
+        hash_string(&h,"immortal-header-list-argument-packet");
+        hash_bytes(&h,i->immortal_header_list_slots,(size_t)i->slots*sizeof(bool));
+    }
     if (i->row_plan)
         for (int j=1;j<i->slots;++j) if (native_row_home(i->row_plan[j])) {
             const RowLayout *layout=native_row_layout(i->row_plan[j]);

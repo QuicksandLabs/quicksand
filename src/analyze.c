@@ -139,6 +139,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->worker_text_return = instance->worker_return_prior_arguments = false;
     instance->typed_text_take_arguments = 0;
     instance->typed_header_arguments = instance->typed_row_arguments = 0;
+    instance->immortal_header_list_slots = NULL;
     instance->outcome_row_sources = NULL;
     instance->row_plan = instance->nested_header_plan = NULL;
     instance->outcome_call_owned_text_slots = NULL;
