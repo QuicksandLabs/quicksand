@@ -388,7 +388,7 @@ static bool product_result_call(Instruction *op) {
 
 static bool plain_word_call(Instruction *op) {
     return op->op == INVOKE && !op->tail && !op->writes_receiver &&
-           (!op->dispatch || !op->dispatch->base) && op->callee->typed_plain_packet;
+           (!op->dispatch || !op->dispatch->base) && op->callee->typed_plain_packet && typed_result_packet(op->callee);
 }
 
 static bool word_result_call(Instruction *op) {
@@ -3364,11 +3364,16 @@ void select_typed_arguments(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next)
         if (i->tail_outcomes || i->cpu_outcome_packet) {
-            if (i->tail_text_cells)
+            if (i->tail_text_cells && !i->tail_collection_packet)
                 for (int j = 0; j < i->arguments; ++j)
                     if (string(packet_argument_type(i, j)) && !typed_text_take_argument(i, j))
                         unsupported(i->function->name, "native sibling tail text requires a private argument generation");
             i->typed_arguments = i->typed_plain_packet = true;
+            if (i->tail_collection_packet) {
+                i->typed_text_arguments|=i->tail_borrow_text_arguments;
+                i->typed_text_spans&=~i->tail_borrow_text_arguments;
+                if (string(i->result)) i->typed_text_result=TEXT_HOME_OWNED,i->typed_text_unique_result=true;
+            }
             i->typed_register_arguments = 0;
             i->typed_register_result = i->native_frame_register_result = false;
             reset_argument_storage(i);
@@ -5976,11 +5981,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                                           op->op == ROW_SET || (op->target && op->reasons)))
             *leaf = false;
         fn->reads_cpu |= operation_cpu(op);
-        if (op->op == FINISH && op->native_product_forward) {
+        if (op->op == FINISH && (op->native_product_forward || (fn->tail_collection_packet && op->tail==TAIL_RESULT))) {
             ++block;
             continue;
         }
-        if ((fn->typed_plain_packet || fn->native_frame_register_result) && op->op == FINISH && op->a) {
+        if ((fn->typed_plain_packet || fn->native_frame_register_result) && !fn->typed_text_result &&
+            op->op == FINISH && op->a) {
             for (int j = 0; j < fn->results; ++j) touch(&ranges[op->a + j], pc, block, weight, false);
             ++block;
             continue;
@@ -6210,10 +6216,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
             } else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) {
                 for (int j = 0; j < op->callee->arguments; ++j) {
-                    if (typed_text_take_argument(op->callee, j)) {
+                    if (typed_text_take_argument(op->callee, j) || (op->callee->tail_collection_packet && typed_text_argument(op->callee,j))) {
                         ranges[op->a + j].text_use = true;
                         text_slot_width(fn, ranges, op->a + j, (unsigned)text_width(packet_argument_type(op->callee, j)));
-                    } else touch(&ranges[op->a + j], pc, block, weight, false);
+                    } else if (typed_list_take_argument(op->callee,j)) ranges[op->a+j].pinned=true;
+                    else touch(&ranges[op->a + j], pc, block, weight, false);
                 }
             } else if (op->op == INVOKE && !op->callee->typed_arguments &&
                        op->callee->native_frame_register_result) {
@@ -6278,7 +6285,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
             } else if (op->op == FINISH && fn->typed_piece_result && op->a) {
                 ranges[op->a].pinned = true;
-            } else if ((whole_owner || (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->a])) &&
+            } else if ((whole_owner || (fn->worker_owned_text_slots && fn->worker_owned_text_slots[op->a]) ||
+                        (fn->tail_collection_packet && fn->outcome_text_slots && fn->outcome_text_slots[op->a])) &&
                        op->op == FINISH && fn->typed_text_result && op->a) {
                 ranges[op->a].text_use = true;
             } else if (whole_text && ((op->op == VIEW && !op->native_header_slice_source && !op->native_outcome_row_slice) || text_trim_shape(op))) {
@@ -14828,7 +14836,7 @@ static void commit_native_loan_drops(Instance *i, const int *anchors, const Tabl
 void select_native_unique_text_results(Program *p) {
     enum { RESULT_SEEN = 1, RESULT_BLOCKED = 2 };
     for (Instance *i = p->instances; i; i = i->next)
-        i->typed_text_unique_result = unique_text_result_signature(i);
+        if (!i->tail_collection_packet) i->typed_text_unique_result = unique_text_result_signature(i);
     for (unsigned pass = 0; pass < 8; ++pass) {
         for (Instance *i = p->instances; i; i = i->next) {
             i->whole_text_plan = NULL;
@@ -14836,7 +14844,7 @@ void select_native_unique_text_results(Program *p) {
             if (i->typed_text_unique_result) i->compact_visit = 0;
         }
         for (Instance *i = p->instances; i; i = i->next) {
-            bool inspect = i->typed_text_unique_result;
+            bool inspect = i->typed_text_unique_result && !i->tail_collection_packet;
             for (Resource *r = i->resources; r; r = r->next)
                 if (r->cleanup && r->cleanup->typed_text_unique_result) r->cleanup->compact_visit |= RESULT_BLOCKED;
             for (Instruction *op = i->first; op; op = op->next) {
@@ -14870,7 +14878,7 @@ void select_native_unique_text_results(Program *p) {
         }
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
-            if (!i->typed_text_unique_result || i->compact_visit == RESULT_SEEN) continue;
+            if (i->tail_collection_packet || !i->typed_text_unique_result || i->compact_visit == RESULT_SEEN) continue;
             i->typed_text_unique_result = false;
             changed = true;
         }
@@ -14880,7 +14888,7 @@ void select_native_unique_text_results(Program *p) {
         }
     }
     for (Instance *i = p->instances; i; i = i->next) {
-        i->typed_text_unique_result = false;
+        if (!i->tail_collection_packet) i->typed_text_unique_result = false;
         i->native_unique_text_slots = NULL;
         i->whole_text_plan = NULL;
     }
@@ -17747,10 +17755,17 @@ static bool outcome_text_producer(Instance *i, Instruction *op) {
            (whole_join_parts(i, op) && !(op->imm & GROW_TEXT));
 }
 
+static bool collection_tail_edge(Instruction *op) {
+    return op->op==INVOKE && op->callee && op->callee->tail_collection_packet &&
+        !op->dispatch && !op->writes_receiver && (!op->tail || op->tail==TAIL_CALL);
+}
+static bool collection_tail_text_result(Instruction *op) {
+    return collection_tail_edge(op) && !op->tail && op->dst && string(op->callee->result);
+}
 static TextOrigin *outcome_text_groups(Instance *i) {
-    bool any = false;
+    bool any = i->tail_collection_packet;
     for (Instruction *op = i->first; op && !any; op = op->next) {
-        if (op->native_static_reason) { any = true; break; }
+        if (op->native_static_reason || collection_tail_edge(op)) { any = true; break; }
         Type type = typed_outcome_payload(op);
         if ((op->op != FAIL && (op->op != CATCH || !op->dst)) || !type) continue;
         Record *r = record(type);
@@ -17762,7 +17777,16 @@ static TextOrigin *outcome_text_groups(Instance *i) {
     for (Instruction *op = i->first; op; op = op->next)
         if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c)
             text_origin_link(groups, op->a, op->dst);
+    for (int j=1;j<=i->arguments;++j)
+        if (j<=64 && (i->tail_borrow_text_arguments&(UINT64_C(1)<<(j-1)))) text_origin_mark(groups,j);
     for (Instruction *op = i->first; op; op = op->next) {
+        if (i->tail_collection_packet && op->op==FINISH && op->tail!=TAIL_RESULT && op->a && string(i->result))
+            text_origin_mark(groups,op->a);
+        if (collection_tail_edge(op)) {
+            for (uint64_t bits=op->callee->tail_borrow_text_arguments;bits;bits&=bits-1)
+                text_origin_mark(groups,op->a+(int)__builtin_ctzll(bits));
+            if (collection_tail_text_result(op)) text_origin_mark(groups,op->dst);
+        }
         if (op->native_static_reason) { text_origin_mark(groups,op->dst); continue; }
         Type type = typed_outcome_payload(op);
         if ((op->op != FAIL && op->op != CATCH) || !type) continue;
@@ -17935,7 +17959,7 @@ bool discover_native_outcome_variants(Program *program) {
                 unsigned mode = OUTCOME_TEXT_UNKNOWN;
                 if (output == 1 && (op->op == TEXT || op->op == TEXT16 || op->native_static_reason) && !op->target && !op->reasons)
                     mode = OUTCOME_TEXT_STATIC;
-                else if (output == 1 && (outcome_text_producer(i, op) ||
+                else if (output == 1 && (collection_tail_text_result(op) || outcome_text_producer(i, op) ||
                          (fixed_outcome_text_shape(op) && outcome_payload_origin(i,groups,slot)) ||
                          (native_format_shape_words(op) && !(op->imm >> 16)))) mode = OUTCOME_TEXT_OWNED;
                 kinds[text_origin_root(groups, slot)] |= mode;
@@ -18030,6 +18054,37 @@ static bool private_outcome_text_packet(Instance *i, Instruction *call, int slot
     return true;
 }
 
+/* Each next generation must be independent of the previous borrowed
+ * header. The first call may supply an immutable executable header;
+ * sibling entries receive a loan from the exchange's fixed owner cell.
+ * No ownership discriminator travels with the borrowed argument. */
+static void prove_collection_tail_text(Program *p) {
+    for (Instance *i=p->instances;i;i=i->next) {
+        for (Resource *r=i->resources;r;r=r->next)
+            if (r->cleanup && r->cleanup->tail_collection_packet)
+                unsupported(r->record->name,"native collection tail requires a closed direct entry");
+        for (Instruction *op=i->first;op;op=op->next)
+            for (size_t j=0;j<target_count(op);++j)
+                if (target_at(op,j)->tail_collection_packet && !collection_tail_edge(op))
+                    unsupported(op->token,"native collection tail requires a closed direct entry");
+        TextOrigin *origins=NULL;
+        unsigned char *kinds=NULL;
+        for (Instruction *op=i->first;op;op=op->next) if (collection_tail_edge(op)) {
+            uint64_t mask=op->callee->tail_borrow_text_arguments;
+            for (uint64_t bits=mask;bits;bits&=bits-1) {
+                int slot=op->a+(int)__builtin_ctzll(bits);
+                if (op->tail==TAIL_CALL) {
+                    if (!private_outcome_text_packet(i,op,slot,NULL))
+                        unsupported(op->token,"native borrowed tail text needs an independent next generation");
+                } else {
+                    if (!kinds) kinds=caller_literal_origins(i,&origins,false,false);
+                    if (!kinds || !text_origin_literal(origins,kinds,slot))
+                        unsupported(op->token,"native borrowed tail text entry lacks an immortal header");
+                }
+            }
+        }
+    }
+}
 static bool outcome_text_argument_edge(Instruction *op) {
     return direct_argument_edge(op) || (op->op == INVOKE && op->tail == TAIL_CALL &&
         !op->dispatch && !op->writes_receiver && op->callee->tail_text_cells);
@@ -18219,6 +18274,24 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
         bool b = text_argument_range(groups, i->slots, op->b, bn);
         bool c = text_argument_range(groups, i->slots, op->c, cn);
         if (!dst && !a && !b && !c) continue;
+        if (op->tail==TAIL_RESULT && i->tail_collection_packet) continue;
+        if (!b && !c && collection_tail_edge(op)) {
+            bool valid=true;
+            for (int j=0;j<input;++j) if (text_origin_marked(groups,op->a+j)) {
+                if (j>=64 || !(op->callee->tail_borrow_text_arguments&(UINT64_C(1)<<j)) ||
+                    (op->tail==TAIL_CALL && (i->outcome_text_slots[op->a+j]!=OUTCOME_TEXT_OWNED ||
+                        (loans && loans[op->a+j])))) valid=false;
+            }
+            if (dst) {
+                if (!collection_tail_text_result(op) || output!=1 ||
+                    i->outcome_text_slots[op->dst]!=OUTCOME_TEXT_OWNED) valid=false;
+                else groups[op->dst].defined=true;
+            }
+            if (valid) continue;
+        }
+        if (!dst && a && !b && !c && i->tail_collection_packet && op->op==FINISH &&
+            string(i->result) && i->outcome_text_slots[op->a]==OUTCOME_TEXT_OWNED &&
+            (!loans || !loans[op->a])) continue;
         Type type = typed_outcome_payload(op);
         if (!b && !c && ((op->op == CATCH && dst && !a) || (op->op == FAIL && a && !dst)) && type) {
             Record *r = record(type);
@@ -19699,6 +19772,7 @@ void select_native_outcome_text_modes(Program *program) {
     select_immortal_header_arguments(program);
     prove_immortal_text_arguments(program);
     select_outcome_text_takes(program);
+    prove_collection_tail_text(program);
     select_local_outcome_loans(program);
     select_outcome_text_borrow_arguments(program);
     select_native_header_slice_modes(program);
@@ -19768,7 +19842,7 @@ void select_native_outcome_text_modes(Program *program) {
                 unsigned kind = OUTCOME_TEXT_UNKNOWN;
                 if (output == 1 && (op->op == TEXT || op->op == TEXT16 || op->native_static_reason) && !op->target && !op->reasons)
                     kind = OUTCOME_TEXT_STATIC;
-                else if (output == 1 && outcome_text_producer(i, op)) kind = OUTCOME_TEXT_OWNED;
+                else if (output == 1 && (collection_tail_text_result(op) || outcome_text_producer(i, op))) kind = OUTCOME_TEXT_OWNED;
                 outcome_text_root(&proof->sites[text_origin_root(groups, slot)])->kinds |= kind;
             }
         }
@@ -20016,6 +20090,38 @@ static void select_outcome_list_takes(Program *p) {
     }
 }
 
+static bool collection_tail_list_source(Instance *i,Instruction *call,int slot) {
+    if (private_owner_packet(i,call,slot)) return true;
+    if (call->tail!=TAIL_CALL || !i->tail_take_list_arguments) return false;
+    TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
+    for (int j=0;j<i->slots;++j) groups[j].parent=j;
+    for (Instruction *op=i->first;op;op=op->next)
+        if (cell_source_copy(op)) text_origin_link(groups,op->a,op->dst);
+    int root=text_origin_root(groups,slot);
+    int parameter=0;
+    for (int j=1;j<=i->arguments;++j) if (text_origin_root(groups,j)==root) {
+        if (parameter || j>64 || !(i->tail_take_list_arguments&(UINT64_C(1)<<(j-1)))) return false;
+        parameter=j;
+    }
+    if (!parameter) return false;
+    for (int j=0;j<instruction_input_slots(call);++j)
+        if (call->a+j!=slot && text_origin_root(groups,call->a+j)==root) return false;
+    return true;
+}
+static void select_collection_tail_list_takes(Program *p) {
+    for (Instance *i=p->instances;i;i=i->next)
+        if (i->tail_collection_packet) i->outcome_list_take_arguments|=i->tail_take_list_arguments;
+    for (Instance *i=p->instances;i;i=i->next)
+        for (Instruction *op=i->first;op;op=op->next) if (collection_tail_edge(op)) {
+            for (uint64_t bits=op->callee->tail_take_list_arguments;bits;bits&=bits-1) {
+                int j=(int)__builtin_ctzll(bits),slot=op->a+j;
+                if (!collection_tail_list_source(i,op,slot))
+                    unsupported(op->token,"native tail list argument lacks a private owner generation");
+                if (!i->outcome_call_list_slots) i->outcome_call_list_slots=allocate((size_t)i->slots);
+                i->outcome_call_list_slots[slot]=(uint8_t)typed_list_width(op->callee,j);
+            }
+        }
+}
 static void select_outcome_scalar_range_sources(Program *p) {
     for (Instance *i=p->instances;i;i=i->next) {
         bool any=false;
@@ -20227,13 +20333,14 @@ static void outcome_list_homes(Instance *i) {
             groups[op->dst].defined = true;
             continue;
         }
-        if (direct_argument_edge(op) &&
+        if ((direct_argument_edge(op) || collection_tail_edge(op)) &&
             (op->callee->outcome_list_take_arguments || op->callee->outcome_scalar_range_arguments) &&
             !dst && a && !b && !c) {
             bool valid = true;
             for (int j = 0; j < input; ++j)
                 if (text_origin_marked(groups, op->a + j) &&
-                    (j >= 64 || !((op->callee->outcome_list_take_arguments | op->callee->outcome_scalar_range_arguments) & (UINT64_C(1) << j))))
+                    (j >= 64 || !((op->callee->outcome_list_take_arguments | op->callee->outcome_scalar_range_arguments) & (UINT64_C(1) << j)) ||
+                     (collection_tail_edge(op) && loans && loans[op->a+j])))
                     valid = false;
             if (valid) continue;
         }
@@ -20384,6 +20491,7 @@ void select_native_outcome_list_homes(Program *program) {
                     unsupported(op->token, "typed scalar-list result needs a closed native call edge");
             }
     select_outcome_list_takes(program);
+    select_collection_tail_list_takes(program);
     select_outcome_scalar_range_sources(program);
     for (Instance *i = program->instances; i; i = i->next) outcome_list_homes(i);
 }
@@ -20398,7 +20506,8 @@ void select_native_outcome_list_entries(Program *p) {
         if (i->outcome_list_take_arguments) {
             i->typed_arguments = true;
             i->typed_list_arguments = i->typed_list_take_arguments = i->outcome_list_take_arguments;
-            i->typed_fixed_arguments = i->typed_text_arguments = i->typed_text_spans = 0;
+            i->typed_fixed_arguments = i->typed_text_spans = 0;
+            i->typed_text_arguments = i->tail_collection_packet ? i->tail_borrow_text_arguments : 0;
             i->typed_register_arguments = 0;
             reset_argument_storage(i);
         }
@@ -20713,7 +20822,7 @@ void assign_storage(Instance *fn, Program *program) {
         }
     }
     for (Instruction *op = fn->first; op; op = op->next) {
-        bool returning = fn->typed_text_result && op->op == FINISH;
+        bool returning = fn->typed_text_result && op->op == FINISH && !(fn->tail_collection_packet && op->tail==TAIL_RESULT);
         int slot = returning ? op->a : text_result_call(op) ? op->dst : 0;
         if (!slot) continue;
         unsigned kind = returning ? fn->typed_text_result : op->callee->typed_text_result;

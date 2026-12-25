@@ -795,7 +795,41 @@ static void tail_call(Encoder *e, Instruction *op) {
             op->callee->typed_register_result) fatal("mixed native tail packet");
         for (unsigned j = 0; j < count; ++j) {
             int source = op->a + (int)j;
-            if (typed_text_take_argument(op->callee, (int)j)) {
+            if (i->tail_collection_packet && typed_list_take_argument(op->callee,(int)j)) {
+                Storage home=i->storage[source];
+                uint64_t mask=i->tail_list_cells;
+                if (j>=64 || !(mask&(UINT64_C(1)<<j)) || !home.list_home ||
+                    !home.unique_owner || home.borrowed_list || home.slice_home)
+                    fatal("unproved native scalar-list tail exchange source");
+                unsigned field=(unsigned)__builtin_popcountll(mask&((UINT64_C(1)<<j)-1));
+                unsigned offset=(unsigned)typed_argument_offset((size_t)i->tail_slots-1+
+                    (unsigned)__builtin_popcountll(i->tail_text_cells)+2u*field);
+                unsigned start=displacement(e,source);
+                frame_access(e,0x8b,CX,i->frame_bytes+tail_exchange_offset(i));
+                frame_access(e,0x8b,AX,start);
+                encode(e,0x48,0x89);
+                address_bytes(e,CX,AX,offset);
+                frame_access(e,0x8b,AX,start+sizeof(uint64_t));
+                encode(e,0x48,0x89);
+                address_bytes(e,CX,AX,offset+sizeof(uint64_t));
+                encode(e,0x31,0xc0);
+                frame_access(e,0x89,AX,start);
+                frame_access(e,0x89,AX,start+sizeof(uint64_t));
+                encode(e,0x48,0x8d);
+                address_bytes(e,CX,AX,offset);
+            } else if (i->tail_collection_packet && j<64 &&
+                       (op->callee->tail_borrow_text_arguments&(UINT64_C(1)<<j))) {
+                if (!(i->tail_text_cells&(UINT64_C(1)<<j)) ||
+                    i->storage[source].text_home!=TEXT_HOME_OWNED || !i->storage[source].unique_owner)
+                    fatal("unproved fresh native tail text generation");
+                whole_text_pointer(e,AX,source);
+                frame_access(e,0x8b,CX,i->frame_bytes+tail_exchange_offset(i));
+                encode(e,0x48,0x89);
+                address_bytes(e,CX,AX,(unsigned)typed_argument_offset(j));
+                load_constant(e,AX,0);
+                store_scalar(e,source,AX);
+                continue;
+            } else if (typed_text_take_argument(op->callee, (int)j)) {
                 uint64_t mask = i->tail_text_cells;
                 if (j >= 64 || !(mask & (UINT64_C(1) << j)) ||
                     !e->function->storage[source].unique_owner ||
@@ -818,6 +852,24 @@ static void tail_call(Encoder *e, Instruction *op) {
             }
             encode(e, 0x48, 0x89);
             address_bytes(e, CX, AX, (unsigned)typed_argument_offset(j));
+        }
+        if (i->tail_collection_packet) {
+            unsigned field=0;
+            for (uint64_t bits=i->tail_text_cells;bits;bits&=bits-1,++field) {
+                unsigned j=(unsigned)__builtin_ctzll(bits);
+                unsigned offset=(unsigned)typed_argument_offset((size_t)i->tail_slots-1+field);
+                frame_access(e,0x8b,CX,i->frame_bytes+tail_exchange_offset(i));
+                encode(e,0x48,0x8d);
+                address_bytes(e,CX,DI,offset);
+                helper(e,rt_drop_unique_whole_text);
+                if (op->callee->tail_borrow_text_arguments&(UINT64_C(1)<<j)) {
+                    frame_access(e,0x8b,CX,i->frame_bytes+tail_exchange_offset(i));
+                    encode(e,0x48,0x8b);
+                    address_bytes(e,CX,AX,(unsigned)typed_argument_offset(j));
+                    encode(e,0x48,0x89);
+                    address_bytes(e,CX,AX,offset);
+                }
+            }
         }
         context(e);
         if (i->tail_outcomes && !i->full_slots) helper(e, rt_leave_empty);
@@ -5991,9 +6043,12 @@ static void function(Encoder *e, Instance *i) {
             // The original R8/R9 payload destinations remain in their
             // native ABI registers; the seventh C argument is capacity.
             byte(e, 0x68);
-            word(e, i->tail_slots | ((unsigned)__builtin_popcountll(i->tail_text_cells) << 16));
+            word(e, i->tail_slots | ((unsigned)__builtin_popcountll(i->tail_text_cells) << 16) |
+                   ((unsigned)__builtin_popcountll(i->tail_list_cells)<<24));
             encode(e, 0x48, 0x8d, 0x0d, 10, 0, 0, 0, 0xe8);
-            runtime_reference(e, i->tail_text_cells ? rt_native_text_outcome_tail_begin : rt_native_outcome_tail_begin);
+            runtime_reference(e, i->tail_collection_packet && (i->tail_text_cells || i->tail_list_cells) ?
+                rt_native_collection_outcome_tail_begin : i->tail_text_cells ?
+                rt_native_text_outcome_tail_begin : rt_native_outcome_tail_begin);
             encode(e, 0x48, 0x83, 0xc4, 8, 0xc3);
         } else {
             encode(e, 0x41, 0xb8);

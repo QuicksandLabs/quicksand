@@ -1263,6 +1263,12 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->tail_outcomes) {
         hash_string(&h, "native-sibling-outcome-packet");
         if (i->tail_text_cells) hash_bytes(&h, &i->tail_text_cells, sizeof(i->tail_text_cells));
+        if (i->tail_collection_packet) {
+            hash_string(&h,"native-tail-collection-exchange");
+            hash_bytes(&h,&i->tail_list_cells,sizeof(i->tail_list_cells));
+            hash_bytes(&h,&i->tail_borrow_text_arguments,sizeof(i->tail_borrow_text_arguments));
+            hash_bytes(&h,&i->tail_take_list_arguments,sizeof(i->tail_take_list_arguments));
+        }
         for (size_t j = 0; j < i->tail_outcomes->count; ++j) {
             OutcomeAlternative item = i->tail_outcomes->items[j];
             hash_bytes(&h, &item.family, sizeof(item.family));

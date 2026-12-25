@@ -709,6 +709,7 @@ int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slot
 int rt_word_tail_begin(State *s, uint64_t *dst, const uint64_t *args, WordTailEntry fn, unsigned slots);
 int rt_native_outcome_tail_begin(State *, uint64_t *, const uint64_t *, NativeOutcomeTailEntry, unsigned char *, const NativeDiagnosticTarget *, unsigned);
 int rt_native_text_outcome_tail_begin(State *, uint64_t *, const uint64_t *, NativeOutcomeTailEntry, unsigned char *, const NativeDiagnosticTarget *, unsigned);
+int rt_native_collection_outcome_tail_begin(State *,uint64_t *,const uint64_t *,NativeOutcomeTailEntry,unsigned char *,const NativeDiagnosticTarget *,unsigned);
 int rt_word_tail_leave(State *s, Value *frame, size_t slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void begin_cleanup(State *s, CleanupState *saved);

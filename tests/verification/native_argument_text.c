@@ -56,6 +56,56 @@ static void tail_exchange(void) {
     }
 }
 
+/* The mixed packet has raw borrowed headers plus actual owner cells.
+ * Model two sibling generations, including failed frame entry and failure
+ * before a fresh header is available. Direct C tests run the real wrapper
+ * and runtime destructors; this checks the bounded handoff protocol. */
+static void collection_tail_exchange(void) {
+    unsigned slots = nondet_unsigned() % 8 + 1;
+    unsigned text_count = nondet_unsigned() % 3 + 1;
+    unsigned list_count = nondet_unsigned() % 3 + 1;
+    unsigned raw = slots - 1, owners = text_count + 2 * list_count;
+    size_t text_end = typed_argument_offset(raw + text_count);
+    size_t list_end = typed_argument_offset(raw + owners);
+    assert(typed_argument_offset(raw) < text_end && text_end < list_end);
+    assert(list_end <= typed_argument_bytes(raw + owners));
+    assert(native_owned_text_tail_bytes(slots, owners) ==
+           typed_argument_bytes(raw + owners) + 2 * FRAME_RESERVE + 16);
+    unsigned char ids[4] = {1, 2, 3, 4}; /* literal, two fresh headers, list identity */
+    unsigned released[4] = {0};
+    unsigned char *borrow = ids, *text_owner = NULL, *list_owner = ids + 3;
+    unsigned char *frame_list = NULL, *fresh = NULL, *result_list = NULL;
+    unsigned generations = 0;
+    for (unsigned j = 0; j < 2; ++j) {
+        if (nondet_unsigned() & 1) break; /* failed frame entry */
+        frame_list = take_text_header(&list_owner);
+        assert(frame_list == ids + 3 && !list_owner);
+        assert(borrow == ids + j && !released[j]);
+        if (nondet_unsigned() & 1) { /* final result, including typed failure */
+            result_list = take_text_header(&frame_list);
+            break;
+        }
+        if (nondet_unsigned() & 1) { /* failed fresh allocation */
+            drop_model(&frame_list, ids + 3, released + 3);
+            break;
+        }
+        fresh = ids + j + 1;
+        borrow = fresh;
+        list_owner = take_text_header(&frame_list);
+        if (text_owner) drop_model(&text_owner, ids + j, released + j);
+        text_owner = take_text_header(&fresh);
+        ++generations;
+        assert(text_owner == borrow && !released[j + 1]);
+    }
+    if (text_owner) drop_model(&text_owner, ids + generations, released + generations);
+    drop_model(&frame_list, ids + 3, released + 3);
+    drop_model(&list_owner, ids + 3, released + 3);
+    drop_model(&result_list, ids + 3, released + 3);
+    assert(!released[0] && released[3] == 1);
+    for (unsigned j = 1; j <= 2; ++j) assert(released[j] == (j <= generations));
+    assert(!fresh && !text_owner && !frame_list && !list_owner && !result_list);
+}
+
 /* A closed caller loan uses the same raw header pointer for the
  * parameter and the non-owning outcome. The descriptor's destruction
  * layout is fixed at the constructor. Neither a successful call nor
@@ -126,6 +176,7 @@ int main(void) {
     for (unsigned j = 0; j < 3; ++j) assert(released[j] == 1);
     assert(objects[0] == 7 && objects[1] == 19 && objects[2] == 42);
     tail_exchange();
+    collection_tail_exchange();
     caught_argument_loan();
     return 0;
 }

@@ -110,3 +110,32 @@ int rt_native_text_outcome_tail_begin(State *s, uint64_t *dst, const uint64_t *a
     s->stack -= bytes;
     return status;
 }
+
+/* Raw argument words are followed by actual, statically assigned owner
+ * cells. An entry takes list cells only after its frame is established.
+ * Text arguments borrow the current generation until the next edge has
+ * prepared its independent replacement. Release cells left by an entry
+ * failure, or by the last frame, without a dynamic ownership bitmap. */
+int rt_native_collection_outcome_tail_begin(State *s,uint64_t *dst,const uint64_t *args,
+                                     NativeOutcomeTailEntry fn,unsigned char *payload,
+                                     const NativeDiagnosticTarget *diagnostics,unsigned layout) {
+    unsigned slots=layout&65535u,texts=(layout>>16)&255u,lists=layout>>24;
+    unsigned owners=texts+2*lists;
+    if (!slots || !owners || texts>64 || lists>64 || slots>MAX_STACK/sizeof(uint64_t)-owners)
+        return failure(s,P_STACK);
+    size_t capacity=typed_argument_bytes((size_t)slots-1+owners);
+    size_t bytes=native_owned_text_tail_bytes(slots,owners);
+    int status=rt_stack_probe(s,bytes);
+    if (status) return status;
+    s->stack+=bytes;
+    uint64_t *exchange=__builtin_alloca(capacity);
+    unsigned char **text_owners=(unsigned char **)(exchange+slots-1);
+    PackedList *list_owners=(PackedList *)(void *)(exchange+slots-1+texts);
+    for (unsigned j=0;j<texts;++j) text_owners[j]=NULL;
+    for (unsigned j=0;j<lists;++j) list_owners[j]=(PackedList){0};
+    status=fn(s,dst,args,exchange,payload,diagnostics);
+    for (unsigned j=0;j<texts;++j) rt_drop_unique_whole_text(text_owners+j);
+    for (unsigned j=0;j<lists;++j) rt_drop_unique_packed(list_owners+j);
+    s->stack-=bytes;
+    return status;
+}

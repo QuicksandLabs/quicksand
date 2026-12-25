@@ -504,6 +504,99 @@ match sink(100000) {
 }
 """, "-5 sank\n")
 
+    def test_typed_owned_payload_outlives_every_frame_in_the_chain(self):
+        self.output("""
+struct Bad { str text; list(int) seen }
+noinline str err(Bad | OutOfMemory) panic left(list(int) xs, str s, int n) {
+    if n == 0 { return err(Bad(s + "!", xs)) }
+    if n == 9 { return s + "." }
+    xs.append(n)
+    become right(n - 1, s + "l", xs)
+}
+noinline str err(Bad | OutOfMemory) panic right(int n, str s, list(int) xs) {
+    if n == 0 { return err(Bad(s + "?", xs)) }
+    become left(xs, s + "r", n - 1)
+}
+show(int n) {
+    match left([1, 2], "s", n) {
+        ok(v) => print("ok", v)
+        err(Bad b) => print(b.text, b.seen)
+        err(_) => print("other")
+    }
+}
+for n in [0, 1, 6, 11] { show(n) }
+""", "s! [1, 2]\nsl? [1, 2, 1]\nslrlrlr! [1, 2, 6, 4, 2]\nok slr.\n")
+
+    def test_native_collection_tail_generations_use_bounded_heap(self):
+        self.source("""struct Bad { str text; list(int) seen }
+noinline str err(Bad | OutOfMemory) panic left(list(int) xs, str s, int n) {
+    if n == 0 { return err(Bad(s + "!", xs)) }
+    xs[0] += 1
+    become right(n - 1, s + "", xs)
+}
+noinline str err(Bad | OutOfMemory) panic right(int n, str s, list(int) xs) {
+    if n == 0 { return s + "?" }
+    xs[1] += 1
+    become left(xs, s + "", n - 1)
+}
+show(int n) heap(128) {
+    match left([1, 2], "s", n) { ok(v)=>print("ok",v) err(Bad b)=>print(b.text,b.seen) err(_)=>print("other") }
+}
+for n in [100000,100001] { show(n) }
+""")
+        expected = b"s! [50001, 50002]\nok s?\n"
+        self.assertEqual(self.command("run", "--no-cache").stdout, expected)
+        self.assertEqual(self.command("run").stdout, expected)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_native_collection_outcome_tail_begin:", listing)
+        self.assertNotIn(b"\nrt_tail_leave:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_clone:", listing)
+        self.assertNotIn(b"\nrt_retain_reference:", listing)
+        self.source("""struct Bad { str text; list(int) seen }
+noinline str err(Bad | OutOfMemory) panic left(list(int) xs, str s, int n) {
+    if n == 0 { return err(Bad(s + "!", xs)) }
+    xs[0] += 1
+    become right(n - 1, s + "", xs)
+}
+noinline str err(Bad | OutOfMemory) panic right(int n, str s, list(int) xs) {
+    if n == 0 { return s + "?" }
+    xs[1] += 1
+    become left(xs, s + "", n - 1)
+}
+show(int n) heap(64) {
+    match left([1, 2], "s", n) { ok(v)=>print("ok",v) err(Bad b)=>print(b.text,b.seen) err(_)=>print("other") }
+}
+for n in [10,11] { show(n) }
+""")
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"other\nother\n")
+
+    def test_collection_tail_works_with_scalar_only_error_payload(self):
+        self.output("""struct Failure { int value }
+noinline int err(Failure|OutOfMemory) panic one(list(int) xs,int n) {
+ if n==0 { return err(Failure(xs[0])) }
+ xs[0]+=1
+ become two(n-1,xs)
+}
+noinline int err(Failure|OutOfMemory) panic two(int n,list(int) xs) {
+ if n==0 { return xs[0] }
+ xs[0]+=2
+ become one(xs,n-1)
+}
+for n in [100,101] { match one([0],n) { ok(v)=>print(v) err(Failure f)=>print(f.value) err(_)=>print("other") } }
+""", "150\n151\n")
+        self.output("""struct Failure { int value }
+noinline str err(Failure|OutOfMemory) panic one(str s,int n) {
+ if n==0 { if s=="no" {return err(Failure(n))}; return s + "!" }
+ become two(n-1,s+"")
+}
+noinline str err(Failure|OutOfMemory) panic two(int n,str s) {
+ if n==0 { return s+"?" }
+ become one(s+"",n-1)
+}
+for n in [100,101] { match one("yes",n) { ok(v)=>print(v) err(Failure f)=>print(f.value) err(_)=>print("other") } }
+""", "yes!\nyes?\n")
+
     def test_typed_chain_shares_rows_with_direct_callers(self):
         self.output("""
 struct A { int n }
