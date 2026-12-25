@@ -221,6 +221,58 @@ print(relay([1,2,3]))
                     self.assertNotIn(generic,listing)
                 self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
 
+    def test_native_thread_slice_arguments_snapshot_at_launch(self):
+        source="""
+noinline worker(list(int) xs,int i) { return 10*xs[i]+xs.len() }
+a=[1,2,3,4]
+t=thread.start(worker,a[:],2,stack=64KiB)
+a[2]=99
+u=thread.start(worker,a[1:3],1)
+a[2]=17
+print(join(u),join(t),a)
+"""
+        fallback=source+"\nprint(worker([3,4],0))"
+        expected=b"992 34 [1, 2, 17, 4]\n"
+        for text in (source,fallback,source):
+            self.source(text)
+            rejected=text==fallback
+            self.assertEqual(self.command("run").stdout,expected+(b"32\n" if rejected else b""))
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+(b"32\n" if rejected else b""))
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"scalar slice span copied into worker workspace"),0 if rejected else 2)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if not rejected:
+                self.assertIn(b"native indexed store, statically unique owner",report)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_view_words>",b"<rt_clone>",b"<rt_set_bits>"):
+                    self.assertNotIn(generic,listing)
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        self.source("""
+noinline length(list(int) xs) {return xs.len()}
+a=[1,2,3]
+t=thread.start(length,a[1:1])
+a[0]=9
+print(join(t))
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"0\n")
+        self.assertEqual(self.command("lower").stdout.count(b"scalar slice span copied into worker workspace"),1)
+        # An unproved consumer must not let any caller enter the
+        # worker's private span ABI.
+        self.source("""
+noinline length(list(int) xs) {return xs.len()}
+a=[1,2,3]
+bad=thread.start(length,a[1:1])
+print(join(bad))
+match thread.start(length,a[:],name="this name is too long") {
+    err(e)=>print(e)
+    ok(t)=>print(join(t))
+}
+t=thread.start(length,a[1:])
+print(join(t))
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"0\nTooLong\n2\n")
+        self.assertNotIn(b"scalar slice span copied into worker workspace",self.command("lower").stdout)
+
     def test_native_thread_scope_rest_packets_survive_reuse_of_same_launch_site(self):
         self.source("""
 noinline worker(int ...xs) { print(xs.sum()) }

@@ -3185,6 +3185,17 @@ noinline read_list(list(int) ys) {{
 a=[7,8,9]
 print(read_list(a),a[0])
 """, f"{sum(2*i+18 for i in range(1,min(64,loops)+1))} 7\n".encode()),
+        "native-thread-direct-slice-span": Case(f"""
+noinline worker(list(int) xs,int j) {{return 10*xs[j]+xs.len()}}
+int64 total=0
+for i in 1..{min(64,loops)} {{
+    a=[i,i+1,i+2,i+3]
+    t=thread.start(worker,a[:],2,stack=64KiB)
+    a[2]=99
+    total+=join(t)+a[2]
+}}
+print(total)
+""", f"{sum(10*i+123 for i in range(1,min(64,loops)+1))}\n".encode()),
         "native-thread-rest-span": Case(f"""
 noinline worker(int prefix,int ...xs) {{return prefix+xs.sum()}}
 int64 total=0
