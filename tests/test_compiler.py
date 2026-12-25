@@ -513,6 +513,10 @@ parent() heap(24) {
 }
 for i in 1..3 { print(parent()) }
 """, "OutOfMemory [3, 4]\n[3, 4]\n" * 3)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_move_unique_packed:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        self.assertNotIn(b"\nrt_retain_reference:", listing)
 
     def test_range_and_slices(self):
         self.output("""

@@ -193,6 +193,8 @@ def commands(tool, large):
                "--unwind", str(10 if large else 8), "--quiet",
                "-D", f"VIEW_OWNERSHIP_STEPS={8 if large else 6}", "tests/verification/text_view_list_ownership.c"]
         yield [*checked, "tests/verification/unique_packed_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--multi-property", "--unwind", "6", "--quiet", "tests/verification/native_print_owner.c"]
         for failure in (0, 1):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--multi-property", "--unwind", "10", "--quiet",
