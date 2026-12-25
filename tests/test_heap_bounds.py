@@ -322,3 +322,17 @@ print(probe())
         self.assertIn(b"static heap ceiling: 0 bytes",report)
         self.reject(source.replace("heap(48, static)","heap(47, static)"),
                     "heap bound of 48 bytes in 'probe' exceeds heap(47, static)")
+
+    def test_fixed_native_store_has_zero_additional_heap_cost(self):
+        self.source("""
+noinline sample() heap(0, static) {
+    int a[3]=[1,2,3]
+    print(a)
+    a[0]=99
+    return a.sum()
+}
+print(sample())
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 2, 3]\n104\n")
+        self.assertIn(b"heap: 0 bytes",self.command("bounds").stdout)
+        self.assertIn(b"direct fixed-array store, no copy on write",self.command("lower").stdout)

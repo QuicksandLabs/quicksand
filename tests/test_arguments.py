@@ -742,3 +742,80 @@ print(work())
         self.assertIn(b"heap: at most 32 bytes",self.command("bounds").stdout)
         self.reject(source.replace("heap(32, static)","heap(31, static)"),
                     "heap bound of 32 bytes in 'work' exceeds heap(31, static)")
+
+    def test_fixed_array_rest_spread_and_returned_span_use_zero_heap_in_loop(self):
+        source="""
+noinline trim(int ...xs) { return xs[1:] }
+noinline work(int n) heap(0, static) {
+    total=0
+    for i in 1..n {
+        int a[3]=[i,i+1,i+2]
+        total+=trim(0,...a,i+3).sum()
+    }
+    return total
+}
+print(work(10))
+"""
+        for target in ("v1","v3"):
+            self.source(source)
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"280\n")
+            report=self.command("lower",*flags).stdout
+            self.assertIn(b"inline stack storage, packed stores, descriptor-free frame",report)
+            self.assertIn(b"native pointer/count pack",report)
+            self.assertIn(b"native caller-borrowed list result",report)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_stack_args>",b"<rt_clone>",b"<rt_view_words>",b"<rt_copy_packed>",b"<rt_enter>",b"<rt_result>"):
+                self.assertNotIn(helper,listing)
+
+    def test_fixed_array_subrange_spread_is_copied_to_stack_before_source_edit(self):
+        self.source("""
+noinline trim(int ...xs) { return xs[1:] }
+noinline work() heap(0, static) {
+    int a[4]=[10,20,30,40]
+    b=trim(5,...a[1:3],50)
+    a[1]=99
+    print(a,b)
+}
+work()
+""")
+        self.assertEqual(self.command("run").stdout,b"[10, 99, 30, 40] [20, 30, 50]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"16-byte statically selected borrowed scalar snapshot",report)
+        self.assertIn(b"native caller-borrowed list result",report)
+        self.assertIn(b"static heap ceiling: 0 bytes",self.command("bounds").stdout)
+
+    def test_fixed_rest_spread_aliases_end_before_later_mutation(self):
+        self.source("""
+noinline trim(int ...xs) { return xs[1:] }
+noinline work() heap(0, static) {
+    int a[3]=[10,20,30]
+    b=trim(5,...a,40)
+    c=trim(0,...a[:2],50)
+    a[0]=99
+    print(a,b,c)
+}
+work()
+""")
+        self.assertEqual(self.command("run").stdout,b"[99, 20, 30] [10, 20, 30, 40] [10, 20, 50]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"direct fixed-array store, no copy on write",report)
+        self.assertEqual(report.count(b"native caller-borrowed list result"),2)
+        self.assertIn(b"static heap ceiling: 0 bytes",self.command("bounds").stdout)
+
+    def test_mixed_rest_loop_preserves_previous_result_of_same_pack_site(self):
+        self.source("""
+noinline trim(int ...xs) { return xs[1:] }
+noinline work() {
+    list(int) old=[]
+    for i in 1..3 {
+        int a[2]=[i,i+10]
+        b=trim(0,...a,i+20)
+        if i==1 { old=b }
+        print(old,b)
+    }
+}
+work()
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 11, 21] [1, 11, 21]\n[1, 11, 21] [2, 12, 22]\n[1, 11, 21] [3, 13, 23]\n")
+        self.assertNotIn(b"native caller-borrowed list result",self.command("lower").stdout)

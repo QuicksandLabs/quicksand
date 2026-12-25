@@ -796,12 +796,12 @@ static bool transfer(Proof *p, Instruction *op) {
         }
         forget(a);
         if (op->contract) return resize_views(p, dst, 0);
-        // The native scalar store writes directly into a statically
-        // unique allocation. Its extent is relevant to bounds, not
-        // to heap usage; even an incoming owner needs no allocation.
+        // A native scalar store writes directly into inline fixed
+        // storage or a statically unique allocation. Extent affects
+        // bounds, not heap usage; no owner copy is needed.
         if (op->native && native_outcome_scalar_list(type) && p->instance->storage) {
             Storage home = p->instance->storage[op->dst];
-            if (home.list_home && home.unique_owner && !home.borrowed_list && !home.slice_home)
+            if (home.fixed_array || (home.list_home && home.unique_owner && !home.borrowed_list && !home.slice_home))
                 return true;
         }
         return resize_list(p, dst, type, 0);

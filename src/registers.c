@@ -3848,9 +3848,48 @@ static void mark_borrowed_list_origins(Instance *fn, Range *ranges) {
         if (text_origin_marked(groups, j)) ranges[j].list_borrowed = true;
 }
 
+static bool fixed_array_origin(Instance *fn, Instruction *op);
+static bool fixed_array_copy(Instance *fn, Instruction *op);
+
+/* Direct fixed storage has no list handle to connect to a rest packet.
+ * Keep its origin group out of the packed-list dependency graph; the
+ * native fixed-storage lifetime pass independently validates the read. */
+static bool *fixed_rest_sources(Instance *fn) {
+    if (!fn->arrays) return NULL;
+    bool mixed = false;
+    for (Instruction *op = fn->first; op; op = op->next)
+        mixed |= op->op == STACK_ARGS && op->spreads && !op->contract && !(op->imm & PACK_OWNED);
+    if (!mixed) return NULL;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (fixed_array_copy(fn, op)) text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (fixed_array_origin(fn, op)) {
+            int root = text_origin_root(groups, op->dst);
+            if (groups[root].defined) groups[root].blocked = true;
+            groups[root].defined = true;
+            continue;
+        }
+        if (fixed_array_copy(fn, op) || op->op == DROP || op->op >= KEEP_ALIVE ||
+            op->op == IF_TAG || op->op == IF_REASON || op->op == SET ||
+            op->op == REVERSE || op->op == SORT) continue;
+        int count = instruction_output_slots(op);
+        for (int j = op->dst; j > 0 && j < fn->slots && j - op->dst < count; ++j)
+            groups[text_origin_root(groups, j)].blocked = true;
+    }
+    bool *fixed = allocate((size_t)fn->slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        int root = text_origin_root(groups, j);
+        fixed[j] = groups[root].defined && !groups[root].blocked;
+    }
+    return fixed;
+}
+
 static void packed_list_homes(Instance *fn, Range *ranges) {
     unsigned view_count = 0, pairs = 0;
     mark_borrowed_list_origins(fn, ranges);
+    bool *fixed_spreads = fixed_rest_sources(fn);
     for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
     for (int j = 1; j <= fn->arguments; ++j) {
         if (!typed_list_argument(fn, j - 1)) continue;
@@ -3896,6 +3935,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             for (unsigned j = 0; j < stack_count(op->imm); ++j) {
                 int slot=op->a+(int)j;
                 if (j<64 && (op->spreads & (UINT64_C(1)<<j)) &&
+                    (!fixed_spreads || !fixed_spreads[slot]) &&
                     (ranges[slot].list_borrowed || ranges[slot].text_group)) {
                     mark_list_width(&ranges[slot],width);
                     layout_root(ranges,slot);
@@ -4143,7 +4183,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
                 scalar_list(instruction_type(op->imm))) {
                 for (unsigned j=0;j<stack_count(op->imm) && j<64;++j) {
                     int slot=op->a+(int)j;
-                    if ((op->spreads & (UINT64_C(1)<<j)) && ranges[slot].text_group)
+                    if ((op->spreads & (UINT64_C(1)<<j)) && ranges[slot].text_group &&
+                        (!fixed_spreads || !fixed_spreads[slot]))
                         link_dependency(parents,layout_root(ranges,op->dst),layout_root(ranges,slot));
                 }
                 continue;
@@ -6813,7 +6854,97 @@ static bool fixed_loop_lifetimes(Instance *fn, TextOrigin *groups, const bool *r
     return true;
 }
 
-static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
+static bool fixed_read_alias_range(const bool *aliases, int slots, int start, int count) {
+    if (!start || !count) return false;
+    if (start < 0 || start >= slots || count < 0 || count > slots - start) return true;
+    for (int j = start; j < start + count; ++j)
+        if (aliases[j]) return true;
+    return false;
+}
+
+/* A fixed-array alias with a closed read interval does not prevent
+ * writes before its formation or after its final read. In particular
+ * a rest pack copies its source cells at formation; print temporaries
+ * use the same static lifetime rule. */
+static bool fixed_read_interval(Instance *fn, TextOrigin *groups, Instruction *copy) {
+    if (copy->op != COPY || copy->a == copy->dst || copy->resource || copy->pins) return false;
+    int root = text_origin_root(groups, copy->a);
+    bool *aliases = allocate((size_t)fn->slots), *live = allocate((size_t)fn->slots);
+    aliases[copy->dst] = true;
+    // Follow the ordinary staging copies into call/print packets. Their
+    // drops end aliases, not the underlying fixed stack allocation.
+    bool formed = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op == copy) { formed = true; continue; }
+        if (!formed || op->op != COPY || !fixed_array_copy(fn, op) || !aliases[op->a]) continue;
+        if (op->dst == copy->a || aliases[op->dst]) return false;
+        aliases[op->dst] = true;
+    }
+    size_t formation = 0, last = 0, pc = 0;
+    bool read = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op == LABEL) op->target->position = pc;
+        if (op == copy) {
+            formation = pc;
+            live[copy->dst] = true;
+            continue;
+        }
+        if (op->op == DROP) {
+            if (aliases[op->dst]) live[op->dst] = false;
+            continue;
+        }
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        if (op->op == COPY && fixed_array_copy(fn, op) && aliases[op->a] && aliases[op->dst]) {
+            if (!formation || !live[op->a] || live[op->dst]) return false;
+            live[op->dst] = true;
+            last = pc;
+            continue;
+        }
+        int second = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                     op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if (fixed_read_alias_range(aliases, fn->slots, op->dst, instruction_output_slots(op)) ||
+            fixed_read_alias_range(aliases, fn->slots, op->b, second) ||
+            fixed_read_alias_range(aliases, fn->slots, op->c, third)) return false;
+        int input = instruction_input_slots(op);
+        if (!fixed_read_alias_range(aliases, fn->slots, op->a, input)) continue;
+        if (op->a <= 0 || op->a >= fn->slots || input > fn->slots - op->a || input < 0) return false;
+        for (int j = op->a; j < op->a + input; ++j) {
+            if (!aliases[j]) continue;
+            unsigned offset = (unsigned)(j - op->a);
+            bool spread = op->op == STACK_ARGS && fn->storage[op->dst].borrowed_list &&
+                !op->contract && offset < 64 && (op->spreads & (UINT64_C(1) << offset)) &&
+                scalar_list_type(instruction_type(op->imm));
+            bool cursor = op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT;
+            if (!formation || !live[j] || cursor || (!spread && !list_read_operation(op, j))) return false;
+            read = true;
+            last = pc;
+        }
+    }
+    if (!formation || !read) return false;
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL && !rest_result_edge_safe(formation, last, pc, op->target->position))
+            return false;
+        if (pc <= formation || pc >= last || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON)
+            continue;
+        if ((op->op == COPY && aliases[op->a] && aliases[op->dst] && fixed_array_copy(fn, op)) ||
+            (op->op == DROP && aliases[op->dst])) continue;
+        if (op->op == INVOKE || op->op == POINTER_SET || op->op == TASK_SPAWN || op->op == THREAD_START) return false;
+        // No definition, mutation or destruction of the original
+        // fixed source is permitted until the last derived read.
+        int mutation = packed_mutation_list(op);
+        if (mutation > 0 && text_origin_root(groups, mutation) == root) return false;
+        int count = instruction_output_slots(op);
+        for (int j = op->dst; j > 0 && j < fn->slots && j - op->dst < count; ++j)
+            if (text_origin_root(groups, j) == root) return false;
+    }
+    return true;
+}
+
+static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, bool dry) {
     if (!fn->arrays || fn->resources || fn->needs_cleanup ||
         (fn->pointers && !fn->native_cell_pointers) || fn->directives || fn->tail_slots || fn->tail_loop ||
         program->arch != ARCH_AMD64 || program->coverage || program->testing || program->has_tasks ||
@@ -6826,11 +6957,18 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         ++operations;
         if (fixed_array_copy(fn, op)) text_origin_link(groups, op->a, op->dst);
     }
-    bool *shared_payload = NULL;
-    for (Instruction *op = fn->first; op; op = op->next) {
+    bool *mutated = NULL, *shared_payload = NULL;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if ((op->op == SET || op->op == REVERSE || op->op == SORT) && op->dst > fn->arguments) {
+            if (!mutated) mutated = allocate((size_t)fn->slots);
+            mutated[text_origin_root(groups, op->dst)] = true;
+        }
+    for (Instruction *op = fn->first; mutated && op; op = op->next) {
         if (!fixed_array_copy(fn, op) || fixed_array_transfer(fn, op)) continue;
-        if (!shared_payload) shared_payload = allocate((size_t)fn->slots * sizeof(*shared_payload));
-        shared_payload[text_origin_root(groups, op->a)] = true;
+        int root = text_origin_root(groups, op->a);
+        if (!mutated[root] || fixed_read_interval(fn, groups, op)) continue;
+        if (!shared_payload) shared_payload = allocate((size_t)fn->slots);
+        shared_payload[root] = true;
     }
     int *rewind = allocate((size_t)(operations + 1) * sizeof(*rewind));
     int pc = 0;
@@ -6916,6 +7054,11 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
             op->a > 0 && op->a < fn->slots && input <= fn->slots - op->a) {
             for (int j = 0; j < input; ++j)
                 if (!typed_list_argument(op->callee, j)) fixed_block_range(groups, fn->slots, op->a + j, 1);
+        } else if (op->op == STACK_ARGS && op->spreads && !op->contract &&
+                   fn->storage[op->dst].borrowed_list && scalar_list_type(instruction_type(op->imm))) {
+            for (unsigned j = 0; j < stack_count(op->imm); ++j)
+                if (j >= 64 || !(op->spreads & (UINT64_C(1) << j)))
+                    fixed_block_range(groups, fn->slots, op->a + (int)j, 1);
         } else if (native_format_words(op) && fn->storage[op->dst].text_home ==
                    (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED) &&
                    op->a>0 && input<=fn->slots-op->a) {
@@ -6951,6 +7094,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         fn->storage[j].fixed_origin = origin[root];
         ranges[j].pinned = true;
     }
+    if (dry) return;
     bool removed=false;
     unsigned kept=0;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -12634,7 +12778,7 @@ static bool scalar_reader_expansion(Instance *i) {
     return !loop;
 }
 
-static Storage *unique_list_result_layout(Instance *i) {
+static Storage *native_list_result_layout(Instance *i, Program *fixed_program) {
     if (i->resources || i->needs_cleanup || i->pointers || i->has_handlers ||
         i->tail_slots || i->tail_loop || typed_outcome_body(i) || !scalar_reader_expansion(i)) return NULL;
     for (Instruction *op = i->first; op; op = op->next)
@@ -12654,9 +12798,21 @@ static Storage *unique_list_result_layout(Instance *i) {
     packed_list_homes(i, ranges);
     for (int j = i->arguments + 1; j < i->slots; ++j)
         if (layout[j].list_home) layout[j].packed = true;
+    if (fixed_program) {
+        size_t pc = 0;
+        for (Instruction *op = i->first; op; op = op->next) {
+            ++pc;
+            if (op->op == LABEL) op->target->position = pc;
+        }
+        select_fixed_arrays(i, ranges, fixed_program, true);
+    }
     unique_scalar_list_homes(i, ranges, true);
     i->storage = old;
     return layout;
+}
+
+static Storage *unique_list_result_layout(Instance *i) {
+    return native_list_result_layout(i, NULL);
 }
 
 static bool unique_list_result_home(const Storage *layout, int slot) {
@@ -13204,10 +13360,11 @@ void select_native_rest_borrow_results(Program *p) {
                     plan->clone->target = NULL;
                 }
             }
-            Storage *layout = unique_list_result_layout(i);
+            Storage *layout = native_list_result_layout(i, p);
             for (RestSpreadView *plan = views; plan != earlier; plan = plan->next)
                 if (!(plan->view->slice_plan == SLICE_COPY ? unique_list_result_home(layout, plan->view->dst) :
-                      rest_borrow_home(layout, plan->view->dst)) || !unique_list_result_home(layout, plan->view->a))
+                      rest_borrow_home(layout, plan->view->dst)) || !(unique_list_result_home(layout, plan->view->a) ||
+                      (layout && plan->view->slice_plan == SLICE_BORROW && layout[plan->view->a].fixed_array)))
                     plan->callee->compact_visit |= REST_BLOCKED;
             if (i->typed_list_borrowed_result) {
                 if (!rest_borrow_home(layout, 1 + (int)__builtin_ctzll(i->typed_list_arguments))) i->compact_visit |= REST_BLOCKED;
@@ -13219,10 +13376,17 @@ void select_native_rest_borrow_results(Program *p) {
                 if (!rest_borrow_edge(op)) continue;
                 Instance *callee = op->callee;
                 callee->compact_visit |= REST_SEEN;
+                Instruction *pack = local_rest_borrow(i, op);
+                if (pack && layout) for (unsigned j = 0; j < stack_count(pack->imm) && j < 64; ++j) {
+                    if (!(pack->spreads & (UINT64_C(1) << j))) continue;
+                    int slot = pack->a + (int)j;
+                    if (!layout[slot].fixed_array && !rest_borrow_home(layout, slot) &&
+                        !unique_list_result_home(layout, slot)) callee->compact_visit |= REST_BLOCKED;
+                }
                 if (i->typed_list_arguments || i->typed_table_arguments || i->typed_text_arguments ||
                     typed_product_result_mask(i) || i->typed_text_result || i->typed_list_result ||
                     !rest_borrow_home(layout, rest_borrow_argument(op)) || (op->dst && !rest_borrow_home(layout, op->dst)) ||
-                    !local_rest_borrow(i, op)) callee->compact_visit |= REST_BLOCKED;
+                    !pack) callee->compact_visit |= REST_BLOCKED;
             }
             reset_argument_storage(i);
         }
@@ -14039,7 +14203,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && (!program->coverage || sim_text || fn->outcome_text_slots || fn->outcome_header_slots),
                          program->arch == ARCH_AMD64 && !program->coverage);
     select_static_reason_spans(fn,ranges,program);
-    select_fixed_arrays(fn, ranges, program);
+    select_fixed_arrays(fn, ranges, program, false);
     select_raw_task_handles(fn, ranges, program);
     if (program->arch == ARCH_AMD64) select_raw_thread_handles(fn, ranges);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
@@ -14050,7 +14214,7 @@ void assign_storage(Instance *fn, Program *program) {
             if (op->op == SET && op->native && !op->contract && !path_indices(op) &&
                 scalar_list_type(instruction_type(op->imm))) {
                 Storage home = fn->storage[op->dst];
-                if (home.list_home && home.unique_owner && !home.borrowed_list && !home.slice_home) {
+                if (home.fixed_array || (home.list_home && home.unique_owner && !home.borrowed_list && !home.slice_home)) {
                     removed |= (op->reasons & (1u << E_MEMORY)) != 0;
                     op->discharged |= op->reasons & (1u << E_MEMORY);
                     op->reasons &= ~(1u << E_MEMORY);

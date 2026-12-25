@@ -66,6 +66,17 @@ int64 total=0
 for i in 1..n { total+=measure(values,i) }
 print(total)
 """, f"{loops*(loops+1)//2+35*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-fixed-rest-borrowed-result": Case("""
+noinline trim(int ...xs) { return xs[1:] }
+noinline iteration(int i) {
+    int a[3]=[i,i+1,i+2]
+    return trim(0,...a,i+3).sum()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=iteration(i) }
+print(total)
+""", f"{2*loops*(loops+1)+6*loops}\n".encode(), f"{loops}\n".encode()),
         "native-mixed-rest-borrowed-owner": Case("""
 noinline trim(int ...xs) { return xs[1:] }
 noinline iteration(int i) {
