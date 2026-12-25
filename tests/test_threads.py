@@ -183,6 +183,44 @@ print(join(v),c)
                 for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>",b"<rt_drop>"):
                     self.assertNotIn(generic,listing)
 
+    def test_native_thread_rest_borrows_caller_list_through_worker_handle_frame(self):
+        source="""
+noinline worker(int ...xs) { return xs.sum() }
+noinline run_one(list(int) ys,int prefix) {
+    int total=0
+    for i in 0..7 {
+        t=thread.start(worker,i,...ys[:2],prefix+i)
+        moved=t
+        total+=join(moved)
+    }
+    return total
+}
+a=[3,4,5]
+print(run_one(a,1),run_one([7,8,9],2))
+a[0]=99
+print(a)
+"""
+        fallback=source+"""
+noinline relay(list(int) a) { return run_one(a,3) }
+print(relay([1,2,3]))
+"""
+        expected=b"120 192\n[99, 4, 5]\n"
+        for text in (source,fallback,source):
+            self.source(text)
+            rejected=text==fallback
+            self.assertEqual(self.command("run").stdout,expected+(b"104\n" if rejected else b""))
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+(b"104\n" if rejected else b""))
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"scalar rest span copied into worker workspace"),0 if rejected else 1)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if not rejected:
+                self.assertEqual(report.count(b"typed argument frame ABI, packed list arguments"),2)
+                self.assertIn(b"16-byte borrowed subview",report)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>"):
+                    self.assertNotIn(generic,listing)
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+
     def test_native_thread_scope_rest_packets_survive_reuse_of_same_launch_site(self):
         self.source("""
 noinline worker(int ...xs) { print(xs.sum()) }

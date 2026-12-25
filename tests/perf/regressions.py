@@ -3172,6 +3172,19 @@ for i in 1..{min(64,loops)} {{
 }}
 print(total)
 """, f"{sum(5*i+14 for i in range(1,min(64,loops)+1))}\n".encode()),
+        "native-thread-rest-caller-borrow": Case(f"""
+noinline worker(int ...xs) {{return xs.sum()}}
+noinline read_list(list(int) ys) {{
+    int64 total=0
+    for i in 1..{min(64,loops)} {{
+        t=thread.start(worker,i,...ys[:2],i+3)
+        total+=join(t)
+    }}
+    return total
+}}
+a=[7,8,9]
+print(read_list(a),a[0])
+""", f"{sum(2*i+18 for i in range(1,min(64,loops)+1))} 7\n".encode()),
         "native-thread-rest-span": Case(f"""
 noinline worker(int prefix,int ...xs) {{return prefix+xs.sum()}}
 int64 total=0

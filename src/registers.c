@@ -1668,13 +1668,33 @@ static bool read_local_borrowed_clones(Instance *i, TextOrigin *borrowed) {
     return true;
 }
 
+static bool thread_only_resource_frame(Instance *fn) {
+    if (!fn->resources || fn->pointers || fn->has_handlers || fn->external_imports ||
+        fn->directives || fn->pin_slots || fn->tail_slots || fn->tail_loop) return false;
+    for (Resource *r = fn->resources; r; r = r->next)
+        if (!r->record->worker || r->cleanup || r->destroyer_input) return false;
+    bool thread = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        thread |= op->op == THREAD_START && native_thread_span_packet(op->callee);
+        if ((op->resource && !op->resource->record->worker) || op->tail || op->pins ||
+            inline_call(op) || op->op == PIN || op->op == UNPIN ||
+            (op->op == LABEL && expand_loop(op->target)) ||
+            op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == SCHED_OPEN ||
+            op->op == GROUP_ENTER || op->op == OPEN_NODES) return false;
+    }
+    return thread;
+}
+
 static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
     if (!i->typed_list_arguments) return true;
-    if (i->resources || i->needs_cleanup || i->pointers || i->tail_loop || i->tail_slots) return false;
+    bool thread_frame = (i->resources || i->needs_cleanup) && thread_only_resource_frame(i);
+    if (((i->resources || i->needs_cleanup) && !thread_frame) || i->pointers || i->tail_loop || i->tail_slots)
+        return false;
     bool aliases = false, clones = false;
     for (Instruction *op = i->first; op; op = op->next) {
-        if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
-            op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES) return false;
+        if (((op->resource || op->op == ACQUIRE) && !(thread_frame && op->resource && op->resource->record->worker)) ||
+            op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == GROUP_ENTER || op->op == SCHED_OPEN || (op->op == UNWIND_DUTIES && !thread_frame)) return false;
         aliases |= borrowed_list_copy(i, op) || borrowed_list_view(i, op);
     }
     TextOrigin *groups = NULL;
@@ -1736,6 +1756,9 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
             continue;
         }
         if (direct_argument_edge(op) && a && !b && op->callee->typed_list_arguments) {
+            // The dependency must be tracked by the argument graph; a
+            // standalone proof cannot assume another tentative ABI.
+            if (!graph) return false;
             int count = instruction_input_slots(op);
             if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
             for (int j = 0; j < count; ++j)
@@ -5381,24 +5404,10 @@ static void native_words(Range *range, unsigned words) {
  * select the general local owning-list layout. Preserve only the proven
  * closed packet's non-owning pointer/count homes in that resource frame. */
 static bool thread_span_source_frame(Instance *fn) {
-    // The only duties in this frame are linear worker handles. Neither
-    // their normal join nor their cleanup can alias the source list;
-    // the native rest packet copies its cells before starting a worker.
-    if ((fn->needs_cleanup && !fn->resources) || fn->pointers || fn->has_handlers || fn->external_imports ||
-        fn->directives || fn->pin_slots || fn->tail_slots || fn->tail_loop) return false;
-    for (Resource *r = fn->resources; r; r = r->next)
-        if (!r->record->worker || r->cleanup || r->destroyer_input) return false;
-    bool thread = false, spread = false;
-    for (Instruction *op = fn->first; op; op = op->next) {
-        thread |= op->op == THREAD_START && native_thread_span_packet(op->callee);
-        spread |= op->op == STACK_ARGS && op->spreads && !op->contract && !(op->imm & PACK_OWNED);
-        if ((op->resource && !op->resource->record->worker) || op->tail || op->pins ||
-            inline_call(op) || op->op == PIN || op->op == UNPIN ||
-            (op->op == LABEL && expand_loop(op->target)) ||
-            op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == SCHED_OPEN ||
-            op->op == GROUP_ENTER || op->op == OPEN_NODES) return false;
-    }
-    return thread && spread;
+    if (!thread_only_resource_frame(fn)) return false;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == STACK_ARGS && op->spreads && !op->contract && !(op->imm & PACK_OWNED)) return true;
+    return false;
 }
 
 static void thread_rest_span_homes(Instance *fn, Range *ranges) {
@@ -13534,6 +13543,64 @@ static Storage *thread_rest_caller_layout(Instance *i, Program *p) {
     return layout;
 }
 
+/* A function that only reads one caller-owned scalar list may retain
+ * the ordinary native borrowed argument ABI even while it holds linear
+ * thread handles. Rest input copies go to the worker workspace; the
+ * incoming span itself never leaves this call. */
+static uint64_t thread_caller_borrow_signature(Instance *i) {
+    Function *f = i->function;
+    if (i->typed_arguments || !thread_only_resource_frame(i) || i->arguments != f->count ||
+        i->arguments > MAX_ARGS || i->results != 1 ||
+        !(abi_scalar(i->result) || i->result == VOID || i->result == NEVER) ||
+        i->recursive || i->compact_call || i->scalar_locals || i->exported || i->external_variant ||
+        i->entry_dispatch || i->thread_entry || i->receiver_result || i->profile || f->receiver ||
+        f->captures || f->test || f->inlining == INLINE_CALL || typed_outcome_body(i)) return 0;
+    uint64_t lists = 0;
+    for (int j = 0; j < f->count; ++j) {
+        if (abi_scalar(i->args[j])) continue;
+        if (lists || f->params[j].copy || f->params[j].rest || parameter_shape(i, j) ||
+            !scalar_list_type(i->args[j])) return 0;
+        lists = UINT64_C(1) << j;
+    }
+    return lists;
+}
+
+static bool thread_caller_borrow_edges(Program *p, Instance *body) {
+    bool seen = false;
+    for (Instance *from = p->instances; from; from = from->next) {
+        Storage *layout = NULL;
+        TextOrigin *origins = NULL;
+        bool inspected = false;
+        for (Instruction *op = from->first; op; op = op->next) {
+            for (size_t n = 0; n < target_count(op); ++n) {
+                if (target_at(op, n) != body) continue;
+                if (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op)) {
+                    if (inspected) reset_argument_storage(from);
+                    return false;
+                }
+                if (!inspected) {
+                    origins = packed_argument_origins(from);
+                    layout = thread_rest_caller_layout(from, p);
+                    inspected = true;
+                }
+                for (uint64_t bits = body->typed_list_arguments; bits; bits &= bits - 1) {
+                    int slot = op->a + (int)__builtin_ctzll(bits);
+                    if (!origins || !layout || slot <= 0 || slot >= from->slots ||
+                        !text_origin_whole(origins, slot) ||
+                        !(layout[slot].fixed_array ||
+                          (layout[slot].packed && (layout[slot].list_home || layout[slot].slice_home)))) {
+                        reset_argument_storage(from);
+                        return false;
+                    }
+                }
+                seen = true;
+            }
+        }
+        if (inspected) reset_argument_storage(from);
+    }
+    return seen;
+}
+
 /* A real thread's scalar rest packet has its own lifetime inside the
  * worker workspace. The launcher only lends a valid local span until
  * start_worker has copied it, before starting the actual thread. */
@@ -13550,6 +13617,10 @@ void select_native_thread_rest_spans(Program *p) {
         Instruction *view;
         Instance *caller, *worker;
     } ThreadRestView;
+    typedef struct ThreadCallerBorrow {
+        struct ThreadCallerBorrow *next;
+        Instance *caller;
+    } ThreadCallerBorrow;
     for (Instance *i = p->instances; i; i = i->next) {
         uint64_t rest = thread_rest_signature(i);
         if (!rest) continue;
@@ -13563,10 +13634,11 @@ void select_native_thread_rest_spans(Program *p) {
     for (unsigned pass = 0; pass < 8; ++pass) {
         ThreadRestPlan *plans = NULL;
         ThreadRestView *views = NULL;
+        ThreadCallerBorrow *borrows = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (native_thread_span_packet(i)) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
-            bool inspect = false;
+            bool inspect = false, caller_borrow = false;
             for (Instruction *op = i->first; op; op = op->next) {
                 // A group exit awaits its already-started workers;
                 // it is not another entry into their argument ABI.
@@ -13582,6 +13654,17 @@ void select_native_thread_rest_spans(Program *p) {
                     }
                     inspect = true;
                     if (pack->spreads) {
+                        if (!i->typed_arguments) {
+                            uint64_t lists = thread_caller_borrow_signature(i);
+                            if (lists) {
+                                ThreadCallerBorrow *plan = allocate(sizeof(*plan));
+                                *plan = (ThreadCallerBorrow){borrows, i};
+                                borrows = plan;
+                                i->typed_arguments = true;
+                                i->typed_list_arguments = lists;
+                                caller_borrow = true;
+                            }
+                        }
                         size_t budget = (size_t)p->proof_budget * 16;
                         for (unsigned j = 0; j < stack_count(pack->imm) && j < 64; ++j) {
                             if (!(pack->spreads & (UINT64_C(1) << j))) continue;
@@ -13618,13 +13701,18 @@ void select_native_thread_rest_spans(Program *p) {
                 }
             }
             if (!inspect) continue;
+            if (caller_borrow && !read_packed_arguments(i, NULL))
+                for (Instruction *op = i->first; op; op = op->next)
+                    if (op->op == THREAD_START && native_thread_span_packet(op->callee))
+                        op->callee->compact_visit |= THREAD_REST_BLOCKED;
             Storage *layout = thread_rest_caller_layout(i, p);
             for (ThreadRestView *plan = views; plan; plan = plan->next)
                 if (plan->caller == i &&
                     (!(plan->view->slice_plan == SLICE_COPY ? unique_list_result_home(layout, plan->view->dst) :
                        rest_borrow_home(layout, plan->view->dst)) ||
                      !(unique_list_result_home(layout, plan->view->a) ||
-                       (layout && plan->view->slice_plan == SLICE_BORROW && layout[plan->view->a].fixed_array))))
+                       (layout && plan->view->slice_plan == SLICE_BORROW &&
+                        (layout[plan->view->a].fixed_array || rest_borrow_home(layout, plan->view->a))))))
                     plan->worker->compact_visit |= THREAD_REST_BLOCKED;
             for (Instruction *op = i->first; op; op = op->next) {
                 if (op->op != THREAD_START || !native_thread_span_packet(op->callee)) continue;
@@ -13643,6 +13731,11 @@ void select_native_thread_rest_spans(Program *p) {
             }
             reset_argument_storage(i);
         }
+        for (ThreadCallerBorrow *plan = borrows; plan; plan = plan->next)
+            if (!thread_caller_borrow_edges(p, plan->caller))
+                for (Instruction *op = plan->caller->first; op; op = op->next)
+                    if (op->op == THREAD_START && native_thread_span_packet(op->callee))
+                        op->callee->compact_visit |= THREAD_REST_BLOCKED;
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
             if (!native_thread_span_packet(i) || (i->compact_visit == THREAD_REST_SEEN && pass < 7)) continue;
@@ -13650,6 +13743,11 @@ void select_native_thread_rest_spans(Program *p) {
             i->typed_list_arguments = 0;
             changed = true;
         }
+        if (changed)
+            for (ThreadCallerBorrow *plan = borrows; plan; plan = plan->next) {
+                plan->caller->typed_arguments = false;
+                plan->caller->typed_list_arguments = 0;
+            }
         for (ThreadRestView *plan = views; plan; plan = plan->next) {
             if (changed) plan->view->slice_plan = SLICE_LEGACY;
             else if (plan->view->slice_plan == SLICE_COPY) {
