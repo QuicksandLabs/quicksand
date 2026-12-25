@@ -1,6 +1,6 @@
 #include "check.h"
 #include "unicode.h"
-#include "slice_layout.h"
+#include "slice_bound.h"
 
 Ref index_value(Check *s, Node *n, bool *relative) {
     if (n->next) error(n->next->token, "built-in indexing requires exactly one index");
@@ -148,6 +148,7 @@ Ref collection(Check *s, Node *n, Type expected) {
     unsigned flags = row_record(base.type) ? LIST : list_info(base.type);
     unsigned negative[] = {RELATIVE, REL_END};
     int64_t indices[2]={0};
+    bool known_bounds[2]={false,false};
     bool known=true;
     for (int i = 0; i < 2; ++i) {
         if (!bounds[i]) {
@@ -158,8 +159,22 @@ Ref collection(Check *s, Node *n, Type expected) {
         Ref bound = index_value(s, bounds[i], &relative);
         if (relative) flags |= negative[i];
         known &= bound.known;
+        known_bounds[i]=bound.known;
         if (bound.known) indices[i]=signed_bits(bound.bits);
         emit(s, bounds[i]->token, COPY, args + i, bound.slot, 0, bound.type);
+    }
+    FormatSliceRequest *format=s->format_slice;
+    if (format && format->node==n && (base.type&LIST) && list_depth(base.type)==1) {
+        Type item=element(base.type);
+        if (integer(item) || floating(item) || unqualified(item)==BOOL) {
+            uint32_t upper=base.shape?base.shape:MAX_LENGTH;
+            bool start=known_bounds[0] && indices[0]>=0;
+            bool end=known_bounds[1] && indices[1]>=0 && (uint64_t)indices[1]<=MAX_LENGTH;
+            uint32_t lower=start?(indices[0]>MAX_LENGTH?MAX_LENGTH:(uint32_t)indices[0]):0;
+            uint32_t stop=end?(uint32_t)indices[1]:0;
+            uint32_t bound=scalar_snapshot_upper(upper,lower,start,stop,end,flags);
+            if (bound<MAX_LENGTH) format->upper_plus_one=bound+1;
+        }
     }
     FixedSliceRequest *fixed=s->fixed_slice;
     SliceWindow window;

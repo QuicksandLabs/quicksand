@@ -121,6 +121,10 @@ def commands(tool, large):
                f"LOAN_DAG={7 if large else 5}", "tests/verification/text_loan_forward.c"]
         yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_owner_flow.c"]
         yield [*checked, "--multi-property", "-D", f"FORMAT_PART_LIMIT={16 if large else 8}", "tests/verification/formats.c"]
+        for boolean in (0,1):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+                   "--unwind", "12", "--quiet", "-D", f"FORMAT_BOOL={boolean}",
+                   "tests/verification/native_list_format.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]
         search_bytes = 8 if large else 4

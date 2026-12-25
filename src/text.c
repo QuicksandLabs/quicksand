@@ -260,10 +260,14 @@ Ref format_value(Check *s, Token *t, Ref v) {
 Ref interpolate(Check *s, Node *n) {
     TextChain parts = {0};
     Type type = UNKNOWN, taint = 0;
-    bool known = true, bounded = true;
+    bool known = true, bounded = true, conservative = false;
     size_t capacity = sizeof(size_t) + 1;
     for (Node *part = n->a; part; part = part->next) {
+        FormatSliceRequest request={.node=part};
+        FormatSliceRequest *outer=s->format_slice;
+        if (part->kind==SLICE) s->format_slice=&request;
         Ref v = temporary_value(s, part, UNKNOWN);
+        s->format_slice=outer;
         if (pointer_type(v.type)) error(part->token, "cannot interpolate a safe pointer, dereference it first");
         v = refined_value(v);
         Quantity *q = quantity(v.type);
@@ -285,7 +289,12 @@ Ref interpolate(Check *s, Node *n) {
             if (string(v.type) && v.shape) capacity += (size_t)v.shape * text_width(v.type);
             else if ((v.type & LIST) && v.shape && formatted_width(element(v.type)))
                 capacity += (size_t)v.shape * (formatted_width(element(v.type)) + 2);
-            else if (string(v.type) || (v.type & LIST)) bounded = false;
+            else if ((v.type&LIST) && request.upper_plus_one && formatted_width(element(v.type))) {
+                size_t count=request.upper_plus_one-1;
+                size_t bytes=count?count*(formatted_width(element(v.type))+2):2;
+                if (bytes>MAX_STACK || capacity>MAX_STACK-bytes) bounded=false;
+                else {capacity+=bytes; conservative=true;}
+            } else if (string(v.type) || (v.type & LIST)) bounded = false;
             else capacity += formatted_width(v.type);
         }
         add_part(&parts, v);
@@ -300,6 +309,12 @@ Ref interpolate(Check *s, Node *n) {
     type |= taint;
     if (known || wide_string(type)) return concatenate(s, n->token, parts.values, (int)parts.count, type, false);
     bool fixed = bounded && s->temporary == n;
+    if (fixed && conservative && capacity>MAX_STACK) {
+        // An upper bound need not fit on stack; do not turn a previously
+        // dynamic interpolation into a compile-time stack rejection.
+        fixed=false;
+        bounded=false;
+    }
     if (fixed && capacity > MAX_STACK) error(n->token, "fixed interpolation exceeds the stack limit");
     int count = (int)parts.count;
     int base = arguments(s, n->token, parts.values, count);

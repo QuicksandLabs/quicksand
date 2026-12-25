@@ -5945,3 +5945,70 @@ print(scan(1))
         listing=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_snapshot_unique_span>",listing)
         self.assertNotIn(b"<rt_take_unique_range>",listing)
+
+    def test_bounded_list_interpolation_uses_caller_and_local_scalar_loans(self):
+        source="""
+noinline show(list(int) xs) heap(0, static) {
+    print(f"values: {xs[1:3]}")
+    print(f"empty: {xs[3:2]}")
+}
+show([1,2,3,4,5])
+"""
+        nested=source.replace('print(f"values: {xs[1:3]}")',
+            'a=f"{xs[1:3]}"; print(f"values: {a}")')
+        expected=b"values: [2, 3]\nempty: []\n"
+        for target in ("v1","v3"):
+            previous=None
+            for program,native in ((source,True),(nested,False),(source,True)):
+                self.source(program)
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run",*flags).stdout,expected)
+                report=self.command("lower",*flags).stdout
+                self.assertEqual(b"packed list arguments" in report,native)
+                listing=self.command("build","--asm","-j4",*flags).stdout
+                cached=(self.work/"main").read_bytes()
+                if native:
+                    self.assertEqual(report.count(b"16-byte borrowed subview, static element width 4"),2)
+                    self.assertIn(b"<rt_format_native_list_fixed_plain>",listing)
+                    self.assertNotIn(b"<rt_view_words>",listing)
+                    self.assertNotIn(b"<rt_format_fixed_plain>",listing)
+                    if previous is not None: self.assertEqual(cached,previous)
+                    previous=cached
+                self.command("build","--no-cache","-j1",*flags)
+                self.assertEqual((self.work/"main").read_bytes(),cached)
+        self.source("""
+noinline show(int n) heap(64, static) {
+    xs=[n,n+1,n+2,n+3]
+    print(f"values: {xs[1:3]}")
+    xs[1]=99
+    print(xs)
+}
+show(1)
+""")
+        self.assertEqual(self.command("run").stdout,b"values: [2, 3]\n[1, 99, 3, 4]\n")
+        lower=self.command("lower").stdout
+        self.assertIn(b"statically selected borrowed scalar snapshot",lower)
+        self.assertIn(b"native indexed store, statically unique owner",lower)
+
+    def test_bounded_list_interpolation_length_and_dynamic_bounds(self):
+        self.source("""
+noinline measure(list(int) xs,int start) heap(0, static) {
+    return f"{xs[start:3]}".len()
+}
+xs=[1,2,3,4,5]
+list(int) empty=[]
+print(measure(xs,0),measure(xs,1),measure(xs,2),measure(empty,0))
+match measure(xs,-1) { ok(v) => print(v) panic(e) => print(e) }
+""")
+        self.assertEqual(self.command("run").stdout,b"9 6 3 2\nOutOfBounds\n")
+        lower=self.command("lower").stdout
+        self.assertIn(b"packed list arguments",lower)
+        self.assertIn(b"interpolate using native packet and fixed stack buffer",lower)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_borrowed_contiguous32>",listing)
+        self.assertIn(b"<rt_format_native_list_fixed_plain>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.output("""
+noinline show(list(int) xs) {print(f"{xs[:1000000]}")}
+show([1,2,3])
+""","[1, 2, 3]\n")

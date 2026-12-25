@@ -2911,6 +2911,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    if (op->op==TEXT_FORMAT && op->text)
+        for (unsigned j=0;j<(op->imm&TEXT_PARTS);++j) {
+            Storage source=e->function->storage[op->a+(int)j];
+            if (format_scalar_list((unsigned char)op->text[j]) &&
+                (source.list_home || source.slice_home || source.fixed_array))
+                fatal("native scalar list interpolation escaped its text layout");
+        }
     unsigned span_parts = text_span_parts(e->function, op);
     if (span_parts) {
         unsigned reserve = (unsigned)typed_argument_bytes(2 * span_parts);

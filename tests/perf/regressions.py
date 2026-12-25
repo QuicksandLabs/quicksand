@@ -1881,6 +1881,15 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-bounded-list-format-arg": Case(f"""
+noinline measure(list(int) xs,int start) {{
+    return f"{{xs[start:3]}}".len()
+}}
+xs=[1,2,3,4,5]
+int64 total=0
+for i in 1..{loops} {{ total+=measure(xs,i%3) }}
+print(total)
+""", f"{9*loops-3*(3*(loops//3)+(loops%3)*(loops%3+1)//2)}\n".encode()),
         "native-fixed-scalar-list-format": Case(f"""
 noinline measure(int n) {{
     int vals[4]=[n%5,n%5+1,n%5+2,n%5+3]

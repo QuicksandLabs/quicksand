@@ -158,6 +158,13 @@ typedef struct {
     bool handled;
 } FixedSliceRequest;
 
+/* A direct interpolation operand may have an upper bound even when its
+ * type is an ordinary (not fixed-size) list. Do not turn it into shape. */
+typedef struct {
+    Node *node;
+    uint32_t upper_plus_one;
+} FormatSliceRequest;
+
 struct Check {
     Program *program;
     Module *module;
@@ -193,6 +200,7 @@ struct Check {
     uint16_t *tuple_inputs;
     Node *growing, *temporary, *row_source, *variant_source;
     FixedSliceRequest *fixed_slice;
+    FormatSliceRequest *format_slice;
     struct CoverageMember *coverage_member;
     TypeBindings bindings;
     Label *handler;

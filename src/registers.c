@@ -1456,6 +1456,86 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     return true;
 }
 
+static bool format_range_contains(int slot,int first,int count) {
+    return first>0 && count>0 && slot>=first && slot-first<count;
+}
+
+static bool format_reads_slot(Instruction *op,int slot) {
+    if (op->op==IF_TAG || op->op==IF_REASON || op->op==DROP || op->op>=KEEP_ALIVE) return false;
+    int bn=op->op==VIEW?2:op->op==DB_WRITE?(int)op->imm:
+           op->b&&vector_op(op)?vector_slots(op,2):1;
+    int cn=path_indices(op)?(int)path_indices(op):op->c&&vector_op(op)?vector_slots(op,3):1;
+    return format_range_contains(slot,op->a,instruction_input_slots(op)) ||
+           format_range_contains(slot,op->b,bn) || format_range_contains(slot,op->c,cn);
+}
+
+/* A fixed interpolation's literal text arguments must have closed
+ * single-use staging chains. No dynamic text layout or generic
+ * reference can pin the native result through these inputs. */
+static bool format_literal_input(Instance *i,int slot,Instruction *use,size_t *budget) {
+    for (unsigned depth=0;depth<MAX_DEPTH;++depth) {
+        if (slot<=i->arguments || slot>=i->slots) return false;
+        Instruction *definition=NULL;
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (!*budget) return false;
+            --*budget;
+            if (op->op!=DROP && op->op!=IF_TAG && op->op!=IF_REASON && op->op<KEEP_ALIVE &&
+                format_range_contains(slot,op->dst,instruction_output_slots(op))) {
+                if (definition || op->dst!=slot || instruction_output_slots(op)!=1) return false;
+                definition=op;
+            }
+            if (op!=use && format_reads_slot(op,slot)) return false;
+        }
+        if (!definition || definition->reasons || definition->target ||
+            definition->pins || definition->resource || definition->inactive) return false;
+        if (definition->op==TEXT) return true;
+        if (definition->op!=COPY || !byte_string((Type)definition->imm) ||
+            !definition->a || definition->b || definition->c || definition->a==slot) return false;
+        slot=definition->a;
+        use=definition;
+    }
+    return false;
+}
+
+/* Initially admit only a directly printed or measured stack-bounded
+ * interpolation with scalar/primitive-list slots and literal text inputs.
+ * Thus its native header home cannot depend on an unproved general text
+ * result or generic aggregate consumer. This also serves the pre-layout
+ * borrowed-list argument and local slice proofs. */
+static bool fixed_list_format_read(Instance *i,Instruction *format) {
+    if (!native_format_words(format) || !(format->imm>>16) ||
+        format->dst<=i->arguments || format->dst>=i->slots || format->a<=0 ||
+        i->resources || i->needs_cleanup || i->pin_slots || i->tail_slots || i->tail_loop) return false;
+    int count=(int)(format->imm&TEXT_PARTS);
+    if (!count || count>i->slots-format->a ||
+        format_range_contains(format->dst,format->a,count)) return false;
+    bool list=false,consumed=false;
+    size_t budget=4096;
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (!budget) return false;
+        --budget;
+        if (op->resource || op->tail || op->pins || op->op==ACQUIRE ||
+            op->op==ENTER_SCOPE || op->op==EXIT_SCOPE || op->op==GROUP_ENTER ||
+            op->op==SCHED_OPEN || op->op==UNWIND_DUTIES || inline_call(op) ||
+            (op->op==LABEL && expand_loop(op->target))) return false;
+        if (op==format) continue;
+        if (op->op!=DROP && op->op!=IF_TAG && op->op!=IF_REASON && op->op<KEEP_ALIVE &&
+            format_range_contains(format->dst,op->dst,instruction_output_slots(op))) return false;
+        if (!format_reads_slot(op,format->dst)) continue;
+        if (op->a!=format->dst || op->b || op->c ||
+            (op->op!=LENGTH && (op->op!=PRINT || (op->imm&END_PRINT) ||
+                !byte_string(instruction_type(op->imm))))) return false;
+        consumed=true;
+    }
+    if (!consumed) return false;
+    for (int j=0;j<count;++j) {
+        Type part=(unsigned char)format->text[j];
+        list|=format_scalar_list(part);
+        if (byte_string(part) && !format_literal_input(i,format->a+j,format,&budget)) return false;
+    }
+    return list;
+}
+
 static bool list_read_operation(Instruction *op, int slot) {
     if (op->c && path_indices(op)) return false;
     if (packed_search_list(op) == slot) return true;
@@ -1528,6 +1608,12 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
             continue;
         }
         if (!a && !b) continue;
+        if (a && !b && fixed_list_format_read(i,op)) {
+            for (int j=0;j<instruction_input_slots(op);++j)
+                if (packed_argument_range(i,groups,op->a+j,1) && !format_scalar_list((unsigned char)op->text[j]))
+                    return false;
+            continue;
+        }
         if (a && !b && op->op==VIEW && (op->native_slice_result || op->native_slice_argument_copy) && op->slice_plan==SLICE_COPY &&
             instruction_input_slots(op)==1 && scalar_list_type(instruction_type(op->imm))) continue;
         if (a && !b && op->op==STACK_ARGS && !op->contract && !(op->imm&PACK_OWNED) &&
@@ -3796,6 +3882,23 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         if (op->op == PRINT && numeric_list && !(op->imm & END_PRINT)) {
             mark_list_width(&ranges[op->a], width);
             continue;
+        }
+        if (native_format_words(op) && fn->storage[op->dst].text_home ==
+            (op->imm>>16?TEXT_HOME_STATIC:TEXT_HOME_OWNED)) {
+            bool lists=false;
+            for (unsigned j=0;j<(op->imm&TEXT_PARTS);++j)
+                lists|=format_scalar_list((unsigned char)op->text[j]);
+            if (lists) {
+                for (unsigned j=0;j<(op->imm&TEXT_PARTS);++j) {
+                    Type part=(unsigned char)op->text[j];
+                    int slot=op->a+(int)j;
+                    if (format_scalar_list(part)) {
+                        mark_list_width(&ranges[slot],element_bytes(element(part)));
+                        layout_root(ranges,slot);
+                    } else pin_layout(ranges,slot,1,true);
+                }
+                continue;
+            }
         }
         if (packed_comparison(op) && (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
             (op->b > fn->arguments || typed_list_argument(fn, op->b - 1))) {
@@ -8310,6 +8413,12 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
             if (!product_valid) return false;
             continue;
         }
+        if (slices_only && !dst && a && !b && !c && fixed_list_format_read(fn,op)) {
+            for (int j=0;j<instruction_input_slots(op);++j)
+                if (text_origin_marked(groups,op->a+j) &&
+                    !format_scalar_list((unsigned char)op->text[j])) return false;
+            continue;
+        }
         if (slices_only && !dst && !c && packed_comparison(op) &&
             scalar_list_type(instruction_type(op->imm))) continue;
         if (slices_only && dst && a && !b && !c && packed_extension(op) &&
@@ -8832,7 +8941,9 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || op->op == PREFETCH ||
                     op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
                     op->op == GET || op->op == PRINT || op->op == FIND || op->op == COUNT ||
-                    op->op == REDUCE || op->op == COMPARE || (op->op == POINTER_VIEW && op->native_cell);
+                    op->op == REDUCE || op->op == COMPARE || (op->op == POINTER_VIEW && op->native_cell) ||
+                    (native_format_words(op) && fn->storage[op->dst].text_home ==
+                        (op->imm>>16?TEXT_HOME_STATIC:TEXT_HOME_OWNED));
         int nested_store = nested_list_store_operand(op);
         if (nested_store && native_nested_list_home(fn->storage[op->dst]) &&
             local_packed_owner(fn->storage[nested_store])) continue;
