@@ -467,12 +467,3 @@ int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags) {
     const int64_t words[] = {signed_bits(bounds[0].bits), signed_bits(bounds[1].bits)};
     return rt_view_words(s, dst, base, words, flags);
 }
-
-int rt_reverse(State *s, Value *v, Value *a, Value *b, unsigned type) {
-    (void)a;
-    (void)b;
-    if (v->length < 2) return OK;
-    if (unique(s, v, 0, type)) return ERROR;
-    reverse_elements(*v);
-    return OK;
-}

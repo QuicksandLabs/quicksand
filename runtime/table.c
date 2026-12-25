@@ -270,7 +270,7 @@ int rt_table_collect(State *s, Value *dst, Value *v, Value *unused, unsigned inf
         Swiss *t = swiss(*v);
         for (uint32_t i = table_next(t, 0); i < t->used; i = table_next(t, i + 1))
             store_element(&out, out.length++, table_read(*v, i, info & TABLE_VALUES), element(type));
-        if (out.stride == sizeof(Value)) set_managed_count(out.owner, (size_t)out.length);
+        if (element_bytes(element(type)) == sizeof(Value)) set_managed_count(out.owner, (size_t)out.length);
     }
     replace(dst, out);
     return OK;

@@ -1002,7 +1002,6 @@ int rt_move_repeat_native(State *s, unsigned char **dst, unsigned char **src,
                           uint64_t times, unsigned info);
 int duplicate(State *s, Value *dst, Value source, size_t capacity, Type list);
 int compare_value(Type type, Value a, Value b);
-void reverse_elements(Value v);
 int unique(State *s, Value *v, size_t extra, Type type);
 typedef size_t (*CountByte)(const unsigned char *, size_t, unsigned char);
 typedef int (*CompareBytes)(const unsigned char *, const unsigned char *, size_t);

@@ -62,7 +62,7 @@ int rt_array(State *s, Value *dst, Value *source, unsigned char *storage, uint64
     if (mode == ARRAY_VALUES) {
         v.length = (int64_t)count;
         for (size_t j = 0; j < count; ++j)
-            store_cell(data(v) + j * (size_t)v.stride, source[j], element(type));
+            store_cell(data(v) + j * element_bytes(element(type)), source[j], element(type));
     } else if (mode == ARRAY_COPY) {
         int status = layout ? rt_rows_extend(s, &v, source) : rt_extend(s, &v, source, NULL, type);
         if (status) {
@@ -77,7 +77,7 @@ int rt_array(State *s, Value *dst, Value *source, unsigned char *storage, uint64
         v.length = (int64_t)count;
         size_t used = mode == ARRAY_CHARS ? (size_t)source->length : 0;
         if (used) move_bytes(data(v),data(*source),used);
-        clear_units(data(v) + used, count * (size_t)v.stride - used, mode == ARRAY_ZERO && (info & PACK_LAZY));
+        clear_units(data(v) + used, count * element_bytes(element(type)) - used, mode == ARRAY_ZERO && (info & PACK_LAZY));
     }
     replace(dst, v);
     return OK;

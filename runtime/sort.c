@@ -11,15 +11,21 @@ typedef uint64_t Qword __attribute__((may_alias));
     for (size_t i = 0; i < n / 2; ++i) SWAP(T, p[i], p[n - 1 - i]); \
 } while (0)
 
-void reverse_elements(Value v) {
+int rt_reverse(State *s, Value *base, Value *a, Value *b, unsigned type) {
+    (void)a;
+    (void)b;
+    if (base->length < 2) return OK;
+    if (unique(s, base, 0, type)) return ERROR;
+    Value v = *base;
     size_t n = (size_t)v.length;
-    switch (v.stride) {
+    switch (element_bytes(element(type))) {
     case 1: REVERSE(uint8_t); break;
     case 2: REVERSE(Word); break;
     case 4: REVERSE(Dword); break;
     case 8: REVERSE(Qword); break;
     default: REVERSE(Value); break;
     }
+    return OK;
 }
 
 #define LESS(a, b) ((a) < (b))
