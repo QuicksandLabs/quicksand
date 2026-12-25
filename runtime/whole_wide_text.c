@@ -3,7 +3,7 @@
 /* UTF-16 specialization of the whole-text kernels. Lengths count units,
    and the compiler selects this fixed-width code; byte strings keep their
    existing kernels and no runtime width/tag dispatch is needed. */
-static inline __attribute__((always_inline)) int join_whole_selected16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info, bool unique) {
+static inline __attribute__((always_inline)) int join_whole_selected16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info, bool unique, uint64_t self_parts) {
     bool grow = info & GROW_TEXT;
     unsigned count = info & TEXT_PARTS;
     size_t start = grow ? whole_text_length(*dst) : 0, length = start;
@@ -22,8 +22,10 @@ static inline __attribute__((always_inline)) int join_whole_selected16(State *s,
     }
     unsigned char *out = header + TEXT_PREFIX + start * 2;
     for (unsigned j = 0; j < count; ++j) {
-        size_t n = whole_text_length(parts[j]);
-        move_bytes(out, whole_text_chars(parts[j]), n * 2);
+        unsigned char *part = (self_parts & 1) ? header : parts[j];
+        self_parts >>= 1;
+        size_t n = whole_text_length(part);
+        move_bytes(out, whole_text_chars(part), n * 2);
         out += n * 2;
     }
     __builtin_memcpy(header, &length, TEXT_PREFIX);
@@ -36,11 +38,19 @@ static inline __attribute__((always_inline)) int join_whole_selected16(State *s,
 }
 
 int rt_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info) {
-    return join_whole_selected16(s, dst, parts, info, false);
+    return join_whole_selected16(s, dst, parts, info, false, 0);
 }
 
 int rt_unique_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info) {
-    return join_whole_selected16(s, dst, parts, info, true);
+    return join_whole_selected16(s, dst, parts, info, true, 0);
+}
+
+/* self_parts is an immediate compile-time alias map, not per-value
+ * ownership state. Each marked whole-header input denotes the original
+ * prefix, which may relocate while reserving the final unique result. */
+int rt_unique_extend_self_parts16(State *s, unsigned char **dst, unsigned char *const *parts,
+                                unsigned count, uint64_t self_parts) {
+    return join_whole_selected16(s, dst, parts, count | GROW_TEXT, true, self_parts);
 }
 
 static inline __attribute__((always_inline)) int concat_whole_selected16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b, bool unique) {

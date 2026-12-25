@@ -3614,9 +3614,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->dst);
             if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
-            load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, wide ? (unique_text ? rt_unique_join_whole16 : rt_join_whole16) :
-                                       (unique_text ? rt_unique_join_whole : rt_join_whole));
+            uint64_t self_parts=whole_text_self_parts(e->function,op);
+            if (self_parts) {
+                load_constant(e,CX,count);
+                load_constant(e,8,self_parts);
+                invoke_helper(e,op,wide?rt_unique_extend_self_parts16:rt_unique_extend_self_parts);
+            } else {
+                load_constant(e, CX, (unsigned)op->imm);
+                invoke_helper(e, op, wide ? (unique_text ? rt_unique_join_whole16 : rt_join_whole16) :
+                                           (unique_text ? rt_unique_join_whole : rt_join_whole));
+            }
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         }

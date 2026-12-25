@@ -1811,7 +1811,7 @@ wide(n)
                 self.assertEqual(self.command("run",target,stdin=f"{n}\n".encode()).stdout,
                     f"{3*n+4} 97 97 58 97\n{3*n+7} 𐐨 𐐨 : 𐐨\n".encode())
             asm=self.command("build","--asm","--no-cache",target).stdout
-            for helper in (b"<rt_unique_extend_text_spans>",b"<rt_unique_extend_wide_spans>"):
+            for helper in (b"<rt_unique_extend_self_parts>",b"<rt_unique_extend_self_parts16>"):
                 self.assertIn(helper,asm)
             for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
                 self.assertNotIn(helper,asm)
@@ -1849,7 +1849,7 @@ large()
 """)
         self.assertEqual(self.command("run").stdout,b"OutOfMemory\nabcdabcd:cd|abcd\n4\n")
         asm=self.command("build","--asm","--no-cache").stdout
-        self.assertIn(b"<rt_unique_extend_text_spans>",asm)
+        self.assertIn(b"<rt_unique_extend_self_parts>",asm)
         for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
             self.assertNotIn(helper,asm)
 

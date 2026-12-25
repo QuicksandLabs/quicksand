@@ -33,6 +33,33 @@ static void self_parts(void) {
     assert(cursor==length);
 }
 
+/* A whole-header self join instead carries a compiler constant
+ * bit map. In every copy step the selected header is the relocated
+ * prefix exactly for a marked part; independent inputs are unchanged. */
+static void whole_self_map(void) {
+    uintptr_t original=nondet_size_t(),fresh=nondet_size_t();
+    uintptr_t other[JOIN_PARTS];
+    size_t start=nondet_size_t()&7,length=start,lengths[JOIN_PARTS];
+    unsigned mask=(unsigned)nondet_size_t()&((1u<<JOIN_PARTS)-1),remaining=mask;
+    for (unsigned j=0;j<JOIN_PARTS;++j) {
+        other[j]=nondet_size_t();
+        lengths[j]=(mask&(1u<<j))?start:nondet_size_t()&7;
+        assert(checked_text_length(length,lengths[j],&length));
+    }
+    size_t cursor=start;
+    for (unsigned j=0;j<JOIN_PARTS;++j) {
+        bool self=(mask&(1u<<j))!=0;
+        uintptr_t packet=self?original:other[j];
+        uintptr_t selected=(remaining&1)?fresh:packet;
+        remaining>>=1;
+        assert(selected==(self?fresh:other[j]));
+        if (self) assert(lengths[j]==start);
+        assert(cursor>=start && cursor+lengths[j]<=length);
+        cursor+=lengths[j];
+    }
+    assert(!remaining && cursor==length);
+}
+
 int main(void) {
     size_t start = nondet_size_t() & MAX_LENGTH, length = start;
     size_t parts[JOIN_PARTS], total = start;
@@ -71,5 +98,6 @@ int main(void) {
         } else assert(offset == SIZE_MAX);
     }
     self_parts();
+    whole_self_map();
     return 0;
 }

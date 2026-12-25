@@ -1062,6 +1062,7 @@ static inline uint32_t borrowed_fixed_count(Storage slot) {
 
 unsigned typed_list_width(Instance *i, int index);
 unsigned text_span_parts(Instance *i, Instruction *op);
+uint64_t whole_text_self_parts(Instance *i, Instruction *op);
 
 static inline Type transfer_type(Instance *i) {
     return i->receiver_result ? i->receiver_result : i->result;

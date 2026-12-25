@@ -4809,6 +4809,27 @@ static bool text_range_home(Storage slot) {
     return slot.text_home == TEXT_HOME_SPAN || slot.text_home == TEXT_HOME_SLICE;
 }
 
+/* Exact whole-header self suffixes need neither an address-range
+ * test nor a pointer/count packet. The mask is a compiler constant
+ * used only to rebase those selected headers after reservation. If a
+ * true subspan is present, retain the general offset-remapping ABI. */
+uint64_t whole_text_self_parts(Instance *fn, Instruction *op) {
+    if (op->op!=TEXT_JOIN || !(op->imm&GROW_TEXT) ||
+        fn->storage[op->dst].text_home!=TEXT_HOME_OWNED ||
+        !fn->storage[op->dst].unique_owner || !fn->whole_text_borrows) return 0;
+    unsigned count=whole_join_parts(fn,op);
+    if (count<2 || count>64) return 0;
+    uint64_t mask=0;
+    for (unsigned j=0;j<count;++j) {
+        int slot=op->a+(int)j;
+        Storage home=fn->storage[slot];
+        if (!home.text_home || text_range_home(home)) return 0;
+        if (home.text_home==TEXT_HOME_BORROWED_HEADER &&
+            fn->whole_text_borrows[slot]==op->dst) mask|=UINT64_C(1)<<j;
+    }
+    return mask;
+}
+
 unsigned text_span_parts(Instance *fn, Instruction *op) {
     if (replace_shape(op)) {
         if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return 3;
@@ -4819,6 +4840,7 @@ unsigned text_span_parts(Instance *fn, Instruction *op) {
     }
     if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         unsigned count = whole_join_parts(fn, op);
+        if (whole_text_self_parts(fn,op)) return 0;
         for (unsigned j = 0; j < count; ++j) {
             int slot = op->a + (int)j;
             if (text_range_home(fn->storage[slot])) return count;

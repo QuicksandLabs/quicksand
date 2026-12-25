@@ -1059,6 +1059,7 @@ uint64_t rt_count_whole_auto(State *s, unsigned char *text, unsigned char *needl
 uint64_t rt_contains_whole_auto(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
 int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
 int rt_unique_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
+int rt_unique_extend_self_parts(State *s, unsigned char **dst, unsigned char *const *parts, unsigned count, uint64_t self_parts);
 int rt_concat_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
 int rt_unique_concat_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
 int rt_concat_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
@@ -1170,6 +1171,7 @@ int rt_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned 
 int rt_unique_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
 int rt_unique_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
+int rt_unique_extend_self_parts16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned count, uint64_t self_parts);
 int rt_print_text_span(State *s, const unsigned char *text, size_t length);
 #ifdef QS_THREADS
 int rt_thread_print_whole_end(State *s, const unsigned char *header);
