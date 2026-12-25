@@ -45,6 +45,16 @@ int main(void) {
         assert(payload <= bytes && bytes - payload < 16 && bytes % 16 == 0 && bytes <= MAX_STACK);
         assert((payload + 7) / 8 * 8 <= bytes);
         if (index < count) assert(index * width + width <= payload);
+        // The emitted in-place reverse advances one pointer and retreats
+        // the other. With the known payload extent, each visited pair is
+        // disjoint and contained, and the unsigned pointer comparison
+        // continues exactly for the remaining pairs (odd or even).
+        if (index < count/2) {
+            size_t first=index*width, last=(count-1-index)*width;
+            assert(first+width<=last && last+width<=payload);
+            assert(last>=width);
+            assert((first+width<last-width)==(index+1<count/2));
+        }
         /* Contiguous borrowed spans clip both endpoints to the
          * statically known owner extent. Empty spans preserve the base;
          * a nested span can only address bytes inside that payload. */

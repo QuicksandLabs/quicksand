@@ -999,11 +999,45 @@ static void signal_failure(Encoder *e, Instruction *op, Reason reason) {
     branch(e, 0, op->target);
 }
 
-static void small_span_operand(Encoder *e, unsigned width, unsigned opcode, unsigned reg, unsigned offset) {
+static void scalar_span_operand(Encoder *e, unsigned base, unsigned width, unsigned opcode, unsigned reg, unsigned offset) {
     if (width == 2) byte(e, 0x66);
     else if (width == 8) byte(e, 0x48);
     byte(e, (unsigned char)opcode);
-    address_bytes(e, SI, reg, offset);
+    address_bytes(e, base, reg, offset);
+}
+
+static void small_span_operand(Encoder *e, unsigned width, unsigned opcode, unsigned reg, unsigned offset) {
+    scalar_span_operand(e,SI,width,opcode,reg,offset);
+}
+
+static void fixed_scalar_reverse(Encoder *e, Instruction *op) {
+    const Instruction *origin=e->function->storage[op->dst].fixed_origin;
+    unsigned width=element_bytes(element(instruction_type(op->imm)));
+    uint32_t count=(uint32_t)(origin->imm>>32);
+    if (count<2) return;
+    unsigned load=width==1?0x8a:0x8b, store=width==1?0x88:0x89;
+    frame_access(e,0x8d,SI,origin->scratch);
+    if (small_fixed_span_count(e->function,op->dst)) {
+        for (uint32_t j=0;j<count/2;++j) {
+            unsigned first=j*width,last=(count-1-j)*width;
+            small_span_operand(e,width,load,AX,first);
+            small_span_operand(e,width,load,DX,last);
+            small_span_operand(e,width,store,DX,first);
+            small_span_operand(e,width,store,AX,last);
+        }
+        return;
+    }
+    frame_access(e,0x8d,DI,origin->scratch+(count-1)*width);
+    Label *loop=allocate(sizeof(Label));
+    mark(e,loop);
+    scalar_span_operand(e,SI,width,load,AX,0);
+    scalar_span_operand(e,DI,width,load,DX,0);
+    scalar_span_operand(e,SI,width,store,DX,0);
+    scalar_span_operand(e,DI,width,store,AX,0);
+    encode(e,0x48,0x83,0xc6,width); // add rsi, width
+    encode(e,0x48,0x83,0xef,width); // sub rdi, width
+    encode(e,0x48,0x39,0xfe);       // cmp rsi, rdi
+    branch(e,0x82,loop);
 }
 
 // Accumulate at the element's actual width, and check every intermediate
@@ -3046,6 +3080,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             branch(e, 0x85, op->target);
         }
         store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op==REVERSE && e->function->storage[op->dst].fixed_array) {
+        fixed_scalar_reverse(e,op);
         return;
     }
     int mutated = packed_mutation_list(op);

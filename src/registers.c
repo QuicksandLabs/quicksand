@@ -6606,8 +6606,8 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool origin_definition = fixed_array_origin(fn, op);
         bool drop = op->op == DROP && !op->target && !op->reasons && !op->pins;
-        bool write = op->op == SET && op->native && !op->contract && !path_indices(op) && !op->c &&
-                     scalar_list_type(instruction_type(op->imm));
+        bool write = ((op->op == SET && op->native) || op->op==REVERSE) && !op->contract &&
+                     !path_indices(op) && !op->c && scalar_list_type(instruction_type(op->imm));
         if (write && shared_payload && shared_payload[text_origin_root(groups, op->dst)]) write = false;
         int searched = packed_search_list(op);
         bool packet_borrow = op->op == COPY && ranges[op->dst].list_projection &&
@@ -6672,9 +6672,23 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         fn->storage[j].fixed_origin = origin[root];
         ranges[j].pinned = true;
     }
-    for (Instruction *op = fn->first; op; op = op->next)
+    bool removed=false;
+    unsigned kept=0;
+    for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == ARRAY_STORAGE && fn->storage[op->dst].fixed_array &&
             fn->storage[op->dst].fixed_origin != op) op->native = true;
+        if (op->op==REVERSE && fn->storage[op->dst].fixed_array) {
+            // The selected payload is statically unique, and reversing
+            // its cells neither allocates nor consults an owner header.
+            removed |= (op->reasons & (1u<<E_MEMORY))!=0;
+            op->discharged |= op->reasons & (1u<<E_MEMORY);
+            op->reasons &= ~(1u<<E_MEMORY);
+            if (!op->reasons) op->target=NULL;
+        }
+        kept |= op->reasons & ~op->handled;
+    }
+    if (removed && !(kept & (1u<<E_MEMORY)) && !fn->resources && !fn->needs_cleanup)
+        fn->reason_mask &= ~(1u<<E_MEMORY);
 }
 
 static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
@@ -6741,6 +6755,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native_cell) return false;
             break;
         case POP: case REMOVE: case INSERT: case REVERSE: case SORT:
+            if (op->op==REVERSE && fn->storage[op->dst].fixed_array) break;
             if (((op->op == POP || op->op == REMOVE) && native_nested_list_home(fn->storage[op->a])) ||
                 ((op->op == INSERT || op->op == REVERSE) && native_nested_list_home(fn->storage[op->dst]))) break;
             if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;

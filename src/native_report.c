@@ -644,6 +644,8 @@ void native_report(Program *p, Instance *i) {
                        "read-only fixed-array alias, no payload copy";
             else if (op->op == SET && i->storage[op->dst].fixed_array)
                 name = "direct fixed-array store, no copy on write";
+            else if (op->op == REVERSE && i->storage[op->dst].fixed_array)
+                name = "direct fixed-array reverse, no owner header or allocation";
             else if (op->op == SET && i->storage[op->dst].list_home && i->storage[op->dst].unique_owner &&
                      !native_nested_list_home(i->storage[op->dst]))
                 name = "native indexed store, statically unique owner";

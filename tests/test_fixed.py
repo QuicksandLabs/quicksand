@@ -54,6 +54,45 @@ match wrong(5) { ok(v) => print(v) panic(e) => print(e) }
 """)
         self.assertEqual(self.command("run").stdout,b"OutOfBounds\n")
 
+    def test_fixed_scalar_reverse_uses_direct_swaps_and_preserves_snapshots(self):
+        self.source("""
+noinline work(int n) heap(0,static) {
+    int a[9]=[n,n+1,n+2,n+3,n+4,n+5,n+6,n+7,n+8]
+    uint8 b[10]=[1,2,3,4,5,6,7,8,9,10]
+    uint16 c[5]=[1,2,3,4,5]
+    double d[3]=[1.25,2.5,3.75]
+    int64 one[1]=[(int64)n]
+    a.reverse()
+    b.reverse()
+    c.reverse()
+    d.reverse()
+    one.reverse()
+    print(a,b,c,d,one)
+}
+work(3)
+""")
+        expected=b"[11, 10, 9, 8, 7, 6, 5, 4, 3] [10, 9, 8, 7, 6, 5, 4, 3, 2, 1] [5, 4, 3, 2, 1] [3.75, 2.5, 1.25] [3]\n"
+        for target in ("x86-64-v1","x86-64-v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,expected)
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"direct fixed-array reverse, no owner header or allocation"),5)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_reverse",listing)
+        self.assertNotIn(b"<rt_array>",listing)
+        self.source("""
+work(int n) {
+    int values[4]=[n,n+1,n+2,n+3]
+    saved=values[:]
+    values.reverse()
+    print(saved,values)
+}
+work(3)
+""")
+        self.assertEqual(self.command("run").stdout,b"[3, 4, 5, 6] [6, 5, 4, 3]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"statically selected independent scalar snapshot",report)
+        self.assertIn(b"direct fixed-array reverse, no owner header or allocation",report)
+
     def test_direct_fixed_arrays_preserve_aliasing_and_reuse_loop_payload(self):
         self.source("""
 work(int n) {
