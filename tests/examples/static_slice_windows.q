@@ -1,6 +1,6 @@
 // TARGETS: x86-64
 // CHECK: rt_view_borrowed_words
-// CHECK: rt_view_borrowed_words
+// CHECK: cmova rcx, rdx
 
 read_windows(int n) {
     readings = [i * 2 for i in 1..n]

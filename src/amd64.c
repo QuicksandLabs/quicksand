@@ -4,6 +4,7 @@
 #include "text_owner_transfer.h"
 #include "argument_layout.h"
 #include "amd64.h"
+#include "native_slice_inline.h"
 #include "runtime_specialization.h"
 #include "artifact.h"
 #include "relocation.h"
@@ -3445,6 +3446,62 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
+        return;
+    }
+    if (inline_absolute_borrowed_slice(e->function, op)) {
+        Storage destination = e->function->storage[op->dst];
+        unsigned width = destination.slice_width, dst = displacement(e, op->dst);
+        borrowed_span_words(e, op->a, width);
+        if (op->imm & OMIT_START) {
+            // A prefix never changes the data pointer.
+            if (!(op->imm & OMIT_END)) {
+                load_scalar(e, CX, op->b + 1);
+                encode(e, 0x48, 0x39, 0xd1);
+                encode(e, 0x48, 0x0f, 0x47, 0xca);
+                move_scalar(e, DX, CX, false);
+            }
+            frame_access(e, 0x89, AX, dst);
+            frame_access(e, 0x89, DX, dst + 8);
+            if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
+            return;
+        }
+        if (op->imm & OMIT_END) {
+            // The clamped start cannot exceed length. The suffix needs
+            // just one subtraction; leave the pointer unchanged if empty.
+            load_scalar(e, CX, op->b);
+            encode(e, 0x48, 0x39, 0xd1);
+            encode(e, 0x48, 0x0f, 0x47, 0xca);
+            encode(e, 0x48, 0x29, 0xca);
+            Label *empty = allocate(sizeof(Label));
+            branch(e, 0x84, empty);
+            encode(e, 0x48, 0x8d, 0x04, (__builtin_ctz(width) << 6) | 0x08);
+            mark(e, empty);
+            frame_access(e, 0x89, AX, dst);
+            frame_access(e, 0x89, DX, dst + 8);
+            if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
+            return;
+        }
+        // Preserve the original pointer for an empty window exactly
+        // as the checked runtime helper does. AX/CX/DX are scratch.
+        frame_access(e, 0x89, AX, dst);
+        load_scalar(e, CX, op->b);
+        encode(e, 0x48, 0x39, 0xd1);       // cmp rcx, rdx
+        encode(e, 0x48, 0x0f, 0x47, 0xca); // cmova rcx, rdx
+        load_scalar(e, AX, op->b + 1);
+        encode(e, 0x48, 0x39, 0xd0);       // cmp rax, rdx
+        encode(e, 0x48, 0x0f, 0x47, 0xc2); // cmova rax, rdx
+        encode(e, 0x48, 0x29, 0xc8); // sub rax, rcx
+        Label *empty = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
+        branch(e, 0x86, empty); // result is zero when end <= first
+        frame_access(e, 0x8b, DX, dst);
+        encode(e, 0x48, 0x8d, 0x14, (__builtin_ctz(width) << 6) | 0x0a);
+        frame_access(e, 0x89, DX, dst);
+        branch(e, 0, done);
+        mark(e, empty);
+        load_constant(e, AX, 0);
+        mark(e, done);
+        frame_access(e, 0x89, AX, dst + 8);
+        if (destination.length_reg) move_scalar(e, destination.length_reg, AX, false);
         return;
     }
     if (op->op == VIEW && op->slice_plan) {

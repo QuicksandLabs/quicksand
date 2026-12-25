@@ -304,7 +304,19 @@ static unsigned transfer(Analysis *a, Instruction *op) {
         if (op->native) dst = interval(0, length_of(values[op->a]).hi);
         break;
     case TEXT: case TEXT16: dst = interval((int64_t)op->imm, (int64_t)op->imm); break;
-    case VIEW: dst = view_length(values, op); break;
+    case VIEW: {
+        dst = view_length(values, op);
+        Type type = instruction_type(op->imm), item = element(type);
+        // A positive absolute slice endpoint clamps to the sequence
+        // length. Relative endpoints clamp in either direction. Only
+        // a negative non-relative endpoint can produce OutOfBounds.
+        if (!op->contract && (type & LIST) && list_depth(type) == 1 &&
+            (integer(item) || floating(item) || unqualified(item) == BOOL) &&
+            ((op->imm & RELATIVE) || values[op->b].lo >= 0) &&
+            ((op->imm & REL_END) || values[op->b + 1].lo >= 0))
+            safe |= 1u << P_INDEX;
+        break;
+    }
     case ARRAY_STORAGE: {
         int64_t length = (int64_t)(op->imm >> 32);
         unsigned mode = array_mode(op->imm);

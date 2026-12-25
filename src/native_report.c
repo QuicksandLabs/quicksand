@@ -2,6 +2,7 @@
 #include "parallel.h"
 #include "cpu.h"
 #include "native_ops.h"
+#include "native_slice_inline.h"
 #include "fixed_span_inline.h"
 #include "native_pins.h"
 #include "native_placement.h"
@@ -645,6 +646,8 @@ void native_report(Program *p, Instance *i) {
             name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static element width" :
                    format("16-byte scalar slice, static element width %u", i->storage[op->dst].slice_width);
         if (p->arch == ARCH_AMD64 && i->storage) {
+            if (inline_absolute_borrowed_slice(i, op))
+                name = format("%s, inline absolute bounds", name);
             if (op->native_fixed_owner)
                 name = format("%s, statically unique scalar owner", name);
             else if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)

@@ -1,4 +1,5 @@
 #include "native_snapshot_move.h"
+#include "native_slice_inline.h"
 #include "amd64.h"
 #include "native_outcome.h"
 #include "check.h"
@@ -3203,7 +3204,12 @@ static bool frame_independent(Instance *i, Instruction *op) {
     if (op->op == FAIL && !op->a && !op->target && op->imm && op->imm < R_COUNT &&
         op->imm != P_CUSTOM && op->imm != E_CUSTOM)
         return true;
-    if (op->op == FINISH) return !op->a || op->native;
+    if (inline_absolute_borrowed_slice(i, op)) return true;
+    if (op->op == STACK_ARGS && op->native && !op->reasons && !op->pins &&
+        i->storage[op->dst].borrowed_list) return true;
+    if (op->op == FINISH)
+        return !op->a || op->native || (i->typed_list_borrowed_result &&
+               i->storage[op->a].borrowed_list && !op->pins && !op->reasons);
     if (!op->native || (op->target && op->reasons)) return false;
     if (vector_op(op)) return true;
     switch (op->op) {

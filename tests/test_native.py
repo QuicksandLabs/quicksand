@@ -3353,8 +3353,9 @@ run(5)
         self.assertEqual(self.command("run").stdout, b"15 [1, 2, 3, 4, 5]\n")
         self.source(source.replace("values[:]", "values[1:4]"))
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_borrowed_contiguous32>", asm)
+        self.assertNotIn(b"<rt_view_borrowed_contiguous32>", asm)
         self.assertNotIn(b"<rt_view_borrowed>", asm)
+        self.assertIn(b"inline absolute bounds",self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 [1, 2, 3, 4, 5]\n")
 
     def test_borrowed_subview_reassigned_alias_and_failure(self):
@@ -6101,7 +6102,8 @@ print(a,b)
             self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments", report)
             self.assertEqual(report.count(b"16-byte borrowed subview, static element width 4"), 3)
             listing = self.command("build", "--asm", "--no-cache", *flags).stdout
-            self.assertIn(b"<rt_view_borrowed_contiguous32>", listing)
+            self.assertEqual(report.count(b"inline absolute bounds"),3)
+            self.assertNotIn(b"<rt_view_borrowed_contiguous32>", listing)
             self.assertNotIn(b"<rt_view_words>", listing)
             self.assertNotIn(b"<rt_copy_packed>", listing)
 
@@ -6524,3 +6526,26 @@ match sample() { ok(v)=>print(v) err(e)=>print(e) }
 """)
         self.assertEqual(self.command("run").stdout,b"OutOfMemory\n")
         self.assertIn(b"private native list argument transfer",self.command("lower").stdout)
+
+    def test_proved_absolute_borrowed_subview_clamps_dynamic_nonnegative_bounds(self):
+        self.source("""
+noinline show(list(int) xs,int lo,int hi) {
+    if lo<0 { return }
+    if hi<0 { return }
+    print(xs[lo:hi])
+}
+a=[11,22,33,44]
+list(int) empty=[]
+show(a,1,3)
+show(a,0,2147483647)
+show(a,2147483647,2147483647)
+show(a,3,1)
+show(empty,0,3)
+show(a,-1,2)
+print(a)
+""")
+        self.assertEqual(self.command("run").stdout,b"[22, 33]\n[11, 22, 33, 44]\n[]\n[]\n[]\n[11, 22, 33, 44]\n")
+        self.assertIn(b"inline absolute bounds",self.command("lower").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_view_borrowed_contiguous32>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
