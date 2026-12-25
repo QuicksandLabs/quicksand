@@ -397,3 +397,62 @@ print(work(read_int(stdin)))
         self.assertNotIn(b"\nrt_native_outcome_take_text:", listing)
         self.assertNotIn(b"\nrt_copy:", listing)
         self.identical_builds()
+
+    def test_failure_carries_literal_heap_and_parameter_text(self):
+        source = """dataclass FileNotFound { str path; int code }
+int err(FileNotFound | OutOfMemory) load(str path, int n) {
+    if n == 1 { err(FileNotFound("config.txt", n)) }
+    if n == 2 { err(FileNotFound("dir/" + path, n)) }
+    if n == 3 { err(FileNotFound(path, n)) }
+    if n == 4 { err(FileNotFound("", n)) }
+    return n
+}
+n = read_int(stdin)
+name = "file" + str(n)
+match load(name, n) {
+    ok(v) => print("ok", v)
+    err(FileNotFound e) => print(e.path, e.code, e.path.len(), name)
+    err(e) => print(e)
+}
+"""
+        self.source(source)
+        self.outputs({0: "ok 0\n", 1: "config.txt 1 10 file1\n", 2: "dir/file2 2 9 file2\n",
+                      3: "file3 3 5 file3\n", 4: " 4 0 file4\n"})
+        self.identical_builds()
+
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_native_outcome_take_text:", listing)
+        self.assertNotIn(b"\nrt_copy_whole_text:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        # The literal and borrowed parameter use the same static
+        # diagnostic alternative; the concatenation moves an owner.
+        cases = ("ok 0\nconfig.txt 1 10 file1\ndir/file2 2 9 file2\nfile3 3 5 file3\n 4 0 file4\nPASS all\n").encode()
+        calls = source.replace("n = read_int(stdin)\n", "show(int n) {\n") + "}\ntest \"all\" {\n    show(0)\n    show(1)\n    show(2)\n    show(3)\n    show(4)\n}\n"
+        self.source(calls)
+        self.assertEqual(self.command("test").stdout, cases)
+        self.assertIn(cases, self.command("cover").stdout)
+
+        changed = source.replace('name = "file" + str(n)', 'name = copy("file" + str(n))')
+        changed = changed.replace('err(FileNotFound e) => print(e.path, e.code, e.path.len(), name)',
+                                  "err(FileNotFound e) => { name[0] = 'X'\n        print(e.path, e.code, e.path.len(), name) }")
+        self.source(changed)
+        self.command("build", status=1)
+        self.source(changed.replace("load(name, n)", "load(copy(name), n)"))
+        self.outputs({3: "file3 3 5 Xile3\n"})
+        loop = source.split("n = read_int(stdin)", 1)[0] + """int err panic run(int n) heap(65536) {
+    total=0
+    for k in 0..n {
+        v=k%5
+        name="file"+str(v)
+        match load(name,v) {
+            ok(x)=>total+=x+name.len()
+            err(FileNotFound e)=>total+=e.path.len()+e.code+name.len()
+            err(_)=>total-=1000
+        }
+    }
+    return total
+}
+print(run(read_int(stdin)))
+"""
+        self.source(loop)
+        self.outputs({10000: "118005\n"})

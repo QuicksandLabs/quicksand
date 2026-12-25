@@ -566,6 +566,7 @@ int rt_task_await_native_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
 int rt_task_await_native_unique_text_raw(State *, unsigned char **, uint64_t *);
 uint64_t rt_native_outcome_extract(State *, unsigned char *, unsigned);
 int rt_native_outcome_publish(State *, const NativeDiagnosticPlan *, unsigned, const unsigned char *, unsigned char *);
+unsigned rt_native_outcome_variant(const State *);
 int rt_native_diagnostics_transfer(State *, const NativeDiagnosticTarget *);
 void rt_native_outcome_take_text(State *, unsigned char **, unsigned);
 void rt_native_outcome_take_list(State *, PackedList *, unsigned);

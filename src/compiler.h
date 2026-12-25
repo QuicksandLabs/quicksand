@@ -841,6 +841,7 @@ struct Instance {
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     uint64_t typed_list_take_arguments; /* static transfer of a private native list home */
     uint64_t typed_text_take_arguments; /* private header owners moved after frame entry */
+    uint64_t outcome_text_borrow_arguments; /* caller owners proved live through local catches */
     bool *outcome_call_owned_text_slots;
     uint64_t outcome_list_take_arguments; /* statically taken scalar-list failure fields */
     uint8_t *outcome_call_owned_list_slots;

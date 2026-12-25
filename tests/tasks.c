@@ -845,6 +845,34 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
     drain_heap(s);
     assert(!s->frame->duties && !s->tasks && !s->heap && !s->stack);
 
+    // The non-owning physical alternative can carry a dynamically
+    // allocated header while its unique caller remains live. The
+    // runtime destructor must not release the field when this catch
+    // is discarded; only the caller's ordinary drop releases it.
+    owned->physical_variant = 1;
+    fields[0].drop_kind = NATIVE_DIAGNOSTIC_DROP_NONE;
+    for (unsigned j = 0; j < 32; ++j) {
+        unsigned char *caller = NULL;
+        uint64_t scalar = j + 100;
+        assert(!rt_unique_format_whole_integer(s, &caller, scalar, 0));
+        _Alignas(8) unsigned char payload[16] = {0};
+        __builtin_memcpy(payload, &caller, sizeof(caller));
+        __builtin_memcpy(payload + WHOLE_SLOT_SIZE, &scalar, sizeof(scalar));
+        assert(rt_native_outcome_publish(s, owned, OUTCOME_ERROR_TAG, payload, primary) == ERROR);
+        assert(rt_native_outcome_variant(s) == 1);
+        assert(native_reason_word(s->reason, 0, 259) == (uintptr_t)caller);
+        size_t charge = s->heap;
+        rt_release_reason_owned_native(&s->reason);
+        s->reason = (ReasonPayload){0};
+        rt_catch_discard(s);
+        assert(s->heap == charge && caller && whole_text_length(caller) == 3);
+        assert(caller[TEXT_PREFIX] == '1');
+        rt_drop_unique_whole_text(&caller);
+        assert(!caller);
+    }
+    drain_heap(s);
+    assert(!s->heap && !s->stack);
+
     *owned = (NativeDiagnosticPlan){.payload_bytes = 24, .success_type = VOID, .count = 1};
     owned->alternatives[0] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG, .payload_type = 260,
         .payload_bytes = 24, .plan_offset = sizeof(*owned), .fields_offset = (uint32_t)fields_offset, .fields = 2};
