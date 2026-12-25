@@ -1147,9 +1147,25 @@ print({i:i for i in 1..0}, {i for i in 1..0})
         self.output("""d = {"alpha":1, "beta":2}
 x = "ahpla"
 print(d.get(x[:]) ?? -1, d["__beta!"[2:6]] ?? -1)
-d["xabex"[1:-1]] = 3
+d[copy("xabex"[1:-1])] = 3
 print(d["abe"], d)
 """, '-1 2\n3 {alpha: 1, beta: 2, abe: 3}\n')
+
+    def test_table_insertion_requires_explicit_copy_of_string_view(self):
+        for source in (
+            'd={"a":1}\nd["xx"[:]]=2',
+            'xs={"a"}\nxs.add("xx"[:])',
+            'dict(str,int) d={"xx"[:]:1}',
+            'd={"xx"[:]:1}',
+            'd={"a":"a"}\nd["a"]="xx"[:]',
+            'dict(str,str) d={"x":"xx"[:]}',
+            'd={1:"xx"[:]}',
+        ):
+            with self.subTest(source=source):
+                self.reject(source, "use copy(view)")
+        self.output('d={"a":1}\nprint(d.get("xa"[1:]))\nd["xa"[1:]]+=2\nprint(d)',
+                    "1\n{a: 3}\n")
+        self.output('d={copy("xa"[1:]):copy("xy"[1:])}\nprint(d)', "{a: y}\n")
 
     def test_text_encodings_and_nested_values(self):
         self.output("""dict(utf16,utf16) d = {"汉字":"🐾", "a":"α"}

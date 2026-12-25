@@ -3,6 +3,8 @@
 
 Type checked_table(Token *site, Type key, Type item, bool flat) {
     _Static_assert(MAX_ARGS <= 64, "table parameters must fit in six bits");
+    if (text_view_type(key) || text_view_type(list_leaf(item)))
+        error(site, "string view cannot be stored as a whole string %s; use copy(view)", text_view_type(key) ? "key" : "value");
     if (pointer_type(key) || pointer_type(item)) unsupported(site, "storing a borrowed pointer in a table");
     Type flags = 0;
     if ((key & TYPE_VARIABLE) && !(key & LIST)) {
@@ -21,7 +23,21 @@ static bool dictionary(int mode) {
     return mode == BUILD_DICT || mode == BUILD_FLAT_DICT;
 }
 
+static void whole_text(Token *site, Type stored, Ref v, const char *part) {
+    if (string(stored) && !text_view_type(stored) && (v.text_view || text_view_type(v.type)))
+        error(site, "string view cannot be stored as a whole string %s; use copy(view)", part);
+}
+
+static void whole_key(Token *site, Ref table, Ref key) {
+    whole_text(site, table_key(table.type), key, "key");
+}
+
+static void whole_item(Token *site, Ref table, Ref item) {
+    whole_text(site, table_item(table.type), item, "value");
+}
+
 static void insert(Check *s, Token *site, Ref table, Ref key, Ref item, bool seeded) {
+    whole_item(site, table, item);
     Instruction *op = emit(s, site, TABLE_PUT, table.slot, key.slot, item.slot, table.type);
     op->reasons = 1u << E_MEMORY;
     if (!seeded) op->reasons |= 1u << E_RANDOM;
@@ -79,6 +95,8 @@ Ref table_literal(Check *s, Node *n, Type expected) {
         Ref k = convert(s, entry->token, pair.key, table_key(type), false);
         Ref v = pair.value;
         if (v.type) v = convert(s, entry->token, v, table_item(type), false);
+        whole_key(entry->token, result, k);
+        whole_item(entry->token, result, v);
         if (index) insert(s, entry->token, result, k, v, true);
         else {
             uint64_t info = type | ((uint64_t)count << 32);
@@ -94,6 +112,7 @@ void collect_table(Check *s, Node *n, Type expected, Ref *result) {
     Type type = table_context(s, n, expected);
     Entry pair = table_pair(s, n->a, type);
     result->type = type ? type : checked_table(n->token, pair.key.type, pair.value.type, false);
+    whole_key(n->a->token, *result, pair.key);
     insert(s, n->token, *result, pair.key, pair.value, false);
 }
 
@@ -137,6 +156,7 @@ Ref table_projection(Check *s, Token *site, Ref table, int cursor, bool value) {
 }
 
 void set_table_value(Check *s, Token *site, Ref table, int cursor, Ref item) {
+    whole_item(site, table, item);
     if (s->guards) check_region_write(s, site, table.type, table.slot);
     emit(s, site, MUTATE_BINDING, table.slot, 0, 0, 0);
     fallible(s, emit(s, site, TABLE_REPLACE, table.slot, item.slot, cursor, table.type), ERROR);
@@ -210,6 +230,7 @@ void set_table_entry(Check *s, Node *n, Variable *var, Ref table) {
     if (cursor) set_table_value(s, site, table, cursor, value_ref);
     else {
         emit(s, site, MUTATE_BINDING, table.slot, 0, 0, 0);
+        if (n->kind != UPDATE) whole_key(site, table, key);
         insert(s, site, table, key, value_ref, n->kind == UPDATE);
         if (s->program->has_invariants && target->a->kind == FIELD) check_mutation(s, site, var, target->a);
     }
@@ -247,7 +268,10 @@ static Ref change_table(Check *s, Node *n, Ref table) {
         Instruction *op = emit(s, site, TABLE_UPDATE, table.slot, key.slot, 0, table.type);
         op->reasons = (1u << E_MEMORY) | (1u << E_RANDOM);
         fallible(s, op, ERROR);
-    } else if (is(site, "add")) insert(s, site, table, key, (Ref){0}, false);
+    } else if (is(site, "add")) {
+        whole_key(site, table, key);
+        insert(s, site, table, key, (Ref){0}, false);
+    }
     else {
         bool discard = is(site, "discard");
         bool pop = is(site, "pop");
