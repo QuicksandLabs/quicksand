@@ -2642,7 +2642,18 @@ static void solve_slice(TypeSolver *s, TypeTermId source, TypeTermId target, Tok
         unsupported(site, "this sliced sequence in principal inference");
     TypeTermId result = slice->result;
     slice->indexed = true;
-    TypeTermId storage = string(type) ? type_atom(s, immutable_text_type(type), site) : type_freeze_shape(s, source, site);
+    TypeTermId storage;
+    if (string(type)) storage=type_atom(s,immutable_text_type(type),site);
+    else if (receiver->kind==LIST_SHAPE && receiver->count) {
+        // A slice of fixed storage is still an ordinary list. Its
+        // element layout is invariant, but neither the source extent nor
+        // a fixed-size witness survives slicing. A separate fixed target
+        // has its own extent guard, which may fail at run time.
+        TypeTermId item=receiver->result;
+        (void)type_freeze_shape(s,source,site);
+        storage=type_list_shape(s,item,site);
+        s->nodes[storage].term.fresh=false;
+    } else storage=type_freeze_shape(s,source,site);
     type_require_subtype(s, storage, result, site);
 }
 

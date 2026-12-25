@@ -150,6 +150,14 @@ typedef struct ListTemporary {
     int slot;
 } ListTemporary;
 
+typedef struct {
+    Node *node;
+    Type type;
+    uint32_t shape;
+    uint8_t policy;
+    bool handled;
+} FixedSliceRequest;
+
 struct Check {
     Program *program;
     Module *module;
@@ -184,6 +192,7 @@ struct Check {
     Instruction *tuple_call;
     uint16_t *tuple_inputs;
     Node *growing, *temporary, *row_source, *variant_source;
+    FixedSliceRequest *fixed_slice;
     struct CoverageMember *coverage_member;
     TypeBindings bindings;
     Label *handler;

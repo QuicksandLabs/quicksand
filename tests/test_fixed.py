@@ -24,6 +24,36 @@ match work(9) { panic(e) => print(e) ok(v) => print(v) }
         self.assertNotIn(b"copy on write", lower.replace(b"no copy on write",b""))
         self.assertEqual(self.command("run","--no-cache").stdout, expected)
 
+    def test_small_fixed_ranges_build_independent_native_arrays(self):
+        self.source("""
+noinline work(int n) heap(0,static) {
+    int values[4]=[n,n+1,n+2,n+3]
+    int tail[2]=values[-2:]
+    int clipped[3]=values[1:99]
+    values[2]=77
+    print(values,tail,clipped)
+}
+work(5)
+""")
+        expected=b"[5, 6, 77, 8] [7, 8] [6, 7, 8]\n"
+        for target in ("x86-64-v1","x86-64-v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,expected)
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"descriptor-free frame"),3)
+        listing=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"<rt_array>",b"<rt_view_words>",b"<rt_view_packed>",b"<rt_snapshot_unique_span>"):
+            self.assertNotIn(helper,listing)
+        self.assertIn(b"<rt_print_packed_i32>",listing)
+        self.source("""
+noinline wrong(int n) {
+    int values[4]=[n,n+1,n+2,n+3]
+    int tail[2]=values[1:]
+    return tail[0]
+}
+match wrong(5) { ok(v) => print(v) panic(e) => print(e) }
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfBounds\n")
+
     def test_direct_fixed_arrays_preserve_aliasing_and_reuse_loop_payload(self):
         self.source("""
 work(int n) {

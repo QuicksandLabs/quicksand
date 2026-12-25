@@ -1,5 +1,6 @@
 #include "check.h"
 #include "unicode.h"
+#include "slice_layout.h"
 
 Ref index_value(Check *s, Node *n, bool *relative) {
     if (n->next) error(n->next->token, "built-in indexing requires exactly one index");
@@ -146,6 +147,8 @@ Ref collection(Check *s, Node *n, Type expected) {
     Node *bounds[] = {n->b, n->c};
     unsigned flags = row_record(base.type) ? LIST : list_info(base.type);
     unsigned negative[] = {RELATIVE, REL_END};
+    int64_t indices[2]={0};
+    bool known=true;
     for (int i = 0; i < 2; ++i) {
         if (!bounds[i]) {
             flags |= i ? OMIT_END : OMIT_START;
@@ -154,7 +157,24 @@ Ref collection(Check *s, Node *n, Type expected) {
         }
         Ref bound = index_value(s, bounds[i], &relative);
         if (relative) flags |= negative[i];
+        known &= bound.known;
+        if (bound.known) indices[i]=signed_bits(bound.bits);
         emit(s, bounds[i]->token, COPY, args + i, bound.slot, 0, bound.type);
+    }
+    FixedSliceRequest *fixed=s->fixed_slice;
+    SliceWindow window;
+    if (fixed && fixed->node==n && base.type==fixed->type && base.shape && known &&
+        base.shape<=MAX_LENGTH && fixed->shape<=MAX_ARGS &&
+        contiguous_window(base.shape,indices[0],indices[1],flags,&window)==R_OK &&
+        window.length==fixed->shape && 2*fixed->shape+1<=(unsigned)(MAX_SLOTS-s->instance->slots)) {
+        int first=slots(s,n->token,(int)fixed->shape);
+        Type item=element(base.type);
+        for (unsigned j=0;j<fixed->shape;++j) {
+            Ref index=constant(s,n->token,I64,window.first+j);
+            fallible(s,emit(s,n->token,GET,first+(int)j,base.slot,index.slot,list_info(base.type)),PANIC);
+        }
+        fixed->handled=true;
+        return fixed_storage(s,n->token,reference(first,item),fixed->type,fixed->shape,fixed->policy,ARRAY_VALUES);
     }
     bool encoded = unqualified(base.type) == UTF8 || wide_string(base.type);
     if (row_record(base.type)) s->instance->has_row_slices = true;

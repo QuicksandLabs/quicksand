@@ -6636,6 +6636,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
                     packed_reduction(op) || (searched && searched == op->a) || packet_borrow || compare ||
                     (op->op == POINTER_VIEW && op->native_cell) ||
                     (op->op == VIEW && op->slice_plan) ||
+                    (op->op == PRINT && !(op->imm & END_PRINT) && scalar_list_type(instruction_type(op->imm))) ||
                     (op->op == COPY && op->cell_read_alias && fn->storage[op->dst].borrowed_list);
         if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
         if (direct_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
@@ -6814,7 +6815,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
                 !whole_storage(fn, op->a) || !whole_storage(fn, op->b)) return false;
             break;
         case PRINT:
-            if (!typed_scalar_print(op) && !whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].header_list_home) return false;
+            if (!typed_scalar_print(op) && !whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a]) &&
+                !fn->storage[op->a].header_list_home && !fn->storage[op->a].fixed_array) return false;
             break;
         case LENGTH:
             if (!whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].header_list_home && !fn->storage[op->a].fixed_array) return false;

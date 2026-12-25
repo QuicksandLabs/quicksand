@@ -62,6 +62,25 @@ match indexed(-1,4) { ok(v) => print(v) panic(e) => print(e) }
                 lower = self.command("lower", "--target=" + target).stdout
                 self.assertIn(b"130-byte direct fixed-array stack payload, no descriptor", lower)
 
+    def test_small_fixed_scalar_ranges_copy_across_targets(self):
+        self.source("""
+noinline work(int n) {
+    int8 values[5]=[-1,2,-3,4,5]
+    int8 tail[3]=values[2:]
+    int8 end[2]=values[-2:]
+    values[2]=(int8)n
+    return (int)tail[0]*100+(int)values[2]+(int)end[-1]
+}
+print(work(7))
+""")
+        expected=b"-288\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image,_=self.build(target,"--asm","--no-cache","-j1")
+                self.assertEqual(self.build(target,"-j4")[0],image)
+                self.expect(target,expected)
+
     def test_fixed_scalar_array_iteration_and_checked_reductions(self):
         self.source("""
 noinline measure(int n,int x) {

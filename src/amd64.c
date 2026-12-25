@@ -3605,7 +3605,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
-    if (op->op == PRINT && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
+    if (op->op == PRINT && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home ||
+                            e->function->storage[op->a].fixed_array)) {
         if (op->imm & END_PRINT) fatal("invalid packed print");
         location(e, op->token);
         runtime_context(e, op);

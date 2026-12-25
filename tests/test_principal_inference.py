@@ -3965,6 +3965,31 @@ match dynamic("excess") { panic(_)=>print("too long") ok(_)=>assert false }
         self.source(source.replace('char bytes[4]', 'int bytes[4]'))
         self.command("check", "--require-algebraic-result", status=1)
 
+    def test_principal_fixed_source_slices_have_dynamic_extent(self):
+        source="""
+noinline cut(int start) {
+    int values[4]=[1,2,3,4]
+    int part[2]=values[start:]
+    return part[0]
+}
+make() {
+    int values[4]=[1,2,3,4]
+    return values[1:]
+}
+print(cut(2),make())
+match cut(1) { ok(v) => print(v) panic(e) => print(e) }
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"cut: algebraic result int",report)
+        self.assertIn(b"make: algebraic result list(int)",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"3 [2, 3, 4]\nOutOfBounds\n")
+        bad="""generic N
+extent(int values[N]) { return N }
+bad() { int values[4]=[1,2,3,4]; return extent(values[1:]) }
+"""
+        self.assertIn(b"generic size requires a fixed array",self.report(bad,"bad",1).stderr)
+
     def test_principal_fixed_generic_parameters(self):
         source = """
 generic T,N

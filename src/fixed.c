@@ -62,7 +62,17 @@ Ref fixed_value(Check *s, Node *n, Type type, uint32_t shape, uint8_t policy) {
         return fixed_storage(s, n->token, (Ref){0}, type, shape, policy, ARRAY_ZERO);
     }
     if (n->kind == ARRAY) return literal_list(s, n, type, shape, policy);
+    // For a small fixed payload the collection lowering can store the
+    // selected scalar elements directly in their final array. Do not
+    // create a temporary view or heap list merely to copy it again.
+    Type item=element(type);
+    FixedSliceRequest request={.node=n,.type=type,.shape=shape,.policy=policy};
+    FixedSliceRequest *outer=s->fixed_slice;
+    if (n->kind==SLICE && (integer(item) || floating(item) || unqualified(item)==BOOL) &&
+        (uint64_t)shape*element_bytes(item)<=32) s->fixed_slice=&request;
     Ref source = temporary_value(s, n, UNKNOWN);
+    s->fixed_slice=outer;
+    if (request.handled) return source;
     if (byte_string(source.type) && unqualified(element(type)) == U8) {
         if ((source.type & TAINT) && !(type & TAINT)) error(n->token, "cannot remove taint from a byte string");
         return fixed_storage(s, n->token, source, type, shape, policy, ARRAY_CHARS);
