@@ -157,6 +157,9 @@ print(check(12), check(-12))
 """, "12 6000 77357 38 132 6000\n84 500 6000 12\nIntegerOverflow 77357\nIntegerOverflow 77357\n"
      "84 6000 77357 12\n-12 -6000 76285 -5 -132 -6000\n-12\n-84 500 -6000 -12\n"
      "IntegerOverflow 76285\n-84 -6000 76285 -12\n84 -84\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
 
     def test_scopes_latches_and_nested_inline(self):
         self.output("""

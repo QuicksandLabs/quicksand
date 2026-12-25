@@ -436,6 +436,10 @@ print(first(xs, 0), walk(saved), xs, saved)
             text = self.leaf(name)
             self.assertIn("[rbx", text)
             self.assertNotIn("rep movs", text)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_copy_slice>",listing)
 
     def test_pins_spills_and_error_continuation(self):
         self.output("""offset(list(int) xs, int k) {

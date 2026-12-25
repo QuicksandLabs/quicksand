@@ -60,6 +60,9 @@ for x in b { print(x) }
 print(b.next() ?? -1)
 print(xs)
 ''', "4 5\n3\n2 -1\n4\n3\n2\n1\n-1\n[1, 2, 3, 4, 5]\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_copy_slice>",listing)
 
     def test_stored_snapshot(self):
         self.output('''
@@ -68,6 +71,21 @@ it = xs.reverse_iter()
 xs[2] = 99
 print(it.next() ?? -1, xs)
 ''', "3 [1, 2, 99]\n")
+
+    def test_stored_slice_reverse_snapshot_survives_source_mutation(self):
+        self.output("""
+xs=[1,2,3,4,5]
+saved=xs[1:4]
+explicit=copy(saved)
+r=saved.reverse_iter()
+xs[2]=99
+print(r.next() ?? -1,r.next() ?? -1,r.next() ?? -1,r.next() ?? -1)
+print(explicit.reversed(),xs,saved)
+""","4 3 2 -1\n[4, 3, 2] [1, 2, 99, 4, 5] [2, 3, 4]\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_drop_slice>",listing)
 
     def test_arguments_and_invalid_receiver(self):
         self.reject('for x in [1,2].reverse_iter(1) { print(x) }', "reverse_iter expects no arguments")

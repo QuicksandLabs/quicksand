@@ -116,6 +116,9 @@ match values[-6] {
     }
 }
 """, "5\ncaught\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_move_view_packed>",listing)
 
     def test_match_keeps_source_order_and_guard_effects(self):
         self.output("""

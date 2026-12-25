@@ -71,4 +71,46 @@ static inline bool snapshot_graph_requires_copy(const SnapshotNode *graph, size_
     return false;
 }
 
+enum { SNAPSHOT_KEEP, SNAPSHOT_DEFINE, SNAPSHOT_DESTROY, SNAPSHOT_FAILURE_EDGE=4 };
+
+/* Reaching-definition proof for the physical source slot at formation.
+ * Every reachable state carries only initialized/not initialized. A
+ * checked failure edge keeps the old state, not the normal output. */
+static inline bool snapshot_source_live_at(const SnapshotNode *graph,const unsigned char *events,
+                                           size_t n,size_t target,bool entry_live,
+                                           unsigned char *seen,size_t *queue) {
+    if (!n || n>SIZE_MAX/2 || target>=n) return false;
+    size_t states=2*n;
+    for (size_t j=0;j<states;++j) seen[j]=0;
+    size_t head=0,end=1;
+    queue[0]=entry_live;
+    seen[entry_live]=1;
+    bool reached=false;
+    while(head<end) {
+        size_t state=queue[head++],pc=state/2;
+        bool live=(state&1)!=0,next=live;
+        if (pc==target) {if(!live) return false;reached=true;}
+        unsigned event=events[pc];
+        if (event&~7u) return false;
+        switch(event&3u) {
+        case SNAPSHOT_KEEP: break;
+        case SNAPSHOT_DEFINE: next=true;break;
+        case SNAPSHOT_DESTROY: next=false;break;
+        default:return false;
+        }
+        int edges[]={graph[pc].next,graph[pc].branch};
+        for(unsigned j=0;j<2;++j) {
+            if (edges[j]<0) continue;
+            if ((size_t)edges[j]>=n) return false;
+            bool valid=j==1 && (event&SNAPSHOT_FAILURE_EDGE)?live:next;
+            size_t out=(size_t)edges[j]*2+valid;
+            if (!seen[out]) {
+                if (end>=states) return false;
+                seen[out]=1;queue[end++]=out;
+            }
+        }
+    }
+    return reached;
+}
+
 #endif

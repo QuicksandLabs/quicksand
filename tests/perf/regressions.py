@@ -1871,6 +1871,32 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17-(2+i%2))], [j%7 for j in range(i%8+2,i%8+18-(2+i%2))])])}\n".encode()),
+        "native-scalar-alias-failure-diamond": Case(f"""
+noinline inspect(list(int) values,int missing) {{
+    return (int64)values.sum()+missing
+}}
+noinline scan(int seed) {{
+    xs=[seed,seed+1,seed+2,seed+3]
+    xs.extend(xs[:2])
+    return inspect(xs, xs.index(-1) ?? 7)
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=scan(i) }}
+print(total)
+""", f"{3*loops*(loops+1)+14*loops}\n".encode()),
+        "native-scalar-repeated-range-rebind": Case(f"""
+scan(int n) {{
+    xs=[i for i in 1..64]
+    int64 total=0
+    for i in 1..n {{
+        xs.extend(xs[:2])
+        xs=xs[2:]
+        total+=(int64)xs[0]
+    }}
+    print(total,xs.len())
+}}
+scan({loops})
+""", f"{(loops//32)*1024+(loops%32)*((loops%32)+2)} 64\n".encode()),
         "native-pinned-scalar-snapshot-growth": Case(f"""
 scan(int n) {{
     values=[i for i in 1..64]
