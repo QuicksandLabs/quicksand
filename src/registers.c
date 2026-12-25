@@ -3246,6 +3246,10 @@ void select_typed_arguments(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next)
         if (i->tail_outcomes || i->cpu_outcome_packet) {
+            if (i->tail_text_cells)
+                for (int j = 0; j < i->arguments; ++j)
+                    if (string(packet_argument_type(i, j)) && !typed_text_take_argument(i, j))
+                        unsupported(i->function->name, "native sibling tail text requires a private argument generation");
             i->typed_arguments = i->typed_plain_packet = true;
             i->typed_register_arguments = 0;
             i->typed_register_result = i->native_frame_register_result = false;
@@ -6073,8 +6077,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     }
                 }
             } else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) {
-                for (int j = 0; j < op->callee->arguments; ++j)
-                    touch(&ranges[op->a + j], pc, block, weight, false);
+                for (int j = 0; j < op->callee->arguments; ++j) {
+                    if (typed_text_take_argument(op->callee, j)) {
+                        ranges[op->a + j].text_use = true;
+                        text_slot_width(fn, ranges, op->a + j, (unsigned)text_width(packet_argument_type(op->callee, j)));
+                    } else touch(&ranges[op->a + j], pc, block, weight, false);
+                }
             } else if (op->op == INVOKE && !op->callee->typed_arguments &&
                        op->callee->native_frame_register_result) {
                 pin(ranges, op->a, call_inputs(op));
@@ -16432,6 +16440,11 @@ static bool private_outcome_text_packet(Instance *i, Instruction *call, int slot
     return true;
 }
 
+static bool outcome_text_argument_edge(Instruction *op) {
+    return direct_argument_edge(op) || (op->op == INVOKE && op->tail == TAIL_CALL &&
+        !op->dispatch && !op->writes_receiver && op->callee->tail_text_cells);
+}
+
 static void select_outcome_text_takes(Program *p) {
     if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
     enum { TAKE_SEEN = 1, TAKE_BLOCKED = 2 };
@@ -16474,7 +16487,7 @@ static void select_outcome_text_takes(Program *p) {
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *callee = target_at(op, j);
                 if (!callee->typed_text_take_arguments) continue;
-                if (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op)) {
+                if (!outcome_text_argument_edge(op) || op->pins || op->resource || inline_call(op)) {
                     callee->compact_visit |= TAKE_BLOCKED;
                     continue;
                 }
@@ -16491,7 +16504,7 @@ static void select_outcome_text_takes(Program *p) {
         i->compact_visit = 0;
         if (!i->retained) continue;
         for (Instruction *op = i->first; op; op = op->next) {
-            if (!direct_argument_edge(op) || !op->callee->typed_text_take_arguments) continue;
+            if (!outcome_text_argument_edge(op) || !op->callee->typed_text_take_arguments) continue;
             if (!i->outcome_call_owned_text_slots)
                 i->outcome_call_owned_text_slots = allocate((size_t)i->slots * sizeof(bool));
             for (uint64_t bits = op->callee->typed_text_take_arguments; bits; bits &= bits-1)

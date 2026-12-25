@@ -310,6 +310,7 @@ test "all" {
     show(7)
 }
 """)
+        self.assertIn(b"show: algebraic result void", self.command("lower", "--require-algebraic-result", "--inference-all").stdout)
         self.assertEqual(self.command("test").stdout, b"1\nx7\nPASS all\n")
         report = self.command("cover").stdout
         self.assertEqual(report.count(b"main.q:7:10 show(int) check ok 2 exercised"), 2)

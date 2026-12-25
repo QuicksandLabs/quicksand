@@ -118,6 +118,10 @@ static inline size_t native_outcome_tail_bytes(unsigned slots) {
     return word_tail_bytes(slots) + 16;
 }
 
+static inline size_t native_owned_text_tail_bytes(unsigned slots, unsigned owners) {
+    return native_outcome_tail_bytes(slots + owners);
+}
+
 enum {
     UNKNOWN, VOID, BOOL, I8, U8, I16, U16, I32, U32, I64, U64,
     F32, F64, ASCII, UTF8, STR, NEVER, UNION_SLOT,

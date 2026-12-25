@@ -201,6 +201,73 @@ static void word_tail_limits(void) {
     shutdown_heap(&s);
 }
 
+/* Compiler-shaped exchange entries: the scalar words never double as
+ * owning cells. An unsuccessful next frame leaves both staged strings
+ * for the wrapper's fixed typed destructor. */
+static int native_text_tail_frames(State *s, uint64_t *dst, const uint64_t *args,
+                                   uint64_t *exchange, unsigned char *payload,
+                                   const NativeDiagnosticTarget *diagnostics) {
+    (void)payload;
+    (void)diagnostics;
+    unsigned char **owners = (unsigned char **)(exchange + 3);
+    assert(!owners[0] && !owners[1]);
+    Frame *root = s->frame;
+    size_t base = s->stack;
+    assert(base == 128 + native_owned_text_tail_bytes(4, 2));
+    for (unsigned j = 0; j < 100; ++j) {
+        Frame from;
+        assert(!rt_reserve_default(s, 320, &from));
+        assert(!rt_unique_clone_native_text(s, owners, (const unsigned char *)"one", 3));
+        assert(!rt_unique_clone_native_text(s, owners + 1, (const unsigned char *)"two", 3));
+        exchange[0] = j;
+        exchange[1] = (uintptr_t)owners;
+        exchange[2] = (uintptr_t)(owners + 1);
+        assert(!rt_word_tail_leave(s, NULL, 0));
+        assert(s->frame == root && s->stack == base);
+        Frame to;
+        if (args[0] && j == 99) {
+            assert(rt_reserve_default(s, 321, &to) == PANIC);
+            return PANIC;
+        }
+        assert(!rt_reserve_default(s, 320, &to));
+        unsigned char *first = NULL, *second = NULL;
+        rt_move_unique_whole_text(&first, (unsigned char **)(uintptr_t)exchange[1]);
+        rt_move_unique_whole_text(&second, (unsigned char **)(uintptr_t)exchange[2]);
+        assert(!owners[0] && !owners[1] && exchange[0] == j);
+        assert(!memcmp(whole_text_chars(first), "one", 3));
+        assert(!memcmp(whole_text_chars(second), "two", 3));
+        rt_drop_unique_whole_text(&first);
+        rt_drop_unique_whole_text(&second);
+        assert(!rt_leave_empty(s) && !s->heap && s->stack == base);
+    }
+    *dst = 99;
+    return OK;
+}
+
+static void native_text_tail_limits(void) {
+    State s = {.limit = MAX_HEAP};
+    Frame root;
+    uint64_t args[] = {0}, result = 0;
+    unsigned layout = 4 | (2u << 16);
+    assert(!rt_reserve_default(&s, 128, &root));
+    root.stack_limit = 127 + native_owned_text_tail_bytes(4, 2);
+    assert(rt_native_text_outcome_tail_begin(&s, &result, args, native_text_tail_frames,
+                                             NULL, NULL, layout) == PANIC);
+    assert(s.problem == P_STACK && !s.heap && s.stack == 128);
+    rt_catch(&s, NULL);
+    root.stack_limit = 128 + native_owned_text_tail_bytes(4, 2) + 320;
+    assert(!rt_native_text_outcome_tail_begin(&s, &result, args, native_text_tail_frames,
+                                              NULL, NULL, layout));
+    assert(result == 99 && !s.heap && s.stack == 128);
+    args[0] = 1;
+    assert(rt_native_text_outcome_tail_begin(&s, &result, args, native_text_tail_frames,
+                                             NULL, NULL, layout) == PANIC);
+    assert(s.problem == P_STACK && !s.heap && s.stack == 128 && s.frame == &root);
+    rt_catch(&s, NULL);
+    assert(!rt_leave_empty(&s) && !s.stack && !s.heap && !s.frame);
+    shutdown_heap(&s);
+}
+
 static void tail_limits(void) {
     State s = {.limit = MAX_HEAP};
     Frame root;
@@ -5333,6 +5400,7 @@ int main(void) {
     receiver_arguments();
     tail_limits();
     word_tail_limits();
+    native_text_tail_limits();
     State s = {.limit = MAX_HEAP};
     size_classes(&s);
     regions(&s);

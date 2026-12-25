@@ -786,6 +786,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->results = instance->results;
     body->tail_loop = instance->tail_loop;
     body->tail_slots = instance->tail_slots;
+    body->tail_text_cells = instance->tail_text_cells;
     body->typed_arguments = instance->typed_arguments;
     body->typed_plain_packet = instance->typed_plain_packet;
     body->typed_register_result = instance->typed_register_result;

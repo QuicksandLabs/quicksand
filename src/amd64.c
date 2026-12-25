@@ -762,8 +762,28 @@ static void tail_call(Encoder *e, Instruction *op) {
         if (!op->callee->typed_plain_packet || op->callee->typed_register_arguments ||
             op->callee->typed_register_result) fatal("mixed native tail packet");
         for (unsigned j = 0; j < count; ++j) {
-            load_scalar(e, AX, op->a + (int)j);
-            frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange_offset(i));
+            int source = op->a + (int)j;
+            if (typed_text_take_argument(op->callee, (int)j)) {
+                uint64_t mask = i->tail_text_cells;
+                if (j >= 64 || !(mask & (UINT64_C(1) << j)) ||
+                    !e->function->storage[source].unique_owner ||
+                    e->function->storage[source].text_home != TEXT_HOME_OWNED)
+                    fatal("unproved native text tail exchange source");
+                unsigned field = (unsigned)__builtin_popcountll(mask & ((UINT64_C(1) << j) - 1));
+                unsigned offset = (unsigned)typed_argument_offset((size_t)i->tail_slots - 1 + field);
+                whole_text_pointer(e, AX, source);
+                frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange_offset(i));
+                encode(e, 0x48, 0x89);
+                address_bytes(e, CX, AX, offset);
+                load_constant(e, AX, 0);
+                store_scalar(e, source, AX);
+                frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange_offset(i));
+                encode(e, 0x48, 0x8d);
+                address_bytes(e, CX, AX, offset);
+            } else {
+                load_scalar(e, AX, source);
+                frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange_offset(i));
+            }
             encode(e, 0x48, 0x89);
             address_bytes(e, CX, AX, (unsigned)typed_argument_offset(j));
         }
@@ -5589,9 +5609,9 @@ static void function(Encoder *e, Instance *i) {
             // The original R8/R9 payload destinations remain in their
             // native ABI registers; the seventh C argument is capacity.
             byte(e, 0x68);
-            word(e, i->tail_slots);
+            word(e, i->tail_slots | ((unsigned)__builtin_popcountll(i->tail_text_cells) << 16));
             encode(e, 0x48, 0x8d, 0x0d, 10, 0, 0, 0, 0xe8);
-            runtime_reference(e, rt_native_outcome_tail_begin);
+            runtime_reference(e, i->tail_text_cells ? rt_native_text_outcome_tail_begin : rt_native_outcome_tail_begin);
             encode(e, 0x48, 0x83, 0xc4, 8, 0xc3);
         } else {
             encode(e, 0x41, 0xb8);

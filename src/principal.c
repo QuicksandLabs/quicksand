@@ -342,6 +342,8 @@ static bool closed_summary_arguments(Program *p, Function *f, const Type *args, 
     return true;
 }
 
+static unsigned declared_reasons(const Function *f);
+
 static TypeTermId instantiate_closed_summary(Inference *s, Function *f, Token *site) {
     const PrincipalSummary *summary = f->principal_summary;
     TypeTermId args[MAX_ARGS];
@@ -349,6 +351,8 @@ static TypeTermId instantiate_closed_summary(Inference *s, Function *f, Token *s
         args[j] = type_atom(s->solver, f->params[j].type, site);
     EffectRowId effects = type_effect_row(s->solver, site);
     type_effect_restore(s->solver, effects, summary->effects, summary->open, summary->arrivals);
+    if (f->result || f->outcomes || (f->scheme && f->scheme->result))
+        type_signature_outcomes(s->solver, effects, declared_reasons(f), f->outcome_row, site);
     for (size_t j = 0; j < summary->payload_count; ++j)
         type_payload_add(s->solver, effects, summary->payloads[j].family,
                          type_atom(s->solver, summary->payloads[j].payload, site), site);
@@ -5111,8 +5115,6 @@ static bool supported_principal_rule(const TypeRule *rule) {
     return true;
 }
 
-static unsigned declared_reasons(const Function *f);
-
 /* A declared signature bounds what its implementations fail with, but not
  * what they leave to their caller's scheduler. */
 static void contract_reasons(Inference *s, EffectRowId effects, const Function *f, Token *site) {
@@ -5121,8 +5123,7 @@ static void contract_reasons(Inference *s, EffectRowId effects, const Function *
                    !(~reasons & ERROR_MASK) || !(~reasons & PANIC_MASK);
     type_effect_open(s->solver, effects, reasons | (records ? TYPED_FAILURES : 0));
     if (s->program->contexts) type_tasks_open(s->solver, effects);
-    type_reason_limit(s->solver, effects, reasons, site);
-    type_payload_limit(s->solver, effects, f->outcome_row);
+    type_signature_outcomes(s->solver, effects, reasons, f->outcome_row, site);
 }
 
 static void principal_method_bound(Inference *s, unsigned receiver, const TypeRule *rule,
@@ -5510,8 +5511,7 @@ static unsigned infer_function_bound(Inference *s, Function *f, const PrincipalS
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
     if (f->result || f->outcomes || (f->scheme && f->scheme->result)) {
-        type_reason_limit(s->solver, scope.effects, declared_reasons(f), f->name);
-        type_payload_limit(s->solver, scope.effects, f->outcome_row);
+        type_signature_outcomes(s->solver, scope.effects, declared_reasons(f), f->outcome_row, f->name);
     }
     // Resource ceilings are checked after specialization and final frame/heap
     // analysis. They contribute conditional outcomes, not unconditional ones;

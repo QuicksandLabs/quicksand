@@ -86,3 +86,27 @@ int rt_native_outcome_tail_begin(State *s, uint64_t *dst, const uint64_t *args,
     s->stack -= bytes;
     return status;
 }
+
+// The compiler fixes a homogeneous array of whole-text owner cells after
+// the raw argument words. A tail entry moves each cell after frame reserve;
+// a failed reserve leaves its cell for this single exchange destructor.
+// No per-value ownership discriminator or retain is used.
+int rt_native_text_outcome_tail_begin(State *s, uint64_t *dst, const uint64_t *args,
+                                     NativeOutcomeTailEntry fn, unsigned char *payload,
+                                     const NativeDiagnosticTarget *diagnostics, unsigned layout) {
+    unsigned slots = layout & 65535u, count = layout >> 16;
+    if (!slots || !count || count > 64 || slots > MAX_STACK / sizeof(uint64_t) - count)
+        return failure(s, P_STACK);
+    size_t capacity = typed_argument_bytes((size_t)slots - 1 + count);
+    size_t bytes = native_owned_text_tail_bytes(slots, count);
+    int status = rt_stack_probe(s, bytes);
+    if (status) return status;
+    s->stack += bytes;
+    uint64_t *exchange = __builtin_alloca(capacity);
+    unsigned char **owners = (unsigned char **)(exchange + slots - 1);
+    for (unsigned j = 0; j < count; ++j) owners[j] = NULL;
+    status = fn(s, dst, args, exchange, payload, diagnostics);
+    for (unsigned j = 0; j < count; ++j) rt_drop_unique_whole_text(owners + j);
+    s->stack -= bytes;
+    return status;
+}

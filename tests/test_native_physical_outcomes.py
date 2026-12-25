@@ -414,3 +414,65 @@ match check(name,1) {
         self.assertNotIn(b"\nrt_copy:", listing)
         self.assertNotIn(b"\nrt_move_whole_text:", listing)
         self.identical_builds()
+
+    def test_sibling_tail_transfers_two_private_text_arguments(self):
+        source = """struct Bad { str a; str b; int n }
+noinline int err(Bad | OutOfMemory) panic last(int n, str a, str b) stack(64) {
+    if n > 0 { return err(Bad(a,b,n)) }
+    return n
+}
+noinline int err(Bad | OutOfMemory) panic relay(int n) {
+    become last(n, f"a{n}", f"b{n}")
+}
+int err panic run() heap(32768) {
+    total=0
+    for n in 0..2000 {
+        match relay(n) {
+            ok(v) => total+=v
+            err(Bad b) => total+=b.a.len()+b.b.len()
+            err(_) => total+=100
+            panic(_) => total+=1
+        }
+    }
+    return total
+}
+print(run())
+"""
+        for code, expected in ((source, b"2001\n"), (source.replace(" stack(64)", ""), b"17786\n")):
+            self.source(code)
+            for target in ("v1", "v3"):
+                self.assertEqual(self.command("run", "--target=" + target).stdout, expected)
+            listing = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(b"\nrt_native_text_outcome_tail_begin:", listing)
+            self.assertNotIn(b"\nrt_tail_leave:", listing)
+            self.assertNotIn(b"\nrt_copy:", listing)
+            self.assertNotIn(b"\nrt_move_whole_text:", listing)
+            self.identical_builds()
+
+    def test_scalar_typed_tail_preserves_pinned_argument_values(self):
+        source = """struct Bad { int n; str msg }
+noinline int err(Bad | OutOfMemory) last(int n, int total) {
+    if n > 3 { err(Bad(n, f"tail {total}")) }
+    return total
+}
+noinline int err(Bad | OutOfMemory) panic run(int n) {
+    arg0 int a = n + 1
+    arg4 int b = n + 2
+    arg5 int c = n + 3
+    saved0 int d = n + 4
+    saved1 int e = n + 5
+    saved2 int f = n + 6
+    saved3 int g = n + 7
+    saved4 int h = n + 8
+    temp0 int i = n + 9
+    temp1 int j = n + 10
+    ebp int k = n + 11
+    become last(n, a+b+c+d+e+f+g+h+i+j+k)
+}
+n=read_int(stdin)
+match run(n) { ok(v)=>print(v) err(Bad b)=>print(b.n,b.msg) err(e)=>print(e) panic(p)=>print(p) }
+"""
+        self.source(source)
+        self.outputs({2: "88\n", 7: "7 tail 143\n"})
+        self.assertIn(b"\nrt_native_outcome_tail_begin:", self.command("build", "--asm").stdout)
+        self.identical_builds()

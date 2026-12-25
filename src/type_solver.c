@@ -53,7 +53,7 @@ typedef struct {
     TypedEffect *typed;
     PrincipalReasons reasons;
     unsigned mask, allowed, allowed_reasons;
-    bool open;
+    bool open, signature_bound;
 } EffectRow;
 
 typedef struct TypeDefault {
@@ -757,6 +757,14 @@ void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *
     s->rows[row].reason_limit = site;
 }
 
+void type_signature_outcomes(TypeSolver *s, EffectRowId row, unsigned allowed,
+                             OutcomeRow payloads, Token *site) {
+    type_reason_limit(s, row, allowed, site);
+    type_payload_limit(s, row, payloads);
+    s->rows[row].signature_bound = true;
+}
+
+
 unsigned type_reasons(const TypeSolver *s, EffectRowId row) {
     return s->rows[row].reasons.known;
 }
@@ -948,9 +956,35 @@ static void propagate_effect_rows(TypeSolver *s) {
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
             bool grew = (from->mask & ~into->mask) || (from->open && !into->open);
-            for (const TypeOutcomeTerm *item = type_payloads(s, id); item; item = item->next)
-                grew |= forward_payload(s, into, flow, *item);
-            grew |= forward_text(into, flow, from->reasons);
+            PrincipalReasons reasons = from->reasons;
+            if (from->signature_bound) {
+                // An unresolved implementation effect is bounded by its
+                // declared immediate outcome row. Preserve the open
+                // effect tail and postponed task failures; only narrow
+                // the unknown *immediate* alternatives.
+                bool records = (reasons.hidden & TYPED_FAILURES) != 0;
+                reasons.hidden &= from->allowed_reasons;
+                bool errors_open = (from->allowed_reasons & ERROR_MASK) == ERROR_MASK;
+                bool panics_open = (from->allowed_reasons & PANIC_MASK) == PANIC_MASK;
+                if (records && (errors_open || panics_open)) reasons.hidden |= TYPED_FAILURES;
+                if (records && from->typed)
+                    for (size_t j = 0; j < from->typed->allowed.count; ++j) {
+                        OutcomeAlternative item = from->typed->allowed.items[j];
+                        if (!item.payload || (item.family == ERROR ? errors_open : panics_open)) continue;
+                        TypeOutcomeTerm possible = {.family = item.family,
+                            .payload = type_atom(s, item.payload, from->reason_limit),
+                            .arrival.deferred = true, .site = from->reason_limit};
+                        grew |= forward_payload(s, into, flow, possible);
+                    }
+            }
+            for (const TypeOutcomeTerm *item = type_payloads(s, id); item; item = item->next) {
+                TypeOutcomeTerm outgoing = *item;
+                if (from->signature_bound &&
+                    (from->allowed_reasons & family_mask(item->family)) != family_mask(item->family))
+                    outgoing.arrival.hidden = 0;
+                grew |= forward_payload(s, into, flow, outgoing);
+            }
+            grew |= forward_text(into, flow, reasons);
             into->mask |= from->mask;
             into->open |= from->open;
             if (!grew || pending[flow->into]) continue;

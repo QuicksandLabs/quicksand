@@ -1229,6 +1229,7 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->tail_slots, sizeof(i->tail_slots));
     if (i->tail_outcomes) {
         hash_string(&h, "native-sibling-outcome-packet");
+        if (i->tail_text_cells) hash_bytes(&h, &i->tail_text_cells, sizeof(i->tail_text_cells));
         for (size_t j = 0; j < i->tail_outcomes->count; ++j) {
             OutcomeAlternative item = i->tail_outcomes->items[j];
             hash_bytes(&h, &item.family, sizeof(item.family));

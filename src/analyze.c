@@ -82,6 +82,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->stack_args = NULL;
     instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
     instance->tail_slots = 0;
+    instance->tail_text_cells = 0;
     instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_text_unique_result = instance->typed_list_result = instance->typed_list_unique_result = instance->typed_list_borrowed_result = instance->typed_piece_result = instance->compact_raw_known = instance->compact_raw_safe = instance->accounted_calls = instance->static_stack = instance->typed_register_result = instance->typed_register_span_result = instance->task_word_packet = instance->task_reason_values = instance->task_reason_owned = instance->thread_word_packet = false;
     instance->native_frame_register_result = false;
     instance->parallel_word_packet = instance->parallel_output_packet = false;
@@ -557,6 +558,8 @@ static void prepare_typed_tail_rows(Program *p) {
     unsigned *ordinals = allocate(count * sizeof(*ordinals));
     OutcomeRow *rows = allocate(count * sizeof(*rows));
     bool *member = allocate(count * sizeof(*member));
+    uint64_t *text_cells = allocate(count * sizeof(*text_cells));
+    unsigned *capacity = allocate(count * sizeof(*capacity));
     for (Instance *i = p->instances; i; i = i->next) {
         if (n >= count) fatal("invalid native tail component inventory");
         ordinals[n] = i->ordinal;
@@ -572,7 +575,11 @@ static void prepare_typed_tail_rows(Program *p) {
             }
     for (Instance *i = p->instances; i; i = i->next) {
         if (!member[i->ordinal]) continue;
-        OutcomeRow *row = rows + tail_root(parents, i->ordinal);
+        unsigned root = tail_root(parents, i->ordinal);
+        OutcomeRow *row = rows + root;
+        if ((unsigned)i->arguments + 1 > capacity[root]) capacity[root] = (unsigned)i->arguments + 1;
+        for (int j = 0; j < i->function->count && j < 64; ++j)
+            if (string(i->args[j]) && !text_view_type(i->args[j])) text_cells[root] |= UINT64_C(1) << j;
         OutcomeRow local = i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
         for (size_t j = 0; j < local.count; ++j) {
             OutcomeAlternative item = local.items[j];
@@ -587,18 +594,31 @@ static void prepare_typed_tail_rows(Program *p) {
         }
     }
     for (Instance *i = p->instances; i; i = i->next) {
-        OutcomeRow *row = rows + tail_root(parents, i->ordinal);
+        unsigned root = tail_root(parents, i->ordinal);
+        OutcomeRow *row = rows + root;
         if (member[i->ordinal] && row->count) {
             bool supported = i->arguments == i->function->count && i->results == 1 &&
                 (i->result == VOID || i->result == NEVER || integer(unit_storage(i->result)) ||
                  floating(i->result) || unqualified(i->result) == BOOL) &&
-                !i->resources && !i->pointers && !i->pin_slots && !i->external_variant &&
+                !i->pointers && (!text_cells[root] || !i->pin_slots) && !i->external_variant &&
                 !i->exported && !i->entry_dispatch;
+            // Worker handles from an earlier scope can still appear in
+            // the lexical inventory. Flow proves that each is consumed
+            // before a normal tail edge; no custom destroyer crosses
+            // the exchange. Scalar packets use reserved AX/CX scratch,
+            // so source-level pins cannot be clobbered while packing.
+            for (Resource *r = i->resources; r; r = r->next)
+                supported &= r->record->task || r->record->worker;
             for (int j = 0; j < i->function->count; ++j)
                 supported &= integer(unit_storage(i->args[j])) || floating(i->args[j]) ||
-                             unqualified(i->args[j]) == BOOL;
-            if (!supported) unsupported(i->function->name, "native typed sibling tail requires a scalar call packet");
+                             unqualified(i->args[j]) == BOOL ||
+                             (j < 64 && string(i->args[j]) && !text_view_type(i->args[j]) &&
+                              !i->function->params[j].shape);
+            if (!supported) unsupported(i->function->name, "native typed sibling tail requires native scalar or private text arguments");
             i->tail_outcomes = row;
+            i->tail_text_cells = text_cells[root];
+            if (i->tail_text_cells && i->tail_slots && i->tail_slots < capacity[root])
+                i->tail_slots = (uint16_t)capacity[root];
         }
         i->ordinal = ordinals[i->ordinal];
     }

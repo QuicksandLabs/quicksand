@@ -234,6 +234,185 @@ sim "scope" (runs=30, sched=Sim(threads=5)) {
 
 
 
+    def test_untyped_workers_do_not_link_the_typed_entry_points(self):
+        source = """#import <thread>
+noinline int err work(int n) {
+    if n > 5 { return err("large") }
+    return n
+}
+t = thread.start(work, 3)
+print(thread.join(t))
+"""
+        self.source(source)
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_thread_start_words:", listing)
+        self.assertNotIn(b"rt_thread_start_native_outcome", listing)
+        self.assertNotIn(b"rt_thread_join_native_outcome", listing)
+        self.source(source.replace("noinline", "struct Bad { int n }\nnoinline").replace('err("large")', "err(Bad(n))"))
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_thread_start_native_outcome_words:", listing)
+        self.assertIn(b"\nrt_thread_join_native_outcome_words:", listing)
+        self.assertNotIn(b"\nrt_thread_start:", listing)
+
+    def test_scalar_tasks_with_typed_failures_travel_in_packed_words(self):
+        source = """#from <sched> import Scheduler
+struct Bad { int code; str why }
+struct Halt { int at }
+noinline work(int n, long scale) {
+    if n == 3 { return err(Bad(n, f"three {scale * n}")) }
+    if n == 7 { panic(Halt(n)) }
+    return scale + n
+}
+noinline half(double x) {
+    if x > 8.0 { return err(Bad(9, "large")) }
+    return x / 2.0
+}
+noinline halt(int n) {
+    if n == 1 { panic(Halt(n)) }
+    return n > 0
+}
+%s
+run(int n) {
+    apply (sched=Scheduler(threads=%d)) {
+        a = spawn work(n, 5000000000)
+        b = spawn work(n + 1, -9)
+        c = spawn half((double) n)
+        d = spawn halt(n)
+        x = await a
+        y = await b
+        return f"{x} {y} {await c} {await d}"
+    }
+}
+for n in 0..9 {
+    match run(n) {
+        ok(v) => print(v)
+        err(Bad b) => print("bad", b.code, b.why)
+        panic(Halt h) => print("halt", h.at)
+        err(e) => print(e)
+        panic(p) => print(p)
+    }
+}
+"""
+        output = b"""5000000000 -8 0.0 false
+halt 1
+bad 3 three -27
+bad 3 three 15000000000
+5000000004 -4 2.0 true
+5000000005 -3 2.5 true
+halt 7
+halt 7
+5000000008 0 4.0 true
+bad 9 large
+"""
+        for workers in (1, 3):
+            with self.subTest(workers=workers):
+                self.source(source % ("", workers))
+                self.assertEqual(self.command("run").stdout, output)
+                listing = self.command("build", "--asm").stdout
+                self.assertIn(b"\nrt_task_spawn_native_outcome_raw:", listing)
+                self.assertIn(b"\nrt_task_await_native_outcome_raw:", listing)
+                self.assertNotIn(b"\nrt_task_spawn_outcomes:", listing)
+                self.assertNotIn(b"\nrt_task_await_outcome:", listing)
+        # Text does not fit a word, and its task shares the scheduler.
+        self.source(source.replace("await d}", "await d} {await t}").replace("        x = await a\n", """        t = spawn label(n)
+        x = await a
+""") % ("""noinline label(int n) {
+    if n == 5 { return err(Bad(n, "label")) }
+    return f"<{n}>"
+}""", 3))
+        lines = [line + b" <%d>" % n if b"." in line else line for n, line in enumerate(output.split(b"\n"))]
+        self.assertEqual(self.command("run").stdout, b"\n".join(lines).replace(b"5000000005 -3 2.5 true <5>", b"bad 5 label"))
+        listing = self.command("build", "--asm").stdout
+        for name in (b"spawn_native_owned_text_outcome_raw", b"spawn_native_outcome_raw", b"await_native_outcome_raw"):
+            self.assertIn(b"\nrt_task_%s:" % name, listing)
+        self.assertNotIn(b"\nrt_task_spawn_outcomes:", listing)
+        self.assertNotIn(b"\nrt_task_await_outcome:", listing)
+        # Only a failure that owns text needs room for text, and a heap to carry it to another worker.
+        self.source("""#from <sched> import Scheduler
+struct Flat { int code; long at }
+struct Text { int code; str why }
+noinline flat(int n) {
+    if n == 1 { return err(Flat(n, 7)) }
+    if n == 2 { return err("static") }
+    return n
+}
+noinline owned(int n) {
+    if n == 1 { return err(Text(n, f"text {n}")) }
+    return n
+}
+noinline mixed(int n) {
+    if n == 1 { return err(Flat(n, 8)) }
+    if n == 2 { return err(f"reason {n}") }
+    return n
+}
+apply (sched=Scheduler(threads=3)) {
+    for n in 0..2 {
+        a = spawn flat(n)
+        b = spawn owned(n)
+        c = spawn mixed(n)
+        match await a {
+            ok(v) => print(v)
+            err(Flat f) => print("flat", f.code, f.at)
+            err(e) => print(e)
+        }
+        match await b {
+            ok(v) => print(v)
+            err(Text x) => print("text", x.code, x.why)
+            err(e) => print(e)
+        }
+        match await c {
+            ok(v) => print(v)
+            err(Flat f) => print("flat", f.code, f.at)
+            err(e) => print(e)
+        }
+    }
+}
+""")
+        self.assertEqual(self.command("run").stdout,
+                         b"0\n0\n0\nflat 1 7\ntext 1 text 1\nflat 1 8\nstatic\n2\nreason 2\n")
+        listing = self.command("build", "--asm").stdout
+        # Every worker uses one word for its argument, one for its
+        # success result, and its own typed diagnostic layout descriptor.
+        self.assertEqual(re.findall(rb"mov r8d, (0x[0-9a-f]+)\n[^\n]*lea r9, [^\n]+\n[^\n]*call [^\n]*<rt_task_spawn_native_outcome_raw>", listing),
+                         [b"0xc0010001"] * 3)
+        self.assertNotIn(b"\nrt_task_spawn_outcomes:", listing)
+        # A function that ends in a tail call keeps its handles in full slots.
+        self.source("""#from <sched> import Scheduler
+struct Bad { int code; str why }
+noinline work(int n, long scale) {
+    if n == 3 { return err(Bad(n, f"three {scale * n}")) }
+    return scale + n
+}
+noinline last(long total, str text) {
+    if total > 13 { return err(Bad((int) total, text)) }
+    return total
+}
+noinline sum(int n) {
+    total = (long) 0
+    apply (sched=Scheduler(threads=2)) {
+        a = spawn work(n, 1)
+        b = spawn work(n + 1, 2)
+        total += await a + await b
+    }
+    become last(total, f"after {n}")
+}
+for n in 0..6 {
+    match sum(n) {
+        ok(v) => print(v)
+        err(Bad b) => print("bad", b.code, b.why)
+        err(e) => print(e)
+        panic(p) => print(p)
+    }
+}
+""")
+        self.assertEqual(self.command("run").stdout,
+                         b"4\n6\nbad 3 three 6\nbad 3 three 3\n12\nbad 14 after 5\nbad 16 after 6\n")
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_task_spawn_native_outcome_raw:", listing)
+        self.assertIn(b"\nrt_native_text_outcome_tail_begin:", listing)
+        self.assertNotIn(b"\nrt_tail_leave:", listing)
+        self.identical_builds()
+
     def test_cached_callers_follow_a_worker_whose_payload_changes(self):
         source = """#import <thread>
 struct Bad { %s }

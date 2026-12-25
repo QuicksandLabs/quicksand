@@ -201,7 +201,7 @@ static void measure(Program *program, Instance **queue) {
             size_t cost = combine(frames, node.children > node.extra ? node.children : node.extra);
             if (peak < cost) peak = cost;
         }
-        size_t bound = head->tail_slots ? combine(head->typed_plain_packet ? (head->tail_outcomes ? native_outcome_tail_bytes(head->tail_slots) : word_tail_bytes(head->tail_slots)) :
+        size_t bound = head->tail_slots ? combine(head->typed_plain_packet ? (head->tail_outcomes ? native_owned_text_tail_bytes(head->tail_slots, (unsigned)__builtin_popcountll(head->tail_text_cells)) : word_tail_bytes(head->tail_slots)) :
                                                    tail_bytes(head->tail_slots), peak) : peak;
         for (Instance *i = head; i; i = following(chains, i)) {
             if (head->tail_slots && i->typed_plain_packet != head->typed_plain_packet)

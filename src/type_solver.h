@@ -267,6 +267,7 @@ const TypeOutcomeTerm *type_payloads(const TypeSolver *s, EffectRowId row);
 unsigned type_payload_families(const TypeSolver *s, EffectRowId row);
 
 void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
+void type_signature_outcomes(TypeSolver *s, EffectRowId row, unsigned allowed, OutcomeRow payloads, Token *site);
 unsigned type_reasons(const TypeSolver *s, EffectRowId row);
 void type_reason_defer(TypeSolver *s, EffectRowId row, unsigned reasons);
 unsigned type_deferred_reasons(const TypeSolver *s, EffectRowId row);
