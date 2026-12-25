@@ -237,7 +237,7 @@ static void packet_reads(RFunction *f, Instruction *op) {
     packet_read(f, op->b);
     packet_read(f, op->c);
     if (op->op == VIEW && op->b) packet_read(f, op->b + 1);
-    if (op->op == SET || op->op == POINTER_SET) packet_read(f, op->dst);
+    if (op->op == SET || op->op == POINTER_SET || op->op == REVERSE) packet_read(f, op->dst);
 }
 
 static void observe(Risc *e, RFunction *f, Instruction *op) {
@@ -364,6 +364,13 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (op->target) e->recover = f->calls = f->handlers = true;
         return;
     }
+    case REVERSE:
+        if (!f->slots[op->dst].array_count || f->slots[f->slots[op->dst].array_root].array_indirect ||
+            op->a || op->b || op->c || op->contract || f->slots[op->dst].array_type!=instruction_type(op->imm) ||
+            (op->reasons & ~(1u<<E_MEMORY)))
+            r_unsupported(e,op->token,"this mutable fixed scalar reverse");
+        note(f,op->dst);
+        return;
     case SET:
         if (!f->slots[op->dst].array_count || f->slots[f->slots[op->dst].array_root].array_indirect || path_indices(op) ||
             f->slots[op->dst].array_type != instruction_type(op->imm))
@@ -621,9 +628,9 @@ static void prove_scalar_spans(Risc *e, RFunction *f) {
         RSpanLoan *loan = loans + target.array_root;
         if (!loan->first) continue;
         if (op->op == COPY && f->slots[op->a].array_root == target.array_root) continue;
-        // SET and array construction/copy are the only accepted writes
-        // to inline scalar arrays in this backend.
-        if (op->op != COPY && op->op != SET && op->op != ARRAY_STORAGE)
+        // Payload writes, including reversing an array, invalidate a
+        // live borrowed range unless the interval proof says otherwise.
+        if (op->op != COPY && op->op != SET && op->op != ARRAY_STORAGE && op->op != REVERSE)
             r_unsupported(e, op->token, "this scalar slice owner mutation");
         text_loan_owner_event(loan->first, loan->last, pc, false, &loan->write, &loan->end, &loan->blocked);
     }

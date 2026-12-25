@@ -428,6 +428,8 @@ const char *native_decision(Program *p, Instruction *op) {
                 return format("%zu-byte direct fixed-array stack payload, no descriptor",
                               (size_t)(op->imm >> 32) * element_bytes(element(stack_type(op))));
             return NULL;
+        case REVERSE:
+            return "direct fixed-array scalar reverse, no owner header or allocation";
         case REDUCE:
             return (instruction_type(op->imm) & LIST) ? "direct fixed-array integer reduction" : NULL;
         case POINTER_VIEW:

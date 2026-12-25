@@ -7761,7 +7761,7 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
  * establishes whether the semantic snapshot may borrow its source. An
  * intervening source write, source final drop or any slice write means
  * the snapshot must own its bytes from the point of formation. */
-static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid, unsigned budget, bool nested_allowed, bool scalar_pins) {
+static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, const bool *borrowed, bool *valid, unsigned budget, bool nested_allowed, bool scalar_pins) {
     bool any = false;
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->op == VIEW && scalar_list_type(instruction_type(op->imm)) &&
@@ -7786,8 +7786,18 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
             (op->op == LABEL && (expand_loop(op->target) || op->target->hoist))) { *valid = false; return NULL; }
         if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm)) || !roots[op->a]) continue;
         int src = text_origin_root(groups, op->a), dst = text_origin_root(groups, op->dst);
+        // A branch can select spans from different caller-owned
+        // arguments. All anchors survive the call and the typed argument
+        // graph forbids writes/escapes, so no owner selector is needed.
+        bool caller_join=borrowed && borrowed[dst] && borrowed[src] && plans[dst].view &&
+                         borrowed[plans[dst].source] && !op->native_slice_result && !op->native_slice_argument_copy;
+        // Every formation of a required independent snapshot owns its
+        // bytes, regardless of which source the control-flow arm reads.
+        bool owning_join=plans[dst].view && plans[dst].required_copy &&
+                         (op->native_slice_result || op->native_slice_argument_copy);
         if (op->dst <= fn->arguments || (!nested_allowed && roots[op->dst]) ||
-            (!nested_allowed && src == dst) || (plans[dst].view && plans[dst].source != src)) {
+            (!nested_allowed && src == dst) || (plans[dst].view && plans[dst].source != src &&
+                                               !caller_join && !owning_join)) {
             *valid = false; return NULL;
         }
         nested |= roots[op->dst];
@@ -7830,7 +7840,8 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
             // single owning layout across every generation and backedge.
             // Materialize the selected range before replacing the old
             // owner; no retained subview or runtime discriminator.
-            if (source == j) { anchors[j] = j; continue; }
+            if (source == j || plan->copy) { anchors[j] = j; continue; }
+            if (borrowed && borrowed[j]) { anchors[j]=j; continue; }
             if (plans[source].view && !anchors[source]) {
                 *valid = false;
                 return NULL;
@@ -8162,7 +8173,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
                 !op->native_slice_result && !op->native_slice_argument_copy && !borrowed_list_view(fn,op)) return false;
     }
     bool valid = true;
-    CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget, slices_only, scalar_pins);
+    CellSlice *slices = plan_cell_slices(fn, groups, borrowed, &valid, budget, slices_only, scalar_pins);
     if (!valid) return false;
     if (borrowed && slices)
         for (int j=1;j<fn->slots;++j)
@@ -8227,7 +8238,11 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         if ((op->pins && !scalar_pins) || op->resource || path_indices(op)) return false;
         if (slices && op->op == VIEW && dst && a && !b && !c) {
             int root = text_origin_root(groups, op->dst);
-            if (!slices[root].view || slices[root].source != text_origin_root(groups, op->a)) return false;
+            int source=text_origin_root(groups,op->a);
+            bool owning_join=slices[root].required_copy && slices[root].copy &&
+                             (op->native_slice_result || op->native_slice_argument_copy);
+            if (!slices[root].view || (slices[root].source != source && !owning_join &&
+                !(borrowed && borrowed[root] && borrowed[source] && !slices[root].copy))) return false;
             groups[root].defined = true;
             continue;
         }
@@ -8308,7 +8323,11 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         for (Instruction *op = fn->first; op; op = op->next)
             if (op->op == VIEW && scalar_list_type(instruction_type(op->imm))) {
                 CellSlice *plan = &slices[text_origin_root(groups, op->dst)];
-                if (plan->view && plan->source == text_origin_root(groups, op->a))
+                int root=text_origin_root(groups,op->dst),source=text_origin_root(groups,op->a);
+                bool owning_join=plan->required_copy && plan->copy &&
+                                 (op->native_slice_result || op->native_slice_argument_copy);
+                if (plan->view && (plan->source==source || owning_join ||
+                    (borrowed && borrowed[root] && borrowed[source] && !plan->copy)))
                     op->slice_plan = plan->copy ? SLICE_COPY : SLICE_BORROW;
             }
     if (alias_drops) apply_text_owner_drops(fn,alias_drops,operations,false);

@@ -81,6 +81,49 @@ print(work(7))
                 self.assertEqual(self.build(target,"-j4")[0],image)
                 self.expect(target,expected)
 
+    def test_fixed_scalar_reverse_across_targets(self):
+        self.source("""
+noinline calc(int n) {
+    int a[9]=[n,n+1,n+2,n+3,n+4,n+5,n+6,n+7,n+8]
+    uint8 b[10]=[1,2,3,4,5,6,7,8,9,10]
+    uint16 c[5]=[1,2,3,4,5]
+    double d[3]=[1.25,2.5,3.75]
+    int64 one[1]=[(int64)n]
+    a.reverse()
+    b.reverse()
+    c.reverse()
+    d.reverse()
+    one.reverse()
+    print(a[0],a[4],a[-1],b[0],b[-1],c[0],c[-1],d[0],d[-1],one[0])
+}
+calc(3)
+""")
+        expected=b"11 7 3 10 1 5 1 3.75 1.25 3\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image,_=self.build(target,"--asm","--no-cache","-j1")
+                self.assertEqual(self.build(target,"-j4")[0],image)
+                self.expect(target,expected)
+                self.assertEqual(self.command("lower","--target="+target).stdout.count(
+                                 b"direct fixed-array scalar reverse, no owner header or allocation"),5)
+        # A mutation cannot silently change a previously formed snapshot.
+        # The native RISC slice subset still rejects required independent
+        # snapshots until it supports their owning allocation.
+        self.source("""
+work() {
+    int a[4]=[1,2,3,4]
+    saved=a[:]
+    a.reverse()
+    print(saved[0],a[0])
+}
+work()
+""")
+        self.assertEqual(self.command("run").stdout,b"1 4\n")
+        for target in TARGETS:
+            self.assertIn(b"a scalar slice requiring an independent snapshot",
+                          self.command("build","--target="+target,status=1).stderr)
+
     def test_fixed_scalar_array_iteration_and_checked_reductions(self):
         self.source("""
 noinline measure(int n,int x) {

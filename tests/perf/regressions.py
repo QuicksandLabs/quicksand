@@ -1881,6 +1881,21 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-multiorigin-borrowed-range": Case(f"""
+noinline tail(list(int) a,list(int) b,bool flag) {{
+    window=a[:]
+    if flag {{ window=b[:] }}
+    return window[1:]
+}}
+a=[i for i in 1..64]
+b=[i+64 for i in 1..64]
+int64 total=0
+for i in 1..{loops} {{
+    saved=tail(a,b,i%2==0)
+    total+=(int64)saved[0]+saved[-1]+saved.len()
+}}
+print(total)
+""", f"{129*loops+128*(loops//2)}\n".encode()),
         "native-fixed-scalar-sort": Case(f"""
 noinline scan(int n) {{
     int values[9]=[n+4,n-1,n,n+3,n-2,n,n+10,n+2,n-3]

@@ -4311,6 +4311,47 @@ run(int n) {
 run(3)
 """)
         self.assertEqual(self.command("run").stdout,b"[4, 5] [14, 15] [3, 77, 5] [13, 99, 15]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline tail, typed argument frame ABI, packed list arguments, packed list result",report)
+        self.assertEqual(report.count(b"16-byte statically selected borrowed scalar snapshot"),2)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+
+    def test_native_independent_return_ranges_from_different_sources(self):
+        self.source("""
+noinline choose(list(int) a,list(int) b,bool first) {
+    if first { return a[1:] }
+    return b[:2]
+}
+noinline local(int n,bool first) {
+    a=[n,n+1,n+2,n+3]
+    b=[n+10,n+11,n+12]
+    if first { return a[1:] }
+    return b[:2]
+}
+run(int n) {
+    a=[n,n+1,n+2,n+3]
+    b=[n+10,n+11,n+12]
+    x=choose(a,b,true)
+    y=choose(a,b,false)
+    a[1]=77
+    b[0]=99
+    x[0]=88
+    print(x,y,a,b,local(n,true),local(n,false))
+}
+run(3)
+""")
+        self.assertEqual(self.command("run").stdout,b"[88, 5, 6] [13, 14] [3, 77, 5, 6] [99, 14, 15] [4, 5, 6] [13, 14]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline choose, typed argument frame ABI, packed list arguments, packed list result",report)
+        self.assertIn(b"noinline local, typed argument frame ABI, packed list result",report)
+        self.assertEqual(report.count(b"16-byte statically selected independent scalar snapshot"),4)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
 
     def test_native_returned_scalar_range_abi_rejection_reselects_arguments(self):
         source="""

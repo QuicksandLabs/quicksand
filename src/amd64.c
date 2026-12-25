@@ -16,6 +16,7 @@
 #include "native_machine.h"
 #include "native_ops.h"
 #include "fixed_span_inline.h"
+#include "direct_array_layout.h"
 #include "native_pins.h"
 #include "native_placement.h"
 #include "native_target.h"
@@ -1014,12 +1015,14 @@ static void fixed_scalar_reverse(Encoder *e, Instruction *op) {
     const Instruction *origin=e->function->storage[op->dst].fixed_origin;
     unsigned width=element_bytes(element(instruction_type(op->imm)));
     uint32_t count=(uint32_t)(origin->imm>>32);
-    if (count<2) return;
+    DirectArrayReverse plan;
+    if (!direct_array_reverse(count,width,&plan)) fatal("invalid fixed scalar reverse payload");
+    if (!plan.pairs) return;
     unsigned load=width==1?0x8a:0x8b, store=width==1?0x88:0x89;
     frame_access(e,0x8d,SI,origin->scratch);
     if (small_fixed_span_count(e->function,op->dst)) {
-        for (uint32_t j=0;j<count/2;++j) {
-            unsigned first=j*width,last=(count-1-j)*width;
+        for (uint32_t j=0;j<plan.pairs;++j) {
+            unsigned first=j*width,last=(unsigned)plan.last_offset-first;
             small_span_operand(e,width,load,AX,first);
             small_span_operand(e,width,load,DX,last);
             small_span_operand(e,width,store,DX,first);
@@ -1027,7 +1030,7 @@ static void fixed_scalar_reverse(Encoder *e, Instruction *op) {
         }
         return;
     }
-    frame_access(e,0x8d,DI,origin->scratch+(count-1)*width);
+    frame_access(e,0x8d,DI,origin->scratch+(unsigned)plan.last_offset);
     Label *loop=allocate(sizeof(Label));
     mark(e,loop);
     scalar_span_operand(e,SI,width,load,AX,0);

@@ -27,6 +27,17 @@ static inline bool direct_array_words(size_t count, size_t width, size_t *words)
     return true;
 }
 
+/* Both native reverse emitters use this exact pair count and byte
+ * endpoint. The prior frame check sets an upper bound on the payload. */
+typedef struct { size_t pairs, last_offset; } DirectArrayReverse;
+
+static inline bool direct_array_reverse(size_t count,size_t width,DirectArrayReverse *plan) {
+    size_t bytes;
+    if (!direct_array_bytes(count,width,&bytes)) return false;
+    *plan=(DirectArrayReverse){count/2,(count-1)*width};
+    return true;
+}
+
 /* Compile-time packing plan for a little-endian by-value argument word.
  * Only payload bytes are read, never the rounded stack padding. */
 static inline unsigned direct_array_argument_bytes(size_t bytes, unsigned part) {

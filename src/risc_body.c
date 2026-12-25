@@ -3,6 +3,7 @@
 #include "native_ops.h"
 #include "listing.h"
 #include "heap_layout.h"
+#include "direct_array_layout.h"
 
 static void literal(Risc *e, RFunction *f, Instruction *op) {
     size_t width = op->op == TEXT16 ? 2 : 1;
@@ -206,6 +207,38 @@ static void fixed_array_storage(Risc *e, RFunction *f, Instruction *op) {
         return;
     default: fatal("invalid fixed array storage");
     }
+}
+
+static void fixed_array_reverse(Risc *e,RFunction *f,Instruction *op) {
+    RSlot array=f->slots[op->dst];
+    unsigned width=element_bytes(element(array.array_type));
+    uint32_t count=array.array_count;
+    DirectArrayReverse plan;
+    if (!direct_array_reverse(count,width,&plan)) fatal("invalid native fixed reverse payload");
+    if (!plan.pairs) return;
+    r_move(e,RR_T0,r_read(e,f,op->dst,0,RR_T0));
+    if (count<=8) {
+        for (unsigned j=0;j<plan.pairs;++j) {
+            unsigned first=j*width,last=(unsigned)plan.last_offset-first;
+            r_memory(e,true,width,RR_T1,RR_T0,first);
+            r_memory(e,true,width,RR_T2,RR_T0,last);
+            r_memory(e,false,width,RR_T2,RR_T0,first);
+            r_memory(e,false,width,RR_T1,RR_T0,last);
+        }
+        return;
+    }
+    r_step(e,RR_T1,RR_T0,(int)plan.last_offset);
+    r_load(e,RR_T2,plan.pairs);
+    Label *loop=r_label();
+    r_bind(e,loop);
+    r_memory(e,true,width,RR_T3,RR_T0,0);
+    r_memory(e,true,width,RR_T4,RR_T1,0);
+    r_memory(e,false,width,RR_T4,RR_T0,0);
+    r_memory(e,false,width,RR_T3,RR_T1,0);
+    r_step(e,RR_T0,RR_T0,(int)width);
+    r_step(e,RR_T1,RR_T1,-(int)width);
+    r_step(e,RR_T2,RR_T2,-1);
+    r_branch(e,RC_NE,RR_T2,RR_ZERO,loop);
 }
 
 static void fixed_array_position(Risc *e, RFunction *f, Instruction *op,
@@ -583,6 +616,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case TEXT: case TEXT16: literal(e, f, op); break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
+    case REVERSE: fixed_array_reverse(e,f,op); break;
     case CLONE: case COPY:
         if (op->dst == op->a) return;
         if (f->slots[op->dst].array_count) {

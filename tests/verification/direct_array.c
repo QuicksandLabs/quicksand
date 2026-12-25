@@ -33,6 +33,10 @@ int main(void) {
     size_t words = initial;
     bool accepted = direct_array_bytes(count, width, &bytes);
     assert(direct_array_words(count, width, &words) == accepted);
+    DirectArrayReverse reverse={initial,initial};
+    assert(direct_array_reverse(count,width,&reverse)==accepted);
+    if (accepted) assert(reverse.pairs==count/2 && reverse.last_offset==(count-1)*width);
+    else assert(reverse.pairs==initial && reverse.last_offset==initial);
     assert(accepted == (count > 0 && count <= MAX_STACK / width));
     if (!accepted) assert(words == initial);
     else {
@@ -49,8 +53,8 @@ int main(void) {
         // the other. With the known payload extent, each visited pair is
         // disjoint and contained, and the unsigned pointer comparison
         // continues exactly for the remaining pairs (odd or even).
-        if (index < count/2) {
-            size_t first=index*width, last=(count-1-index)*width;
+        if (index < reverse.pairs) {
+            size_t first=index*width, last=reverse.last_offset-first;
             assert(first+width<=last && last+width<=payload);
             assert(last>=width);
             assert((first+width<last-width)==(index+1<count/2));
@@ -93,6 +97,9 @@ int main(void) {
         size_t words = initial;
         assert(!direct_array_words(count, width, &words));
         assert(words == initial);
+        DirectArrayReverse reverse={initial,initial};
+        assert(!direct_array_reverse(count,width,&reverse));
+        assert(reverse.pairs==initial && reverse.last_offset==initial);
     }
 #endif
     return 0;
