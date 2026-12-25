@@ -66,6 +66,32 @@ int64 total=0
 for i in 1..n { total+=measure(values,i) }
 print(total)
 """, f"{loops*(loops+1)//2+35*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-mixed-rest-borrowed-owner": Case("""
+noinline trim(int ...xs) { return xs[1:] }
+noinline iteration(int i) {
+    a=[i,i+1,i+2,i+3]
+    b=trim(0,...a,i+4)
+    return b.sum()+a[0]
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=iteration(i) }
+print(total)
+""", f"{3*loops*(loops+1)+10*loops}\n".encode(), f"{loops}\n".encode()),
+        "native-mixed-rest-snapshot-result": Case("""
+noinline trim(int ...xs) { return xs[1:] }
+noinline iteration(int i) {
+    a=[i,i+1,i+2,i+3]
+    v=a[1:3]
+    a[1]=i+10
+    b=trim(0,...v,i+4)
+    return b.sum()+a[1]
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=iteration(i) }
+print(total)
+""", f"{2*loops*(loops+1)+17*loops}\n".encode(), f"{loops}\n".encode()),
         "native-prefixed-rest-borrowed-result": Case("""
 noinline trim(int lo,int hi,int ...xs) { return xs[lo:hi] }
 noinline iteration(int i) { return trim(1,3,i,i+1,i+2,i+3).sum()+trim(0,0).len() }

@@ -3895,7 +3895,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             layout_root(ranges, op->dst);
             for (unsigned j = 0; j < stack_count(op->imm); ++j) {
                 int slot=op->a+(int)j;
-                if (j<64 && (op->spreads & (UINT64_C(1)<<j)) && ranges[slot].list_borrowed) {
+                if (j<64 && (op->spreads & (UINT64_C(1)<<j)) &&
+                    (ranges[slot].list_borrowed || ranges[slot].text_group)) {
                     mark_list_width(&ranges[slot],width);
                     layout_root(ranges,slot);
                     ++pairs;
@@ -4142,7 +4143,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
                 scalar_list(instruction_type(op->imm))) {
                 for (unsigned j=0;j<stack_count(op->imm) && j<64;++j) {
                     int slot=op->a+(int)j;
-                    if ((op->spreads & (UINT64_C(1)<<j)) && ranges[slot].list_borrowed)
+                    if ((op->spreads & (UINT64_C(1)<<j)) && ranges[slot].text_group)
                         link_dependency(parents,layout_root(ranges,op->dst),layout_root(ranges,slot));
                 }
                 continue;
@@ -9078,6 +9079,9 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         if ((op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT) &&
             a && loans[op->a].alias) loans[op->a].blocked = true;
         packed_loan_use(loans, op->a, pc);
+        if (op->op == STACK_ARGS && fn->storage[op->dst].borrowed_list && op->spreads)
+            for (unsigned j = 0; j < stack_count(op->imm) && j < 64; ++j)
+                if (op->spreads & (UINT64_C(1) << j)) packed_loan_use(loans, op->a + (int)j, pc);
         if ((direct_argument_edge(op) && op->callee->typed_arguments) ||
             (native_format_words(op) && fn->storage[op->dst].text_home ==
                 (op->imm>>16?TEXT_HOME_STATIC:TEXT_HOME_OWNED)))
@@ -9206,6 +9210,15 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
         bool extension = packed_extension(op) && dst &&
             (a || fn->storage[op->a].borrowed_list || fn->storage[op->a].fixed_array);
         if ((read && !dst) || mutation || extension) continue;
+        if (op->op == STACK_ARGS && plain && fn->storage[op->dst].borrowed_list && !op->contract) {
+            // A native rest pack copies each spread's cells into its
+            // own frame extent. It never retains or moves the source.
+            for (unsigned j = 0; j < stack_count(op->imm); ++j)
+                if (local_packed_owner(fn->storage[op->a + (int)j]) &&
+                    (j >= 64 || !(op->spreads & (UINT64_C(1) << j))))
+                    groups[op->a + (int)j].blocked = true;
+            continue;
+        }
         if (direct_argument_edge(op) && op->callee->typed_arguments) {
             if (product_result_call(op)) {
                 for (int j = 0; j < op->callee->results; ++j) {
@@ -12927,16 +12940,19 @@ static bool rest_borrow_home(const Storage *layout, int slot) {
            layout[slot].packed && !layout[slot].slice_home;
 }
 
-static bool generated_rest_clone(Instance *i, Instruction *pack, Instruction *call) {
+static Instruction *generated_rest_clone(Instance *i, Instruction *pack, Instruction *call) {
     Instruction *clone = pack->next;
+    while (clone && clone->op == DROP && clone->dst != pack->dst &&
+           !clone->target && !clone->reasons && !clone->pins && !clone->resource)
+        clone = clone->next;
     if (!(pack->imm & PACK_OWNED) || !clone || clone->op != CLONE ||
         clone->a != pack->dst || clone->dst != pack->dst || clone->imm != stack_type(pack) ||
         clone->b || clone->c || clone->pins || clone->resource || clone->inactive ||
-        clone->reasons != (1u << E_MEMORY) || clone->token != pack->token) return false;
+        clone->reasons != (1u << E_MEMORY) || clone->token != pack->token) return NULL;
     for (StackUse *use = i->stack_args; use; use = use->next)
         if (use->pack == pack && use->call == call && clone->target == use->target &&
-            clone->handled == use->handled) return true;
-    return false;
+            clone->handled == use->handled) return clone;
+    return NULL;
 }
 
 static int rest_borrow_argument(Instruction *call) {
@@ -12994,7 +13010,7 @@ static Instruction *local_rest_borrow(Instance *i, Instruction *call) {
                 if ((op->imm & PACK_OWNED) && !generated_rest_clone(i, op, call)) return NULL;
                 producer = pc;
                 pack = op;
-            } else if (producer && input == 3 && op == pack->next && generated_rest_clone(i, pack, call)) {
+            } else if (producer && input == 3 && op == generated_rest_clone(i, pack, call)) {
                 // The escape pass promoted this exact temporary before
                 // the interprocedural result lifetime was available.
                 continue;
@@ -13021,6 +13037,83 @@ static Instruction *local_rest_borrow(Instance *i, Instruction *call) {
     return pack;
 }
 
+/* A scalar span needed only to assemble a mixed rest packet may borrow
+ * a local owner until that copy. Prove exactly one range formation,
+ * its alias chain, and no consuming or escaping use of that range.
+ * The ordinary snapshot CFG proof supplies the source lifetime check. */
+static Instruction *local_rest_spread_view(Instance *i, Instruction *pack, int slot, size_t *budget, unsigned *mode) {
+    if (slot <= i->arguments || slot >= i->slots) return NULL;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+    int root = text_origin_root(groups, slot);
+    for (int j = 1; j <= i->arguments; ++j)
+        if (text_origin_root(groups, j) == root) return NULL;
+    Instruction *view = NULL;
+    size_t formation = 0, copied = 0, pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
+        if (op->op == LABEL) op->target->position = pc;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        bool dst = take_group_range(groups, i->slots, root, op->dst, instruction_output_slots(op));
+        bool a = take_group_range(groups, i->slots, root, op->a, instruction_input_slots(op));
+        bool b = take_group_range(groups, i->slots, root, op->b, op->op == VIEW ? 2 :
+                                  op->b && vector_op(op) ? vector_slots(op, 2) : 1);
+        bool c = take_group_range(groups, i->slots, root, op->c, path_indices(op) ? (int)path_indices(op) :
+                                  op->c && vector_op(op) ? vector_slots(op, 3) : 1);
+        if (!dst && !a && !b && !c) continue;
+        if (b || c || op->pins || op->resource || op->inactive || copied) return NULL;
+        if (op == pack) {
+            if (dst || !a || !view) return NULL;
+            for (unsigned j = 0; j < stack_count(op->imm); ++j)
+                if (text_origin_root(groups, op->a + (int)j) == root &&
+                    (j >= 64 || !(op->spreads & (UINT64_C(1) << j)))) return NULL;
+            copied = pc;
+        } else if (op->op == VIEW && dst && !a && !view && !op->slice_plan &&
+                   !op->contract && !op->native_slice_result && !op->native_slice_argument_copy &&
+                   !(op->reasons & (1u << E_MEMORY)) && scalar_list_type(instruction_type(op->imm)) && op->a > i->arguments) {
+            view = op;
+            formation = pc;
+        } else if (!view || !a || !dst || !cell_source_copy(op) || op->target || op->reasons) return NULL;
+    }
+    if (!view || !copied) return NULL;
+    int source = text_origin_root(groups, view->a);
+    bool conflict = false;
+    pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL && !rest_result_edge_safe(formation, copied, pc, op->target->position))
+            return NULL;
+        if (pc > formation && pc < copied) {
+            if (op->op == INVOKE || op->op == POINTER_SET || op->op == TASK_SPAWN || op->op == THREAD_START)
+                return NULL;
+            int mutated = packed_mutation_list(op);
+            if (op->op == APPEND || op->op == SET || op->op == EXTEND) mutated = op->dst;
+            bool write = mutated && take_group_range(groups, i->slots, source, mutated, 1);
+            bool drop = op->op == DROP && take_group_range(groups, i->slots, source, op->dst, 1);
+            bool dst = take_group_range(groups, i->slots, source, op->dst, instruction_output_slots(op));
+            bool a = take_group_range(groups, i->slots, source, op->a, instruction_input_slots(op));
+            bool b = take_group_range(groups, i->slots, source, op->b, op->op == VIEW ? 2 :
+                                      op->op == DB_WRITE ? (int)op->imm :
+                                      op->b && vector_op(op) ? vector_slots(op, 2) : 1);
+            bool c = take_group_range(groups, i->slots, source, op->c, path_indices(op) ? (int)path_indices(op) :
+                                      op->c && vector_op(op) ? vector_slots(op, 3) : 1);
+            // An actual write or destruction requires the independent
+            // list snapshot. A read does not. Unknown rebinding or
+            // indirect source uses remain outside this late proof.
+            if (write || drop) conflict = true;
+            else if (dst || b || c || (a && !list_read_operation(op, op->a))) return NULL;
+        }
+    }
+    bool copy = snapshot_cfg_copy(i, groups, root, source, view, NULL, budget);
+    // Do not allocate merely because a bounded analysis ran out of
+    // proof budget: require the observed source lifetime conflict.
+    if (copy != conflict) return NULL;
+    *mode = copy ? SLICE_COPY : SLICE_BORROW;
+    return view;
+}
+
 void select_native_rest_borrow_results(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
         p->has_tasks || p->threaded || p->contexts || p->cpu_regions) return;
@@ -13030,6 +13123,11 @@ void select_native_rest_borrow_results(Program *p) {
         Instruction *pack, *clone, original_pack, original_clone;
         Instance *caller;
     } RestPromotion;
+    typedef struct RestSpreadView {
+        struct RestSpreadView *next;
+        Instruction *view;
+        Instance *caller, *callee;
+    } RestSpreadView;
     bool any = false;
     for (Instance *i = p->instances; i; i = i->next) {
         uint64_t rest = rest_borrow_result_signature(p, i);
@@ -13046,6 +13144,7 @@ void select_native_rest_borrow_results(Program *p) {
     if (!any) return;
     for (unsigned pass = 0; pass < 8; ++pass) {
         RestPromotion *promotions = NULL;
+        RestSpreadView *views = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (i->typed_list_borrowed_result) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
@@ -13065,10 +13164,23 @@ void select_native_rest_borrow_results(Program *p) {
             // of an exactly identified stack packet. Preserve the
             // original instructions until every direct result edge is
             // proved. A rejected component restores them unchanged.
+            RestSpreadView *earlier = views;
+            size_t spread_budget = (size_t)p->proof_budget * 16;
             for (Instruction *op = i->first; op; op = op->next) {
                 if (!rest_borrow_edge(op)) continue;
                 Instruction *pack = local_rest_borrow(i, op);
-                if (!pack || (!(pack->imm & PACK_OWNED) && !native_empty_rest(pack))) continue;
+                if (!pack) continue;
+                for (unsigned j = 0; j < stack_count(pack->imm) && j < 64; ++j) {
+                    if (!(pack->spreads & (UINT64_C(1) << j))) continue;
+                    unsigned mode = SLICE_LEGACY;
+                    Instruction *view = local_rest_spread_view(i, pack, pack->a + (int)j, &spread_budget, &mode);
+                    if (!view) continue;
+                    RestSpreadView *plan = allocate(sizeof(*plan));
+                    *plan = (RestSpreadView){.next = views, .view = view, .caller = i, .callee = op->callee};
+                    views = plan;
+                    view->slice_plan = mode;
+                }
+                if (!(pack->imm & PACK_OWNED) && !native_empty_rest(pack)) continue;
                 RestPromotion *plan = allocate(sizeof(*plan));
                 *plan = (RestPromotion){.next = promotions, .pack = pack,
                                        .original_pack = *pack, .caller = i};
@@ -13082,7 +13194,8 @@ void select_native_rest_borrow_results(Program *p) {
                     pack->imm = instruction_type(pack->imm);
                     pack->scratch = 0;
                 } else {
-                    plan->clone = pack->next;
+                    plan->clone = generated_rest_clone(i, pack, op);
+                    if (!plan->clone) fatal("unproved rest escape promotion");
                     plan->original_clone = *plan->clone;
                     pack->imm &= ~((uint64_t)PACK_OWNED);
                     plan->clone->op = COPY;
@@ -13092,6 +13205,10 @@ void select_native_rest_borrow_results(Program *p) {
                 }
             }
             Storage *layout = unique_list_result_layout(i);
+            for (RestSpreadView *plan = views; plan != earlier; plan = plan->next)
+                if (!(plan->view->slice_plan == SLICE_COPY ? unique_list_result_home(layout, plan->view->dst) :
+                      rest_borrow_home(layout, plan->view->dst)) || !unique_list_result_home(layout, plan->view->a))
+                    plan->callee->compact_visit |= REST_BLOCKED;
             if (i->typed_list_borrowed_result) {
                 if (!rest_borrow_home(layout, 1 + (int)__builtin_ctzll(i->typed_list_arguments))) i->compact_visit |= REST_BLOCKED;
                 for (Instruction *op = i->first; op; op = op->next)
@@ -13116,6 +13233,13 @@ void select_native_rest_borrow_results(Program *p) {
             i->typed_list_arguments = 0;
             changed = true;
         }
+        for (RestSpreadView *plan = views; plan; plan = plan->next) {
+            if (changed) plan->view->slice_plan = SLICE_LEGACY;
+            else if (plan->view->slice_plan == SLICE_COPY) {
+                plan->view->reasons |= 1u << E_MEMORY;
+                plan->caller->reason_mask |= plan->view->reasons & ~plan->view->handled;
+            }
+        }
         for (RestPromotion *plan = promotions; plan; plan = plan->next) {
             if (changed) {
                 *plan->pack = plan->original_pack;
@@ -13123,7 +13247,10 @@ void select_native_rest_borrow_results(Program *p) {
             } else if (plan->clone) {
                 // The self-copy was only a dry-layout stand-in. The
                 // actual native packet has no promotion or destruction.
-                plan->pack->next = plan->clone->next;
+                Instruction **link = &plan->pack->next;
+                while (*link && *link != plan->clone) link = &(*link)->next;
+                if (!*link) fatal("missing rest escape promotion");
+                *link = plan->clone->next;
                 unsigned kept = 0;
                 for (Instruction *op = plan->caller->first; op; op = op->next)
                     kept |= op->reasons & ~op->handled;

@@ -665,3 +665,80 @@ work()
 """)
         self.assertEqual(self.command("run").stdout,b"[1, 2] [1, 2]\n[1, 2] [2, 3]\n[1, 2] [3, 4]\n")
         self.assertNotIn(b"native caller-borrowed list result",self.command("lower").stdout)
+
+    def test_mixed_rest_result_copies_native_local_owner_and_borrowed_subrange(self):
+        for source,plan in (
+            ("""
+noinline trim(int ...xs) { return xs[1:] }
+a=[10,20,30]
+print(trim(5,...a,40),a)
+""",""),
+            ("""
+noinline trim(int ...xs) { return xs[1:] }
+a=[10,20,30]
+print(trim(5,...a[:3],40),a)
+""","16-byte statically selected borrowed scalar snapshot"),
+        ):
+            for target in ("v1","v3"):
+                self.source(source)
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run",*flags).stdout,b"[10, 20, 30, 40] [10, 20, 30]\n")
+                report=self.command("lower",*flags).stdout
+                self.assertIn(b"native pointer/count pack",report)
+                self.assertIn(b"native caller-borrowed list result",report)
+                if plan: self.assertIn(plan.encode(),report)
+                listing=self.command("build","--asm","--no-cache",*flags).stdout
+                for helper in (b"<rt_stack_args>",b"<rt_view_words>",b"<rt_clone>",b"<rt_copy_packed>",
+                               b"<rt_new_packed>",b"<rt_push_packed>",b"<rt_drop_packed>",b"<rt_enter>",b"<rt_result>"):
+                    self.assertNotIn(helper,listing)
+
+    def test_mixed_rest_result_is_independent_of_later_spread_source_mutation(self):
+        self.source("""
+noinline trim(int ...xs) { return xs[1:] }
+a=[10,20,30,40]
+b=trim(5,...a[1:3],50)
+a[1]=99
+print(a,b)
+""")
+        self.assertEqual(self.command("run").stdout,b"[10, 99, 30, 40] [20, 30, 50]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"16-byte statically selected borrowed scalar snapshot",report)
+        self.assertIn(b"native caller-borrowed list result",report)
+
+    def test_mixed_rest_result_keeps_old_slice_when_source_changed_before_pack(self):
+        source="""
+noinline trim(int ...xs) { return xs[1:] }
+noinline work() heap(48, static) {
+    a=[10,20,30,40]
+    v=a[1:3]
+    a[1]=99
+    b=trim(5,...v,50)
+    return a[1]+b.sum()
+}
+print(work())
+"""
+        self.output(source,"199\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"16-byte statically selected independent scalar snapshot",report)
+        self.assertIn(b"native caller-borrowed list result",report)
+        self.assertIn(b"heap: at most 48 bytes",self.command("bounds").stdout)
+        self.reject(source.replace("heap(48, static)","heap(47, static)"),
+                    "heap bound of 48 bytes in 'work' exceeds heap(47, static)")
+
+    def test_mixed_rest_snapshot_moves_dead_source_without_extra_heap(self):
+        source="""
+noinline trim(int ...xs) { return xs[1:] }
+noinline work() heap(32, static) {
+    a=[10,20,30,40]
+    b=trim(5,...a[1:3],50)
+    return b.sum()
+}
+print(work())
+"""
+        self.output(source,"100\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"move dead scalar owner into independent range, no allocation",report)
+        self.assertIn(b"native caller-borrowed list result",report)
+        self.assertIn(b"heap: at most 32 bytes",self.command("bounds").stdout)
+        self.reject(source.replace("heap(32, static)","heap(31, static)"),
+                    "heap bound of 32 bytes in 'work' exceeds heap(31, static)")
