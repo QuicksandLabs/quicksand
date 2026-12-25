@@ -104,6 +104,13 @@ static void add_outcome_alternative(OutcomeRow *row, OutcomeAlternative item) {
     *row = (OutcomeRow){items, row->count + 1};
 }
 
+static bool matches_outcome_pattern(OutcomeRow patterns, OutcomeAlternative item) {
+    for (size_t j = 0; j < patterns.count; ++j)
+        if (patterns.items[j].family == item.family &&
+            outcome_matches(patterns.items[j].payload, item.payload)) return true;
+    return false;
+}
+
 static bool note_instance_outcome(Program *program, Instance *instance, Token *site, OutcomeAlternative item,
                                   unsigned base_handled, OutcomeRow typed_handled) {
     if (item.payload < 256 || !native_outcome_payload_supported(item.payload) ||
@@ -112,7 +119,7 @@ static bool note_instance_outcome(Program *program, Instance *instance, Token *s
     add_outcome_alternative(&instance->outcome_active, item);
     uint16_t tag;
     unsigned mask = family_mask(item.family);
-    bool handled = (base_handled & mask) == mask || outcome_row_tag(typed_handled, item, &tag);
+    bool handled = (base_handled & mask) == mask || matches_outcome_pattern(typed_handled, item);
     if (handled) return true;
     Function *f = instance->function;
     if (outcome_row_family_count(f->outcome_row, item.family) &&
@@ -262,6 +269,9 @@ void propagate_native_outcomes(Program *program, const unsigned *cleanup_reasons
                         OutcomeAlternative item = row.items[k];
                         if (!item.payload || (cleanup && item.family != PANIC) || ((op->op == THREAD_JOIN || op->op == GROUP_EXIT) && item.family == PANIC)) continue;
                         uint16_t prior_tag;
+                        if (use && matches_outcome_pattern(use->parent_patterns, item) &&
+                            !outcome_row_tag(use->parent_cases, item, &prior_tag))
+                            unsupported(use->binding, "a new subtype reaches a previously specialized outcome match");
                         if (use && (use->untyped & item.family) &&
                             !outcome_row_tag(use->before_untyped, item, &prior_tag))
                             unsupported(use->binding, "an untyped family binding over typed outcome alternatives; name the payload type");
@@ -1171,10 +1181,21 @@ static unsigned match_worker_codes(Instance *i, Instance **stack, unsigned depth
     return codes;
 }
 
+/* An abortive operation's intermediate handler consumes only NONE.
+ * Errors and panics relay unchanged to the enclosing match. Follow that
+ * explicit two-instruction relay, never a general nested catch dispatch. */
+static bool match_dispatch_reaches(Label *from, Label *dispatch) {
+    for (unsigned depth = 0; from && depth < MAX_DEPTH; ++depth) {
+        if (from == dispatch) return true;
+        from = from->failure_relay;
+    }
+    return false;
+}
+
 static OutcomeRow match_reaching(Instruction *first, Label *dispatch, unsigned family) {
     OutcomeRow reached = {0};
     for (Instruction *op = first; op; op = op->next) {
-        if (op->target != dispatch || op->inactive) continue;
+        if (op->inactive || !match_dispatch_reaches(op->target, dispatch)) continue;
         if (op->op == FAIL && typed_outcome_payload(op) && typed_outcome_family(op) == family)
             add_outcome_alternative(&reached, (OutcomeAlternative){.payload = typed_outcome_payload(op), .family = family});
         if (!deferred_outcome_edge(op) || (joins_workers(op) && family == PANIC)) continue;
@@ -1206,6 +1227,10 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         Label *target_label = ordered[index++] = label();
         if (arm->mode == OTHERWISE) wildcard = true;
         if (arm->type >= 256) {
+            for (Node *before = n->b; before != arm; before = before->next)
+                if (before->type >= 256 && before->mode == arm->mode && outcome_matches(before->type, arm->type))
+                    error(arm->token, "unreachable outcome pattern, '%s' already matches '%s'",
+                          type_string(before->type), type_string(arm->type));
             if (!native_outcome_payload_supported(arm->type) ||
                 (s->program->arch != ARCH_AMD64 && !risc_outcome_payload_supported(arm->type)))
                 unsupported(arm->token, "native matching of nonplain typed outcome payloads");
@@ -1225,13 +1250,18 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     Ref subject = expression(s, n->a, UNKNOWN);
     Instruction *first = previous ? previous->next : s->instance->first;
     Node *case_arms = n->b;
+    Type *binding_types = NULL;
     size_t bind_count = 0;
     for (Node *arm = n->b; arm; arm = arm->next)
-        if (!arm->type && arm->name && !is(arm->name, "_") &&
-            (arm->mode == ERROR || arm->mode == PANIC)) ++bind_count;
+        if (arm->type >= 256 || (!arm->type && arm->name && !is(arm->name, "_") &&
+            (arm->mode == ERROR || arm->mode == PANIC))) ++bind_count;
     if (bind_count && s->program->has_typed_failures) {
         Node **tail = &case_arms;
-        Label **cases = allocate((count + 64 * bind_count) * sizeof(*cases));
+        if (bind_count > 512 || count + 64 * bind_count > 32768)
+            error(n->token, "typed outcome match is too large");
+        size_t capacity = count + 64 * bind_count;
+        Label **cases = allocate(capacity * sizeof(*cases));
+        binding_types = allocate(capacity * sizeof(*binding_types));
         size_t case_count = 0;
         index = 0;
         unsigned named_reasons = 0;
@@ -1242,6 +1272,43 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
             bool binding = !arm->type && arm->name && !is(arm->name, "_") &&
                            (arm->mode == ERROR || arm->mode == PANIC);
             bool general = true;
+            if (arm->type >= 256) {
+                unsigned family = (unsigned)arm->mode;
+                OutcomeRow reached = match_reaching(first, s->handler, family);
+                OutcomeRow covered_types = {0};
+                OutcomeAlternative pattern = {.payload = arm->type, .family = family};
+                add_outcome_alternative(&covered_types, pattern);
+                size_t added = 0;
+                for (size_t j = 0; j < reached.count; ++j) {
+                    OutcomeAlternative item = reached.items[j];
+                    if (item.payload == arm->type || !outcome_matches(arm->type, item.payload)) continue;
+                    bool earlier = false;
+                    for (Node *before = n->b; before != arm; before = before->next)
+                        if (before->type >= 256 && before->mode == arm->mode &&
+                            outcome_matches(before->type, item.payload)) earlier = true;
+                    if (earlier) continue;
+                    if (++added > 64) error(arm->token, "more than 64 subtypes reach this outcome pattern");
+                    Node *copy = allocate(sizeof(*copy));
+                    *copy = *arm;
+                    copy->type = item.payload;
+                    *tail = copy;
+                    tail = &copy->next;
+                    binding_types[case_count] = arm->type;
+                    cases[case_count++] = label();
+                    add_outcome_alternative(&covered_types, item);
+                    add_outcome_alternative(&s->instance->outcome_active, item);
+                }
+                // A later worker/effect row may not be mistaken for a
+                // physical alternative that this handler never emitted.
+                for (Instruction *op = first; op; op = op->next)
+                    if (deferred_outcome_use(s, op) && match_dispatch_reaches(op->target, s->handler)) {
+                        OutcomeUse *use = outcome_use(s, op);
+                        use->binding = arm->token;
+                        add_outcome_alternative(&use->parent_patterns, pattern);
+                        for (size_t j = 0; j < covered_types.count; ++j)
+                            add_outcome_alternative(&use->parent_cases, covered_types.items[j]);
+                    }
+            }
             if (binding) {
                 unsigned family = (unsigned)arm->mode;
                 OutcomeRow prior = {0};
@@ -1253,8 +1320,10 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                 unsigned released = 0;
                 for (size_t j = 0; j < reached.count; ++j) {
                     OutcomeAlternative item = reached.items[j];
-                    uint16_t tag;
-                    if (outcome_row_tag(prior, item, &tag)) continue;
+                    if (matches_outcome_pattern(prior, item)) {
+                        add_outcome_alternative(&prior, item);
+                        continue;
+                    }
                     if (++added > 64) error(arm->name, "more than 64 typed failures reach this binding; name the alternatives");
                     Node *copy = allocate(sizeof(*copy));
                     *copy = *arm;
@@ -1271,7 +1340,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                     Instance *stack[MAX_DEPTH];
                     size_t budget = 50000;
                     for (Instruction *op = first; op; op = op->next)
-                        if (op->target == s->handler && !op->inactive)
+                        if (!op->inactive && match_dispatch_reaches(op->target, s->handler))
                             reasons |= match_operation_codes(op, stack, 0, &budget);
                     general = (reasons & builtin) != 0;
                     if (!general && (!wildcard || family == PANIC)) {
@@ -1288,7 +1357,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                 // Late worker rows must not silently enter a differently typed
                 // handler. A later pass may rebuild the match if the row grows.
                 for (Instruction *op = first; op; op = op->next)
-                    if (deferred_outcome_use(s, op) && op->target == s->handler) {
+                    if (deferred_outcome_use(s, op) && match_dispatch_reaches(op->target, s->handler)) {
                         OutcomeUse *use = outcome_use(s, op);
                         use->base_handled &= ~released;
                         use->untyped |= family;
@@ -1321,6 +1390,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         if (physical_cases > 32768) error(n->token, "physical outcome match is too large; name fewer alternatives");
         physical = allocate(physical_cases * sizeof(*physical));
         Label **entries = allocate(physical_cases * sizeof(*entries));
+        Type *expanded_bindings = binding_types ? allocate(physical_cases * sizeof(*expanded_bindings)) : NULL;
         Node *expanded = NULL, **tail = &expanded;
         size_t source = 0, dest = 0;
         for (Node *arm = case_arms; arm; arm = arm->next, ++source) {
@@ -1332,12 +1402,14 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                 *tail = copy;
                 tail = &copy->next;
                 entries[dest] = variants ? label() : ordered[source];
+                if (expanded_bindings) expanded_bindings[dest] = binding_types[source];
                 physical[dest++] = variants ? (uint16_t)(j+1) : 0;
             }
         }
         *tail = NULL;
         case_arms = expanded;
         ordered = entries;
+        binding_types = expanded_bindings;
     }
     ReceiverWrite *writes = s->writes;
     if (!(handled & PANIC_MASK & ~covered)) s->writes = start;
@@ -1421,6 +1493,8 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                 Instruction *catch = emit(s, arm->token, CATCH, slot, 0, 0, ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
                 if (physical) catch->outcome_variant = physical[index-1];
                 payload = reference(slot, arm->type);
+                if (binding && binding_types && binding_types[index-1])
+                    payload = convert(s, arm->token, payload, binding_types[index-1], false);
             } else if (binding && arm->type && arm->type != E_CUSTOM && arm->type != P_CUSTOM) {
                 emit(s, arm->token, CATCH, 0, 0, 0, 0);
                 const char *name = reason_name((Reason)arm->type);

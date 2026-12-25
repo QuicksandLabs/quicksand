@@ -739,3 +739,31 @@ for n in 0..3 {
     match combine(n) { ok(v)=>print("ok",v) err(Bad b)=>print(b.code) panic(p)=>print(p) }
 }
 """, "ok 0\nok 7\n2\nok 3\n")
+
+    def test_native_parent_outcome_patterns(self):
+        self.output("""class Fault { int code }
+class Timeout extends Fault { int delay }
+class Refused extends Fault { double load }
+noinline int err(Fault | Timeout | Refused) serve(int n) {
+    if n == 1 { return err(Fault(4)) }
+    if n == 2 { return err(Timeout(5,60)) }
+    if n == 3 { return err(Refused(6,0.5)) }
+    return n
+}
+for n in 0..4 {
+    print(match serve(n) {ok(v)=>v err(Timeout e)=>e.delay err(Fault e)=>e.code*10})
+}
+""", '0\n40\n60\n60\n4\n')
+
+    def test_native_builtin_outcome_patterns(self):
+        self.output("""noinline int err(IntegerOverflow | InvalidInteger) panic(OutOfMemory | OutOfBounds) pick(int n) {
+    if n == 1 { err(IntegerOverflow()) }
+    if n == 2 { err(InvalidInteger()) }
+    if n == 3 { panic(OutOfMemory()) }
+    if n == 4 { panic(OutOfBounds()) }
+    return n
+}
+for n in 0..4 {
+    match pick(n) { ok(v)=>print(v) err(IntegerOverflow _) => print("err overflow") panic(OutOfMemory _) => print("panic memory") err(e)=>print(e) panic(p)=>print(p)}
+}
+""", '0\nerr overflow\nInvalidInteger\npanic memory\nOutOfBounds\n')

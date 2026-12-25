@@ -382,6 +382,8 @@ enum { CHECK_START, CHECK_OPTION, CHECK_BODY, CHECK_END, CHECK_HOLD };
 enum { BOTH_PATHS, ONLY_JUMP, ONLY_NEXT };
 
 struct Label {
+    /* Frontend-only: an abortive operation catches NONE and relays other outcomes. */
+    Label *failure_relay;
     size_t position;
     int block;
     bool bound : 1, detached : 1, resume : 1, counted : 1, interleave : 1, incoming : 1, hoist : 1, bounded_loop : 1;
@@ -407,7 +409,7 @@ enum { NESTED_EXTENSION_NONE, NESTED_EXTENSION_CELL };
 
 struct OutcomeUse {
     Instruction *op;
-    OutcomeRow handled, before_untyped;
+    OutcomeRow handled, before_untyped, parent_patterns, parent_cases;
     unsigned base_handled, untyped;
     Token *binding;
     OutcomeUse *next;
@@ -1224,6 +1226,9 @@ Type pool_type(Program *program, Token *site, Record *node);
 Type tuple_type(Token *t, Field *fields, int count);
 int value_slots(Type type);
 size_t layout_size(Type type, bool alignment);
+Type built_in_failure(Module *module, Token *name, unsigned family);
+Token *constructed_name(const Node *failure);
+Type constructed_failure(Module *module, Token *name, unsigned family);
 bool plain_outcome_payload(Type type);
 bool native_outcome_payload_supported(Type type);
 bool risc_outcome_payload_supported(Type type);
@@ -1239,6 +1244,7 @@ void layout_hints(Program *p);
 const char *record_name(Record *r);
 bool large_value(Type type);
 bool derives(Record *actual, Record *base);
+bool outcome_matches(Type pattern, Type payload);
 Record *view_root(Record *r);
 Function *find_method(Record *r, Token *name);
 Type view_type(Record *r);

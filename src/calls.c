@@ -582,6 +582,7 @@ Ref perform_call(Check *s, Node *n) {
         return reference(0, NEVER);
     }
     Label *handler = s->handler, *dropped = label(), *resumed = label(), *absent = label();
+    dropped->failure_relay = handler;
     unsigned handled = s->handled;
     s->handler = dropped;
     s->handled |= ABSENT_MASK;
@@ -1360,9 +1361,17 @@ Ref call(Check *s, Node *n, Type expected) {
     if (is(name, "read_line")) return input_call(s, n, 0);
     if (is(name, "read_int")) return input_call(s, n, I32);
     if (is(name, "panic") || is(name, "err")) {
-        Ref msg = single_argument(s, n, UNKNOWN);
+        unsigned outcome = is(name, "panic") ? PANIC : ERROR;
+        Token *built_in = constructed_name(n);
+        Type made = built_in && !lookup(s, built_in, false) ? constructed_failure(s->module, built_in, outcome) : UNKNOWN;
+        if (made && made < 256) {
+            Instruction *failure = emit(s, name, FAIL, 0, 0, 0, 0);
+            failure->reasons = 1u << made;
+            fallible(s, failure, outcome);
+            return reference(0, NEVER);
+        }
+        Ref msg = made ? reference(constant(s, name, U8, 0).slot, made) : single_argument(s, n, UNKNOWN);
         if (msg.type >= 256 && record(msg.type)) {
-            unsigned outcome = is(name, "panic") ? PANIC : ERROR;
             if (s->guards) check_escape(s, name, msg.type, msg.slot);
             fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, (uint64_t)msg.type << 32), outcome);
             return reference(0, NEVER);
@@ -1374,7 +1383,6 @@ Ref call(Check *s, Node *n, Type expected) {
         if (msg.text_view || text_view_type(msg.type))
             error(name, "a string failure requires whole text; use copy(view) to transfer independent owned text");
         if (s->guards) check_escape(s, name, msg.type, msg.slot);
-        unsigned outcome = is(name, "panic") ? PANIC : ERROR;
         fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, outcome), outcome);
         return reference(0, NEVER);
     }

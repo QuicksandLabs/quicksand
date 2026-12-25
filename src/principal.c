@@ -2829,6 +2829,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             Node *arg = n->b;
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
                 unsupported(n->token, "these outcome arguments in principal inference");
+            Token *built_in = constructed_name(n);
+            Type made = built_in && scope_parameter(scope->function, built_in) < 0 &&
+                        !local_binding(scope->locals, built_in) ?
+                        constructed_failure(scope->function->module, built_in, panic ? PANIC : ERROR) : UNKNOWN;
+            if (made >= 256)
+                type_payload_add(s->solver, scope->effects, panic ? PANIC : ERROR, type_atom(s->solver, made, built_in), built_in);
+            else if (made) type_reason_add(s->solver, scope->effects, 1u << made);
+            if (made) return type_atom(s->solver, NEVER, n->token);
             TypeTermId payload = expression_type(s, scope, arg->a, depth + 1);
             Type exact = type_single_atom(s->solver, payload);
             if (string(exact) || arg->a->kind == INTERPOLATE ||

@@ -813,7 +813,9 @@ static bool payload_matches(OutcomeRow row, unsigned family, Type payload) {
 }
 
 static bool payload_caught(OutcomeRow patterns, unsigned family, Type payload) {
-    return payload_matches(patterns, family, payload);
+    for (size_t j = 0; j < patterns.count; ++j)
+        if (patterns.items[j].family == family && outcome_matches(patterns.items[j].payload, payload)) return true;
+    return false;
 }
 
 static bool add_text(EffectRow *into, PrincipalReasons arrival, unsigned reasons) {
@@ -1703,6 +1705,37 @@ static Type qualifier_lower_join(const TypeSolver *s, TypeTermId id) {
     return result;
 }
 
+/* Formatting consumes each alternative independently. Joining the
+ * formatted results does not require one concrete payload layout. */
+static Type format_representation(Type input, Type target) {
+    Type left = refined_value((Ref){.type = input}).type;
+    Type formatted = UNKNOWN;
+    if (string(left)) formatted = left;
+    else if (integer(left) || floating(left) || unqualified(left) == BOOL || quantity(left))
+        formatted = ASCII | (left & TAINT);
+    else if (type_plain_list(left) || table_type(left) || record(list_leaf(left)))
+        formatted = STR | (left & TAINT);
+    if (!formatted || !target) return formatted;
+    Type result = target | (left & TAINT);
+    return text_view_type(left) && text_width(left) == text_width(result) ? immutable_text_type(result) : result;
+}
+
+static Type format_lower_join(const TypeSolver *s, const TypeOperation *op) {
+    const TypeSlot *slot = &s->nodes[op->left];
+    if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
+    Type result = UNKNOWN;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+        Type actual = type_single_atom(s, lower);
+        if (actual == NEVER) continue;
+        Type formatted = format_representation(actual, op->cast_target);
+        if (!formatted) return UNKNOWN;
+        result = type_concrete_join(result, formatted, op->site);
+    }
+    return result;
+}
+
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = refined_value((Ref){.type = type_single_atom(s, op->left)}).type;
     if (!receiver && !op->requirement) {
@@ -2005,6 +2038,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         if (!left) left = text_lower_join(s, op->left, op->site);
         if (op->binary && !right) right = text_lower_join(s, op->right, op->site);
     }
+    if (!left && op->formatting) return format_lower_join(s, op);
     if (!left || (op->binary && !right)) return UNKNOWN;
     if (op->link_presence) {
         if (left == NEVER) return NEVER;
@@ -2117,17 +2151,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         return text_view_type(left) && text_width(left) == text_width(result) ?
                immutable_text_type(result) : result;
     }
-    if (op->formatting) {
-        left = refined_value((Ref){.type = left}).type;
-        Type formatted = UNKNOWN;
-        if (string(left)) formatted = left;
-        else if (integer(left) || floating(left) || unqualified(left) == BOOL || quantity(left)) formatted = ASCII | (left & TAINT);
-        else if (type_plain_list(left) || table_type(left) || record(list_leaf(left)))
-            formatted = STR | (left & TAINT);
-        if (!formatted || !op->cast_target) return formatted;
-        Type result = op->cast_target | (left & TAINT);
-        return text_view_type(left) && text_width(left) == text_width(result) ? immutable_text_type(result) : result;
-    }
+    if (op->formatting) return format_representation(left, op->cast_target);
     if (op->cast_target || op->dependent_cast) {
         Type target = (op->dependent_cast ? right : op->cast_target) | (left & TAINT);
         if (op->dependent_cast && (pointer_type(target) || pointer_type(left)))

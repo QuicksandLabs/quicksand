@@ -8,6 +8,11 @@ bool derives(Record *actual, Record *base) {
     return false;
 }
 
+bool outcome_matches(Type pattern, Type payload) {
+    if (pattern == payload) return true;
+    return pattern >= 256 && payload >= 256 && record(pattern) && derives(record(payload), record(pattern));
+}
+
 Record *view_root(Record *r) {
     Record *base = r;
     for (Record *at = r->base; at; at = at->base)

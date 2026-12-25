@@ -269,6 +269,39 @@ size_t layout_size(Type type, bool alignment) {
     return alignment ? r->alignment : r->bytes;
 }
 
+/* Built-in reasons have no fields. Their usual family travels as a
+ * reason code; the other family uses a nominal, empty alternative. */
+static Type failure_record(Token *name, Reason reason) {
+    static Type types[R_COUNT];
+    if (types[reason]) return types[reason];
+    Record *r = new_record(NULL, name);
+    r->defined = true;
+    value_slots(r->type);
+    return types[reason] = r->type;
+}
+
+Type built_in_failure(Module *module, Token *name, unsigned family) {
+    if (name->kind != NAME || find_record(module, name)) return UNKNOWN;
+    for (Reason reason = P_OVERFLOW; reason < R_ABSENT; ++reason) {
+        if (!is(name, reason_name(reason))) continue;
+        if (family_mask(family) & (1u << reason)) return reason;
+        if (reason != P_CUSTOM && reason != E_CUSTOM) return failure_record(name, reason);
+    }
+    return UNKNOWN;
+}
+
+Token *constructed_name(const Node *failure) {
+    const Node *argument = failure->b, *made = argument ? argument->a : NULL;
+    if (!made || argument->next || argument->name || argument->mode || made->kind != CALL || made->b ||
+        made->a->kind != IDENT || made->a->type || is(made->a->token, "str")) return NULL;
+    return made->a->token;
+}
+
+Type constructed_failure(Module *module, Token *name, unsigned family) {
+    int variant;
+    return resolve(module, name) || find_variant(module, name, &variant) ? UNKNOWN : built_in_failure(module, name, family);
+}
+
 bool plain_outcome_payload(Type type) {
     Type scalar = unit_storage(type);
     if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) return true;
