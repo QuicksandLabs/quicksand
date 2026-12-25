@@ -196,21 +196,29 @@ unsigned trial_schedule(Trial *trial, unsigned site, uint64_t signature, unsigne
     return trial->result.flags ? (unsigned)(trial->scheduling % count) : (unsigned)(next - low);
 }
 
-static void trial_output(Trial *trial, unsigned site, Value text) {
+static void trial_output_bytes(Trial *trial, unsigned site, const unsigned char *text, size_t length) {
     if (!trial->trace) return;
-    if ((uint64_t)text.length > TRIAL_OUTPUT - trial->output) {
+    if (length > TRIAL_OUTPUT - trial->output) {
         trial_error(trial, site, TRIAL_EXHAUSTED);
         return;
     }
     unsigned char *output = (unsigned char *)(trial->observations + TRIAL_TRACE + 1) + trial->output;
-    unsigned count = (unsigned)text.length;
+    unsigned count = (unsigned)length;
     bool mismatch = false;
     if (trial->request.command == TRIAL_CONFIRM) {
         mismatch = trial->output + count > trial->expected_output;
-        for (unsigned j = 0; !mismatch && j < count; ++j) mismatch = output[j] != unit(text, j);
-    } else if (count) move_bytes(output,data(text),count);
+        for (unsigned j = 0; !mismatch && j < count; ++j) mismatch = output[j] != text[j];
+    } else if (count) move_bytes(output, text, count);
     trial->output += count;
     trial_observe(trial, OBS_OUTPUT, site, ((uint64_t)count << 1) | mismatch);
+}
+
+int rt_trial_sim_output_span(State *s, const unsigned char *bytes, size_t length, uint64_t schema, unsigned slot) {
+    Trial *trial = (Trial *)s->targets[slot];
+    unsigned site = (unsigned)(schema >> 40);
+    trial_output_bytes(trial, site, bytes, length);
+    if ((schema >> 16) & 1) rt_sim_point(s, site);
+    return OK;
 }
 
 int rt_trial_sim(State *s, Value *dest, Value *a, Value *b, uint64_t schema, unsigned slot) {
@@ -218,7 +226,7 @@ int rt_trial_sim(State *s, Value *dest, Value *a, Value *b, uint64_t schema, uns
     unsigned site = (unsigned)(schema >> 40);
     unsigned action = (schema >> 8) & 255;
     if (action == SIM_OUTPUT) {
-        trial_output(trial, site, *a);
+        trial_output_bytes(trial, site, data(*a), (size_t)a->length);
         if ((schema >> 16) & 1) rt_sim_point(s, site);
         return OK;
     }
@@ -408,6 +416,18 @@ void rt_trial_pattern(State *s, Value *dest, unsigned site, unsigned slot, const
     replace(dest + 1, number(!trial->result.flags));
 }
 
+static inline void trial_note_bytes(Trial *trial, const unsigned char *bytes, size_t length, unsigned site) {
+    if (length < TRIAL_NOTES - trial->result.notes) {
+        move_bytes(trial->notes + trial->result.notes, bytes, length);
+        trial->result.notes += (unsigned)length;
+        trial->notes[trial->result.notes++] = '\n';
+    } else trial_error(trial, site, TRIAL_EXHAUSTED);
+}
+
+void rt_trial_note_span(State *s, const unsigned char *bytes, size_t length, unsigned site, unsigned slot) {
+    trial_note_bytes((Trial *)s->targets[slot], bytes, length, site);
+}
+
 void rt_trial_operation(State *s, Value *dest, Value *a, Value *b, uint64_t schema, unsigned slot) {
     Trial *trial = (Trial *)s->targets[slot];
     unsigned site = (unsigned)(schema >> 40);
@@ -418,14 +438,7 @@ void rt_trial_operation(State *s, Value *dest, Value *a, Value *b, uint64_t sche
         else ++trial->events[event];
         trial_observe(trial, OBS_EVENT, site, event);
     } else if (action == TRIAL_REJECT) trial_error(trial, site, TRIAL_DECLINED);
-    else if (action == TRIAL_NOTE) {
-        size_t length = (size_t)a->length;
-        if (length < TRIAL_NOTES - trial->result.notes) {
-            move_bytes(trial->notes + trial->result.notes, data(*a), length);
-            trial->result.notes += (unsigned)length;
-            trial->notes[trial->result.notes++] = '\n';
-        } else trial_error(trial, site, TRIAL_EXHAUSTED);
-    } else trial_draw(trial, dest, a, b, schema);
+    else if (action == TRIAL_NOTE) trial_note_bytes(trial, data(*a), (size_t)a->length, site); else trial_draw(trial, dest, a, b, schema);
 }
 
 static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *machine,

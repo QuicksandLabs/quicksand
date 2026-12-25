@@ -896,6 +896,13 @@ int rt_task_spawn_native_outcome_raw(State *s, uint64_t *handle, const uint64_t 
     if (!outcome) return failure(s, E_DENIED);
     return spawn_task(s, handle, args, (TaskEntry){.address = entry}, layout, true, NULL, outcome);
 }
+
+int rt_task_spawn_native_owned_text_outcome_raw(State *s, uint64_t *handle, const uint64_t *args, uintptr_t entry,
+                                               unsigned layout, const NativeDiagnosticPlan *outcome) {
+    if (!outcome || outcome->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT || outcome->register_result ||
+        task_result_count(layout, true) != 1) return failure(s, E_DENIED);
+    return spawn_task(s, handle, args, (TaskEntry){.address = entry}, layout, true, rt_task_transfer_unique_text, outcome);
+}
 #endif
 
 static int task_result(State *s, Task *task, void *out TASK_TARGET_PARAM) {
@@ -1016,7 +1023,7 @@ static inline bool task_admitted(State *s, const Task *task, bool word_out) {
 #ifdef QS_TASK_NATIVE_OUTCOMES
 int rt_task_await_native_outcome_raw(State *s, uint64_t *out, uint64_t *handle, const NativeDiagnosticTarget *target, unsigned results) {
     Task *task = (Task *)(uintptr_t)*handle;
-    if (!task_admitted(s, task, true) || task->result_transfer || task_results(task) != results)
+    if (!task_admitted(s, task, true) || !task->outcome || task_results(task) != results)
         return failure(s, E_DENIED);
     int status = task_await_object(s, out, task, target);
     *handle = 0;

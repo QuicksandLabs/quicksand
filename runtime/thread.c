@@ -373,8 +373,8 @@ int rt_thread_start_native_outcome_words(State *s, uint64_t *handle, const uint6
                         options, true, false, true, false, false, entry->plan);
 }
 
-int rt_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,
-                                         const NativeDiagnosticTarget *target) {
+static inline __attribute__((always_inline)) int join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,
+                                         const NativeDiagnosticTarget *target, bool managed) {
     Worker *w = (Worker *)(uintptr_t)*handle;
     wait_thread(w);
     State *child = &w->local;
@@ -382,6 +382,9 @@ int rt_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handl
     bool complete = __atomic_load_n(&w->complete, __ATOMIC_ACQUIRE);
     bool panicked = !complete || child->tag == PANIC;
     bool adopted = !panicked && adopt_heap(s, child);
+    TaskResultTransfer transfer = managed ? native_worker_transfer(worker_plan(w)) : NULL;
+    uint64_t *words = worker_word_values(w, true) + worker_arguments(w);
+    if (transfer) transfer(adopted && !child->tag ? out : NULL, words);
     if (adopted && child->tag) {
         if (copy_native_reason(&child->reason, target ? target->primary : NULL, target ? target->primary_bytes : 0) &&
             copy_native_reason(&child->secondary.reason, target ? target->secondary : NULL, target ? target->secondary_bytes : 0)) {
@@ -396,8 +399,7 @@ int rt_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handl
             status = 0;
         } else status = E_DENIED;
     } else if (adopted) {
-        uint64_t *words = worker_word_values(w, true) + worker_arguments(w);
-        if (out) for (unsigned j = 0; j < w->results; ++j) out[j] = words[j];
+        if (out && !transfer) for (unsigned j = 0; j < w->results; ++j) out[j] = words[j];
         status = 0;
     } else if (!panicked) status = E_MEMORY;
     release_reason_payload(&child->reason);
@@ -406,6 +408,16 @@ int rt_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handl
     *handle = 0;
     worker_unmap(s, w, w->bytes);
     return status ? failure(s, (Reason)status) : (int)s->tag;
+}
+
+int rt_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,
+                                       const NativeDiagnosticTarget *target) {
+    return join_native_outcome_words(s, out, handle, target, false);
+}
+
+int rt_thread_join_native_managed_outcome_words(State *s, uint64_t *out, uint64_t *handle,
+                                               const NativeDiagnosticTarget *target) {
+    return join_native_outcome_words(s, out, handle, target, true);
 }
 
 static inline __attribute__((always_inline)) int collect(State *s, Worker *w, void *out, bool words, bool typed) {

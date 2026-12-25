@@ -18,7 +18,17 @@ static inline size_t task_native_bytes(const NativeDiagnosticPlan *plan) {
                   4 * diagnostic_stride(plan->scope_bytes) : 0;
 }
 
-static inline bool native_task_plan_valid(const NativeDiagnosticPlan *plan, unsigned results) {
+static inline TaskResultTransfer native_worker_transfer(const NativeDiagnosticPlan *plan) {
+    if (!plan) return NULL;
+    switch (plan->success_drop_kind) {
+    case NATIVE_DIAGNOSTIC_DROP_NONE: return NULL;
+    case NATIVE_DIAGNOSTIC_DROP_TEXT: return rt_task_transfer_unique_text;
+    case NATIVE_DIAGNOSTIC_DROP_LIST: return rt_thread_transfer_unique_list;
+    default: __builtin_trap();
+    }
+}
+
+static inline __attribute__((always_inline)) bool native_task_plan_valid(const NativeDiagnosticPlan *plan, unsigned results) {
     if (!plan) return false;
     if (!plan->register_result) return true;
     Type type = plan->success_type;

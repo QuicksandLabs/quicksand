@@ -1453,7 +1453,8 @@ static Label *native_cleanup_thunk(Encoder *e, Instruction *op) {
         fatal("invalid native cleanup argument layout");
     unsigned delta = r->diagnostic_offset - source;
     unsigned helper = r->record->worker ? (sim_threads(e->function) ?
-        rt_sim_thread_join_native_outcome_words : rt_thread_join_native_outcome_words) : 0;
+        rt_sim_thread_join_native_outcome_words : native_thread_owned_result(r->record->worker) ?
+        rt_thread_join_native_managed_outcome_words : rt_thread_join_native_outcome_words) : 0;
     for (NativeCleanupThunk *thunk = e->cleanup_thunks; thunk; thunk = thunk->next)
         if (thunk->entry == r->cleanup && thunk->delta == delta && thunk->stride == r->diagnostic_stride && thunk->helper == helper)
             return &thunk->start;
@@ -1633,11 +1634,19 @@ static void typed_task_await(Encoder *e, Instruction *op) {
     location(e, op->token);
     runtime_context(e, op);
     diagnostic_destination(e, CX);
-    if (results) frame_access(e, 0x8d, SI, i->diagnostic_offset);
+    bool owned = op->callee->typed_text_unique_result || native_thread_list_result(op->callee);
+    if (owned && op->dst) {
+        Storage home = i->storage[op->dst];
+        if (!home.unique_owner || (native_thread_list_result(op->callee) ?
+            (!home.list_home || home.borrowed_list || home.slice_home) : home.text_home != TEXT_HOME_OWNED))
+            fatal("invalid native managed worker result");
+        address(e, SI, op->dst);
+    } else if (results && !owned) frame_access(e, 0x8d, SI, i->diagnostic_offset);
     else load_constant(e, SI, 0);
     address(e, DX, op->a);
     if (op->op == THREAD_JOIN) {
-        invoke_helper(e, op, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words : rt_thread_join_native_outcome_words);
+        invoke_helper(e, op, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words :
+                      owned ? rt_thread_join_native_managed_outcome_words : rt_thread_join_native_outcome_words);
     } else {
         load_constant(e, 8, results);
         invoke_helper(e, op, sim_threads(e->function) ? rt_sim_await_native_outcome_raw : rt_task_await_native_outcome_raw);
@@ -1648,7 +1657,7 @@ static void typed_task_await(Encoder *e, Instruction *op) {
     remap_native_diagnostic(e, op);
     branch(e, 0, op->target);
     mark(e, success);
-    if (op->dst)
+    if (op->dst && !owned)
         for (unsigned j = 0; j < results; ++j) {
             frame_access(e, 0x8b, AX, i->diagnostic_offset + j * WHOLE_SLOT_SIZE);
             store_scalar(e, op->dst + (int)j, AX);
@@ -4001,6 +4010,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned alternatives = site->action == TRIAL_EVENT ? site->event : site->alternatives;
         uint64_t schema = op->imm | (uint64_t)site->action << 8 | (uint64_t)site->flags << 16 |
                           (uint64_t)alternatives << 24 | (uint64_t)site->ordinal << 40;
+        if ((site->action == TRIAL_NOTE || site->action == SIM_OUTPUT) && e->function->storage[op->a].text_home) {
+            runtime_context(e, op);
+            text_span_words(e, op->a, SI, DX);
+            load_constant(e, CX, site->action == TRIAL_NOTE ? site->ordinal : schema);
+            load_constant(e, 8, site->slot);
+            invoke_helper(e, op, site->action == TRIAL_NOTE ? rt_trial_note_span : rt_trial_sim_output_span);
+            return;
+        }
         runtime_context(e, op);
         if (op->dst) address(e, 6, op->dst);
         if (site->action == DRAW_PATTERN) {
@@ -4435,7 +4452,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, AX, op->group->diagnostic_stride);
             frame_access(e, 0x89, AX, offset + WHOLE_SLOT_SIZE);
             encode(e, 0x48, 0x8d, 0x05);
-            runtime_reference(e, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words : rt_thread_join_native_outcome_words);
+            bool managed = false;
+            for (unsigned j = 0; j < op->group->count; ++j)
+                managed |= native_thread_owned_result(op->group->entries[j]);
+            runtime_reference(e, sim_threads(e->function) ? rt_sim_thread_join_native_outcome_words :
+                              managed ? rt_thread_join_native_managed_outcome_words : rt_thread_join_native_outcome_words);
             frame_access(e, 0x89, AX, offset + 2 * WHOLE_SLOT_SIZE);
             frame_access(e, 0x8d, CX, offset);
         } else if (op->op == GROUP_ENTER) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
@@ -4729,7 +4750,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         if (!e->function->storage[op->dst].raw_handle) fatal("boxed task handle reached native spawn");
-        size_t helper = typed_failure ? (simulated ? rt_sim_spawn_native_outcome_raw : rt_task_spawn_native_outcome_raw) :
+        size_t helper = typed_failure ? (simulated ?
+            (worker->typed_text_unique_result ? rt_sim_spawn_native_owned_text_outcome_raw : rt_sim_spawn_native_outcome_raw) :
+            (worker->typed_text_unique_result ? rt_task_spawn_native_owned_text_outcome_raw : rt_task_spawn_native_outcome_raw)) :
             simulated ? (worker->typed_text_unique_result ?
                           (e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES ? rt_sim_spawn_native_owned_words_raw : rt_sim_spawn_typed_words_raw) :
                           worker->task_word_packet ? (e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES ?
@@ -4823,13 +4846,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         word(e, argument_layout | (worker_packet_results(worker) << 16) |
                 (worker->thread_word_packet ? TASK_WORDS : 0) |
-                (native_thread_owned_result(worker) ? TASK_STATE : 0));
+                (native_thread_owned_result(worker) && !typed_failure ? TASK_STATE : 0));
         word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
         if (op->b) {
             encode(e, 0x4c, 0x8d);
             address_bytes(e, SP, 9, arguments);
         } else encode(e, 0x45, 0x31, 0xc9);
-        if (typed_failure) helper(e, sim_threads(e->function) ? rt_sim_thread_start_native_outcome_words : rt_thread_start_native_outcome_words);
+        if (typed_failure) helper(e, sim_threads(e->function) ?
+            (worker->typed_text_unique_result ? rt_sim_thread_start_native_owned_text_outcome_words : rt_sim_thread_start_native_outcome_words) :
+            rt_thread_start_native_outcome_words);
         else if (worker->typed_list_take_arguments)
             helper(e, rt_thread_start_taken_span_words);
         else if (native_thread_span_packet(worker))
@@ -6175,7 +6200,10 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
     NativeDiagnosticPlan plan = {.payload_bytes = payload, .stack_extra = active ? 0 : root_stack_extra(i),
                            .secondary_bytes = i->diagnostic_result_stride, .scope_bytes = i->diagnostic_scope_stride,
                            .success_type = unit_storage(i->result),
-                           .count = (uint16_t)count, .register_result = i->outcome_register};
+                           .count = (uint16_t)count, .register_result = i->outcome_register,
+                           .success_drop_kind = active ? NATIVE_DIAGNOSTIC_DROP_NONE :
+                               i->typed_text_unique_result ? NATIVE_DIAGNOSTIC_DROP_TEXT :
+                               native_thread_list_result(i) ? NATIVE_DIAGNOSTIC_DROP_LIST : NATIVE_DIAGNOSTIC_DROP_NONE};
     Buffer blob = {0};
     append(&blob, &plan, sizeof(plan));
     NativeDiagnosticAlternative *entries = allocate(count * sizeof(*entries));

@@ -22,6 +22,7 @@ typedef struct NativeDiagnosticPlan {
     Type success_type;
     uint16_t count;
     bool register_result;
+    uint8_t success_drop_kind; /* static destruction for the success alternative */
     NativeDiagnosticAlternative alternatives[];
 } NativeDiagnosticPlan;
 

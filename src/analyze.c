@@ -983,16 +983,14 @@ void analyze(Program *program) {
         if (program->has_native_task_outcomes) {
             for (Instance *i = program->instances; i; i = i->next)
                 for (Instruction *op = i->first; op; op = op->next) {
+                    if (!i->retained || op->inactive) continue;
                     if (op->op == TASK_SPAWN && !op->callee->task_word_packet)
                         unsupported(op->token, "typed task outcomes require native word workers");
                     if (op->op == THREAD_START && thread_native_diagnostics(op->callee) &&
-                        (!op->callee->thread_word_packet || native_thread_owned_result(op->callee) || native_thread_span_packet(op->callee)))
+                        (!op->callee->thread_word_packet || native_thread_span_packet(op->callee)))
                         unsupported(op->token, "native typed threads require plain word packets");
                     if (op->op == THREAD_START && sim_threads(i) && !op->callee->thread_word_packet)
                         unsupported(op->token, "native typed simulation requires native word thread packets");
-                    if (op->op == TASK_AWAIT && op->callee->typed_text_unique_result &&
-                        (typed_outcome_return(op->callee) || op->callee->diagnostic_stride || op->callee->diagnostic_scope_stride))
-                        unsupported(op->token, "owned task results with native typed diagnostics");
 
                 }
             program->task_word_packets = TASK_RUNTIME_NATIVE_OUTCOMES;

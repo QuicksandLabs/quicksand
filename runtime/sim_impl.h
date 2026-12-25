@@ -434,7 +434,7 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
     unsigned count = task_argument_count(layout), results = words ? task_result_count(layout, true) : (layout & ~TASK_STATE) >> 16;
     TaskResultTransfer transfer = NULL;
 #ifdef QS_SIM_NATIVE_OUTCOMES
-    if (!words || (outcome && (typed || !native_task_plan_valid(outcome, results)))) return failure(s, E_DENIED);
+    if (!words || (outcome && !native_task_plan_valid(outcome, results))) return failure(s, E_DENIED);
     size_t native_bytes = task_native_bytes(outcome);
 #endif
     if (typed) {
@@ -526,6 +526,14 @@ int rt_sim_spawn_native_outcome_raw(State *s, uint64_t *handle, const uint64_t *
     if (!entry || !entry->plan || !entry->entry) return failure(s, E_DENIED);
     return sim_spawn(s, handle, args, (SimEntry){.word = (WordEntry)entry->entry}, layout, stack, true, false, false, entry->plan);
 }
+
+int rt_sim_spawn_native_owned_text_outcome_raw(State *s, uint64_t *handle, const uint64_t *args,
+                                               const NativeDiagnosticEntry *entry, unsigned layout, unsigned stack) {
+    if (!entry || !entry->entry || !entry->plan || entry->plan->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT)
+        return failure(s, E_DENIED);
+    ThreadResultEntry result = {(WordEntry)entry->entry, rt_task_transfer_unique_text};
+    return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, layout, stack, true, true, false, entry->plan);
+}
 #endif
 
 static int sim_await_object(State *s, void *out, SimTask *task SIM_TARGET_PARAM) {
@@ -594,7 +602,7 @@ int rt_sim_await_native_outcome_raw(State *s, uint64_t *out, uint64_t *handle,
                                     const NativeDiagnosticTarget *target, unsigned count) {
     Simulation *pool = s->simulation;
     SimTask *task = (SimTask *)(uintptr_t)*handle;
-    if (!pool || !task || task->parent != pool->current || !task->words || task->typed || task->results != count)
+    if (!pool || !task || task->parent != pool->current || !task->words || !task->outcome || task->results != count)
         return failure(s, E_DENIED);
     int status = sim_await_object(s, out, task, target);
     *handle = 0;
@@ -683,6 +691,18 @@ int rt_sim_thread_start_native_outcome_words(State *s, uint64_t *handle, const u
     if (!entry || !entry->entry || !entry->plan) return failure(s, E_DENIED);
     return sim_spawn(s, handle, args, (SimEntry){.word = (WordEntry)entry->entry},
                      (unsigned)layout & ~TASK_WORDS, (unsigned)limit, true, false, true, entry->plan);
+}
+
+int rt_sim_thread_start_native_owned_text_outcome_words(State *s, uint64_t *handle, const uint64_t *args,
+                                                       const NativeDiagnosticEntry *entry, uint64_t layout,
+                                                       const ThreadOptions *options) {
+    uint64_t limit = sim_thread_limit(s, layout, options);
+    if (!limit) return (int)s->tag;
+    if (!entry || !entry->entry || !entry->plan || entry->plan->success_drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT)
+        return failure(s, E_DENIED);
+    ThreadResultEntry result = {(WordEntry)entry->entry, rt_task_transfer_unique_text};
+    return sim_spawn(s, handle, args, (SimEntry){.typed = &result}, (unsigned)layout & ~TASK_WORDS,
+                     (unsigned)limit, true, true, true, entry->plan);
 }
 
 int rt_sim_thread_join_native_outcome_words(State *s, uint64_t *out, uint64_t *handle,

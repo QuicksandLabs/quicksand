@@ -354,3 +354,50 @@ print(test_pins(0),test_pins(1),test_pins(2))
                 self.assertIn(b"1166 1177 1196", expected)
                 self.source(source)
                 self.assertEqual(self.command("run", "--target=" + target).stdout, expected)
+
+    def test_native_typed_workers_move_owned_text_success_and_destroy_discarded_results(self):
+        source = """#import <thread>
+#from <sched> import Scheduler
+struct Bad { str message; int n }
+noinline str err(Bad | OutOfMemory) panic work(int n) {
+    if n<0 { return err(Bad(f"bad {n}", n)) }
+    if n==8 { panic("stop") }
+    return f"good {n}"
+}
+void err panic tasks(int n) {
+    apply(sched=Scheduler(threads=2)) {
+        a=spawn work(n)
+        match await a {
+            ok(v)=>print(v)
+            err(Bad b)=>print(b.message, b.n)
+            err(e)=>print("other",e)
+            panic(p)=>print("panic",p)
+        }
+        spawn work(100)
+    }
+}
+void err panic threads(int n) {
+    a=thread.start(work,n)
+    match thread.join(a) {
+        ok(v)=>print(v)
+        err(Bad b)=>print(b.message,b.n)
+        err(e)=>print("other", e)
+    }
+    thread.scope { thread.start(work, 101) }
+}
+for n in [-3,4,8] { tasks(n); threads(n) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--no-cache").stdout,
+                         b"bad -3 -3\nbad -3 -3\ngood 4\ngood 4\npanic stop\nother Panicked\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_task_spawn_native_owned_text_outcome_raw:", listing)
+        self.assertIn(b"\nrt_thread_join_native_managed_outcome_words:", listing)
+        self.assertNotIn(b"\nrt_task_spawn_managed_raw:", listing)
+        self.identical_builds()
+        self.source(source[:source.index("for n in [-3,4,8]")] + """
+test "native managed results" (sched=Sim(threads=3)) {
+    for n in [-3,4,8] { tasks(n); threads(n) }
+}
+""")
+        self.assertIn(b"PASS native managed results", self.command("test").stdout)

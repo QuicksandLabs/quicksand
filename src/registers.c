@@ -3,6 +3,7 @@
 #include "amd64.h"
 #include "native_outcome.h"
 #include "check.h"
+#include "trial.h"
 #include "text_repeat_layout.h"
 #include "text_owner_transfer.h"
 #include "text_ownership.h"
@@ -488,6 +489,10 @@ static bool text_result_signature(Instance *i) {
 static bool replace_shape(Instruction *op) {
     return op->op == STRING_OP && (op->imm & 255) == REPLACE && string((Type)(op->imm >> 8)) &&
            op->dst && op->a && op->b && op->c;
+}
+
+static bool native_trial_text_read(Instruction *op) {
+    return op->op == TRIAL && (op->trial->action == TRIAL_NOTE || op->trial->action == SIM_OUTPUT) && op->a > 0 && !op->dst && !op->b && !op->c;
 }
 
 static bool text_read_shape(Instruction *op) {
@@ -1422,7 +1427,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         }
         if (op->op == PARSE_INT && op->b && a && !b && instruction_input_slots(op) == 1) continue;
         if (b || instruction_input_slots(op) != 1) return false;
-        if (op->op == LENGTH || text_read_shape(op) || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
+        if (op->op == LENGTH || text_read_shape(op) || native_trial_text_read(op) || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
             (op->op == PRINT && string((Type)op->imm)) || (op->op == PARSE_INT && !op->b)) continue;
         return false;
     }
@@ -2667,7 +2672,8 @@ static TextOrigin *selected_worker_literal_groups(Instance *i) {
 
 static void select_worker_word_packets(Program *p) {
     if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
-    bool simulation_only = p->coverage || p->testing;
+    bool pending_test = p->coverage || p->testing;
+    bool simulation_only = pending_test && !p->has_native_task_outcomes;
     bool any = false;
     for (Instance *i = p->instances; i && !any; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
@@ -2676,7 +2682,7 @@ static void select_worker_word_packets(Program *p) {
     for (Instance *i = p->instances; i; i = i->next)
         i->compact_visit = (!simulation_only || sim_threads(i)) && !i->typed_register_result &&
                            (!typed_outcome_return(i) || p->has_native_task_outcomes) &&
-                           scalar_task_worker(i, simulation_only, false, !p->coverage || sim_threads(i)) ? PACKET_CANDIDATE : 0;
+                           scalar_task_worker(i, pending_test, false, !p->coverage || sim_threads(i) || p->has_native_task_outcomes) ? PACKET_CANDIDATE : 0;
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->compact_visit = 0;
@@ -5829,7 +5835,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned reserve = (unsigned)typed_argument_bytes(op->imm);
                 if (fn->call_stack_bytes < reserve) fn->call_stack_bytes = reserve;
             } else if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
-            else if (native_table_operation(fn->storage, op)) {
+            else if (whole_text && native_trial_text_read(op)) {
+                ranges[op->a].text_use = true;
+                text_slot_width(fn, ranges, op->a, 1);
+            } else if (native_table_operation(fn->storage, op)) {
                 int home = native_table_slot(op);
                 ranges[home].pinned = ranges[home].length_mutated = true;
                 Type type = native_table_home(fn->storage[home]);
@@ -9827,7 +9836,7 @@ static bool unique_text_producer(Instance *fn, Instruction *op) {
 }
 
 static bool whole_text_read(Instance *fn, Instruction *op) {
-    return op->op == LENGTH || op->op == PRINT || op->op == PARSE_INT ||
+    return native_trial_text_read(op) || op->op == LENGTH || op->op == PRINT || op->op == PARSE_INT ||
            (op->op == COUNT && !op->b && string(instruction_type(op->imm))) ||
            (op->native && text_read_shape(op)) || text_predicate_shape(fn, op);
 }
@@ -13293,7 +13302,7 @@ void select_native_unique_text_results(Program *p) {
 }
 
 static bool owned_worker_candidate(Program *p, Instance *i, Instruction *op) {
-    return (op->op == TASK_SPAWN || op->op == THREAD_START) && (!(p->testing || p->coverage) || sim_threads(i)) &&
+    return (op->op == TASK_SPAWN || op->op == THREAD_START) && (!(p->testing || p->coverage) || sim_threads(i) || p->has_native_task_outcomes) &&
            !op->callee->task_word_packet && !op->callee->thread_word_packet &&
            whole_text_return(op->callee) && !worker_text_mask(op->callee);
 }
@@ -13317,7 +13326,7 @@ static bool owned_worker_result_homes(Instance *i) {
     for (Instruction *op = i->first; op; op = op->next)
         any |= op->dst && owned_worker_result_edge(op);
     if (!any) return true;
-    if (i->pointers || i->directives || i->pin_slots || typed_outcome_body(i)) return false;
+    if (i->pointers || i->directives || i->pin_slots) return false;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
@@ -13344,7 +13353,7 @@ static bool owned_worker_result_homes(Instance *i) {
             groups[op->dst].defined = true;
             continue;
         }
-        if (!dst && a && !b && !c && (op->op == LENGTH || (op->op == PRINT && string((Type)op->imm)))) continue;
+        if (!dst && a && !b && !c && (op->op == LENGTH || native_trial_text_read(op) || (op->op == PRINT && string((Type)op->imm)))) continue;
         fixed_block_range(groups, i->slots, op->dst, output);
         fixed_block_range(groups, i->slots, op->a, input);
         fixed_block_range(groups, i->slots, op->b, bn);
@@ -13389,7 +13398,7 @@ void select_native_owned_worker_packets(Program *p) {
                 if (op->op != SCHED_CLOSE && op->op != GROUP_EXIT &&
                     (op->pins || op->resource || op->dispatch ||
                      (op->op != TASK_SPAWN && op->op != TASK_AWAIT && op->op != THREAD_START &&
-                      op->op != THREAD_JOIN) || ((p->testing || p->coverage) && !sim_threads(i))))
+                      op->op != THREAD_JOIN) || ((p->testing || p->coverage) && !sim_threads(i) && !p->has_native_task_outcomes)))
                     target->compact_visit = REJECTED_WORKER;
             }
     }
@@ -15986,7 +15995,7 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
         }
         if (!dst && !c && input == 1) {
             if ((a || b) && text_predicate_shape(i, op)) continue;
-            if (a && !b && (op->op == LENGTH || text_read_shape(op) ||
+            if (a && !b && (op->op == LENGTH || text_read_shape(op) || native_trial_text_read(op) ||
                             (op->op == PRINT && string((Type)op->imm)))) continue;
         }
         fixed_block_range(groups, i->slots, op->dst, output);
