@@ -313,16 +313,14 @@ static Instruction *immediate_await(Instruction *start) {
     int handle = start->dst;
     for (Instruction *op = start->next; op; op = op->next) {
         switch (op->op) {
-        case ACQUIRE: case CONSUME: case READ_BINDING: case WRITE_BINDING: case MOVE_BINDING:
+        case ACQUIRE: case CONSUME: case READ_BINDING: case WRITE_BINDING: case MOVE_BINDING: case SAVE_DUTIES:
             break;
         case COPY:
             if (op->a != handle || op->imm != start->imm) return NULL;
             handle = op->dst;
             break;
         case TASK_AWAIT:
-            if (op->a != handle || op->callee != start->callee || op->target != start->target ||
-                op->profile != start->profile || op->handled != start->handled) return NULL;
-            return op;
+            return op->a==handle && op->callee==start->callee && op->profile==start->profile ? op : NULL;
         default: return NULL;
         }
     }
@@ -347,6 +345,14 @@ void resolve_tasks(Program *program) {
     for (Instance *i = program->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == TASK_SPAWN) immediate(op->callee, 0);
+    for (Instance *i=program->instances;i;i=i->next) i->compact_visit=0;
+    for (Instance *i=program->instances;i;i=i->next)
+        for (Instruction *op=i->first;op;op=op->next) if (op->op==TASK_SPAWN) {
+            TaskHandle *task=record(op->imm)->task;
+            if ((task->scheduler->concurrent && !task->region) ||
+                op->callee->suspension!=TASK_IMMEDIATE || !immediate_await(op))
+                op->callee->compact_visit=1;
+        }
     for (Instance *i = program->instances; i; i = i->next) {
         Instruction **link = &i->first;
         while (*link) {
@@ -354,7 +360,11 @@ void resolve_tasks(Program *program) {
             if (op->op == TASK_SPAWN) {
                 TaskHandle *task = record(op->imm)->task;
                 Binding *b = task->scheduler;
-                if ((!b->concurrent || task->region) && op->callee->suspension == TASK_IMMEDIATE) {
+                Type result=op->callee->result;
+                bool shared_managed_worker=op->callee->compact_visit &&
+                    (string(result) || native_outcome_list_payload(result) || managed_outcome_payload(result));
+                if ((!b->concurrent || task->region) && op->callee->suspension == TASK_IMMEDIATE &&
+                    (!shared_managed_worker || task->region)) {
                     Instruction *finish = immediate_await(op);
                     if (finish) {
                         link = direct_task(link, finish);
@@ -370,6 +380,7 @@ void resolve_tasks(Program *program) {
         }
     }
     for (Instance *i = program->instances; i; i = i->next) {
+        i->compact_visit=0;
         unsigned reasons = 0;
         Instruction **link = &i->first;
         i->last = NULL;

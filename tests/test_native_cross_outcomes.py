@@ -767,3 +767,100 @@ for n in 0..4 {
     match pick(n) { ok(v)=>print(v) err(IntegerOverflow _) => print("err overflow") panic(OutOfMemory _) => print("panic memory") err(e)=>print(e) panic(p)=>print(p)}
 }
 """, '0\nerr overflow\nInvalidInteger\npanic memory\nOutOfBounds\n')
+
+    def test_untyped_arm_formats_each_type(self):
+        self.output("""struct A { int a }
+struct B {
+    str b
+    int c
+}
+int err f(int k) {
+    if k == 0 { return err(A(1)) }
+    if k == 1 { return err(B("bee", 2)) }
+    if k == 2 { return err("text") }
+    return 7
+}
+for k in 0..3 {
+    match f(k) { ok(v) => print(v) err(e) => print("failed", e) }
+}
+for k in 0..3 {
+    print(match f(k) { ok(v) => v _ => -1 })
+}
+""", 'failed A(a=1)\nfailed B(b=bee, c=2)\nfailed text\n7\n-1\n-1\n-1\n7\n')
+
+    def test_failures_leave_a_handler_arm_that_may_not_resume(self):
+        self.output("""struct Denied {
+    int code
+}
+int err panic rule(int v) {
+    if v == 2 { return err(Denied(v)) }
+    if v == 3 { return err("three") }
+    if v == 4 { return err(OutOfMemory()) }
+    if v == 5 { panic("five") }
+    return floordiv(100, v - 6)
+}
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 7) { return }
+            k(rule(v))
+        }
+    }
+}
+noinline attempt(int first, int last) {
+    apply (stop = Stop()) {
+        for i in first..last {
+            match perform Check(i) {
+                ok(n) => print("step", i, n)
+                err(e) => print("inside", i, e)
+                panic(p) => print("panic", i, p)
+            }
+        }
+        print("finished")
+    }
+    print("left")
+}
+attempt(1, 7)
+attempt(6, 9)
+""", "step 1 -20\ninside 2 Denied(code=2)\ninside 3 three\ninside 4 OutOfMemory\npanic 5 five\npanic 6 DivisionByZero\nstep 7 100\nfinished\nleft\npanic 6 DivisionByZero\nstep 7 100\nleft\n")
+        self.uncaught("""struct Denied {
+    int code
+    int seen
+}
+int err(Denied) panic rule(int v) {
+    if v == 2 { return err(Denied(v, v * 10)) }
+    return v * 2
+}
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 3) { return }
+            k(rule(v))
+        }
+    }
+}
+noinline int err(Denied | WriteFailed) panic attempt(int first, int last) {
+    mut seen = 0
+    apply (stop = Stop()) {
+        for i in first..last {
+            let doubled = perform Check(i)
+            print("step", i, doubled)
+            seen += doubled
+        }
+        print("finished")
+    }
+    return seen
+}
+report(int first, int last) {
+    match attempt(first, last) {
+        ok(n) => print("seen", n)
+        err(Denied d) => print("denied", d.code, d.seen)
+        err(WriteFailed) => print("write")
+    }
+}
+report(3, 3)
+report(3, 9)
+report(1, 9)
+print(attempt(1, 9))
+""", "step 3 6\nfinished\nseen 6\nstep 3 6\nseen 6\nstep 1 2\ndenied 2 20\nstep 1 2\n",
+                      "err at line 6: Denied {code=2, seen=20}\n")

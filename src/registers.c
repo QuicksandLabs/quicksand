@@ -810,7 +810,7 @@ static bool immortal_text_result_or_reason(Instance *i) {
 }
 
 static uint64_t immortal_argument_candidates(Instance *i) {
-    if (!i->retained || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
+    if ((!i->retained && !i->resources) || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
         i->entry_dispatch || i->thread_entry || i->recursive || i->tail_slots || i->tail_loop || i->function->receiver ||
         i->function->captures || i->function->test || i->function->inlining == INLINE_CALL ||
         i->pointers || !static_text_resource_scope(i) || i->external_imports || i->directives || i->pin_slots) return 0;
@@ -2793,7 +2793,13 @@ static void select_worker_word_packets(Program *p) {
             if ((op->op == TASK_SPAWN || op->op == THREAD_START) && (op->callee->outcome_list_result || op->callee->outcome_header_result)) {
                 native_list_worker = true; break;
             }
-    bool simulation_only = pending_test && !p->has_native_task_outcomes && !native_list_worker;
+    bool native_static_worker=false;
+    for (Instance *i=p->instances;i && !native_static_worker;i=i->next)
+        if (i->immortal_header_list_slots || (i->resources && i->immortal_text_arguments))
+            for (Instruction *op=i->first;op;op=op->next)
+                if ((op->op==TASK_SPAWN || op->op==THREAD_START) && typed_outcome_return(op->callee) &&
+                    worker_text_mask(op->callee)) {native_static_worker=true;break;}
+    bool simulation_only = pending_test && !p->has_native_task_outcomes && !native_list_worker && !native_static_worker;
     bool any = false;
     for (Instance *i = p->instances; i && !any; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
@@ -2801,8 +2807,8 @@ static void select_worker_word_packets(Program *p) {
     if (!any) return;
     for (Instance *i = p->instances; i; i = i->next)
         i->compact_visit = (!simulation_only || sim_threads(i)) && !i->typed_register_result &&
-                           (!typed_outcome_return(i) || p->has_native_task_outcomes || native_list_worker) &&
-                           scalar_task_worker(i, pending_test, false, !p->coverage || sim_threads(i) || p->has_native_task_outcomes) ? PACKET_CANDIDATE : 0;
+                           (!typed_outcome_return(i) || p->has_native_task_outcomes || native_list_worker || native_static_worker) &&
+                           scalar_task_worker(i, pending_test, false, !p->coverage || sim_threads(i) || p->has_native_task_outcomes || native_static_worker) ? PACKET_CANDIDATE : 0;
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->compact_visit = 0;
@@ -20482,7 +20488,7 @@ void assign_storage(Instance *fn, Program *program) {
     }
     LoopWindow *loops;
     bool leaf = true, drops = false;
-    bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && (!program->coverage || sim_text || managed_text || fn->outcome_text_slots || fn->outcome_header_slots),
+    bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && (!program->coverage || sim_text || managed_text || fn->outcome_text_slots || fn->outcome_header_slots || fn->immortal_header_list_slots),
                          program->arch == ARCH_AMD64 && !program->coverage);
     select_static_reason_spans(fn,ranges,program);
     select_fixed_arrays(fn, ranges, program, false);

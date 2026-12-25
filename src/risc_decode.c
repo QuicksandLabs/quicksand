@@ -186,8 +186,8 @@ static bool arm(Decoder *d) {
             return show(d, "%s %s, %s, #%u", uns ? "lsr" : "asr", a64(dst), a64(x), right);
         if (uns && last + 1 == right)
             return show(d, "lsl %s, %s, #%u", a64(dst), a64(x), 64 - right);
-        if (!right)
-            return show(d, "%s %s, %s, #0, #%u", uns ? "ubfx" : "sbfx", a64(dst), a64(x), last + 1);
+        if (last >= right)
+            return show(d, "%s %s, %s, #%u, #%u", uns ? "ubfx" : "sbfx", a64(dst), a64(x), right, last - right + 1);
         return false;
     }
     uint32_t op = ins & 0xffe0fc00;

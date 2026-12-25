@@ -390,3 +390,25 @@ print(s)
                 report = self.command("verify", "main", "--file", "main.q", status=1).stderr
                 self.assertIn(reason, report)
                 self.assertNotIn(b"bytes match", report)
+
+    def test_uncalled_declared_copies_are_not_emitted(self):
+        self.source("""noinline sliced(str text) { print(text, text.len()) }
+noinline either(str text) { print(text.len()) }
+noinline helper(str text) { print(text) }
+noinline never(str text) { helper(text) }
+run(int n) {
+    value = "x" + str(n) + "y"
+    sliced(value[1:3])
+    either(value[1:])
+    either(value)
+    helper(value[:2])
+}
+run(42)
+""")
+        report = self.layout()
+        for name, copies in (("sliced", 1), ("either", 1), ("never", 1), ("helper", 1)):
+            self.assertEqual(len(re.findall(rf"\.text\s+{name}\s", report)), copies, name)
+        self.assertEqual(self.command("run").stdout, b"42 2\n3\n4\nx4\n")
+        solved = self.command("lower", "--inference-all").stdout.decode()
+        for copy in ("sliced(str)", "either(str)", "never(str)", "helper(str)"):
+            self.assertEqual(solved.count(f"\t{copy}\t"), 1, copy)

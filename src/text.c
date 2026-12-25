@@ -276,7 +276,7 @@ Ref interpolate(Check *s, Node *n) {
         if (record(v.type) || vector_type(v.type)) v = format_value(s, part->token, v);
         if ((v.known && !string(v.type)) || unqualified(v.type) == (LIST | UTF16) || list_depth(v.type) > 1 || table_type(v.type))
             v = format_value(s, part->token, v);
-        Type output = string(v.type) ? v.type : (v.type & LIST ? STR : ASCII) | (v.type & TAINT);
+        Type output = string(v.type) ? whole_text_type(v.type) : (v.type & LIST ? STR : ASCII) | (v.type & TAINT);
         taint |= output & TAINT;
         if (v.known && !v.text->imm) continue;
         if (type && wide_string(type) != wide_string(output))
@@ -354,7 +354,7 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
     Ref text = string(a.type) ? a : b;
     Ref count = string(a.type) ? b : a;
     if (!integer(count.type)) error(t, "string repetition requires an integer count");
-    Type type = text.type | (count.type & TAINT);
+    Type type = whole_text_type(text.type) | (count.type & TAINT);
     if (grow && type != text.type) error(t, "tainted count cannot grow an untainted string");
     if (count.known && !s->unevaluated) {
         if (!count.bits || negative(count.type, count.bits)) {
