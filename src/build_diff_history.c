@@ -122,7 +122,7 @@ void build_instance(BuildWriter *writer, const char *subject, Instance *instance
         writer->full = true;
         return;
     }
-    number(writer, instance->reason_mask);
+    number(writer, plain_reasons(instance));
     number(writer, instance->effects);
     number(writer, instance->direct_effects);
     number(writer, instance->reachable);

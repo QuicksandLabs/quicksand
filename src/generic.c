@@ -268,9 +268,7 @@ static void require_view(TypeRule *rule, TypeRule *view, Token *site) {
     if (missing)
         error(site, "%s can propagate an outcome that %s does not declare, add '%s' to its result", name,
               bound, missing & PANIC ? "panic" : missing & ERROR ? "err" : "?");
-    unsigned typed = (signature->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
-                     (signature->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
-    if (declared_outcomes(f) & typed & ~signature->reason_mask)
+    if (failures_exceed(signature, declared_outcomes(f), f->outcome_row))
         error(site, "%s exceeds the failure types listed by %s", name, bound);
 }
 
@@ -456,8 +454,9 @@ void check_implementations(Program *p) {
 
 static unsigned declared_outcomes(Function *f) {
     unsigned declared = f->reason_mask;
-    if ((f->outcomes & ERROR) && !(declared & ERROR_MASK)) declared |= ERROR_MASK;
-    if ((f->outcomes & PANIC) && !(declared & PANIC_MASK)) declared |= PANIC_MASK;
+    for (unsigned family = ERROR; family <= PANIC; family *= 2)
+        if ((f->outcomes & family) && !outcome_row_family_count(f->outcome_row, family))
+            declared |= family_mask(family);
     return declared;
 }
 
@@ -478,9 +477,7 @@ static void validate_callable(TypeCheck *check) {
     if (missing)
         error(check->site, "%s can propagate an outcome that %s does not declare, add '%s' to its result", name,
               bound, missing & PANIC ? "panic" : missing & ERROR ? "err" : "?");
-    unsigned typed = (signature->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
-                     (signature->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
-    if ((i->reason_mask | declared_outcomes(f)) & typed & ~signature->reason_mask)
+    if (failures_exceed(signature, plain_reasons(i) | declared_outcomes(f), outcome_result_row(i)))
         error(check->site, "%s exceeds the failure types listed by %s", name, bound);
 }
 
@@ -497,8 +494,6 @@ void validate_interfaces(Program *p) {
         if (i->result != sig->result)
             error(check->site, "method '%s' returns %s but %s requires %s", name,
                   type_string(i->result), rule, type_string(sig->result));
-        unsigned typed = (sig->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
-                         (sig->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
         Function *f = i->function;
         if (f->result_access < sig->result_access)
             error(check->site, "method '%s' weakens the result access required by %s", name, rule);
@@ -510,9 +505,8 @@ void validate_interfaces(Program *p) {
                           name, formal.name->text, rule);
             }
         }
-        unsigned declared = declared_outcomes(f);
         if (((f->outcomes | i->outcomes) & ~sig->outcomes) ||
-            ((i->reason_mask | declared) & typed & ~sig->reason_mask))
+            failures_exceed(sig, plain_reasons(i) | declared_outcomes(f), outcome_result_row(i)))
             error(check->site, "method '%s' exceeds the failure alternatives of %s", name, rule);
         if (sig->constraint && sig->constraint->effects) {
             unsigned forbidden = i->effects & ~sig->constraint->allowed;

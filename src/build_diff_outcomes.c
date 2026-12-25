@@ -3,6 +3,7 @@
 #include "context.h"
 #include "context_db.h"
 #include "effects.h"
+#include "failure_names.h"
 #include "generic.h"
 #include "incremental.h"
 #include "members.h"
@@ -321,8 +322,13 @@ static void function_facts(BuildWriter *writer, Function *function) {
     const char *placement = placement_text(function);
     if (placement) build_fact(writer, subject, "code placement", placement, site, false);
     build_fact(writer, subject, "instances", count == 1 ? "1" : count ? format("%u", count) : "0", site, false);
-    if (function->reason_mask)
-        build_fact(writer, subject, "declared outcomes", labels(function->reason_mask, false), site, false);
+    if (function->reason_mask || typed_outcome_row(function->outcome_row)) {
+        Failures declared = {.reasons = function->reason_mask};
+        for (size_t j = 0; j < function->outcome_row.count; ++j)
+            if (function->outcome_row.items[j].payload)
+                add_failure_type(&declared, function->outcome_row.items[j]);
+        build_fact(writer, subject, "declared outcomes", listed_failures(declared), site, false);
+    }
     if (function->targets)
         build_fact(writer, subject, "targets", profile_list(function->targets), site, false);
     if (function->waitfree) build_fact(writer, subject, "waitfree", "required", site, false);
@@ -347,7 +353,7 @@ static void function_facts(BuildWriter *writer, Function *function) {
 
 static void instructions(BuildWriter *writer, const char *subject, Instance *instance) {
     unsigned reasons[R_COUNT] = {0}, calls = 0, views = 0, reads = 0, writes = 0, grows = 0;
-    unsigned branches = 0, choices = 0, cleanups = 0, profiles = 0, proofs = 0;
+    unsigned branches = 0, choices = 0, cleanups = 0, profiles = 0, proofs = 0, typed = 0;
     ScalarLocals *locals = instance->scalar_locals;
     for (unsigned j = 0; locals && j < locals->count && !writer->full; ++j) {
         ScalarLocal *local = locals->items + j;
@@ -357,7 +363,15 @@ static void instructions(BuildWriter *writer, const char *subject, Instance *ins
         build_fact(writer, subject, format("proof %s #%u", proof_kind(g->reason), ++proofs),
                    proof_state(g->state), g->site, false);
     for (Instruction *op = instance->first; op && !writer->full; op = op->next) {
-        for (unsigned mask = op->reasons | op->discharged; mask; mask &= mask - 1) {
+        Failures failures = operation_failures(op);
+        for (size_t j = 0; j < failures.types.count; ++j) {
+            Failures one = {0};
+            add_failure_type(&one, failures.types.items[j]);
+            build_fact(writer, subject, format("check %s #%u", listed_failures(one), ++typed),
+                       op->inactive ? "inactive" : failure_escapes(instance, op, failures.types.items[j]) ?
+                       "retained" : "retained, handled", op->token, false);
+        }
+        for (unsigned mask = failures.reasons | op->discharged; mask; mask &= mask - 1) {
             Reason reason = (Reason)__builtin_ctz(mask);
             unsigned bit = 1u << reason;
             const char *state = op->inactive ? "inactive" : op->discharged & bit ? "proved" :
@@ -419,6 +433,9 @@ static void instance_facts(BuildWriter *writer, Instance *instance) {
     const char *subject = join("instance ", instance_name(writer, instance), "");
     Token *site = instance->function->name;
     build_instance(writer, subject, instance, access_name(instance->result, instance->function->result_access));
+    Failures failures = {.types = instance_failures(instance).types};
+    if (failures.types.count)
+        build_fact(writer, subject, "typed failures", listed_failures(failures), site, false);
     if (instance->exported) build_fact(writer, subject, "exported", "yes", site, false);
     if (instance->entry_dispatch) {
         Dispatch *dispatch = instance->entry_dispatch;

@@ -1289,6 +1289,7 @@ static void native_plan_address(Encoder *e, unsigned reg, Instance *i, bool acti
 
 static OutcomeRow native_outcome_result(Instance *i) {
     if (i->tail_outcomes) return *i->tail_outcomes;
+    if (i->dispatch_outcomes) return *i->dispatch_outcomes;
     return i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
 }
 
@@ -1560,8 +1561,8 @@ static void publish_active_outcome(Encoder *e, Instruction *op) {
 
 static void publish_called_outcome(Encoder *e, Instruction *op) {
     if (!e->function->diagnostic_stride) return;
-    if (op->callee->diagnostic_result_stride) {
-        OutcomeRow row = native_outcome_result(op->callee);
+    if (op->callee->diagnostic_result_stride || (op->dispatch && op->dispatch->diagnostic_stride)) {
+        OutcomeRow row = op->dispatch && op->dispatch->physical_outcomes ? *op->dispatch->physical_outcomes : native_outcome_result(op->callee);
         for (size_t j = 0; j < row.count; ++j)
             if (native_outcome_variants(row.items[j].payload)) return;
     }
@@ -1573,15 +1574,17 @@ static void publish_called_outcome(Encoder *e, Instruction *op) {
     mark(e, ready);
 }
 
-static void typed_call_destination(Encoder *e, Instance *callee) {
-    if (callee->diagnostic_result_stride) diagnostic_destination(e, 9);
-    if (!typed_outcome_return(callee)) {
+static void typed_call_destination(Encoder *e, Instruction *op) {
+    Instance *callee = op->callee;
+    bool dynamic = op->dispatch && op->dispatch->physical_outcomes;
+    if (callee->diagnostic_result_stride || (dynamic && op->dispatch->diagnostic_stride)) diagnostic_destination(e, 9);
+    if (!typed_outcome_return(callee) && !dynamic) {
         if (callee->tail_outcomes) load_constant(e, 8, 0);
         return;
     }
     if (!e->function->outcome_active.count) fatal("typed call lacks caller-owned native payload storage");
     store_outcome_tag(e, 0);
-    if (typed_outcome_indirect(callee)) frame_access(e, 0x8d, 8, e->function->outcome_payload_offset);
+    if (dynamic || typed_outcome_indirect(callee)) frame_access(e, 0x8d, 8, e->function->outcome_payload_offset);
 }
 
 /* With a pinned state register, state_operand uses AX as its address.
@@ -1598,8 +1601,9 @@ static void mark_leaf_failure(Encoder *e, unsigned family, bool reason) {
 
 static void typed_call_tag(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
-    if (!typed_outcome_return(callee)) return;
-    OutcomeRow row = native_outcome_result(callee);
+    bool dynamic = op->dispatch && op->dispatch->physical_outcomes;
+    if (!typed_outcome_return(callee) && !dynamic) return;
+    OutcomeRow row = dynamic ? *op->dispatch->physical_outcomes : native_outcome_result(callee);
     Label *done = allocate(sizeof(Label));
     // Success and legacy builtin outcomes do not run the typed remapping.
     encode(e, 0x3d);
@@ -1608,7 +1612,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
     // The callee's register already contains the exact native byte layout.
     // When every typed alternative has the same ordinal at this edge, the
     // complete packet can be stored once without case-by-case repacking.
-    unsigned family = callee->outcome_register ?
+    unsigned family = !dynamic && callee->outcome_register ?
         outcome_register_passthrough(row, e->function->outcome_active) : 0;
     if (family && (!native_body(callee)->outcome_leaf || family == ERROR || family == PANIC)) {
         unsigned offset = e->function->outcome_payload_offset;
@@ -1627,19 +1631,20 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
     for (size_t j = 0; j < row.count; ++j) {
         OutcomeAlternative item = row.items[j];
         uint16_t active;
-        if (!item.payload || (callee->tail_outcomes && !outcome_row_tag(e->function->outcome_active, item, &active))) continue;
+        if (!item.payload || ((callee->tail_outcomes || callee->dispatch_outcomes || dynamic) &&
+            !outcome_row_tag(e->function->outcome_active, item, &active))) continue;
         uint16_t tag;
         if (!outcome_row_tag(row, item, &tag)) fatal("invalid callee outcome row");
         Label *next = allocate(sizeof(Label));
         encode(e, 0x3d);
         word(e, tag);
         branch(e, 0x85, next);
-        if (callee->outcome_register) {
+        if (!dynamic && callee->outcome_register) {
             move_outcome_fields(e, item.payload, 0, 0, PAYLOAD_UNPACK_RETURN);
             load_constant(e, AX, tag);
         }
         store_outcome_tag(e, active_outcome_tag(e, item.family, item.payload));
-        if (native_body(callee)->outcome_leaf) mark_leaf_failure(e, item.family, true);
+        if (!dynamic && native_body(callee)->outcome_leaf) mark_leaf_failure(e, item.family, true);
         branch(e, 0, done);
         mark(e, next);
     }
@@ -5001,7 +5006,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         if (op->callee->typed_arguments) {
             if (typed_register_packet(e, op)) {
-                typed_call_destination(e, op->callee);
+                typed_call_destination(e, op);
                 call_instance(e, op->callee);
                 typed_call_tag(e, op);
                 finish_typed_call(e, op);
@@ -5068,7 +5073,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 if (op->callee->typed_register_arguments == 2) encode(e, 0x48, 0x8b, 0x48, 8);
             } else if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
-            typed_call_destination(e, op->callee);
+            typed_call_destination(e, op);
             if (op->dispatch && op->dispatch->index != UINT32_MAX) {
                 encode(e, 0x48, 0x8b, 0x47, TARGETS_OFFSET, 0xff, 0x90);
                 word(e, op->dispatch->index * 8);
@@ -5112,7 +5117,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         if (!op->callee->native_frame_register_result) address(e, 6, op->dst);
         address(e, 2, op->a);
-        typed_call_destination(e, op->callee);
+        typed_call_destination(e, op);
         if (op->dispatch && !op->dispatch->base && op->dispatch->index != UINT32_MAX) {
             encode(e, 0x48, 0x8b, 0x47, TARGETS_OFFSET, 0xff, 0x90);
             word(e, op->dispatch->index * 8);

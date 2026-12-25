@@ -1,6 +1,7 @@
 #include "query_facts.h"
 #include "quartz.h"
 #include "effects.h"
+#include "failure_names.h"
 #include "notebook.h"
 #include "coverage_data.h"
 #include "coverage_samples.h"
@@ -218,7 +219,13 @@ static void add_instance(QFacts *facts, QInstance *item) {
         call_references(facts, item, op, "call");
         if (!op->reasons) continue;
         QLocation pos = q_location(facts, op->token);
-        for (unsigned reasons = op->reasons; reasons; reasons &= reasons - 1) {
+        Failures failures = operation_failures(op);
+        for (size_t j = 0; j < failures.types.count; ++j) {
+            OutcomeAlternative failure = failures.types.items[j];
+            Q_ROW(&tables[QT_CHECKS], q_text(info->name), q_text(type_string(failure.payload)),
+                  q_bool(!failure_escapes(inst, op, failure)), key, context, q_bool(!op->inactive), Q_AT(pos));
+        }
+        for (unsigned reasons = failures.reasons; reasons; reasons &= reasons - 1) {
             Reason code = (Reason)__builtin_ctz(reasons);
             const char *reason = code == R_ABSENT ? "none" : reason_name(code);
             Q_ROW(&tables[QT_CHECKS], q_text(info->name), q_text(reason),

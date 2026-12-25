@@ -1,6 +1,7 @@
 #include "explicit_data.h"
 #include "build_diff_data.h"
 #include "check.h"
+#include "failure_names.h"
 #include "context.h"
 #include "generic.h"
 #include "members.h"
@@ -104,17 +105,12 @@ static void contribute(Decisions *decisions, unsigned instances) {
     }
 }
 
-static const char *reasons(unsigned mask) {
-    Buffer b = {0};
-    for (Reason reason = P_OVERFLOW; reason < R_COUNT; ++reason) {
-        if (!(mask & (1u << reason))) continue;
-        const char *text = reason == R_ABSENT ? "none" : reason == E_CUSTOM ? "err(str)" :
-                           reason == P_CUSTOM ? "panic(str)" : reason_name(reason);
-        if (b.size) append(&b, ", ", 2);
-        append(&b, text, strlen(text));
-    }
-    append(&b, "", 1);
-    return (const char *)b.data;
+static const char *split_failures(Instance *i, Instruction *op, bool escaping) {
+    Failures all = operation_failures(op), part = {.reasons = all.reasons & (escaping ? ~op->handled : op->handled)};
+    for (size_t j = 0; j < all.types.count; ++j)
+        if (failure_escapes(i, op, all.types.items[j]) == escaping)
+            add_failure_type(&part, all.types.items[j]);
+    return listed_failures(part);
 }
 
 static bool parameter(Function *function, Token *site) {
@@ -179,10 +175,10 @@ static void instruction(Decisions *decisions, Instruction *op) {
     Token *site = op->token;
     if (level == 5) {
         if (op->discharged)
-            note(decisions, site, 5, format("eliminated check for %s by range analysis", reasons(op->discharged)));
+            note(decisions, site, 5, format("eliminated check for %s by range analysis", listed_failures((Failures){.reasons = op->discharged})));
         if (op->reasons)
             note(decisions, site, 5, format("%s check for %s", op->inactive ? "inactive" : "retained",
-                                           reasons(op->reasons)));
+                                           listed_failures(operation_failures(op))));
     }
     if (op->inactive) return;
     if (op->op == INVOKE) {
@@ -205,10 +201,10 @@ static void instruction(Decisions *decisions, Instruction *op) {
     if (op->op == TRANSCODE)
         note(decisions, site, 2, format("transcode to %s", type_string((Type)op->imm)));
     if (level < 3) return;
-    if (op->reasons & op->handled)
-        note(decisions, site, 3, format("handles %s", reasons(op->reasons & op->handled)));
-    if (op->reasons & ~op->handled)
-        note(decisions, site, 3, format("propagates %s", reasons(op->reasons & ~op->handled)));
+    const char *handled = split_failures(decisions->instance, op, false);
+    const char *escaping = split_failures(decisions->instance, op, true);
+    if (*handled) note(decisions, site, 3, format("handles %s", handled));
+    if (*escaping) note(decisions, site, 3, format("propagates %s", escaping));
     if (level < 4) return;
     const char *operation = NULL;
     switch (op->op) {
@@ -237,7 +233,7 @@ static void instance_facts(Decisions *decisions) {
     Function *f = i->function;
     Token *site = f->implicit ? f->start : f->name;
     if (!explicit_result(f) && !f->test && !f->implicit) {
-        const char *shape = explicit_shape(scope, i->result, i->outcomes, i->reason_mask);
+        const char *shape = explicit_shape(scope, i->result, i->outcomes, instance_failures(i));
         note(decisions, site, 1, format("%s returns %s", f->name->text, shape ? shape : type_string(i->result)));
     }
     for (int j = instance_method(f); j < f->count; ++j) {
@@ -272,7 +268,7 @@ static void instance_facts(Decisions *decisions) {
         if (*key) explicit_note(scope->file, site, 3, format("%s context %s", f->name->text, key));
         if (!f->constraint || !f->constraint->effects || i->effects != f->constraint->allowed)
             note(decisions, site, 3, format("%s inferred %s", f->name->text, explicit_effects(i->effects)));
-        if (i->reason_mask) note(decisions, site, 3, format("%s alternatives %s", f->name->text, reasons(i->reason_mask)));
+        if (i->reason_mask) note(decisions, site, 3, format("%s alternatives %s", f->name->text, listed_failures(instance_failures(i))));
     }
     if (scope->level >= 4) {
         if (i->allocation) note(decisions, i->allocation, 4, "allocation possible");

@@ -5,6 +5,7 @@
 #include "cache.h"
 #include "context.h"
 #include "effects.h"
+#include "failure_names.h"
 #include "native_target.h"
 
 const char *proof_state(ProofState state) {
@@ -150,7 +151,19 @@ int show_proofs(Program *p, const char *mode, const char *selector) {
         }
         if (!selected) continue;
         for (Instruction *op = i->first; op; op = op->next) {
-            for (unsigned mask = op->reasons | op->discharged; mask; mask &= mask - 1) {
+            Failures failures = operation_failures(op);
+            for (size_t j = 0; j < failures.types.count; ++j) {
+                OutcomeAlternative failure = failures.types.items[j];
+                if (op->inactive) ++inactive;
+                else ++runtime;
+                if (roots) continue;
+                if (!printed) print_signature(i);
+                printed = true;
+                location(op->token);
+                printf("%s  %s\n", type_string(failure.payload), op->inactive ? "unreachable" :
+                       failure_escapes(i, op, failure) ? "runtime" : "runtime, handled");
+            }
+            for (unsigned mask = failures.reasons | op->discharged; mask; mask &= mask - 1) {
                 unsigned bit = mask & (0u - mask);
                 Reason reason = (Reason)__builtin_ctz(mask);
                 const char *state;

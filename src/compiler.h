@@ -336,6 +336,8 @@ struct Dispatch {
     size_t count;
     Instance **targets;
     Record **receivers;
+    OutcomeRow *physical_outcomes; /* shared native wire row, not a logical effect row */
+    unsigned diagnostic_stride;
     Dispatch *next;
 };
 
@@ -409,7 +411,7 @@ enum { NESTED_EXTENSION_NONE, NESTED_EXTENSION_CELL };
 
 struct OutcomeUse {
     Instruction *op;
-    OutcomeRow handled, before_untyped, parent_patterns, parent_cases;
+    OutcomeRow handled, before_untyped, parent_patterns, parent_cases, arrived;
     unsigned base_handled, untyped;
     Token *binding;
     OutcomeUse *next;
@@ -815,6 +817,7 @@ struct Instance {
     unsigned outcomes, reason_mask;
     OutcomeRow outcome_result, outcome_active;
     OutcomeRow *tail_outcomes; /* shared physical ABI row, not a source effect row */
+    OutcomeRow *dispatch_outcomes; /* shared dynamic-call wire row */
     OutcomeUse *outcome_uses;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
@@ -884,6 +887,28 @@ static inline unsigned worker_packet_results(const Instance *i) {
 
 static inline bool typed_outcome_return(const Instance *i) {
     return typed_outcome_row(i->outcome_result) || typed_outcome_row(i->function->outcome_row);
+}
+
+static inline OutcomeRow outcome_result_row(const Instance *i) {
+    return i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
+}
+
+static inline unsigned plain_reasons(const Instance *i) {
+    return i->reason_mask & ~(i->typed_return_mask & ~i->legacy_custom_mask);
+}
+
+static inline bool failures_exceed(const Function *contract, unsigned reasons, OutcomeRow row) {
+    OutcomeRow limit = contract->outcome_row;
+    for (unsigned family = ERROR; family <= PANIC; family *= 2)
+        if (outcome_row_family_count(limit, family) && (reasons & family_mask(family) & ~contract->reason_mask))
+            return true;
+    for (size_t j = 0; j < row.count; ++j) {
+        uint16_t tag;
+        OutcomeAlternative item = row.items[j];
+        if (item.payload && outcome_row_family_count(limit, item.family) && !outcome_row_tag(limit, item, &tag))
+            return true;
+    }
+    return false;
 }
 
 static inline bool task_native_diagnostics(const Instance *i) {

@@ -126,7 +126,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->reason_mask = 0;
     instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
-    instance->tail_outcomes = NULL;
+    instance->tail_outcomes = instance->dispatch_outcomes = NULL;
     instance->outcome_uses = NULL;
     instance->outcome_text_slots = instance->outcome_list_slots = instance->outcome_header_slots = NULL;
     instance->native_reason_span_slots = instance->native_unique_text_slots = NULL;
@@ -283,6 +283,26 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     if (started) instance->inference_ns += nanos() - started;
 }
 
+/* Deferred interface tables may discover concrete failure types after a
+ * caller was first checked. Rebuild that caller's typed match rather
+ * than silently leaving its payload scratch and cases incomplete. */
+static bool missing_call_outcome(Instance *i, Instruction *op) {
+    size_t targets = op->dispatch ? target_count(op) : 1;
+    OutcomeUse *use = i->outcome_uses;
+    while (use && use->op != op) use = use->next;
+    OutcomeRow arrived = use ? use->arrived : (OutcomeRow){0};
+    for (size_t j = 0; j < targets; ++j) {
+        Instance *target = op->dispatch ? target_at(op, j) : op->callee;
+        OutcomeRow row = outcome_result_row(target);
+        for (size_t k = 0; k < row.count; ++k) {
+            OutcomeAlternative item = row.items[k];
+            uint16_t tag;
+            if (item.payload && !outcome_row_tag(arrived, item, &tag)) return true;
+        }
+    }
+    return false;
+}
+
 static void stabilize_results(Program *program) {
     bool changed;
     int rounds = 0;
@@ -299,7 +319,8 @@ static void stabilize_results(Program *program) {
             for (Instruction *op = i->first; op; op = op->next) {
                 if ((op->op != INVOKE && op->op != TASK_AWAIT) || !op->callee) continue;
                 if (op->imm == transfer_type(op->callee) &&
-                    op->writes_receiver == !!op->callee->receiver_result) continue;
+                    op->writes_receiver == !!op->callee->receiver_result &&
+                    (!program->has_typed_failures || !missing_call_outcome(i, op))) continue;
                 if (rounds > program->instance_count * 16)
                     error(op->token, "recursive results do not converge, annotate '%s'", i->function->name->text);
                 lower_body(program, i, 0);
@@ -475,9 +496,7 @@ static void check_outcomes(Program *program) {
                     if (receiver && receiver->callable) continue;
                     if (base->result && (families(callee->reason_mask) & ~base->outcomes))
                         error(callee->function->name, "dynamic override can propagate an undeclared outcome");
-                    unsigned typed = (base->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
-                                     (base->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
-                    if (callee->reason_mask & typed & ~base->reason_mask)
+                    if (failures_exceed(base, plain_reasons(callee), outcome_result_row(callee)))
                         error(callee->function->name, "dynamic override can propagate an undeclared failure type");
                 }
             }
@@ -580,6 +599,81 @@ static void prepare_typed_tail_rows(Program *p) {
     }
 }
 
+/* Dynamic targets can be shared by more than one interface table.
+ * Every connected table component must agree on row-local tags and the
+ * indirect payload ABI. Each target retains its own logical effect row. */
+static void prepare_dynamic_outcome_rows(Program *p) {
+    if (p->arch != ARCH_AMD64 || !p->has_typed_failures || !p->dispatches) return;
+    unsigned count = p->instance_count, n = 0;
+    unsigned *parents = allocate(count * sizeof(*parents));
+    unsigned *ordinals = allocate(count * sizeof(*ordinals));
+    OutcomeRow *rows = allocate(count * sizeof(*rows));
+    bool *member = allocate(count * sizeof(*member));
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (n >= count) fatal("invalid dynamic outcome component inventory");
+        ordinals[n] = i->ordinal;
+        parents[n] = n;
+        i->ordinal = n++;
+        i->dispatch_outcomes = NULL;
+    }
+    for (Dispatch *d = p->dispatches; d; d = d->next) {
+        d->physical_outcomes = NULL;
+        if (!d->count || !d->base) continue;
+        unsigned root = d->targets[0]->ordinal;
+        for (size_t j = 0; j < d->count; ++j) {
+            unsigned target = d->targets[j]->ordinal;
+            member[target] = true;
+            parents[tail_root(parents, target)] = tail_root(parents, root);
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!member[i->ordinal]) continue;
+        OutcomeRow *row = rows + tail_root(parents, i->ordinal);
+        OutcomeRow local = i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
+        for (size_t j = 0; j < local.count; ++j) {
+            OutcomeAlternative item = local.items[j];
+            uint16_t tag;
+            if (!item.payload || outcome_row_tag(*row, item, &tag)) continue;
+            if (outcome_row_family_count(*row, item.family) >= OUTCOME_LIMIT)
+                error(i->function->name, "too many alternatives in dynamic outcome component");
+            OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
+            if (row->count) memcpy(items, row->items, row->count * sizeof(*items));
+            items[row->count] = item;
+            *row = (OutcomeRow){items, row->count + 1};
+        }
+    }
+    for (Dispatch *d = p->dispatches; d; d = d->next) {
+        if (!d->count || !d->base) continue;
+        OutcomeRow *row = rows + tail_root(parents, d->targets[0]->ordinal);
+        OutcomeRow contract = d->contract->outcome_row;
+        for (size_t j = 0; j < contract.count; ++j) {
+            OutcomeAlternative item = contract.items[j];
+            uint16_t tag;
+            if (!item.payload || outcome_row_tag(*row, item, &tag)) continue;
+            if (outcome_row_family_count(*row, item.family) >= OUTCOME_LIMIT)
+                error(d->contract->name, "too many alternatives in dynamic outcome component");
+            OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
+            if (row->count) memcpy(items, row->items, row->count * sizeof(*items));
+            items[row->count] = item;
+            *row = (OutcomeRow){items, row->count + 1};
+        }
+    }
+    for (Dispatch *d = p->dispatches; d; d = d->next) {
+        if (!d->count || !d->base) continue;
+        OutcomeRow *row = rows + tail_root(parents, d->targets[0]->ordinal);
+        if (row->count) d->physical_outcomes = row;
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        OutcomeRow *row = rows + tail_root(parents, i->ordinal);
+        if (member[i->ordinal] && row->count) {
+            if (i->tail_outcomes || i->entry_dispatch || i->external_variant || i->thread_entry || i->exported)
+                unsupported(i->function->name, "dynamic native outcome row in a constrained entry");
+            i->dispatch_outcomes = row;
+        }
+        i->ordinal = ordinals[i->ordinal];
+    }
+}
+
 static unsigned diagnostic_row_stride(OutcomeRow row) {
     size_t bytes = 0;
     for (size_t j = 0; j < row.count; ++j) {
@@ -669,6 +763,27 @@ static void select_native_diagnostics(Program *program) {
     bool changed;
     do {
         changed = false;
+        for (Dispatch *d = program->dispatches; d; d = d->next) {
+            if (!d->physical_outcomes) continue;
+            unsigned size = d->diagnostic_stride;
+            for (size_t j = 0; j < d->count; ++j)
+                if (d->targets[j]->diagnostic_result_stride > size) size = d->targets[j]->diagnostic_result_stride;
+            bool owned = false;
+            if (program->has_owned_native_outcomes)
+                for (size_t j = 0; j < d->physical_outcomes->count; ++j)
+                    owned |= native_outcome_has_owned_fields(d->physical_outcomes->items[j].payload);
+            if (owned) {
+                unsigned row = diagnostic_row_stride(*d->physical_outcomes);
+                if (row > size) size = row;
+            }
+            if (size > d->diagnostic_stride) { d->diagnostic_stride = size; changed = true; }
+            for (size_t j = 0; j < d->count; ++j) {
+                Instance *target = d->targets[j];
+                if (!typed_outcome_return(target)) continue;
+                if (target->diagnostic_stride < size) { target->diagnostic_stride = size; changed = true; }
+                if (target->diagnostic_result_stride < size) { target->diagnostic_result_stride = size; changed = true; }
+            }
+        }
         for (Instance *i = program->instances; i; i = i->next) {
             unsigned own = diagnostic_row_stride(i->outcome_active);
             unsigned stride = i->diagnostic_stride, scope = i->diagnostic_scope_stride, outgoing = i->diagnostic_result_stride;
@@ -708,7 +823,7 @@ static void select_native_diagnostics(Program *program) {
                 if (op->inactive && op->op != SCHED_CLOSE && op->op != SCHED_OPEN) continue;
                 if (op->op == INVOKE || op->op == TASK_AWAIT || op->op == THREAD_JOIN || op->op == SCHED_CLOSE || op->op == SCHED_OPEN ||
                     ((op->op == GROUP_ENTER || op->op == GROUP_EXIT) && op->group->diagnostic_stride)) {
-                    unsigned size = 0;
+                    unsigned size = op->dispatch ? op->dispatch->diagnostic_stride : 0;
                     size_t targets = (op->op == SCHED_OPEN || op->op == GROUP_ENTER) ? op->group->count : target_count(op);
                     for (size_t j = 0; j < targets; ++j) {
                         if (!budget--) error(op->token, "native diagnostic analysis limit reached");
@@ -762,7 +877,7 @@ static void prepare_outcome_layout(Program *program, Instance *i) {
     if (typed_outcome_body(i) && (i->thread_entry || i->external_variant))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (program->arch != ARCH_AMD64) return;
-    if (i->tail_outcomes) { i->outcome_register = false; return; }
+    if (i->tail_outcomes || i->dispatch_outcomes) { i->outcome_register = false; return; }
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
         bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
@@ -977,6 +1092,7 @@ void analyze(Program *program) {
             }
     if (program->has_tasks) resolve_tasks(program);
     prepare_typed_tail_rows(program);
+    prepare_dynamic_outcome_rows(program);
     if (program->has_native_task_outcomes && program->has_failure_destroyers)
         program->has_native_cleanup_outcomes = true;
     for (Instance *i = program->instances; program->arch == ARCH_AMD64 && i && !program->has_native_managed_outcomes; i = i->next) {
@@ -1037,6 +1153,7 @@ void analyze(Program *program) {
             // Worker/cleanup rows can grow after the initial type pass.
             // Recompute the private ABI union before sizing diagnostics.
             prepare_typed_tail_rows(program);
+            prepare_dynamic_outcome_rows(program);
             select_native_outcome_text_modes(program);
             select_native_outcome_list_homes(program);
             select_native_thread_groups(program);

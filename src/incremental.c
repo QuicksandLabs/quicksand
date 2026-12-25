@@ -1234,7 +1234,17 @@ static void instance_shape(Program *p, Instance *i) {
             hash_bytes(&h, &item.family, sizeof(item.family));
             hash_string(&h, type_string(item.payload));
             Record *r = record(item.payload);
-            if (r) hash_bytes(&h, &r->module->fingerprint, sizeof(r->module->fingerprint));
+            if (r && r->module) hash_bytes(&h, &r->module->fingerprint, sizeof(r->module->fingerprint));
+        }
+    }
+    if (i->dispatch_outcomes) {
+        hash_string(&h, "native-dynamic-outcome-packet");
+        for (size_t j = 0; j < i->dispatch_outcomes->count; ++j) {
+            OutcomeAlternative item = i->dispatch_outcomes->items[j];
+            hash_bytes(&h, &item.family, sizeof(item.family));
+            hash_string(&h, type_string(item.payload));
+            Record *r = record(item.payload);
+            if (r && r->module) hash_bytes(&h, &r->module->fingerprint, sizeof(r->module->fingerprint));
         }
     }
     hash_bytes(&h, &i->effects, sizeof(i->effects));
