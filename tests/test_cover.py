@@ -502,6 +502,8 @@ test "all" {
     assert recover(2) == 2000
 }
 """)
+        inference = self.command("lower", "--inference-all", "--require-algebraic-result").stdout
+        self.assertIn(b"recover: algebraic result int", inference)
         report = self.report()
         calls = {r["outcome"]: r["hits"] for r in entries(report, "call", "recover")}
         self.assertEqual(calls, {"ok": 1, "err.OutOfMemory": 0, "err.str": 1, "err.Bad": 2, "err.Worse": 1,

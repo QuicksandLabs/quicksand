@@ -730,6 +730,8 @@ print(g.next() ?? -1)
 match g.next() { ok(v) => print(v) none => print("none") err(Broken b) => print("held", b.at) }
 """
         self.output(source, "sum 101\nbroken 2\nstopped 70\n107\n2\n1\nheld 2\n")
+        report = self.command("lower", "--inference-all", "--require-algebraic-result").stdout
+        self.assertIn(b"show: algebraic result void", report)
 
     def test_a_generator_resource_is_rolled_back_or_refused(self):
         source = """

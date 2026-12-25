@@ -2223,7 +2223,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_require_subtype(s->solver, output, result, part->token);
         }
         if (empty) return type_atom(s->solver, ASCII, n->token);
-        type_effect_add(s->solver, scope->effects, 0, true);
+        type_effect_open(s->solver, scope->effects, TEXT_FAILURES);
         return result;
     }
     case NEW_NODE: {
@@ -2794,7 +2794,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             (n->kind == CALL && n->a->kind == IDENT && n->a->type == STR)) {
             TypeTermId value;
             builtin_positional_terms(s, scope, n, &value, 1, depth, "str expects one positional argument");
-            type_effect_add(s->solver, scope->effects, 0, true);
+            // Built-in formatting may allocate or reject an encoding;
+            // it cannot introduce an arbitrary nominal failure.
+            type_effect_open(s->solver, scope->effects, TEXT_FAILURES);
             return type_format_operation(s->solver, value, STR, scope->function->module, n->a->token);
         }
         if (!provider && principal_standard_call(scope, n, "stdio", "print"))
@@ -2872,10 +2874,22 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 builtin_positional_terms(s, scope, n, &list, 1, depth, "sum expects one positional list argument");
                 return principal_split_sum(s, scope, list, NULL, n->a->token, depth);
             }
-            if (sum && arg && !arg->name && !arg->mode && arg->a->kind != GENERATOR &&
+            if (arg && !arg->name && !arg->mode && arg->a->kind != GENERATOR &&
                 arg->a->kind != SPREAD && !reverse_iterator_expression(arg->a)) {
-                TypeTermId list = expression_type(s, scope, arg->a, depth + 1);
-                return principal_split_sum(s, scope, list, arg->next, n->a->token, depth);
+                TypeTermId source = expression_type(s, scope, arg->a, depth + 1);
+                // A stored/yielding callable is a nominal iterator, not a
+                // list. Consume its solved element through the same
+                // iterable constraint used for comprehensions and loops.
+                if (generator_of(type_single_atom(s->solver, source))) {
+                    if (arg->next) error(arg->next->token, "collection over a generator does not accept reduction options");
+                    TypeTermId item = type_variable(s->solver, arg->token);
+                    TypeTermId iterable = type_iterable_shape(s->solver, item, scope->effects, false, arg->token);
+                    type_require_subtype(s->solver, source, iterable, arg->token);
+                    type_effect_add(s->solver, scope->effects, 0, true);
+                    if (!sum) return type_list_shape(s->solver, item, n->token);
+                    return type_generator_sum(s->solver, item, scope->effects, scope->function->module, n->a->token);
+                }
+                if (sum) return principal_split_sum(s, scope, source, arg->next, n->a->token, depth);
             }
             if (!arg || arg->next || arg->name || arg->mode ||
                 (arg->a->kind != GENERATOR && !reverse_iterator_expression(arg->a)))
