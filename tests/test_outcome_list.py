@@ -60,6 +60,92 @@ test "native scalar outcome range" {
         self.assertIn(b"PASS native scalar outcome range", self.command("test").stdout)
         self.assertIn(b"err.Bad 1 exercised", self.command("cover").stdout)
 
+    def test_native_header_range_preserves_static_positions_and_live_caller(self):
+        source = """struct Bad { list(str) items }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(str) ts, int n) {
+    if n > 3 { err(Bad(ts[1:])) }
+    return n
+}
+n=read_int(stdin)
+ts=["x"+str(n),"literal","y"+str(n)]
+match check(ts,n) {
+    ok(v)=>print("ok",v)
+    err(Bad b)=>print(b.items)
+    err(e)=>print(e)
+}
+print(ts)
+"""
+        variants = (
+            (source, "ok 1\n[x1, literal, y1]\n", "[literal, y7]\n[x7, literal, y7]\n", "rt_snapshot_owned_headers"),
+            (source.replace("ts[1:]", "ts[:1]"), "ok 1\n[x1, literal, y1]\n", "[x7]\n[x7, literal, y7]\n", "rt_snapshot_owned_headers"),
+            (source.replace('["x"+str(n),"literal","y"+str(n)]', '["x","literal","y"]'),
+             "ok 1\n[x, literal, y]\n", "[literal, y]\n[x, literal, y]\n", "rt_snapshot_static_headers"),
+            (source.replace('["x"+str(n),"literal","y"+str(n)]', '["x"+str(n),"literal"+str(n),"y"+str(n)]')
+                   .replace('err(Bad b)=>print(b.items)', 'err(Bad b)=>{ ts[1]="changed"+str(n); print(b.items) }')
+                   .replace("ts[1:]", "ts[n%3:]"),
+             "ok 1\n[x1, literal1, y1]\n", "[literal7, y7]\n[x7, changed7, y7]\n", "rt_snapshot_owned_headers"),
+            (source.replace("list(str)", "list(utf16)")
+                   .replace('["x"+str(n),"literal","y"+str(n)]', '[utf16("é"+str(n)),utf16("友"),utf16("𐐨"+str(n))]'),
+             "ok 1\n[é1, 友, 𐐨1]\n", "[友, 𐐨7]\n[é7, 友, 𐐨7]\n", "rt_snapshot_owned_headers"),
+        )
+        for case, ok, err, helper in variants:
+            with self.subTest(helper=helper, case=case):
+                self.source(case)
+                self.outputs({1: ok, 7: err})
+                listing=self.command("build", "--asm", "--no-cache").stdout
+                self.assertIn(b"\n"+helper.encode()+b":", listing)
+                self.assertNotIn(b"\nrt_view_words:", listing)
+                self.assertNotIn(b"\nrt_clone:", listing)
+                self.assertNotIn(b"\nrt_copy:", listing)
+                self.identical_builds()
+
+    def test_scalar_header_range_and_fixed_array_share_native_argument_packet(self):
+        self.source("""struct Part { int id; str name }
+struct Bad { list(int) a; list(str) b; list(int) d }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(int) xs, list(str) ts, int n) {
+    int four[4] = [n, 20, 30, 40]
+    if n > 3 { err(Bad(xs[1:], ts[:1], four)) }
+    return n
+}
+n = read_int(stdin)
+xs = [1, 2, n]
+match check(xs, ["x" + str(n), "y"], n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => {
+        xs[1] = 50
+        print(b.a, b.b, b.d, xs)
+    }
+    err(e) => print(e)
+}
+""")
+        self.outputs({3: "ok 3\n", 7: "[2, 7] [x7] [7, 20, 30, 40] [1, 50, 7]\n"})
+        listing=self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"rt_snapshot_owned_headers", b"rt_snapshot_unique_span", b"rt_array_unique_packed"):
+            self.assertIn(b"\n" + helper + b":", listing)
+        self.assertNotIn(b"\nrt_view_words:", listing)
+        self.identical_builds()
+
+    def test_header_range_coverage_keeps_typed_packet_and_live_source(self):
+        self.source("""struct Bad { list(str) items }
+int err(Bad | OutOfMemory) panic(OutOfBounds) check(list(str) ts, int n) {
+    if n>3 { err(Bad(ts[1:])) }
+    return n
+}
+test "header range snapshot" {
+    n=7
+    ts=["x"+str(n),"literal","y"+str(n)]
+    match check(ts,n) {
+        ok(_)=>assert(false)
+        err(Bad b)=>{assert(b.items[0]=="literal"); assert(b.items[1]=="y7")}
+        err(_)=>assert(false)
+        panic(_)=>assert(false)
+    }
+    assert(ts[0]=="x7")
+}
+""")
+        self.assertIn(b"PASS header range snapshot", self.command("test").stdout)
+        self.assertIn(b"err.Bad 1 exercised", self.command("cover").stdout)
+
     def test_empty_lists_stay_usable(self):
         self.source("""struct Part { int id; str name }
 struct Bad { list(Part) parts; list(int) xs; list(str) ts; int n }

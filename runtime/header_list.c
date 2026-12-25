@@ -2,6 +2,7 @@
 #include "text_join_copy.h"
 #include "scalar_cell.h"
 #include "unicode.h"
+#include "slice_layout.h"
 
 /* A homogeneous owning text list has one pointer to the existing text
  * header per element. The compiler transfers freshly owned elements here;
@@ -107,6 +108,73 @@ int rt_clone_header_list(State *s, PackedList *dst, const PackedList *src, unsig
     }
     release_unique_header_list(*dst);
     *dst = copy;
+    return OK;
+}
+
+/* A contiguous value snapshot owns its outer pointer array. Literal
+ * headers remain immutable and shared; every selected dynamic header is
+ * independently allocated. The two literal positions below are
+ * compile-time arguments, never fields of the list or its elements. */
+int rt_snapshot_static_headers(State *s, PackedList *dst, const PackedList *src,
+                               const int64_t *bounds, unsigned flags) {
+    SliceWindow range;
+    Reason reason=contiguous_window((uint32_t)src->length,bounds[0],bounds[1],flags,&range);
+    if (reason!=R_OK) return failure(s,reason);
+    PackedList copy={0};
+    if (rt_new_static_header_list(s,&copy,range.length)) return ERROR;
+    if (range.length) move_bytes(header_cells(copy),header_cells(*src)+range.first,
+                                 range.length*sizeof(HeaderCell));
+    copy.length=range.length;
+    release_unique_packed(*dst);
+    *dst=copy;
+    return OK;
+}
+
+static bool clone_header_range(State *s, PackedList *dst, const PackedList *src,
+                               size_t start,size_t end,unsigned width) {
+    for (size_t j=start;j<end;++j) {
+        unsigned char *header=header_cell(*src,j), *fresh=NULL;
+        if (header) {
+            size_t bytes;
+            if (!checked_text_storage(whole_text_length(header),width,&bytes)) return false;
+            Allocation *owner=acquire_unique(s,bytes);
+            if (!owner) return false;
+            fresh=owner->data;
+            copy_join_piece(fresh,header,bytes);
+        }
+        header_cells(*dst)[dst->length++]=fresh;
+    }
+    return true;
+}
+
+int rt_snapshot_owned_headers(State *s, PackedList *dst, const PackedList *src,
+                              const int64_t *bounds,unsigned flags,unsigned literals) {
+    SliceWindow range;
+    Reason reason=contiguous_window((uint32_t)src->length,bounds[0],bounds[1],flags,&range);
+    if (reason!=R_OK) return failure(s,reason);
+    unsigned source_position=literals&255u,result_position=literals>>8;
+    unsigned source_literal=source_position ? source_position-1u : UINT32_MAX;
+    unsigned result_literal=result_position ? result_position-1u : UINT32_MAX;
+    size_t first=range.first,end=first+range.length;
+    bool include=source_literal>=first && source_literal<end;
+    unsigned width=text_width(element(instruction_type(flags)));
+    PackedList copy={0};
+    if (rt_new_header_list(s,&copy,range.length)) return ERROR;
+    size_t split=include ? source_literal : end;
+    if (!clone_header_range(s,&copy,src,first,split,width)) {
+        release_unique_header_list(copy);
+        return failure(s,E_MEMORY);
+    }
+    if (include) {
+        header_cells(copy)[copy.length++]=header_cell(*src,split);
+        if (!clone_header_range(s,&copy,src,split+1,end,width)) {
+            release_header_list_except(copy,(unsigned)(split-first));
+            return failure(s,E_MEMORY);
+        }
+    }
+    if (result_literal==UINT32_MAX) release_unique_header_list(*dst);
+    else release_header_list_except(*dst,result_literal);
+    *dst=copy;
     return OK;
 }
 

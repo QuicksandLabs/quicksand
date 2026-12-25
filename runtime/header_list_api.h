@@ -5,6 +5,8 @@
 
 int rt_new_header_list(State *s, PackedList *dst, unsigned capacity);
 int rt_clone_header_list(State *s, PackedList *dst, const PackedList *src, unsigned width);
+int rt_snapshot_static_headers(State *, PackedList *, const PackedList *, const int64_t *, unsigned);
+int rt_snapshot_owned_headers(State *, PackedList *, const PackedList *, const int64_t *, unsigned, unsigned);
 int rt_push_header_list(State *s, PackedList *dst, unsigned char **source);
 int rt_new_static_header_list(State *s, PackedList *dst, unsigned capacity);
 int rt_push_static_header_list(State *s, PackedList *dst, unsigned char *source);

@@ -2686,6 +2686,32 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                              (op->op == COPY ? rt_move_header_list : rt_drop_header_list));
             return;
         }
+        if (op->op==VIEW && op->native_header_slice_source) {
+            Storage source=e->function->storage[op->a];
+            if (!source.header_list_home || e->temporary_stack || e->function->call_stack_bytes<16)
+                fatal("native header range escaped its source layout");
+            adjust_frame(e,16,true);
+            e->temporary_stack=16;
+            for (int j=0;j<2;++j) {
+                load_scalar(e,AX,op->b+j);
+                encode(e,0x48,0x89);
+                address_bytes(e,SP,AX,(unsigned)j*8);
+            }
+            location(e,op->token);
+            runtime_context(e,op);
+            address(e,SI,op->dst);
+            address(e,DX,op->a);
+            encode(e,0x48,0x89,0xe1);
+            load_constant(e,8,(unsigned)op->imm);
+            unsigned source_mode=op->native_header_slice_source;
+            unsigned literals=(source_mode>=HEADER_PATTERN_BASE ? source_mode-HEADER_PATTERN_BASE+1 : 0) | (literal<<8);
+            if (!static_cells) load_constant(e,9,literals);
+            invoke_helper(e,op,static_cells ? rt_snapshot_static_headers : rt_snapshot_owned_headers);
+            adjust_frame(e,16,false);
+            e->temporary_stack=0;
+            check(e,op->target);
+            return;
+        }
         if (literal && op->op!=NEW_LIST && op->op!=APPEND)
             fatal("header literal position changed by an unproved operation");
         if (op->op == CLONE) {

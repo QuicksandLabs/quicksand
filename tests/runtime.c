@@ -2820,6 +2820,62 @@ static void unique_header_lists(State *s) {
         assert(!packet[0] && !packet[1] && s->heap==baseline);
     }
 
+    // A range snapshot shares only the statically selected immortal
+    // header, clones owned text, and preserves its prior destination on
+    // failure after any prefix of the new allocation.
+    PackedList mixed={0}, snapshot={0};
+    assert(!rt_new_header_list_except(s,&mixed,3,1));
+    assert(!rt_unique_clone_native_text(s,&a,(const unsigned char *)"one",3));
+    assert(!rt_push_header_list(s,&mixed,&a));
+    assert(!rt_push_static_header_list(s,&mixed,(unsigned char *)&fixed));
+    assert(!rt_unique_clone_native_text(s,&a,(const unsigned char *)"two",3));
+    assert(!rt_push_header_list(s,&mixed,&a));
+    int64_t all[]={0,0}, tail[]={1,0}, head[]={0,1}, none[]={3,3};
+    unsigned both=2u|(2u<<8);
+    assert(!rt_snapshot_owned_headers(s,&snapshot,&mixed,all,LIST|STR|OMIT_START|OMIT_END,both));
+    unsigned char *original_headers[3], *copied_headers[3];
+    memcpy(original_headers,mixed.allocation->data,sizeof(original_headers));
+    memcpy(copied_headers,snapshot.allocation->data,sizeof(copied_headers));
+    assert(copied_headers[0]!=original_headers[0] && copied_headers[1]==original_headers[1] &&
+           copied_headers[2]!=original_headers[2]);
+    whole_text_chars(copied_headers[0])[0]='X';
+    assert(whole_text_chars(original_headers[0])[0]=='o');
+    size_t held_heap=s->heap;
+    Allocation *held_snapshot=snapshot.allocation;
+    for (unsigned stage=0;stage<3;++stage) {
+        size_t extra=stage ? allocated_bytes(snapshot.allocation) : 0;
+        if (stage==2) extra+=allocated_bytes(whole_text_owner(copied_headers[0]));
+        *heap_limit(s)=held_heap+extra;
+        assert(rt_snapshot_owned_headers(s,&snapshot,&mixed,all,LIST|STR|OMIT_START|OMIT_END,both)==ERROR);
+        assert(s->problem==E_MEMORY && s->heap==held_heap && snapshot.allocation==held_snapshot &&
+               snapshot.length==3 && mixed.length==3);
+        rt_catch(s,NULL);
+    }
+    *heap_limit(s)=prior;
+    rt_drop_header_list_except(&snapshot,1);
+    assert(!rt_snapshot_owned_headers(s,&snapshot,&mixed,tail,LIST|STR|OMIT_END,2u|(1u<<8)));
+    assert(snapshot.length==2);
+    memcpy(copied_headers,snapshot.allocation->data,2*sizeof(cell));
+    assert(copied_headers[0]==original_headers[1] && copied_headers[1]!=original_headers[2]);
+    rt_drop_header_list_except(&snapshot,0);
+    assert(!rt_snapshot_owned_headers(s,&snapshot,&mixed,head,LIST|STR|OMIT_START,2u));
+    assert(snapshot.length==1);
+    memcpy(&cell,snapshot.allocation->data,sizeof(cell));
+    assert(cell!=original_headers[0] && whole_text_length(cell)==3);
+    assert(!rt_snapshot_owned_headers(s,&snapshot,&mixed,none,LIST|STR,2u));
+    assert(!snapshot.allocation && !snapshot.length);
+    rt_drop_header_list_except(&mixed,1);
+    assert(!rt_new_static_header_list(s,&mixed,2));
+    assert(!rt_push_static_header_list(s,&mixed,(unsigned char *)&fixed));
+    assert(!rt_push_static_header_list(s,&mixed,(unsigned char *)&fixed));
+    assert(!rt_snapshot_static_headers(s,&snapshot,&mixed,tail,LIST|STR|OMIT_END));
+    assert(snapshot.length==1);
+    memcpy(&cell,snapshot.allocation->data,sizeof(cell));
+    assert(cell==(unsigned char *)&fixed);
+    rt_drop_unique_packed(&mixed);
+    rt_drop_unique_packed(&snapshot);
+    assert(s->heap==baseline);
+
     PackedList updated = {0};
     assert(!rt_new_header_list(s, &updated, 2));
     assert(!rt_unique_clone_native_text(s, &a, (const unsigned char *)"old", 3));

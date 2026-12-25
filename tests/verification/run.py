@@ -266,6 +266,13 @@ def commands(tool, large):
                 yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                        "--unwind", "20", "--quiet", "--multi-property", "-D", f"HEADER_CLONE_WIDTH={width}",
                        "-D", f"HEADER_CLONE_FAILURE={mode}", "tests/verification/header_list_clone.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", "4", "--unwindsetname", "__memcpy_impl:0:12", "--quiet", "--multi-property",
+               "-D", "HEADER_SNAPSHOT_FAILURE=0", "tests/verification/header_list_snapshot.c"]
+        for mode in (1, 2):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+                   "--unwind", "4", "--unwindsetname", "__memcpy_impl:0:12", "--quiet",
+                   "-D", f"HEADER_SNAPSHOT_FAILURE={mode}", "tests/verification/header_list_snapshot.c"]
         for mode in range(4):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "10" if mode >= 2 else "5", "--quiet", "--multi-property", "-D", f"NESTED_PATH_PUSH={mode}",

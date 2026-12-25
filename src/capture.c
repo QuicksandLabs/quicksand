@@ -248,18 +248,21 @@ static void mutable_parameters(Program *program, Instance *fn) {
     }
 }
 
-/* A scalar list range in a flat nominal failure must be independent
+/* A scalar or whole-header list range in a flat nominal failure must be independent
  * before it leaves the frame. Record allocation effects before flow and
  * the physical ABI are finalized; the later native owner proof checks
  * all definitions, callers and uses. */
 static void escaping_outcome_ranges(Instance *fn) {
-    if (!fn->has_scalar_slices) return;
+    bool ranges=fn->has_scalar_slices;
+    for (Instruction *op=fn->first;op && !ranges;op=op->next)
+        ranges=op->op==VIEW && native_header_list_type(instruction_type(op->imm));
+    if (!ranges) return;
     bool any=false;
     for (Instruction *op=fn->first;op && !any;op=op->next) {
         Type type=op->op==FAIL ? typed_outcome_payload(op) : UNKNOWN;
         if (!type) continue;
         Record *r=record(type);
-        for (int j=0;j<r->slots;++j) any |= native_outcome_scalar_list(r->flat[j]);
+        for (int j=0;j<r->slots;++j) any |= native_outcome_scalar_list(r->flat[j]) || native_header_list_type(r->flat[j]);
     }
     if (!any) return;
     Capture g={.slots=fn->slots};
@@ -267,19 +270,22 @@ static void escaping_outcome_ranges(Instance *fn) {
     g.captured=allocate((size_t)g.slots*sizeof(*g.captured));
     g.work=allocate((size_t)g.slots*sizeof(*g.work));
     for (Instruction *op=fn->first;op;op=op->next) {
-        if (op->op==COPY && native_outcome_scalar_list((Type)op->imm) && !op->b && !op->c) {
+        if (op->op==COPY && (native_outcome_scalar_list((Type)op->imm) || native_header_list_type((Type)op->imm)) &&
+            !op->b && !op->c) {
             if (!alias(&g,op->dst,op->a,1)) unsupported(op->token,"typed outcome slice origin graph exceeds proof budget");
         }
         Type type=op->op==FAIL ? typed_outcome_payload(op) : UNKNOWN;
         if (!type) continue;
         Record *r=record(type);
         for (int j=0;j<r->slots;++j)
-            if (native_outcome_scalar_list(r->flat[j])) escape(&g,op->a+j,1);
+            if (native_outcome_scalar_list(r->flat[j]) || native_header_list_type(r->flat[j])) escape(&g,op->a+j,1);
     }
     propagate(&g);
     for (Instruction *op=fn->first;op;op=op->next)
-        if (op->op==VIEW && !op->contract && native_outcome_scalar_list(instruction_type(op->imm)) && g.captured[op->dst]) {
-            op->native_outcome_list_owner=true;
+        if (op->op==VIEW && !op->contract && g.captured[op->dst] &&
+            (native_outcome_scalar_list(instruction_type(op->imm)) || native_header_list_type(instruction_type(op->imm)))) {
+            if (native_header_list_type(instruction_type(op->imm))) op->native_header_slice_result=UINT8_MAX;
+            else op->native_outcome_list_owner=true;
             op->reasons |= 1u << E_MEMORY;
             fn->reason_mask |= op->reasons & ~op->handled;
         }
