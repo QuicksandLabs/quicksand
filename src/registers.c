@@ -12021,6 +12021,8 @@ static size_t table_peer_end(Instance *fn, const TableLoanIndex *index, int slot
 /* Cache lexical DROP positions once when many independent table aliases
  * need the same proof. The exact interval and CFG checks below are
  * unchanged; only their repeated search and proof-work charge differ. */
+static bool old_outcome_generation_dead(Instance *, Instruction *, bool, int, size_t *);
+
 static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans, int *anchors,
                                    TableLoanEnd *ends, size_t instructions, size_t copy_pc,
                                    TableLoanIndex *index, size_t *budget, bool allow_defer) {
@@ -12173,6 +12175,15 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                 } else if (op->op == DROP && d && !a && !b && !c && members[op->dst].definition &&
                            members[op->dst].born < pc && pc <= members[op->dst].died) {
                     // End of this lexical alias interval.
+                } else if (packed && !d && !b && !c && a && op->op == FAIL && typed_outcome_payload(op)) {
+                    // The exact local caught alternative has a nonowning
+                    // descriptor; the packet is just another read of the
+                    // original owner until the catch consumes its span.
+                    Record *row = record(typed_outcome_payload(op));
+                    for (int j = 0; j < row->slots; ++j) if (members[op->a+j].definition &&
+                        (j >= 64 || !(op->outcome_local_loans & (UINT64_C(1) << j)) ||
+                         !native_outcome_scalar_list(row->flat[j]) || !table_loan_live(members, op->a+j, pc))) return false;
+                    read = true;
                 } else if (!d && !b && !c && a && direct_argument_edge(op)) {
                     if (packed || op->a <= 0 || op->a >= fn->slots ||
                         instruction_input_slots(op) > fn->slots - op->a) return false;
@@ -12226,6 +12237,16 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
             return false;
         if (parameter && op->op == DROP && op->dst == source) continue;
         if (op->op == DROP && op->dst == source) {
+            if (packed && allow_defer && fn->outcome_local_list_anchors) {
+                bool dead = true;
+                for (size_t j = 0; j < count && dead; ++j)
+                    dead = old_outcome_generation_dead(fn, op, true, ids[j], budget);
+                if (dead) continue;
+                // The reachable alias still needs this exact generation.
+                // The existing closed interval test below permits a
+                // single straight-line delayed destruction, not a hold
+                // over an arbitrary loop or another handler.
+            }
             Instruction *next = op->next;
             // Failure cleanup may destroy the owner on a terminating edge
             // before other (unreached) lexical alias uses. Keep that DROP.
@@ -12251,13 +12272,17 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                 (op->c && source >= op->c && source - op->c < cn)) return false;
             if (op->a && source >= op->a && source - op->a < instruction_input_slots(op) &&
                 !list_read_operation(op, source) && op->op != CLONE &&
-                !(op->op == COPY && op->a == source && members[op->dst].definition == op)) return false;
+                !(op->op == COPY && op->a == source && members[op->dst].definition == op)) {
+                unsigned field = (unsigned)(source - op->a);
+                if (op->op != FAIL || !typed_outcome_payload(op) || field >= 64 ||
+                    !(op->outcome_local_loans & (UINT64_C(1) << field))) return false;
+            }
         }
         bool failure_move = false;
         if (text && op->op == FAIL && typed_outcome_payload(op) && op->a &&
             source >= op->a && source - op->a < value_slots(typed_outcome_payload(op))) {
             unsigned field = (unsigned)(source - op->a);
-            failure_move = field >= 64 || !(op->outcome_local_text_loans & (UINT64_C(1) << field));
+            failure_move = field >= 64 || !(op->outcome_local_loans & (UINT64_C(1) << field));
         }
         if (writes || failure_move || (op->op == TABLE_REMOVE && op->a == source) ||
             (text && (repeat_last_use_shape(op) || validation_last_use_shape(op)) && op->a == source) ||
@@ -13425,6 +13450,8 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
 /* The same closed-region proof as table aliases permits a last-direct-use
  * destruction to move to the exact final alias endpoint. Commit these
  * moves only after the interprocedural ownership set has stabilized. */
+static void commit_native_loan_drops(Instance *, const int *, const TableLoanEnd *);
+
 static void commit_whole_text_loan_plan(Instance *i) {
     struct WholeTextLoanPlan *plan = i->whole_text_plan;
     if (!plan) return;
@@ -13435,11 +13462,15 @@ static void commit_whole_text_loan_plan(Instance *i) {
                 fatal("conflicting static whole-text loan anchors");
             i->whole_text_borrows[j] = plan->anchors[j];
         }
+    commit_native_loan_drops(i, plan->anchors, plan->ends);
+}
+
+static void commit_native_loan_drops(Instance *i, const int *anchors, const TableLoanEnd *ends) {
     TableLoanEnd *deferred = allocate((size_t)i->slots * sizeof(*deferred));
     size_t count = 0;
     for (Instruction *op = i->first; op; op = op->next) {
-        if (op->op != DROP || !op->dst || !plan->anchors[op->dst]) continue;
-        TableLoanEnd end = plan->ends[op->dst];
+        if (op->op != DROP || !op->dst || !anchors[op->dst]) continue;
+        TableLoanEnd end = ends[op->dst];
         if (end.loan_drop != op || !end.source_drop) continue;
         size_t j = 0;
         while (j < count && deferred[j].source_drop != end.source_drop) ++j;
@@ -13450,7 +13481,7 @@ static void commit_whole_text_loan_plan(Instance *i) {
         Instruction *drop = deferred[j].source_drop, *last = deferred[j].loan_drop;
         Instruction **link = &i->first;
         while (*link && *link != drop) link = &(*link)->next;
-        if (!*link) fatal("lost statically extended text owner");
+        if (!*link) fatal("lost statically extended native owner");
         *link = drop->next;
         drop->next = last->next;
         last->next = drop;
@@ -16707,24 +16738,28 @@ static void select_outcome_text_takes(Program *p) {
  * itself has no lexical successor. Do not silently empty that source.
  * The exact original discriminant is tracked until a catch or another
  * fallible operation; unknown outcomes retain both possible edges. */
-static bool local_outcome_source_dead(Instance *i, Instruction *failure, int source, size_t *budget) {
-    if (!failure->target) return true;
+static bool old_outcome_generation_dead(Instance *i, Instruction *start, bool after_drop, int source, size_t *budget) {
+    if (!after_drop && !start->target) return true;
+    Instruction *failure = after_drop ? NULL : start;
     size_t count = 0;
     for (Instruction *op = i->first; op; op = op->next) ++count;
     if (!count || count > *budget / 8) return false;
     *budget -= 8 * count;
     Instruction **ops = allocate((count + 1) * sizeof(*ops));
-    size_t pc = 0;
+    size_t pc = 0, start_pc = 0;
     for (Instruction *op = i->first; op; op = op->next) {
         ops[++pc] = op;
+        if (op == start) start_pc = pc;
         if (op->op == LABEL) op->target->position = pc;
     }
     enum { ORIGINAL, SUCCESS, UNKNOWN_STATUS, STATES };
     size_t bound = STATES * (count + 1), head = 0, tail = 0;
     bool *seen = allocate(bound);
     size_t *queue = allocate(bound * sizeof(*queue));
-    size_t entry = STATES * failure->target->position + ORIGINAL;
-    if (entry >= bound || entry < STATES) return false;
+    if (after_drop && start_pc == count) return true;
+    size_t entry = after_drop ? STATES * (start_pc + 1) + UNKNOWN_STATUS :
+                                STATES * failure->target->position + ORIGINAL;
+    if (!start_pc || entry >= bound || entry < STATES) return false;
     queue[tail++] = entry;
     seen[entry] = true;
     while (head < tail) {
@@ -16745,7 +16780,8 @@ static bool local_outcome_source_dead(Instance *i, Instruction *failure, int sou
             if (op->dst && source >= op->dst && source - op->dst < instruction_output_slots(op)) {
                 if (op->op == DROP && !op->target && !op->reasons) continue;
                 define = op->op == COPY || op->op == TEXT || op->op == TEXT16 || op->op == CATCH ||
-                         op->op == CONSTANT || op->op == INVOKE || intrinsically_owned_text(op);
+                         op->op == CONSTANT || op->op == INVOKE || op->op == NEW_LIST || op->op == CLONE ||
+                         intrinsically_owned_text(op);
                 if (!define) return false;
             }
         }
@@ -16820,8 +16856,8 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
                 if (string(r->flat[j])) {
                     if (op->op == CATCH) groups[base + j].defined = true;
                     else if (op->target && i->outcome_text_slots[base+j] == OUTCOME_TEXT_OWNED &&
-                        !(j < 64 && (op->outcome_local_text_loans & (UINT64_C(1) << j))) &&
-                        !local_outcome_source_dead(i, op, base+j, &budget))
+                        !(j < 64 && (op->outcome_local_loans & (UINT64_C(1) << j))) &&
+                        !old_outcome_generation_dead(i, op, false, base+j, &budget))
                         unsupported(op->token, "typed local outcome would move a still-live string owner");
                 } else if (text_origin_marked(groups, base + j)) groups[base + j].blocked = true;
             continue;
@@ -16928,12 +16964,19 @@ unsigned native_outcome_text_mode(Type nominal, int slot) {
     return r->outcome_text->modes[slot];
 }
 
+bool native_outcome_list_borrowed(Type nominal, int slot) {
+    Record *r = record(nominal);
+    return r && r->outcome_text && slot >= 0 && slot < r->slots &&
+        native_outcome_scalar_list(r->flat[slot]) && r->outcome_text->modes[slot] == OUTCOME_TEXT_STATIC;
+}
+
 bool native_outcome_has_owned_fields(Type nominal) {
     if (!managed_outcome_payload(nominal)) return false;
     Record *r = record(nominal);
     if (!r || !r->outcome_text) fatal("missing native outcome lifetime layout");
     for (int j = 0; j < r->slots; ++j)
-        if (native_outcome_list_payload(r->flat[j]) || (r->outcome_text->modes[j] & OUTCOME_TEXT_OWNED))
+        if ((native_outcome_list_payload(r->flat[j]) && !native_outcome_list_borrowed(nominal, j)) ||
+            (r->outcome_text->modes[j] & OUTCOME_TEXT_OWNED))
             return true;
     return false;
 }
@@ -17012,8 +17055,11 @@ static Instruction *closed_outcome_catch(Instruction *send, Type type, unsigned 
             typed_outcome_payload(op) == type && typed_outcome_family(op) == family ? op : NULL;
         if (op->op == LABEL || (op->op == COV_MATCH && !op->a && !op->b && !op->c &&
                                !op->dst && !op->target && !op->reasons) ||
-            (op->op == DROP && borrowed_packet && op->dst == borrowed_packet && !op->resource &&
-             !op->target && !op->pins && !op->reasons)) { ++pos; continue; }
+            (op->op == DROP && borrowed_packet && !op->resource && !op->target && !op->pins && !op->reasons &&
+             ((send->op == INVOKE && op->dst == borrowed_packet) ||
+              (send->op == FAIL && op->dst >= send->a && op->dst != borrowed_packet &&
+               op->dst - send->a < value_slots(type) && op->dst - send->a < 64 &&
+               !(send->outcome_local_loans & (UINT64_C(1) << (op->dst-send->a))))))) { ++pos; continue; }
         if (!op->target || op->pins || op->resource || op->reasons) return NULL;
         bool jump;
         if (op->op == JUMP) jump = true;
@@ -17027,7 +17073,9 @@ static Instruction *closed_outcome_catch(Instruction *send, Type type, unsigned 
     return NULL;
 }
 
-static bool local_outcome_text_read(Instance *i, Instruction *op, int slot) {
+static bool local_outcome_read(Instance *i, Instruction *op, int slot, bool packed) {
+    if (packed) return list_read_operation(op, slot) && op->op != ITER_BEGIN && op->op != ITER_END &&
+        op->op != ITER_LOAD && op->op != ITER_NEXT && op->op != PREFETCH;
     if (op->a == slot && instruction_input_slots(op) == 1 &&
         (whole_text_read(i, op) || text_clone_shape(op) || native_text_transform(i, op) ||
          native_repeat(i, op) || whole_binary_text(i, op))) return true;
@@ -17044,16 +17092,17 @@ static bool local_outcome_text_read(Instance *i, Instruction *op, int slot) {
  * raising frame. Prove a separate catch binding graph with no escape or
  * mutation, and keep the actual source live through every possible read.
  * This is a compiler decision: no ownership check or retain is emitted. */
-static bool local_outcome_text_field(Instance *i, Instruction *send, Instruction *caught,
+static bool local_outcome_field_loan(Instance *i, Instruction *send, Instruction *caught,
                                      int source, int field, Instruction **ops, size_t count, TextOrigin *groups) {
     int alias = caught->dst + field;
     if (source <= i->arguments || alias <= i->arguments || source >= i->slots || alias >= i->slots ||
         text_origin_root(groups, source) == text_origin_root(groups, alias)) return false;
     Record *row = record(typed_outcome_payload(caught));
     if (!row || (source >= caught->dst && source - caught->dst < row->slots)) return false;
+    bool packed = native_outcome_scalar_list(row->flat[field]);
     if (send->op == FAIL)
         for (int j = 0; j < row->slots; ++j)
-            if (j != field && string(row->flat[j]) &&
+            if (j != field && (packed ? native_outcome_scalar_list(row->flat[j]) : string(row->flat[j])) &&
                 text_origin_root(groups, send->a+j) == text_origin_root(groups, source)) return false;
     int alias_root = text_origin_root(groups, alias);
     size_t first = 0, last = 0, fail_at = 0;
@@ -17076,19 +17125,19 @@ static bool local_outcome_text_field(Instance *i, Instruction *send, Instruction
         if (!first || op->pins || op->resource || op->tail || c) return false;
         last = pc;
         if (op == caught) { defined[alias] = true; continue; }
-        if (op->op == COPY && d && a && !b && string((Type)op->imm) &&
+        if (op->op == COPY && d && a && !b && (packed ? native_outcome_scalar_list((Type)op->imm) : string((Type)op->imm)) &&
             output == 1 && input == 1 && op->dst != op->a && defined[op->a] && !defined[op->dst] &&
             !op->target && !op->reasons) { defined[op->dst] = true; continue; }
         if (op->op == DROP && d && !a && !b && defined[op->dst]) { ended[op->dst] = true; continue; }
         if (d) return false;
         for (int j = 0; j < input && op->a + j < i->slots; ++j)
             if (op->a && text_origin_root(groups, op->a + j) == alias_root) {
-                if (!defined[op->a + j] || !local_outcome_text_read(i, op, op->a + j)) return false;
+                if (!defined[op->a + j] || !local_outcome_read(i, op, op->a + j, packed)) return false;
                 read = true;
             }
         for (int j = 0; j < bn && op->b + j < i->slots; ++j)
             if (op->b && text_origin_root(groups, op->b + j) == alias_root) {
-                if (!defined[op->b + j] || !local_outcome_text_read(i, op, op->b + j)) return false;
+                if (!defined[op->b + j] || !local_outcome_read(i, op, op->b + j, packed)) return false;
                 read = true;
             }
     }
@@ -17121,15 +17170,15 @@ static bool local_outcome_text_field(Instance *i, Instruction *send, Instruction
         if (op->dst && source >= op->dst && source - op->dst < instruction_output_slots(op)) return false;
         if (op->a && source >= op->a && source - op->a < instruction_input_slots(op)) {
             if ((repeat_last_use_shape(op) || validation_last_use_shape(op)) && op->a == source) return false;
-            if (!(op->op == COPY && op->a == source && string((Type)op->imm) && !packed_owner_transfer(op)) &&
-                !local_outcome_text_read(i, op, source)) return false;
+            if (!(op->op == COPY && op->a == source && (packed ? native_outcome_scalar_list((Type)op->imm) : string((Type)op->imm)) && !packed_owner_transfer(op)) &&
+                !local_outcome_read(i, op, source, packed)) return false;
             source_read = true;
         }
         int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
                  op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         if (op->b && source >= op->b && source - op->b < bn &&
-            (source != op->b || bn != 1 || !local_outcome_text_read(i, op, source))) return false;
+            (source != op->b || bn != 1 || !local_outcome_read(i, op, source, packed))) return false;
         if (op->c && source >= op->c && source - op->c < cn) return false;
     }
     // Do not change destruction for a source with no independent read.
@@ -17143,7 +17192,9 @@ static bool local_outcome_text_field(Instance *i, Instruction *send, Instruction
     return source_read;
 }
 
-static void select_local_outcome_text_loans(Program *p) {
+static int outcome_borrow_anchor(Instance *, Instruction *, int, bool, size_t *);
+
+static void select_local_outcome_loans(Program *p) {
     if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions) return;
     size_t budget = 5000000;
     for (Instance *i = p->instances; i; i = i->next) {
@@ -17164,15 +17215,14 @@ static void select_local_outcome_text_loans(Program *p) {
         for (Instruction *op = i->first; op; op = op->next) {
             ops[++pc] = op;
             if (op->op == LABEL) op->target->position = pc;
-            if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c) text_origin_link(groups, op->a, op->dst);
+            if (op->op == COPY && (string((Type)op->imm) || native_outcome_scalar_list((Type)op->imm)) && !op->b && !op->c)
+                text_origin_link(groups, op->a, op->dst);
         }
         for (Instruction *op = i->first; op; op = op->next) {
             Type type = typed_outcome_payload(op);
             if (op->op != FAIL || !op->target || !managed_outcome_payload(type) || native_outcome_variants(type)) continue;
             Record *r = record(type);
             if (!r || r->slots > 64 || !op->a) continue;
-            Instruction *caught = closed_outcome_catch(op, type, typed_outcome_family(op), 0, 0, ops, count);
-            if (!caught) continue;
             // A single construction/catch pair has a uniform diagnostic
             // layout. Mixed sites need separate physical alternatives,
             // discovered before lowering their shared catch continuations.
@@ -17181,15 +17231,30 @@ static void select_local_outcome_text_loans(Program *p) {
                 for (Instruction *use = other->first; use; use = use->next) {
                     if (!budget--) return;
                     if (typed_outcome_payload(use) == type &&
-                        ((use->op == FAIL && use != op) || (use->op == CATCH && use != caught))) { closed = false; break; }
+                        ((use->op == FAIL && use != op) || (use->op == CATCH && other != i))) { closed = false; break; }
                 }
             if (!closed) continue;
             for (int j = 0; j < r->slots; ++j) {
-                if (!string(r->flat[j]) || text_view_type(r->flat[j])) continue;
+                bool packed = native_outcome_scalar_list(r->flat[j]);
+                if (!packed && (!string(r->flat[j]) || text_view_type(r->flat[j]))) continue;
                 if (count > budget / 4) return;
                 budget -= count * 4;
-                if (local_outcome_text_field(i, op, caught, op->a+j, j, ops, count, groups))
-                    op->outcome_local_text_loans |= UINT64_C(1) << j;
+                int packet = op->a + j, anchor = packet;
+                if (packed) {
+                    int candidate = outcome_borrow_anchor(i, op, packet, true, &budget);
+                    if (candidate) anchor = candidate;
+                }
+                Instruction *caught = closed_outcome_catch(op, type, typed_outcome_family(op), 0, packet, ops, count);
+                if (!caught) continue;
+                bool single = true;
+                for (Instruction *use = i->first; use; use = use->next)
+                    if (use->op == CATCH && typed_outcome_payload(use) == type && use != caught) single = false;
+                if (!single || !local_outcome_field_loan(i, op, caught, anchor, j, ops, count, groups)) continue;
+                op->outcome_local_loans |= UINT64_C(1) << j;
+                if (packed) {
+                    if (!i->outcome_local_list_anchors) i->outcome_local_list_anchors = allocate((size_t)i->slots * sizeof(int));
+                    i->outcome_local_list_anchors[packet] = anchor;
+                }
 
             }
         }
@@ -17199,7 +17264,7 @@ static void select_local_outcome_text_loans(Program *p) {
 /* Find the owner of a direct call packet that already has an ordinary
  * non-consuming COPY. Last-use moves inside the temporary packet do not
  * extend the original owner's lifetime; the first read loan anchors it. */
-static int outcome_argument_borrow_anchor(Instance *i, Instruction *call, int slot, size_t *budget) {
+static int outcome_borrow_anchor(Instance *i, Instruction *call, int slot, bool packed, size_t *budget) {
     int current = slot;
     for (unsigned depth = 0; depth < MAX_DEPTH; ++depth) {
         Instruction *definition = NULL;
@@ -17210,8 +17275,8 @@ static int outcome_argument_borrow_anchor(Instance *i, Instruction *call, int sl
             if (op == call) before = false;
             if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
             if (op->dst && current >= op->dst && current - op->dst < instruction_output_slots(op)) {
-                if (!before || definition || op->op != COPY || op->dst != current || !string((Type)op->imm) ||
-                    text_view_type((Type)op->imm) || op->target || op->reasons || op->resource || op->pins || op->b || op->c)
+                if (!before || definition || op->op != COPY || op->dst != current || !(packed ? native_outcome_scalar_list((Type)op->imm) : string((Type)op->imm)) ||
+                    (!packed && text_view_type((Type)op->imm)) || op->target || op->reasons || op->resource || op->pins || op->b || op->c)
                     return 0;
                 definition = op;
             }
@@ -17230,7 +17295,7 @@ static bool borrowed_outcome_call(Instance *caller, Instruction *call, int argum
         caller->recursive || caller->has_handlers || caller->function->inlining == INLINE_CALL ||
         caller->external_imports || caller->external_variant) return false;
     int packet = call->a + argument - 1;
-    int anchor = outcome_argument_borrow_anchor(caller, call, packet, budget);
+    int anchor = outcome_borrow_anchor(caller, call, packet, false, budget);
     if (!anchor || anchor == packet) return false;
     Type nominal = typed_outcome_payload(failure);
     Record *r = record(nominal);
@@ -17261,7 +17326,7 @@ static bool borrowed_outcome_call(Instance *caller, Instruction *call, int argum
         if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c) text_origin_link(groups, op->a, op->dst);
     }
     Instruction *caught = closed_outcome_catch(call, nominal, typed_outcome_family(failure), variant, packet, ops, count);
-    return caught && local_outcome_text_field(caller, call, caught, anchor, field, ops, count, groups);
+    return caught && local_outcome_field_loan(caller, call, caught, anchor, field, ops, count, groups);
 }
 
 /* A non-owning whole parameter may appear in an outcome only when every
@@ -17319,7 +17384,7 @@ void select_native_outcome_text_modes(Program *program) {
     if (!program->has_native_managed_outcomes) return;
     prove_immortal_text_arguments(program);
     select_outcome_text_takes(program);
-    select_local_outcome_text_loans(program);
+    select_local_outcome_loans(program);
     select_outcome_text_borrow_arguments(program);
     struct OutcomeTextLayout *layouts = NULL;
     OutcomeTextProof *proofs = NULL, *headers = NULL;
@@ -17368,7 +17433,7 @@ void select_native_outcome_text_modes(Program *program) {
                 for (int j = 0; j < layout->record->slots; ++j) {
                     if (!string(layout->record->flat[j])) continue;
                     OutcomeTextSite *site = &proof->sites[text_origin_root(groups, base+j)];
-                    if (op->op == FAIL && j < 64 && (op->outcome_local_text_loans & (UINT64_C(1) << j))) {
+                    if (op->op == FAIL && j < 64 && (op->outcome_local_loans & (UINT64_C(1) << j))) {
                         outcome_text_root(&layout->sites[j])->kinds |= OUTCOME_TEXT_STATIC;
                     } else if (mixed) {
                         if (op->op == CATCH) {
@@ -17413,10 +17478,20 @@ void select_native_outcome_text_modes(Program *program) {
                 program->has_native_owned_header_outcomes |= mode == OUTCOME_TEXT_OWNED;
             }
         }
+    for (Instance *i = program->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next) if (op->op == FAIL && op->outcome_local_loans) {
+            Type nominal = typed_outcome_payload(op);
+            struct OutcomeTextLayout *layout = outcome_text_layout(nominal, &layouts);
+            for (int j = 0; j < layout->record->slots && j < 64; ++j)
+                if ((op->outcome_local_loans & (UINT64_C(1) << j)) && native_outcome_scalar_list(layout->record->flat[j]))
+                    layout->modes[j] = OUTCOME_TEXT_STATIC;
+        }
     for (struct OutcomeTextLayout *layout = layouts; layout; layout = layout->next)
         for (int j = 0; j < layout->record->slots; ++j)
             if (native_outcome_list_payload(layout->record->flat[j])) {
-                program->has_owned_native_outcomes = program->has_native_list_outcomes = true;
+                program->has_native_list_outcomes = true;
+                if (!native_outcome_scalar_list(layout->record->flat[j]) || layout->modes[j] != OUTCOME_TEXT_STATIC)
+                    program->has_owned_native_outcomes = true;
                 program->has_native_nested_outcomes |= nested_scalar_list_type(layout->record->flat[j]);
             }
     for (OutcomeTextProof *proof = headers; proof; proof = proof->next) {
@@ -17647,6 +17722,23 @@ static void outcome_list_homes(Instance *i) {
             marked = true;
         }
     if (!marked) return;
+    if (i->outcome_local_list_anchors) {
+        // The catch's two-word data span is read-only. Its aliases are
+        // never independent owners and therefore have no drop duty.
+        bool *catch_roots = allocate((size_t)i->slots);
+        for (Instruction *op = i->first; op; op = op->next) {
+            Type nominal = typed_outcome_payload(op);
+            if (op->op != CATCH || !nominal || !op->dst) continue;
+            Record *r = record(nominal);
+            for (int j = 0; j < r->slots; ++j) if (native_outcome_list_borrowed(nominal, j))
+                catch_roots[text_origin_root(groups, op->dst+j)] = true;
+        }
+        loans = allocate((size_t)i->slots * sizeof(*loans));
+        anchors = allocate((size_t)i->slots * sizeof(*anchors));
+        ends = allocate((size_t)i->slots * sizeof(*ends));
+        for (int j = 1; j < i->slots; ++j)
+            if (catch_roots[text_origin_root(groups,j)]) loans[j] = true;
+    }
     for (int j = 1; j <= i->arguments; ++j)
         if (j <= 64 && (i->outcome_list_take_arguments & (UINT64_C(1) << (j-1))))
             groups[j].defined = true;
@@ -17719,6 +17811,9 @@ static void outcome_list_homes(Instance *i) {
             for (int j = 0; j < value_slots(type); ++j)
                 if (native_outcome_scalar_list(r->flat[j])) {
                     if (op->op == CATCH) groups[base + j].defined = true;
+                    else if (op->target && !(j < 64 && (op->outcome_local_loans & (UINT64_C(1) << j))) &&
+                        !old_outcome_generation_dead(i, op, false, base+j, &budget))
+                        unsupported(op->token, "typed local outcome would move a still-live list owner");
                 } else if (text_origin_marked(groups, base + j)) groups[base + j].blocked = true;
             continue;
         }
@@ -17749,7 +17844,8 @@ static void outcome_list_homes(Instance *i) {
                     anchors = allocate((size_t)i->slots * sizeof(*anchors));
                     ends = allocate((size_t)i->slots * sizeof(*ends));
                 }
-                valid = native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget, false);
+                valid = native_owner_read_loan(i, op, loans, anchors, ends, instructions, pc, &index, &budget,
+                                               i->outcome_local_list_anchors != NULL);
             }
             if (valid) { groups[op->dst].defined = true; continue; }
         }
@@ -17790,6 +17886,8 @@ static void outcome_list_homes(Instance *i) {
     }
     i->outcome_list_slots = plan;
     i->outcome_list_borrow_slots = loans;
+    i->outcome_list_borrow_anchors = anchors;
+    if (i->outcome_local_list_anchors && anchors) commit_native_loan_drops(i, anchors, ends);
 }
 
 void select_native_outcome_list_homes(Program *program) {
@@ -17964,6 +18062,16 @@ void assign_storage(Instance *fn, Program *program) {
                 } else if (!local_packed_owner(fn->storage[j]) || !fn->storage[j].unique_owner || fn->storage[j].fixed_array)
                     fatal("typed outcome list escaped its statically unique packed home");
             }
+    if (fn->outcome_local_list_anchors)
+        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+            int anchor = fn->outcome_local_list_anchors[j];
+            if (!anchor) continue;
+            Storage source = fn->storage[j], owner = fn->storage[anchor];
+            if (!owner.list_home || !owner.packed || !owner.unique_owner || owner.borrowed_list || owner.slice_home ||
+                (anchor != j && (!source.borrowed_list || !fn->outcome_list_borrow_anchors ||
+                                 fn->outcome_list_borrow_anchors[j] != anchor)))
+                unsupported(fn->function->name, "typed local list loan lacks its statically live native owner");
+        }
     if (fn->outcome_text_slots)
         for (int j = 1; j <= fn->arguments; ++j)
             if (fn->outcome_text_slots[j] &&
@@ -17990,7 +18098,7 @@ void assign_storage(Instance *fn, Program *program) {
             size_t loan_budget = 5000000;
             for (uint64_t bits = op->callee->outcome_text_borrow_arguments; bits; bits &= bits - 1) {
                 int arg = (int)__builtin_ctzll(bits), packet = op->a + arg;
-                int anchor = outcome_argument_borrow_anchor(fn, op, packet, &loan_budget);
+                int anchor = outcome_borrow_anchor(fn, op, packet, false, &loan_budget);
                 if (!anchor || !typed_text_argument(op->callee, arg) || typed_text_take_argument(op->callee, arg) ||
                     typed_text_span_argument(op->callee, arg) || fn->storage[packet].text_home != TEXT_HOME_BORROWED_HEADER ||
                     !fn->whole_text_borrows || fn->whole_text_borrows[packet] != anchor ||

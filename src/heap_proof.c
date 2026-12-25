@@ -937,7 +937,7 @@ static Token *walk(Proof *p, Instruction *op) {
         case LABEL: case JUMP: case PROPAGATE:
             return !op->target || merge(p, op->target, 0) ? NULL : op->token;
         case FAIL:
-            if (op->a && !(op->outcome_local_text_loans & 1)) forget(p->slots + op->a);
+            if (op->a && !(op->outcome_local_loans & 1)) forget(p->slots + op->a);
             return !op->target || merge(p, op->target, 0) ? NULL : op->token;
         case IF_TAG: case IF_REASON: case IF_COMPARE: case IF_TRUE: case IF_FALSE: case IF_CPU:
             if (op->direction != ONLY_NEXT && op->target && !merge(p, op->target, 0)) return op->token;

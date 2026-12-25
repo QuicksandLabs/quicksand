@@ -462,7 +462,7 @@ struct Instruction {
     uint8_t nested_extension_plan; // compile-time short-lived child-cell loan
     uint16_t parallel_owner_slot; // source owner of a proved single-chunk writable borrow
     uint16_t outcome_variant; // physical alternative within the same nominal outcome (zero for uniform layout)
-    uint64_t outcome_local_text_loans; // compile-time borrowed fields of a locally caught FAIL
+    uint64_t outcome_local_loans; // compile-time borrowed fields of a locally caught FAIL
     bool native_text_last_use; /* nonadjacent native ownership move after sole-use proof */
     bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed, native_thread_whole_span;
     union {
@@ -846,6 +846,7 @@ struct Instance {
     uint64_t outcome_list_take_arguments; /* statically taken scalar-list failure fields */
     uint8_t *outcome_call_owned_list_slots;
     bool *outcome_list_borrow_slots;
+    int *outcome_local_list_anchors, *outcome_list_borrow_anchors;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     uint64_t immortal_text_arguments; /* compile-time immortal whole-text argument origins */
     bool thread_word_packet, thread_borrow_relay;
@@ -1306,6 +1307,7 @@ void select_native_outcome_text_modes(Program *program);
 void select_native_outcome_list_homes(Program *program);
 void select_native_outcome_list_entries(Program *program);
 unsigned native_outcome_text_mode(Type nominal, int slot);
+bool native_outcome_list_borrowed(Type nominal, int slot);
 bool native_outcome_has_owned_fields(Type nominal);
 void assign_storage(Instance *instance, Program *program);
 void prepare_reason_spans(Program *program);

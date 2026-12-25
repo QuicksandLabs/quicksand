@@ -880,6 +880,28 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
     fields[1] = (NativeDiagnosticField){.type = U64, .offset = 2 * WHOLE_SLOT_SIZE};
     _Alignas(8) unsigned char list_scope[128], list_primary[32], list_secondary[32];
     NativeDiagnosticTarget list_output = {list_primary, list_secondary, sizeof(list_primary), sizeof(list_secondary)};
+    fields[0].drop_kind = NATIVE_DIAGNOSTIC_DROP_NONE;
+    for (unsigned j = 0; j < 32; ++j) {
+        PackedList caller = {0};
+        assert(!rt_new_unique_packed(s, &caller, LIST | I32));
+        assert(!rt_push_unique_packed(s, &caller, j, LIST | I32));
+        assert(!rt_push_unique_packed(s, &caller, j + 1, LIST | I32));
+        _Alignas(8) unsigned char payload[24] = {0};
+        __builtin_memcpy(payload, &caller, sizeof(caller));
+        assert(rt_native_outcome_publish(s, owned, OUTCOME_ERROR_TAG, payload, list_primary) == ERROR);
+        size_t charge = s->heap;
+        rt_release_reason_owned_list_native(&s->reason);
+        s->reason = (ReasonPayload){0};
+        rt_catch_discard(s);
+        int32_t values[2];
+        assert(caller.allocation && caller.length == 2 && s->heap == charge);
+        __builtin_memcpy(values, caller.allocation->data, sizeof(values));
+        assert(values[0] == (int32_t)j && values[1] == (int32_t)(j + 1));
+        rt_drop_unique_packed(&caller);
+    }
+    drain_heap(s);
+    assert(!s->heap && !s->stack);
+    fields[0].drop_kind = NATIVE_DIAGNOSTIC_DROP_LIST;
     assert(!rt_scheduler_open_native_outcomes(s, node, workers, MAX_STACK, list_scope, 32));
     for (unsigned j = 0; j < 64; ++j) {
         uint64_t arg = j + 100;

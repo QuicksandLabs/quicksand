@@ -50,4 +50,18 @@ int main(void) {
     assert(!released);
     release_list(moved);
     assert(released == 1);
+
+    // The statically borrowed alternative contains the same native
+    // allocation/count, but its descriptor has no destruction duty.
+    // Its local catch forms a data span, not an owning take.
+    field->drop_kind = NATIVE_DIAGNOSTIC_DROP_NONE;
+    packet.value = list;
+    reason = reason_native_payload(plan, OUTCOME_ERROR_TAG, (unsigned char *)(void *)&packet);
+    PackedList observed = native_outcome_list_field((const NativeDiagnosticPacket *)(const void *)&packet, 0);
+    assert(observed.allocation == list.allocation && observed.length == list.length);
+    drop_native_outcome_fields(reason, release_text, release_list);
+    assert(released == 1);
+    assert(list.allocation == &allocation && list.length == expected);
+    release_list(list);
+    assert(released == 2);
 }

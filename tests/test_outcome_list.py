@@ -170,3 +170,53 @@ for round in 0..2 {
                             "int err(Bad) check(Bad b) {\n    if b.n > 3 { err(b) }\n    return b.n\n}\n",
                             "typed outcome field has incompatible or unproven string lifetimes" if field == "str_view"
                             else "native outcome payload outside supported records on this target")
+
+    def test_failure_caught_in_its_own_function(self):
+        source = """struct Bad { list(int) seen; str s }
+work(int n) {
+    xs = [n, 2]
+    text = "t" + str(n)
+    b = Bad(xs, text)
+    return match (err(b) if n > 3 else n) {
+        ok(v) => v
+        err(Bad c) => c.seen.len() + c.s.len() * 10 + xs[0] * 100 + b.seen[1] * 1000
+        err(e) => -1
+    }
+}
+print(work(read_int(stdin)))
+"""
+        self.source(source)
+        self.outputs({1: "1\n", 7: "2722\n"})
+
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_drop_unique_packed:", listing)
+        self.assertNotIn(b"\nrt_native_outcome_take_list:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.identical_builds()
+
+        self.source(source.replace("print(work(read_int(stdin)))", """test "all" {
+    print(work(1))
+    print(work(7))
+}"""))
+        self.assertEqual(self.command("test").stdout, b"1\n2722\nPASS all\n")
+        self.assertIn(b"1\n2722\nPASS all\n", self.command("cover").stdout)
+
+        # The last use of xs precedes the last use of b.seen in the
+        # failure arm. A panic between them must release the same
+        # deferred owner rather than leak it or create a hidden copy.
+        panic_loop = source.replace("work(int n) {", "work(int n, int index) {").replace("b.seen[1]", "b.seen[index]")
+        panic_loop = panic_loop.replace("print(work(read_int(stdin)))", """int err panic run(int n) heap(65536) {
+    total=0
+    for k in 0..n {
+        match work(7,k%3) {
+            ok(v)=>total+=v
+            panic(_)=>total+=1
+            err(_)=>total-=1000
+        }
+    }
+    return total
+}
+print(run(read_int(stdin)))""")
+        self.source(panic_loop)
+        self.outputs({30000: "104457722\n"})

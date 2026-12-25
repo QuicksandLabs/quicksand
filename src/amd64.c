@@ -1378,6 +1378,40 @@ static void raw_payload_to_slot(Encoder *e, Type scalar, int slot) {
 static void move_outcome_fields_mask(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode, uint64_t loans) {
     if (native_outcome_list_payload(type)) {
         unsigned offset = e->function->outcome_payload_offset + relative;
+        if (mode == PAYLOAD_FROM_SLOTS && (loans & 1)) {
+            Instance *fn = e->function;
+            int anchor = fn->outcome_local_list_anchors ? fn->outcome_local_list_anchors[slot] : 0;
+            Storage field = fn->storage[slot];
+            if (!native_outcome_scalar_list(type) || !anchor ||
+                (anchor != slot && (!field.borrowed_list || !fn->outcome_list_borrow_anchors ||
+                                    fn->outcome_list_borrow_anchors[slot] != anchor)))
+                fatal("typed local list loan lacks its native owner anchor");
+            Storage owner = fn->storage[anchor];
+            if (!owner.list_home || !owner.packed || !owner.unique_owner || owner.borrowed_list || owner.slice_home)
+                fatal("typed local list loan anchor is not an independent native owner");
+            unsigned source = displacement(e, anchor);
+            for (unsigned j = 0; j < 2; ++j) {
+                frame_access(e, 0x8b, AX, source + j * WHOLE_SLOT_SIZE);
+                frame_payload_store(e, WHOLE_SLOT_SIZE, offset + j * WHOLE_SLOT_SIZE);
+            }
+            return;
+        }
+        if ((mode == PAYLOAD_TAKE_OWNERS || mode == PAYLOAD_TO_SLOTS) && e->function->storage[slot].borrowed_list) {
+            if (!native_outcome_scalar_list(type)) fatal("invalid nonowning typed catch list");
+            if (mode == PAYLOAD_TO_SLOTS) {
+                unsigned destination = displacement(e, slot);
+                frame_payload_load(e, WHOLE_SLOT_SIZE, offset);
+                // A packed owner carries the allocation header pointer;
+                // the caught read loan is an ordinary raw data span.
+                encode(e, 0x48, 0x83, 0xc0, ALLOCATION_HEADER);
+                frame_access(e, 0x89, AX, destination);
+                frame_payload_load(e, WHOLE_SLOT_SIZE, offset + WHOLE_SLOT_SIZE);
+                frame_access(e, 0x89, AX, destination + WHOLE_SLOT_SIZE);
+                unsigned length = e->function->storage[slot].length_reg;
+                if (length) move_scalar(e, length, AX, false);
+            }
+            return;
+        }
         if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS) {
             Storage home = e->function->storage[slot];
             bool headers = native_header_list_type(type);
@@ -4173,7 +4207,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 leaf_outcome_return(e, tag, payload, op->a);
                 return;
             }
-            move_outcome_fields_mask(e, payload, op->a, 0, PAYLOAD_FROM_SLOTS, op->outcome_local_text_loans);
+            move_outcome_fields_mask(e, payload, op->a, 0, PAYLOAD_FROM_SLOTS, op->outcome_local_loans);
             store_outcome_tag(e, active_outcome_tag(e, typed_outcome_family(op), payload));
             if (e->function->diagnostic_stride) {
                 location(e, op->token);
@@ -6258,7 +6292,8 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
     hidden |= (type & TAINT) != 0;
     if (native_outcome_list_payload(type)) {
         RootField field = {.name = hidden ? "" : name, .type = type, .offset = offset,
-                           .drop_kind = nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST :
+                           .drop_kind = native_outcome_list_borrowed(nominal, logical) ? NATIVE_DIAGNOSTIC_DROP_NONE :
+                nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST :
                 (native_header_list_type(type) && native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED) ?
                     NATIVE_DIAGNOSTIC_DROP_HEADER_LIST : NATIVE_DIAGNOSTIC_DROP_LIST};
         append(fields, &field, sizeof(field));
