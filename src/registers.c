@@ -16821,6 +16821,44 @@ static bool mark_outcome_list_groups(Instance *i, TextOrigin *groups, uint8_t *w
     return any;
 }
 
+/* A formatted scalar list can use the existing native one-part
+ * interpolation packet. Prove the text result is an independent owner
+ * observed only by native text reads (including simulation output). */
+static bool outcome_list_format(Instance *i, Instruction *format) {
+    if (format->op != FORMAT || !format_scalar_list((Type)format->imm) ||
+        format->dst <= i->arguments || format->dst >= i->slots ||
+        format->b || format->c || format->pins || format->resource || format->dst == format->a)
+        return false;
+    int slot = format->dst;
+    bool observed = false;
+    size_t budget = 500000;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!budget--) return false;
+        if (op == format || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE)
+            continue;
+        int output = instruction_output_slots(op), input = instruction_input_slots(op);
+        bool dst = op->dst && slot >= op->dst && slot - op->dst < output;
+        bool a = op->a && slot >= op->a && slot - op->a < input;
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        bool b = op->b && slot >= op->b && slot - op->b < bn;
+        bool c = op->c && slot >= op->c && slot - op->c < cn;
+        if (!dst && !a && !b && !c) continue;
+        if (dst || b || c || op->a != slot || input != 1 || !whole_text_read(i, op)) return false;
+        observed = true;
+    }
+    if (!observed) return false;
+    if (!i->outcome_text_slots) i->outcome_text_slots = allocate((size_t)i->slots);
+    if (i->outcome_text_slots[slot] && i->outcome_text_slots[slot] != OUTCOME_TEXT_OWNED) return false;
+    i->outcome_text_slots[slot] = OUTCOME_TEXT_OWNED;
+    format->text = allocate(1);
+    format->text[0] = (char)unqualified((Type)format->imm);
+    format->op = TEXT_FORMAT;
+    format->imm = 1;
+    return true;
+}
+
 static void outcome_list_homes(Instance *i) {
     bool any = false;
     for (Instruction *op = i->first; op && !any; op = op->next) {
@@ -16907,10 +16945,13 @@ static void outcome_list_homes(Instance *i) {
         if (mutation && text_origin_marked(groups, mutation) && width &&
             widths[text_origin_root(groups, mutation)] == width && !b && !c &&
             (mutation == op->dst ? dst && !a : a && !dst)) continue;
+        if (!dst && a && !b && !c && input == 1 && source_width && outcome_list_format(i, op))
+            continue;
         if (!dst && a && !b && !c && input == 1 &&
-            (op->op == LENGTH || (source_width &&
+            (op->op == LENGTH || (op->op == ITER_BEGIN && widths[text_origin_root(groups, op->a)]) ||
+             (source_width &&
              (op->op == CHECK_INDEX || op->op == GET || op->op == PRINT ||
-              op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
+              op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
               packed_reduction(op) || packed_search_list(op))))) continue;
         fixed_block_range(groups, i->slots, op->dst, output);
         fixed_block_range(groups, i->slots, op->a, input);

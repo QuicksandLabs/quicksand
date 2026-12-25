@@ -209,6 +209,56 @@ void err panic workers() {
         self.source(source + 'test "native sibling tail" (sched=Sim(threads=3)) { workers() }\n')
         self.assertIn(b"PASS native sibling tail", self.command("test").stdout)
 
+    def test_sibling_tail_workers_keep_packed_list_outcomes_native(self):
+        source = """#import <thread>
+#from <sched> import Scheduler
+struct Bad { str text; int code }
+struct Wide { list(int) values; long n }
+noinline int err(Bad | Wide | OutOfMemory) panic odd(int n, int code) {
+    if n<=0 {
+        if code==1 { return err(Bad("static",code)) }
+        if code==2 { return err(Wide([1,2,code],999)) }
+        return code+10
+    }
+    become even(n-1,code)
+}
+noinline int err(Bad | Wide | OutOfMemory) panic even(int n,int code) {
+    if n<=0 {
+        if code==1 { return err(Bad(f"dynamic {code}",code)) }
+        if code==2 { return err(Wide([3,4,code],888)) }
+        return code+20
+    }
+    become odd(n-1,code)
+}
+
+void err panic workers() {
+    apply(sched=Scheduler(threads=2)) {
+        for code in 0..3 {
+            a=spawn even(100000,code)
+            second=spawn odd(100000,code)
+            match await a { ok(v)=>print("even",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) panic(p)=>print(p) }
+            match await second { ok(v)=>print("odd",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) panic(p)=>print(p) }
+        }
+    }
+    for code in 0..3 {
+        a=thread.start(even,100000,code)
+        second=thread.start(odd,100000,code)
+        match thread.join(a) { ok(v)=>print("even",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) }
+        match thread.join(second) { ok(v)=>print("odd",v) err(Bad b)=>print("bad",b.text,b.code) err(Wide w)=>print("wide",w.values,w.n) err(e)=>print(e) }
+    }
+}
+"""
+        self.source(source + "workers()\n")
+        self.outputs({0: 'even 20\nodd 10\nbad dynamic 1 1\nbad static 1\nwide [3, 4, 2] 888\nwide [1, 2, 2] 999\neven 23\nodd 13\n' * 2})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_native_outcome_take_list:", listing)
+        self.assertIn(b"\nrt_native_outcome_tail_begin:", listing)
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_tail_begin:", listing)
+        self.identical_builds()
+        self.source(source + 'test "native sibling list" (cases=3,sched=Sim(threads=3)) { workers() }\n')
+        self.assertIn(b"PASS native sibling list", self.command("test").stdout)
+
     def test_optional_results_and_tail_calls_end_in_the_task(self):
         self.source("""#from <sched> import Scheduler
 struct Bad { int code; str text }

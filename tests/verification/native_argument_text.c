@@ -1,33 +1,26 @@
-#include "../../runtime/pages.h"
 #include <assert.h>
+#include <stdbool.h>
 #include "text_header_transfer.h"
-#include "../../runtime/unique_packed.c"
 
 extern unsigned nondet_unsigned(void);
 
-static Allocation *objects[3];
-static unsigned reclaimed[3];
-
-void reclaim_local(Allocation *owner) {
-    unsigned id = 0;
-    while (id < 3 && objects[id] != owner) ++id;
-    assert(id < 3);
-    assert(!reclaimed[id]);
-    ++reclaimed[id];
+/* Abstract cleanup model: the unique-frame destructor is separately
+ * checked against the runtime by unique_text_ownership.c. This isolates
+ * the ownership protocol of the emitted parameter-entry move, not its
+ * instruction encoding or allocator implementation. */
+static void drop_model(unsigned char **owner, unsigned char *identity,
+                       unsigned *released) {
+    if (!*owner) return;
+    assert(*owner == identity);
+    assert(*released == 0);
+    ++*released;
+    *owner = NULL;
 }
 
-/* Bounded model of the emitted parameter-entry transfer (not a proof of
- * the x86 instruction encoding). The call packet holds an owner address,
- * so failed frame entry cannot consume the caller's independent value. */
-static void argument_text_transfer(void) {
-    _Alignas(Allocation) unsigned char storage[3][sizeof(Allocation) + 16] = {{0}};
-    const unsigned refs[3] = {7,19,42};
-    for (unsigned j = 0; j < 3; ++j) {
-        objects[j] = (Allocation *)(void *)storage[j];
-        objects[j]->references = refs[j];
-        reclaimed[j] = 0;
-    }
-    unsigned char *caller[3] = {objects[0]->data, objects[1]->data, objects[2]->data};
+int main(void) {
+    unsigned char objects[3] = {7,19,42};
+    unsigned released[3] = {0};
+    unsigned char *caller[3] = {objects, objects+1, objects+2};
     unsigned char *callee[2] = {0}, *outcome[2] = {0};
     unsigned char **packet[2] = {caller+1, caller+2};
     bool entered = (nondet_unsigned() & 1) != 0;
@@ -37,25 +30,19 @@ static void argument_text_transfer(void) {
         assert(!caller[1] && !caller[2]);
         if (failed)
             for (unsigned j = 0; j < 2; ++j) outcome[j] = take_text_header(callee+j);
-        rt_release_unique_whole_frame(callee, 2);
+        for (unsigned j = 0; j < 2; ++j) drop_model(callee+j, objects+j+1, released+j+1);
     } else {
-        assert(caller[1] == objects[1]->data && caller[2] == objects[2]->data);
+        assert(caller[1] == objects+1 && caller[2] == objects+2);
         assert(!callee[0] && !callee[1]);
     }
-    assert(caller[0] == objects[0]->data && reclaimed[0] == 0);
-    rt_release_unique_whole_frame(caller, 3);
+    assert(caller[0] == objects && released[0] == 0);
+    for (unsigned j = 0; j < 3; ++j) drop_model(caller+j, objects+j, released+j);
     if (entered && failed) {
-        assert(outcome[0] == objects[1]->data && outcome[1] == objects[2]->data);
-        assert(reclaimed[1] == 0 && reclaimed[2] == 0);
+        assert(outcome[0] == objects+1 && outcome[1] == objects+2);
+        assert(released[1] == 0 && released[2] == 0);
     }
-    rt_release_unique_whole_frame(outcome, 2);
-    for (unsigned j = 0; j < 3; ++j) {
-        assert(reclaimed[j] == 1);
-        assert(objects[j]->references == refs[j]);
-    }
-}
-
-int main(void) {
-    argument_text_transfer();
+    for (unsigned j = 0; j < 2; ++j) drop_model(outcome+j, objects+j+1, released+j+1);
+    for (unsigned j = 0; j < 3; ++j) assert(released[j] == 1);
+    assert(objects[0] == 7 && objects[1] == 19 && objects[2] == 42);
     return 0;
 }
