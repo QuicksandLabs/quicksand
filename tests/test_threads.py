@@ -367,6 +367,79 @@ print(total)
         report=self.command("lower","--no-cache").stdout
         self.assertIn(b"native unique text result",report)
 
+    def test_native_unique_thread_scalar_list_results(self):
+        source="""
+noinline worker(int n) {return [i*2 for i in 0..n]}
+noinline fork(int n) {return thread.start(worker,n)}
+a=fork(7)
+b=fork(9)
+empty=fork(-1)
+x=join(a)
+y=join(b)
+x[0]=11
+print(join(empty).len(),x.sum(),y.sum(),x,y)
+"""
+        expected=b"0 67 90 [11, 2, 4, 6, 8, 10, 12, 14] [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]\n"
+        for text,suffix,native in (
+            (source,b"",True),
+            (source+'\nnoinline legacy(str x) {return x+"!"}\nm=thread.start(legacy,"x")\nprint(join(m))',b"x!\n",True),
+            (source+'\nprint(worker(2))',b"[0, 2, 4]\n",False),
+            (source,b"",True)):
+            self.source(text)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected+suffix)
+            self.assertEqual(self.command("run").stdout,expected+suffix)
+            report=self.command("lower").stdout
+            self.assertEqual(b"native unique scalar list result" in report,native)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if native:
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"rt_thread_transfer_unique_list:",listing)
+                if text==source:
+                    self.assertIn(b"rt_thread_start_typed_words:",listing)
+                    self.assertIn(b"rt_thread_join_typed_words:",listing)
+                    self.assertNotIn(b"<rt_move_packed>",listing)
+                    self.assertNotIn(b"<rt_drop_packed>",listing)
+                    self.assertNotIn(b"<rt_drop>",listing)
+                    self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        self.source("""
+noinline worker(int n) {return [i%17 for i in 0..n-1]}
+int64 total=0
+for i in 1..64 {
+    t=thread.start(worker,40000+i)
+    xs=join(t)
+    total+=xs.len()
+}
+print(total)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"2562080\n")
+        self.assertIn(b"native unique scalar list result",self.command("lower").stdout)
+
+    def test_native_unique_thread_scalar_list_discard_and_panic(self):
+        self.source("""
+noinline worker(int n) {return [i*2 for i in 0..n]}
+for i in 1..8 {thread.scope {thread.start(worker,5000+i)}}
+noinline discard(int n) {
+    t=thread.start(worker,n)
+    join(t)
+}
+for i in 1..8 {discard(5000+i)}
+print("ok")
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"ok\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"native unique scalar list result",report)
+        source="""
+noinline worker(int n) {
+    xs=[i*2 for i in 0..5000]
+    assert n>0
+    return xs
+}
+a=thread.start(worker,0)
+join(a)
+"""
+        self.fails(source,"Panicked","err")
+        self.assertIn(b"native unique scalar list result",self.command("lower","--no-cache").stdout)
+
     def test_native_linear_thread_call_packets(self):
         self.source("""
 noinline square(int x) {return x*x}

@@ -553,6 +553,7 @@ int rt_scheduler_close_owned_text(State *, Duty *);
 int rt_task_spawn_owned_text_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
 int rt_task_await_unique_text_raw(State *, unsigned char **, uint64_t *);
 void rt_task_transfer_unique_text(void *, uint64_t *);
+void rt_thread_transfer_unique_list(void *, uint64_t *);
 int rt_scheduler_open_typed_drops(State *, Duty *, uint64_t, unsigned);
 int rt_scheduler_close_typed_drops(State *, Duty *);
 int rt_scheduler_open_native_outcomes(State *, Duty *, uint64_t, unsigned, unsigned char *, unsigned);

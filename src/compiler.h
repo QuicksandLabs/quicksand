@@ -838,7 +838,16 @@ static inline bool typed_outcome_row(OutcomeRow row) {
     return false;
 }
 
+static inline bool native_thread_list_result(const Instance *i) {
+    return i->thread_word_packet && i->typed_list_result && i->typed_list_unique_result;
+}
+
+static inline bool native_thread_owned_result(const Instance *i) {
+    return i->typed_text_unique_result || native_thread_list_result(i);
+}
+
 static inline unsigned worker_packet_results(const Instance *i) {
+    if (native_thread_list_result(i)) return 2;
     return (i->task_word_packet || i->thread_word_packet) && (i->result == VOID || i->result == NEVER) ? 0 : (unsigned)i->results;
 }
 
@@ -1228,6 +1237,8 @@ void select_native_thread_spans(Program *program);
 bool native_unique_text_result_candidates(Program *program);
 void select_native_unique_text_results(Program *program);
 bool native_owned_worker_candidates(Program *program);
+bool native_thread_list_result_candidates(Program *program);
+void select_native_thread_list_results(Program *program);
 void select_native_owned_worker_packets(Program *program);
 bool native_unique_list_result_candidates(Program *program);
 bool native_piece_result_candidates(Program *program);

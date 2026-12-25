@@ -92,6 +92,43 @@ static void packed_product_result_transfer(void) {
     assert(previous.references == 7 && left.references == 19 && right.references == 42);
 }
 
+/* The actual thread callback moves exactly one native owner, or drops
+ * it if adoption failed or no result was requested. Worker failure
+ * leaves a zero-initialized result packet. Model the callback, not the
+ * OS scheduler or allocator adoption itself. */
+static void thread_list_result_transfer(void) {
+    Allocation previous = {.references = 7}, local = {.references = 19}, result = {.references = 42};
+    objects[0] = &previous;
+    objects[1] = &local;
+    objects[2] = &result;
+    for (unsigned j = 0; j < 3; ++j) reclaimed[j] = 0;
+    PackedList caller = {&previous, 2}, worker = {&result, 6}, temporary = {&local, 4};
+    uint64_t packet[2] = {0};
+    bool success = (nondet_unsigned() & 1) != 0;
+    bool adopted = (nondet_unsigned() & 1) != 0;
+    bool wanted = (nondet_unsigned() & 1) != 0;
+    if (success) {
+        packet[0] = (uintptr_t)worker.allocation;
+        packet[1] = worker.length;
+        worker = (PackedList){0};
+    }
+    rt_drop_unique_packed(&worker);
+    rt_drop_unique_packed(&temporary);
+    rt_thread_transfer_unique_list(success && adopted && wanted ? &caller : NULL, packet);
+    assert(packet[0] == 0 && packet[1] == 0);
+    if (success && adopted && wanted) {
+        assert(caller.allocation == &result && caller.length == 6);
+        assert(reclaimed[0] == 1 && reclaimed[2] == 0);
+    } else {
+        assert(caller.allocation == &previous && caller.length == 2);
+        assert(reclaimed[0] == 0 && reclaimed[2] == 1);
+    }
+    assert(reclaimed[1] == 1);
+    rt_drop_unique_packed(&caller);
+    for (unsigned j = 0; j < 3; ++j) assert(reclaimed[j] == 1);
+    assert(previous.references == 7 && local.references == 19 && result.references == 42);
+}
+
 int main(void) {
     Allocation a = {.references = 7}, b = {.references = 19}, c = {.references = 42};
     objects[0] = &a;
@@ -127,5 +164,6 @@ int main(void) {
     for (unsigned j = 0; j < 3; ++j) assert(reclaimed[j] == 1);
     static_piece_result_transfer();
     packed_product_result_transfer();
+    thread_list_result_transfer();
     return 0;
 }

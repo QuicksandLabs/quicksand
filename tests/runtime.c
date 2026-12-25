@@ -2070,6 +2070,30 @@ static void typed_view_lists(State *s) {
     *heap_limit(s) = borrowed_prior;
     rt_release_unique_packed_frame(unique, 2);
     assert(reference_count(text.owner) == 1 && s->heap < unique_used);
+    // The worker callback is selected by the native result ABI, not by
+    // inspecting reference counts or a generic value tag. Test transfer,
+    // discarded output and a zero packet on failed worker completion.
+    size_t transfer_baseline = s->heap;
+    PackedList previous = {0}, returned = {0};
+    assert(!rt_new_unique_packed(s, &previous, LIST | I32));
+    assert(!rt_new_unique_packed(s, &returned, LIST | I32));
+    assert(!rt_push_unique_packed(s, &previous, 7, LIST | I32));
+    assert(!rt_push_unique_packed(s, &returned, 42, LIST | I32));
+    uint64_t result_packet[2] = {(uintptr_t)returned.allocation, returned.length};
+    Allocation *returned_owner = returned.allocation;
+    returned = (PackedList){0};
+    rt_thread_transfer_unique_list(&previous, result_packet);
+    assert(!result_packet[0] && !result_packet[1] && previous.allocation == returned_owner && previous.length == 1);
+    rt_thread_transfer_unique_list(NULL, result_packet);
+    assert(!rt_new_unique_packed(s, &returned, LIST | I32));
+    assert(!rt_push_unique_packed(s, &returned, 99, LIST | I32));
+    result_packet[0] = (uintptr_t)returned.allocation;
+    result_packet[1] = returned.length;
+    returned = (PackedList){0};
+    rt_thread_transfer_unique_list(NULL, result_packet);
+    assert(!result_packet[0] && !result_packet[1] && previous.allocation == returned_owner);
+    rt_drop_unique_packed(&previous);
+    assert(s->heap == transfer_baseline);
     size_t literal_baseline = s->heap;
     PackedList literal_parts = {0};
     const unsigned char literal[] = "xa,b,cy";

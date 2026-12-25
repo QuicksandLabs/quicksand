@@ -503,6 +503,8 @@ void native_report(Program *p, Instance *i) {
         if ((op->op == THREAD_START || op->op == THREAD_JOIN) && op->callee->thread_word_packet &&
             op->callee->typed_text_unique_result)
             name = format("%s, native unique text result", name);
+        if ((op->op == THREAD_START || op->op == THREAD_JOIN) && native_thread_list_result(op->callee))
+            name = format("%s, native unique scalar list result", name);
         if (((op->op == TASK_SPAWN && op->callee->task_word_packet) ||
              (op->op == THREAD_START && op->callee->thread_word_packet)) && op->callee->typed_text_arguments)
             name = format("%s, static text headers", name);

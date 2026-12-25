@@ -178,7 +178,9 @@ static inline __attribute__((always_inline)) int start_worker(State *s, uint64_t
     unsigned results = ((unsigned)layout & ~(TASK_WORDS | (typed ? TASK_STATE : 0))) >> 16;
     TaskResultTransfer transfer = NULL;
     if (descriptor) {
-        if (!words || results != 1 || !entry.typed || !entry.typed->entry || !entry.typed->transfer)
+        // The compiler pairs the transfer callback with its native result
+        // shape; this boundary only validates the bounded word packet.
+        if (!words || !results || !entry.typed || !entry.typed->entry || !entry.typed->transfer)
             return failure(s, E_DENIED);
         transfer = entry.typed->transfer;
         entry.word = entry.typed->entry;

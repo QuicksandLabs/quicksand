@@ -100,7 +100,7 @@ void solve_graph(Program *p) {
             if (!op->inactive && i->reachable) {
                 if (op->op == THREAD_START) {
                     if (!op->callee->thread_word_packet) p->native_thread_words = false;
-                    else if (!sim_threads(i)) p->typed_thread_results |= op->callee->typed_text_unique_result;
+                    else if (!sim_threads(i)) p->typed_thread_results |= native_thread_owned_result(op->callee);
                 }
                 if (op->op == THREAD_START || op->op == PAR_FOR || (op->op == SCHED_OPEN && op->imm))
                     p->spawns = true;

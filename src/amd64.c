@@ -4608,7 +4608,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         size_t words = thread_packet_words(worker);
         unsigned arguments = worker->thread_word_packet ? (unsigned)typed_argument_bytes(words) : 0;
         unsigned descriptor = arguments + (op->b ? THREAD_OPTIONS_BYTES : 0);
-        unsigned reserve = descriptor + (worker->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
+        unsigned reserve = descriptor + (native_thread_owned_result(worker) ? THREAD_RESULT_ENTRY_BYTES : 0);
         if (reserve > e->function->call_stack_bytes || e->temporary_stack || (worker->thread_word_packet && op->pins))
             fatal("invalid native thread arguments");
         adjust_frame(e, reserve, true);
@@ -4657,11 +4657,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = op->callee;
-        if (worker->typed_text_unique_result) {
+        if (native_thread_owned_result(worker)) {
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, CX, descriptor);
             encode(e, 0x48, 0x8d, 0x05);
-            runtime_reference(e, rt_task_transfer_unique_text);
+            runtime_reference(e, native_thread_list_result(worker) ? rt_thread_transfer_unique_list : rt_task_transfer_unique_text);
             encode(e, 0x48, 0x89);
             address_bytes(e, SP, AX, descriptor + WHOLE_SLOT_SIZE);
             encode(e, 0x48, 0x8d);
@@ -4677,7 +4677,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         word(e, argument_layout | (worker_packet_results(worker) << 16) |
                 (worker->thread_word_packet ? TASK_WORDS : 0) |
-                (worker->typed_text_unique_result ? TASK_STATE : 0));
+                (native_thread_owned_result(worker) ? TASK_STATE : 0));
         word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
         if (op->b) {
             encode(e, 0x4c, 0x8d);
@@ -4693,10 +4693,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     case THREAD_JOIN: {
-        if (op->callee->thread_word_packet && op->callee->typed_text_unique_result) {
-            if (op->dst && (e->function->storage[op->dst].text_home != TEXT_HOME_OWNED ||
-                            !e->function->storage[op->dst].unique_owner))
-                fatal("invalid unique text thread result");
+        if (op->callee->thread_word_packet && native_thread_owned_result(op->callee)) {
+            if (op->dst) {
+                Storage out = e->function->storage[op->dst];
+                bool valid = native_thread_list_result(op->callee) ?
+                    out.packed && out.list_home && !out.borrowed_list && !out.slice_home :
+                    out.text_home == TEXT_HOME_OWNED;
+                if (!valid || !out.unique_owner) fatal("invalid unique thread result");
+            }
             location(e, op->token);
             runtime_context(e, op);
             if (op->dst) address(e, SI, op->dst);

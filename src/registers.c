@@ -395,7 +395,8 @@ static bool table_result_call(Instruction *op) {
 }
 
 static bool list_result_call(Instruction *op) {
-    return direct_argument_edge(op) && op->callee->typed_list_result && op->dst;
+    return (direct_argument_edge(op) || (op->op == THREAD_JOIN && native_thread_list_result(op->callee))) &&
+           op->callee->typed_list_result && op->dst;
 }
 
 static bool piece_result_edge(Instruction *op) {
@@ -1709,7 +1710,8 @@ static bool thread_only_resource_frame(Instance *fn) {
         if (!r->record->worker || r->cleanup || r->destroyer_input) return false;
     bool thread = false;
     for (Instruction *op = fn->first; op; op = op->next) {
-        thread |= op->op == THREAD_START && native_thread_span_packet(op->callee);
+        thread |= (op->op == THREAD_START && (native_thread_span_packet(op->callee) || native_thread_list_result(op->callee))) ||
+                  (op->op == THREAD_JOIN && native_thread_list_result(op->callee));
         if ((op->resource && !op->resource->record->worker) || op->tail || op->pins ||
             inline_call(op) || op->op == PIN || op->op == UNPIN ||
             (op->op == LABEL && expand_loop(op->target)) ||
@@ -4237,6 +4239,16 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             pin_layout(ranges, op->b, 1, true);
             continue;
         }
+        if (op->op == THREAD_JOIN && native_thread_list_result(op->callee)) {
+            if (op->dst) {
+                Range *r = &ranges[op->dst];
+                r->list_create = true;
+                mark_list_width(r, element_bytes(element(op->callee->result)));
+                layout_root(ranges, op->dst);
+            }
+            pin_layout(ranges, op->a, 1, true);
+            continue;
+        }
         if ((op->op == INVOKE || parallel_read_argument_edge(op) ||
              (op->op == THREAD_START && native_thread_span_packet(op->callee))) &&
             op->callee->typed_arguments &&
@@ -5526,7 +5538,8 @@ static bool thread_span_source_frame(Instance *fn) {
     if (!thread_only_resource_frame(fn)) return false;
     for (Instruction *op = fn->first; op; op = op->next)
         if ((op->op == STACK_ARGS && op->spreads && !op->contract && !(op->imm & PACK_OWNED)) ||
-            (op->op == THREAD_START && native_thread_span_packet(op->callee) && !op->callee->function->rest)) return true;
+            (op->op == THREAD_START && native_thread_span_packet(op->callee) && !op->callee->function->rest) ||
+            (op->op == THREAD_JOIN && native_thread_list_result(op->callee))) return true;
     return false;
 }
 
@@ -5588,7 +5601,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             (parallel_output_edge(op)) ||
             ((op->op == INVOKE || parallel_read_argument_edge(op)) &&
              (op->callee->typed_list_arguments || op->callee->typed_list_result || op->callee->typed_product_lists)) ||
-            (op->op == THREAD_START && native_thread_span_packet(op->callee))) packed_lists = true;
+            (op->op == THREAD_START && native_thread_span_packet(op->callee)) ||
+            (op->op == THREAD_JOIN && native_thread_list_result(op->callee))) packed_lists = true;
         if (op->op == LABEL) {
             op->target->position = (size_t)n;
             if (op->target->detached) fn->has_cold = true;
@@ -5905,7 +5919,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 bool words = op->op == TASK_SPAWN || op->callee->thread_word_packet;
                 unsigned outgoing = words ? (unsigned)typed_argument_bytes(op->op == THREAD_START ?
                     thread_packet_words(op->callee) : (size_t)op->callee->arguments) : 0;
-                if (op->callee->typed_text_unique_result && (op->op == THREAD_START || sim_threads(fn)))
+                if ((op->op == THREAD_START && native_thread_owned_result(op->callee)) ||
+                    (op->callee->typed_text_unique_result && sim_threads(fn)))
                     outgoing += THREAD_RESULT_ENTRY_BYTES;
                 if (op->op == THREAD_START && op->b) {
                     outgoing += THREAD_OPTIONS_BYTES;
@@ -5933,7 +5948,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                        (op->op == THREAD_JOIN && op->callee->thread_word_packet)) {
                 ranges[op->a].pinned = true;
                 if (op->dst && worker_packet_results(op->callee)) {
-                    if (op->callee->typed_text_result) {
+                    if (op->op == THREAD_JOIN && native_thread_list_result(op->callee)) {
+                        ranges[op->dst].pinned = true;
+                    } else if (op->callee->typed_text_result) {
                         Range *r = &ranges[op->dst];
                         bool owned = op->callee->typed_text_unique_result;
                         r->text_use = true;
@@ -5944,7 +5961,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         else fn->storage[op->dst].text_home = owned ? TEXT_HOME_OWNED : TEXT_HOME_STATIC;
                     } else for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
-                    if ((op->op == THREAD_JOIN && !op->callee->typed_text_unique_result) || op->callee->results > 1) {
+                    if ((op->op == THREAD_JOIN && !native_thread_owned_result(op->callee)) || op->callee->results > 1) {
                         unsigned result_bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
                         if (fn->call_stack_bytes < result_bytes) fn->call_stack_bytes = result_bytes;
                     }
@@ -7821,12 +7838,12 @@ static void outgoing_frames(Instance *fn) {
         else if (op->op == THREAD_START)
             bytes = (op->callee->thread_word_packet ? (unsigned)typed_argument_bytes(thread_packet_words(op->callee)) : 0) +
                     (op->b ? THREAD_OPTIONS_BYTES : 0) +
-                    (op->callee->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
+                    (native_thread_owned_result(op->callee) ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) +
                     ((op->callee->typed_text_unique_result || task_native_diagnostics(op->callee)) && sim_threads(fn) ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->dst && ((op->op == TASK_AWAIT && op->callee->task_word_packet && op->callee->results > 1) ||
-                            (op->op == THREAD_JOIN && op->callee->thread_word_packet && !op->callee->typed_text_unique_result)))
+                            (op->op == THREAD_JOIN && op->callee->thread_word_packet && !native_thread_owned_result(op->callee))))
             bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
         else if (op->op == INVOKE && op->tail == TAIL_CALL && fn->typed_plain_packet) bytes = 0;
@@ -8006,8 +8023,8 @@ static void view_list_source_kinds(Instance *fn, const Range *ranges, unsigned c
 }
 
 static bool unique_list_result_edge(Instruction *op) {
-    return direct_argument_edge(op) && op->callee->typed_list_unique_result &&
-           !op->pins && !op->resource && !inline_call(op);
+    return (direct_argument_edge(op) || (op->op == THREAD_JOIN && native_thread_list_result(op->callee))) &&
+           op->callee->typed_list_unique_result && !op->pins && !op->resource && !inline_call(op);
 }
 
 static bool local_packed_owner(Storage slot) {
@@ -9629,6 +9646,10 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
             a && fn->storage[op->dst].borrowed_list) continue;
         if (op->op == FINISH && fn->typed_product_lists && op->a) continue;
         if (op->op == FINISH && a && fn->typed_list_unique_result) continue;
+        if (op->op == THREAD_JOIN && native_thread_list_result(op->callee) && dst) {
+            groups[op->dst].defined = groups[op->dst].whole = true;
+            continue;
+        }
         if (op->op == VIEW && op->slice_plan == SLICE_BORROW && a && fn->storage[op->dst].borrowed_list) continue;
         if ((op->op == NEW_LIST && dst && !op->c) || (op->native_fixed_owner && dst) ||
             (op->op == CLONE && (a || fn->storage[op->a].borrowed_list) && dst && !op->c) ||
@@ -14231,6 +14252,94 @@ static Storage *thread_span_caller_layout(Instance *i, Program *p) {
     }
     i->storage = old;
     return layout;
+}
+
+/* A fresh scalar list returned by an OS worker has a unique owner
+ * in the same two-word ABI used for ordinary native list returns.
+ * The worker result mapping holds the owner only until collection.
+ * Prove every incoming entry and every saved join home before selection. */
+static bool thread_list_result_signature(Instance *i) {
+    Function *f = i->function;
+    if (i->typed_arguments || !i->retained || !list_result_signature(i) ||
+        i->arguments != f->count || i->arguments > MAX_ARGS || i->exported ||
+        i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
+        i->scalar_locals || i->directives || i->pin_slots || i->compact_call || i->has_handlers ||
+        f->receiver || f->captures || f->test || f->rest || f->inlining == INLINE_CALL ||
+        typed_outcome_body(i)) return false;
+    for (int j = 0; j < i->arguments; ++j)
+        if (!abi_scalar(i->args[j]) || parameter_shape(i, j) || f->params[j].reference) return false;
+    return true;
+}
+
+bool native_thread_list_result_candidates(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
+        p->contexts || p->has_context || p->cpu_regions || p->has_tasks) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == THREAD_START && thread_list_result_signature(op->callee)) return true;
+    return false;
+}
+
+void select_native_thread_list_results(Program *p) {
+    if (!native_thread_list_result_candidates(p)) return;
+    enum { THREAD_LIST_SEEN = 1, THREAD_LIST_BLOCKED = 2 };
+    for (Instance *from = p->instances; from; from = from->next)
+        for (Instruction *op = from->first; op; op = op->next) {
+            if (op->op != THREAD_START || op->pins || op->resource || op->dispatch || sim_threads(from)) continue;
+            Instance *i = op->callee;
+            if (!thread_list_result_signature(i)) continue;
+            i->thread_word_packet = i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = true;
+        }
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (Instance *i = p->instances; i; i = i->next)
+            if (native_thread_list_result(i)) i->compact_visit = 0;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (native_thread_list_result(i)) {
+                Storage *layout = native_list_result_layout(i, p);
+                bool returned = false, valid = layout != NULL;
+                for (Instruction *op = i->first; op; op = op->next)
+                    if (op->op == FINISH && op->a) {
+                        returned = true;
+                        valid &= unique_list_result_home(layout, op->a);
+                    }
+                if (!returned || !valid) i->compact_visit |= THREAD_LIST_BLOCKED;
+                reset_argument_storage(i);
+            }
+            Storage *layout = NULL;
+            bool inspected = false;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && native_thread_list_result(r->cleanup)) r->cleanup->compact_visit |= THREAD_LIST_BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next)
+                for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *target = target_at(op, j);
+                    if (!native_thread_list_result(target)) continue;
+                    if (op->op == GROUP_EXIT) continue;
+                    if ((op->op != THREAD_START && op->op != THREAD_JOIN) ||
+                        op->pins || op->resource || op->dispatch || sim_threads(i)) {
+                        target->compact_visit |= THREAD_LIST_BLOCKED;
+                        continue;
+                    }
+                    if (op->op == THREAD_START) {
+                        target->compact_visit |= THREAD_LIST_SEEN;
+                    } else if (op->dst) {
+                        if (!inspected) {
+                            layout = thread_span_caller_layout(i, p);
+                            inspected = true;
+                        }
+                        if (!unique_list_result_home(layout, op->dst))
+                            target->compact_visit |= THREAD_LIST_BLOCKED;
+                    }
+                }
+            if (inspected) reset_argument_storage(i);
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!native_thread_list_result(i) || (i->compact_visit == THREAD_LIST_SEEN && pass < 7)) continue;
+            i->thread_word_packet = i->typed_arguments = i->typed_list_result = i->typed_list_unique_result = false;
+            changed = true;
+        }
+        if (!changed) return;
+    }
 }
 
 /* A function that only reads one caller-owned scalar list may retain

@@ -3289,6 +3289,16 @@ list(int) xs=[0 for i in 0..{size+4095}]
 par for i in 0..{size+4095} {{xs[i]=i}}
 print(work({size},3),xs[-1])
 """,f"{10+3*size*(size+1)//2} {size+4095}\n".encode()),
+        "native-thread-owned-list-result": Case(f"""
+noinline worker(int n) {{return [i%17 for i in 0..n-1]}}
+int64 total=0
+for i in 1..{min(64,loops)} {{
+    t=thread.start(worker,{size}+i)
+    xs=join(t)
+    total+=xs.len()
+}}
+print(total)
+""", f"{sum(size+i for i in range(1,min(64,loops)+1))}\n".encode()),
         "native-thread-rest-span": Case(f"""
 noinline worker(int prefix,int ...xs) {{return prefix+xs.sum()}}
 int64 total=0
