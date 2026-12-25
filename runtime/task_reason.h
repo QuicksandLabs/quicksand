@@ -137,9 +137,9 @@ static inline void drop_native_text_fields(ReasonPayload reason, void (*drop)(un
     }
 }
 
-static inline __attribute__((always_inline)) void drop_native_outcome_fields_ex(ReasonPayload reason, void (*drop_text)(unsigned char *),
+static inline __attribute__((always_inline)) void drop_native_outcome_fields_pattern(ReasonPayload reason, void (*drop_text)(unsigned char *),
                                                void (*drop_list)(PackedList), void (*drop_nested)(PackedList),
-                                               void (*drop_headers)(PackedList)) {
+                                               void (*drop_headers)(PackedList), void (*drop_pattern)(PackedList,unsigned)) {
     const NativeDiagnosticPacket *packet = native_reason_packet(reason);
     const NativeDiagnosticAlternative *item = packet->alternative;
     const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
@@ -154,8 +154,18 @@ static inline __attribute__((always_inline)) void drop_native_outcome_fields_ex(
             drop_nested(native_outcome_list_field(packet, f.offset));
         } else if (drop_headers && f.drop_kind == NATIVE_DIAGNOSTIC_DROP_HEADER_LIST) {
             drop_headers(native_outcome_list_field(packet, f.offset));
+        } else if (drop_pattern && f.drop_kind >= NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE &&
+                   f.drop_kind < NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_END) {
+            drop_pattern(native_outcome_list_field(packet,f.offset),
+                         f.drop_kind-NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE);
         }
     }
+}
+
+static inline __attribute__((always_inline)) void drop_native_outcome_fields_ex(ReasonPayload reason, void (*drop_text)(unsigned char *),
+                                               void (*drop_list)(PackedList), void (*drop_nested)(PackedList),
+                                               void (*drop_headers)(PackedList)) {
+    drop_native_outcome_fields_pattern(reason,drop_text,drop_list,drop_nested,drop_headers,NULL);
 }
 
 static inline __attribute__((always_inline)) void drop_native_outcome_fields(ReasonPayload reason,

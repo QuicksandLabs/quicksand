@@ -220,3 +220,103 @@ print(work(read_int(stdin)))
 print(run(read_int(stdin)))""")
         self.source(panic_loop)
         self.outputs({30000: "104457722\n"})
+
+
+    def test_reordered_rows_rethrow_and_discard(self):
+        self.source("""struct Bad { list(int) a; list(str) b }
+struct Odd { str a; list(int) b }
+int err(Odd | Bad | OutOfMemory) first(int n) {
+    if n > 5 { err(Odd("t" + str(n), [n])) }
+    if n > 3 { err(Bad([n, 2], ["x" + str(n), "y"])) }
+    return n
+}
+int err(OutOfMemory | Bad | Odd) second(int n) { return first(n) }
+int err(Bad | Odd | OutOfMemory) third(int n) {
+    match second(n) {
+        ok(v) => return v
+        err(Odd o) => {
+            b = copy(o.b)
+            b.append(5)
+            err(Bad(b, [o.a]))
+        }
+    }
+}
+n = read_int(stdin)
+match third(n) {
+    ok(v) => print("ok", v)
+    err(Bad b) => print("bad", b.a, b.b)
+    err(Odd o) => print("odd", o.a, o.b)
+    err(e) => print(e)
+}
+total = 0
+for i in 0..n { match second(i) { ok(v) => total += v err(Bad _) => total += 100 err(_) => total += 1000 } }
+print(total)
+match second(n) { ok(v) => print(v) _ => print("other") }
+""")
+        self.outputs({2: "ok 2\n3\n2\n", 4: "bad [4, 2] [x4, y]\n106\nother\n",
+                      7: "bad [7, 5] [t7]\n2206\nother\n"})
+        report = self.command("layout").stdout.decode()
+        self.assertIn("err(Bad)   tag 0x8000   32 payload bytes   alignment 8", report)
+        self.assertIn("err(Odd)   tag 0x8001   24 payload bytes   alignment 8", report)
+
+
+    def test_fixed_literal_header_position_survives_failure_and_alias_reads(self):
+        source = """struct Bad { list(str) names; int at }
+noinline int err(Bad|OutOfMemory) fail(int n) {
+    if n>3 {
+        names=[f"x{n}","literal",f"z{n}"]
+        err(Bad(names,n))
+    }
+    return n
+}
+n=read_int(stdin)
+match fail(n) {
+    ok(v)=>print("ok",v)
+    err(Bad b)=>print(b.names,b.names.len(),b.at)
+    err(e)=>print(e)
+}
+"""
+        self.source(source)
+        self.outputs({2:"ok 2\n",7:"[x7, literal, z7] 3 7\n"})
+        listing=self.command("build","--asm").stdout
+        for helper in (b"rt_drop_header_list_except", b"rt_native_outcome_take_header_list_except",
+                       b"rt_release_reason_pattern_header_native_only"):
+            self.assertIn(b"\n"+helper+b":",listing)
+        self.assertNotIn(b"\nrt_copy:",listing)
+        self.identical_builds()
+        body=source.split("n=read_int(stdin)")[0]
+        self.source(body+"print(fail(read_int(stdin)))\n")
+        self.uncaught(7,"err at line 5: Bad {names=[x7, literal, z7], at=7}\n")
+        self.source(body+"""int err panic run(int n) heap(65536) {
+    total=0
+    for i in 0..n {
+        match fail(i%8) {
+            ok(v)=>total+=v
+            err(Bad b)=>total+=b.names.len()+b.at
+            err(_)=>total-=1000000
+        }
+    }
+    return total
+}
+print(run(read_int(stdin)))
+""")
+        self.outputs({60000:"300000\n"})
+        self.source("#from <sched> import Scheduler\n"+body+"""void err panic observe(int n) {
+    t=spawn fail(n)
+    match await t {
+        ok(v)=>print("ok",v)
+        err(Bad b)=>{
+            assert b.names.len()==3
+            assert b.at==n
+            print(b.names,b.names.len(),b.at)
+        }
+        err(e)=>assert false
+        panic(p)=>assert false
+    }
+}
+test "simulated" (sched=Sim(threads=2)) { observe(2); observe(7) }
+test "real" (sched=Scheduler(threads=2)) { observe(2); observe(7) }
+""")
+        result=self.command("test").stdout
+        self.assertIn(b"PASS simulated",result)
+        self.assertIn(b"ok 2\n[x7, literal, z7] 3 7\nPASS real",result)

@@ -66,6 +66,13 @@ void rt_native_outcome_take_header_list(State *s, PackedList *out, unsigned offs
     *out = list;
 }
 
+void rt_native_outcome_take_header_list_except(State *s, PackedList *out, unsigned offset, unsigned literal) {
+    PackedList list;
+    if (!take_native_outcome_list_field(s->reason,offset,&list)) __builtin_trap();
+    release_header_list_except(*out,literal);
+    *out=list;
+}
+
 int rt_native_diagnostics_transfer(State *s, const NativeDiagnosticTarget *target) {
     if (s->reason.form == REASON_NATIVE &&
         (!target || !copy_native_reason(&s->reason, target->primary, target->primary_bytes))) __builtin_trap();

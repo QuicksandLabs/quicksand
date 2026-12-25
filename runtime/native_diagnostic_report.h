@@ -96,8 +96,9 @@ static inline void native_diagnostic_text(NativeDiagnosticText *out, const Nativ
         native_diagnostic_piece(out, base + f.name_offset, f.name_length);
         native_diagnostic_piece(out, "=", 1);
         #if QS_DIAGNOSTIC_HEADER_LISTS
-        if ((f.type & LIST) && string(element(f.type)) &&
-            (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST || f.drop_kind == NATIVE_DIAGNOSTIC_DROP_HEADER_LIST)) {
+        // Printing a string-list packet depends on its element type,
+        // not on which statically selected destructor owns its cells.
+        if ((f.type & LIST) && string(element(f.type))) {
             PackedList list = native_outcome_list_field(packet, f.offset);
             native_diagnostic_piece(out, "[", 1);
             for (size_t j = 0; j < list.length; ++j) {

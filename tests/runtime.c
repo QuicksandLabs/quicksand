@@ -2733,6 +2733,10 @@ static void unique_header_lists(State *s) {
     assert(whole_text_length(joined) == 4 && !memcmp(whole_text_chars(joined), units, 6));
     assert(read_unit16(whole_text_chars(joined)+6) == ',');
     rt_drop_unique_whole_text(&joined);
+    assert(!rt_format_unique_header_list16(s,&joined,&wide));
+    static const unsigned char rendered_wide[] = {'[','A',0xf0,0x9f,0x98,0x80,',',' ',']'};
+    assert(whole_text_length(joined)==sizeof(rendered_wide) && !memcmp(whole_text_chars(joined),rendered_wide,sizeof(rendered_wide)));
+    rt_drop_unique_whole_text(&joined);
     PackedList cloned = {0};
     assert(!rt_unique_clone_native_text16(s, &a, separator, 1));
     unsigned char *old = a, *wide_source[2], *wide_copy[2];
@@ -2775,6 +2779,42 @@ static void unique_header_lists(State *s) {
     rt_drop_unique_whole_text(&joined);
     rt_drop_unique_packed(&static_list);
     assert(s->heap == baseline);
+
+    // Fixed literal position is compiler metadata, not an owner bit
+    // in the list. Exercise partial construction and replacement under
+    // a bounded heap using the real unique allocator.
+    for (unsigned length=0;length<=3;++length) {
+        PackedList mixed={0}, destination={0};
+        assert(!rt_new_header_list_except(s,&mixed,3,1));
+        for (unsigned j=0;j<length;++j) {
+            if (j==1) assert(!rt_push_static_header_list(s,&mixed,(unsigned char *)&fixed));
+            else {
+                assert(!rt_unique_clone_native_text(s,&a,(const unsigned char *)"own",3));
+                whole_text_owner(a)->references=49;
+                assert(!rt_push_header_list(s,&mixed,&a) && !a);
+            }
+        }
+        size_t live=s->heap;
+        Allocation *held_mixed=mixed.allocation;
+        *heap_limit(s)=live;
+        assert(rt_new_header_list_except(s,&mixed,4,1)==ERROR && s->problem==E_MEMORY);
+        assert(mixed.allocation==held_mixed && mixed.length==length && s->heap==live);
+        rt_catch(s,NULL);
+        *heap_limit(s)=prior;
+        rt_move_header_list_except(&destination,&mixed,1);
+        assert(!mixed.allocation && !mixed.length && destination.length==length);
+        if (length>1) {
+            memcpy(&cell,destination.allocation->data+sizeof(cell),sizeof(cell));
+            assert(cell==(unsigned char *)&fixed);
+        }
+        if (length==3) {
+            assert(!rt_format_unique_header_list(s,&joined,&destination));
+            assert(whole_text_length(joined)==15 && !memcmp(whole_text_chars(joined),"[own, abc, own]",15));
+            rt_drop_unique_whole_text(&joined);
+        }
+        rt_drop_header_list_except(&destination,1);
+        assert(s->heap==baseline);
+    }
 
     PackedList updated = {0};
     assert(!rt_new_header_list(s, &updated, 2));

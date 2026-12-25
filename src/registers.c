@@ -5708,6 +5708,7 @@ static void thread_rest_span_homes(Instance *fn, Range *ranges) {
 }
 
 static bool fixed_outcome_text_shape(Instruction *op);
+static bool header_format_shape(Instruction *op);
 
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text, bool eliminate_duties) {
     TextOrigin *worker_literals = whole_text ? selected_worker_literal_groups(fn) : NULL;
@@ -6289,6 +6290,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned outgoing = (unsigned)typed_argument_bytes(count) +
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+            } else if (header_format_shape(op) && fn->storage[op->a].header_list_home &&
+                       fn->outcome_text_slots && fn->outcome_text_slots[op->dst]) {
+                Range *r=&ranges[op->dst];
+                ranges[op->a].pinned=true;
+                r->text_use=r->text_owned=true;
+                text_slot_width(fn,ranges,op->dst,1);
+                if (r->text_literal || r->scalar || r->pinned) r->pinned=true;
+                else fn->storage[op->dst].text_home=TEXT_HOME_OWNED;
             } else if (op->op == GET && fn->storage[op->a].header_list_home) {
                 ranges[op->a].pinned = true;
                 Range *r = &ranges[op->dst];
@@ -10334,7 +10343,39 @@ static bool header_list_clone(Instance *fn, Instruction *op) {
 
 enum { HEADER_DYNAMIC = 1, HEADER_STATIC = 2 };
 
-static unsigned header_store_source(Instance *fn, const HeaderUse *uses, Instruction *op) {
+/* A native header element can be a last-use move of a caught text
+ * field, or a transparent static header from an immortal argument.
+ * Follow only single-definition text copies; an owning source must
+ * be consumed on every step, never retained or implicitly copied. */
+static unsigned header_element_origin(Instance *fn,const HeaderUse *uses,int source,bool extended) {
+    bool moved=true;
+    for (unsigned step=0; step<MAX_DEPTH; ++step) {
+        if (source<=0 || source>=fn->slots) return 0;
+        if (source<=fn->arguments)
+            return extended && immortal_text_argument(fn,source) ? HEADER_STATIC : 0;
+        const HeaderUse *use=uses+source;
+        if (use->definitions!=1) return 0;
+        Instruction *from=use->definition;
+        if (!from || from->inactive) return 0;
+        if (from->op==TEXT || from->op==TEXT16) return HEADER_STATIC;
+        if (extended && from->op==COPY && string((Type)from->imm) && instruction_output_slots(from)==1 &&
+            from->dst==source && !from->b && !from->c && !from->pins && !from->resource) {
+            moved &= packed_owner_transfer(from);
+            source=from->a;
+            continue;
+        }
+        if (extended && from->op==CATCH && typed_outcome_payload(from)) {
+            unsigned mode=provisional_outcome_text_mode(typed_outcome_payload(from),from->outcome_variant,source-from->dst);
+            return mode==OUTCOME_TEXT_STATIC ? HEADER_STATIC : mode==OUTCOME_TEXT_OWNED && moved ? HEADER_DYNAMIC : 0;
+        }
+        return moved && (typed_scalar_format(from) || native_replace(fn,from) ||
+                         (from->op==INPUT && !from->a && !from->b && !from->c) ||
+                         (extended && native_owned_text_source(from))) ? HEADER_DYNAMIC : 0;
+    }
+    return 0;
+}
+
+static unsigned header_store_source(Instance *fn, const HeaderUse *uses, Instruction *op, bool extended) {
     bool append = op->op == APPEND && op->owned_text_elements && !op->b;
     bool set = op->op == SET && native_header_list_type(instruction_type(op->imm)) && op->b;
     bool insert = op->op == INSERT && native_header_list_type(instruction_type(op->imm)) && op->a && op->b;
@@ -10346,11 +10387,7 @@ static unsigned header_store_source(Instance *fn, const HeaderUse *uses, Instruc
         drop->inactive || drop->profile != op->profile) return false;
     const HeaderUse *u = uses + source;
     if (u->definitions != 1 || u->uses != 1) return false;
-    Instruction *from = u->definition;
-    if (from->inactive) return 0;
-    if (from->op == TEXT || from->op == TEXT16) return HEADER_STATIC;
-    return (typed_scalar_format(from) || native_replace(fn, from) ||
-            (from->op == INPUT && !from->a && !from->b && !from->c)) ? HEADER_DYNAMIC : 0;
+    return header_element_origin(fn,uses,source,extended);
 }
 
 static bool header_index_shape(Instance *fn, Instruction *op) {
@@ -10564,10 +10601,22 @@ static bool header_list_join(const HeaderUse *uses, Instruction *op) {
         !separator->definition->inactive && result->definitions == 1 && !result->other_reads;
 }
 
+static bool header_format_shape(Instruction *op) {
+    return op->op==FORMAT && native_header_list_type((Type)op->imm) &&
+           op->a && op->dst && !op->b && !op->c && !op->pins && !op->resource;
+}
+
+static bool header_format_read(const HeaderUse *uses,Instruction *op) {
+    if (!header_format_shape(op)) return false;
+    const HeaderUse *result=uses+op->dst;
+    return result->definitions==1 && result->uses && !result->other_reads;
+}
+
 /* A print/read snapshot may borrow the list's packet until its final
  * read. A transfer, list mutation or control-flow edge in that interval
  * invalidates this local proof. The borrowed slot has no cleanup. */
-static bool header_read_alias(Instance *fn, const HeaderUse *uses, Instruction *copy) {
+static bool header_read_alias(Instance *fn, const HeaderUse *uses, Instruction *copy,
+                              TextDropPlan *drops, int *ends) {
     if (copy->a >= fn->slots || copy->dst >= fn->slots) return false;
     const HeaderUse *alias = uses + copy->dst, *owner = uses + copy->a;
     if (alias->definitions != 1 || !alias->uses || alias->other_reads ||
@@ -10575,14 +10624,39 @@ static bool header_read_alias(Instance *fn, const HeaderUse *uses, Instruction *
         (owner->definitions == 1 && owner->definition->op == COPY && !packed_owner_transfer(owner->definition)))
         return false;
     int pc = alias->position;
+    Instruction *deferred=NULL, *after=NULL;
     for (Instruction *op = copy->next; op && pc < alias->last; op = op->next) {
         ++pc;
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
+        if (op->op==DROP && op->dst==copy->a && !deferred &&
+            !op->target && !op->reasons && !op->inactive && !op->resource && !op->pins && !op->tail) {
+            deferred=op;
+            continue;
+        }
+        if (deferred) {
+            // This packet is borrowed rather than retained. Move the
+            // one destruction to the last closed read; a failure may
+            // leave the frame (whose owner cleanup remains armed), but
+            // cannot jump into another local lifetime.
+            if (op->target || op->resource || op->pins || op->tail || op->profile!=deferred->profile ||
+                (op->op!=PRINT && op->op!=DROP && op->op!=CONSTANT && op->op!=TEXT && op->op!=TEXT16 &&
+                 op->op!=LENGTH && !header_format_shape(op) && !native_trial_text_read(op) && !(op->op==COPY && integer(op->imm)) &&
+                 !(op->op>=KEEP_ALIVE && op->op<=END_BINDING))) return false;
+            after=op;
+        }
         int count = instruction_output_slots(op);
         int changed = op->op == POP || op->op == REMOVE ? op->a : packed_mutation_list(op);
         if (changed == copy->a ||
             (op->dst && copy->a >= op->dst && copy->a - op->dst < count)) return false;
+    }
+    if (pc<alias->last) return false;
+    if (deferred) {
+        if (!after || (drops[copy->a].drop && drops[copy->a].drop!=deferred)) return false;
+        if (ends[copy->a]<alias->last) {
+            drops[copy->a]=(TextDropPlan){.drop=deferred,.after=after};
+            ends[copy->a]=alias->last;
+        }
     }
     return true;
 }
@@ -10596,13 +10670,14 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
     bool outcome = fn->outcome_header_slots != NULL;
     if (!outcome && (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
         fn->tail_slots || fn->tail_loop)) return false;
-    bool any = outcome, indexed = false;
+    bool any = outcome, indexed = false, packet_alias = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (!outcome && (op->resource || op->tail || op->pins || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
             op->op == EXIT_SCOPE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
             op->op == UNWIND_DUTIES || op->op == OPEN_NODES)) return false;
         any |= op->op == NEW_LIST && op->owned_text_elements && op->dst > fn->arguments;
         indexed |= header_index_shape(fn, op) || header_take_shape(fn, op);
+        packet_alias |= header_list_copy(fn,op) && !packed_owner_transfer(op);
     }
     if (!any) return false;
     HeaderUse local_uses[32], *uses = local_uses;
@@ -10643,6 +10718,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         }
         bool predicate = text_predicate_shape(fn, op) || header_search_list(op);
         bool simple_read = op->op == LENGTH || op->op == CHECK_INDEX || header_index_shape(fn, op) || predicate || alias ||
+            (outcome && header_format_shape(op)) || native_trial_text_read(op) ||
             text_read_shape(op) || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
             (op->op == PARSE_INT && !op->b && !op->c) ||
             (op->op == PRINT && (string(instruction_type(op->imm)) || native_header_list_type(instruction_type(op->imm)))) ||
@@ -10655,12 +10731,13 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         header_use_range(uses, fn->slots, op->c, third, false, pc);
     }
     if (indexed) header_read_plans(fn, uses, texts, loans);
-    TextDropPlan *drops = indexed ? allocate(n * sizeof(*drops)) : NULL;
+    TextDropPlan *drops = indexed || packet_alias ? allocate(n * sizeof(*drops)) : NULL;
     int *ends = drops ? allocate(n * sizeof(*ends)) : NULL;
     if (outcome) for (int j = 1; j < fn->slots; ++j) {
         unsigned mode = fn->outcome_header_slots[j];
         if (!mode) continue;
-        kinds[text_origin_root(groups, j)] |= mode == OUTCOME_TEXT_STATIC ? HEADER_STATIC : HEADER_DYNAMIC;
+        kinds[text_origin_root(groups, j)] |= mode >= HEADER_PATTERN_BASE ? HEADER_STATIC | HEADER_DYNAMIC :
+                                                    mode == OUTCOME_TEXT_STATIC ? HEADER_STATIC : HEADER_DYNAMIC;
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
@@ -10682,7 +10759,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         if (header_list_copy(fn, op)) {
             groups[op->dst].defined = true;
             if (!packed_owner_transfer(op)) {
-                if (header_read_alias(fn, uses, op)) uses[op->dst].alias = true;
+                if (header_read_alias(fn, uses, op, drops, ends)) uses[op->dst].alias = true;
                 else groups[op->dst].blocked = true;
             }
             continue;
@@ -10692,7 +10769,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             groups[op->dst].defined = groups[op->dst].whole = true;
             continue;
         }
-        unsigned kind = header_store_source(fn, uses, op);
+        unsigned kind = header_store_source(fn, uses, op, outcome);
         if (kind) {
             kinds[text_origin_root(groups, op->dst)] |= kind;
             fixed_block_range(groups, fn->slots, op->a, 1);
@@ -10708,7 +10785,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             continue;
         }
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || header_list_join(uses, op) ||
-                    header_index_read(fn, uses, groups, texts, loans, op, drops, ends, kinds) ||
+                    (outcome && header_format_read(uses,op)) || header_index_read(fn, uses, groups, texts, loans, op, drops, ends, kinds) ||
                     header_take_result(fn, texts, loans, op) ||
                     (op->op == PRINT && native_header_list_type(instruction_type(op->imm)) && !(op->imm & END_PRINT));
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
@@ -10726,26 +10803,32 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
     text_origin_finish(groups, fn->slots);
     bool selected = false;
     for (int j = fn->arguments + 1; j < fn->slots; ++j)
-        if (text_origin_whole(groups, j) && (!outcome || fn->outcome_header_slots[j]) && kinds[text_origin_root(groups, j)] != (HEADER_STATIC | HEADER_DYNAMIC)) {
+        if (text_origin_whole(groups, j) && (!outcome || fn->outcome_header_slots[j]) &&
+            (kinds[text_origin_root(groups, j)] != (HEADER_STATIC | HEADER_DYNAMIC) ||
+             (outcome && fn->outcome_header_slots[j] >= HEADER_PATTERN_BASE))) {
             fn->storage[j].header_list_home = true;
             fn->storage[j].header_list_static = kinds[text_origin_root(groups, j)] == HEADER_STATIC;
+            if (outcome && fn->outcome_header_slots[j] >= HEADER_PATTERN_BASE)
+                fn->storage[j].header_literal = fn->outcome_header_slots[j]-HEADER_PATTERN_BASE+1;
             fn->storage[j].header_list_alias = uses[j].alias;
             ranges[j].pinned = selected = true;
         }
     if (outcome) for (int j = 1; j < fn->slots; ++j) {
         unsigned mode = fn->outcome_header_slots[j];
         if (mode && (!fn->storage[j].header_list_home ||
-            fn->storage[j].header_list_static != (mode == OUTCOME_TEXT_STATIC)))
+            fn->storage[j].header_list_static != (mode == OUTCOME_TEXT_STATIC) ||
+            fn->storage[j].header_literal != (mode >= HEADER_PATTERN_BASE ? mode-HEADER_PATTERN_BASE+1 : 0)))
             unsupported(fn->function->name, "typed string-list outcome field lacks a proven native owner");
     }
     if (outcome && selected) for (Instruction *op = fn->first; op; op = op->next) {
+        if (header_format_read(uses,op) && fn->storage[op->a].header_list_home) {
+            if (!fn->outcome_text_slots) fn->outcome_text_slots=allocate(n);
+            fn->outcome_text_slots[op->dst]=OUTCOME_TEXT_OWNED;
+        }
         if (!op->dst || !fn->storage[op->dst].header_list_home) continue;
-        unsigned kind = header_store_source(fn, uses, op);
+        unsigned kind = header_store_source(fn, uses, op, outcome);
         if (!kind) continue;
         int source = op->op == INSERT ? op->b : op->a;
-        if (kind == HEADER_DYNAMIC && !typed_scalar_format(uses[source].definition) &&
-            uses[source].definition->op != INPUT)
-            unsupported(fn->function->name, "typed string-list element requires a proven unique header producer");
         if (!fn->outcome_text_slots) fn->outcome_text_slots = allocate(n);
         fn->outcome_text_slots[source] = kind == HEADER_STATIC ? OUTCOME_TEXT_STATIC : OUTCOME_TEXT_OWNED;
     }
@@ -16965,6 +17048,11 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
         // An explicit independent clone reads the caught owner but
         // neither aliases it nor transfers its lifetime to the new value.
         if (!dst && a && !b && !c && text_clone_shape(op)) continue;
+        if (!dst && a && !b && !c && op->op==APPEND && op->owned_text_elements &&
+            native_header_list_type(instruction_type(op->imm)) && i->outcome_header_slots &&
+            i->outcome_header_slots[op->dst] && op->next && op->next->op==DROP &&
+            op->next->dst==op->a && !op->pins && !op->resource &&
+            (!loans || !loans[op->a])) continue;
         if (!dst && !c && input == 1) {
             if ((a || b) && text_predicate_shape(i, op)) continue;
             if (a && !b && (op->op == LENGTH || text_read_shape(op) || native_trial_text_read(op) ||
@@ -16999,7 +17087,7 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
 struct OutcomeTextLayout {
     struct OutcomeTextLayout *next;
     Record *record;
-    uint8_t *modes;
+    uint8_t *modes, *header_literals;
     OutcomeTextSite sites[];
 };
 
@@ -17018,6 +17106,7 @@ static struct OutcomeTextLayout *outcome_text_layout(Type nominal, struct Outcom
         struct OutcomeTextLayout *layout = allocate(sizeof(*layout) + slots * sizeof(*layout->sites));
         layout->record = r;
         layout->modes = allocate(slots * sizeof(*layout->modes));
+        layout->header_literals = allocate(slots);
         for (unsigned variant = 1; variant <= native_outcome_variants(nominal); ++variant) {
             const uint8_t *modes = native_outcome_variant_modes(nominal, variant);
             for (size_t j = 0; j < slots; ++j)
@@ -17051,6 +17140,81 @@ bool native_outcome_has_owned_fields(Type nominal) {
             (r->outcome_text->modes[j] & OUTCOME_TEXT_OWNED))
             return true;
     return false;
+}
+
+unsigned native_outcome_header_literal(Type nominal, int slot) {
+    Record *r=record(nominal);
+    if (!r || !r->outcome_text || slot<0 || slot>=r->slots) fatal("missing nominal header-list layout");
+    return r->outcome_text->header_literals[slot];
+}
+
+/* Length is a compiler-only forward fact. A failed append preserves the
+ * old length. A fresh constructor resets it. Unequal joins lose exactness;
+ * an unproved literal position never licenses a mixed destruction plan. */
+enum { HEADER_LENGTH_UNREACHABLE=-2, HEADER_LENGTH_UNKNOWN=-1 };
+static void header_length_merge(int *lengths, size_t *queue, size_t *tail, size_t limit,
+                                size_t pc, int length) {
+    int old=lengths[pc], next=old==HEADER_LENGTH_UNREACHABLE ? length :
+                           old==length ? old : HEADER_LENGTH_UNKNOWN;
+    if (old!=next) {
+        if (*tail==limit) fatal("header position proof worklist exceeded its finite lattice");
+        lengths[pc]=next; queue[(*tail)++]=pc;
+    }
+}
+
+static bool header_length_fallthrough(Instruction *op) {
+    return op->op!=JUMP && op->op!=FAIL && op->op!=PROPAGATE && op->op!=FINISH &&
+           !(op->op==INVOKE && op->imm==NEVER);
+}
+
+static HeaderOrigins header_position_facts(Instance *i, TextOrigin *groups, const HeaderUse *uses,
+                                          int root, Instruction **ops, size_t count,
+                                          int *lengths,size_t *queue) {
+    HeaderOrigins facts={0};
+    size_t limit=3*(count+1);
+    for (size_t pc=0;pc<=count;++pc) lengths[pc]=HEADER_LENGTH_UNREACHABLE;
+    size_t head=0,tail=0;
+    header_length_merge(lengths,queue,&tail,limit,1,HEADER_LENGTH_UNKNOWN);
+    while (head<tail) {
+        size_t pc=queue[head++];
+        Instruction *op=ops[pc];
+        int before=lengths[pc], next=before;
+        bool dst=op->dst>0 && op->dst<i->slots && text_origin_root(groups,op->dst)==root;
+        if (dst && op->op==NEW_LIST && op->owned_text_elements) next=0;
+        else if (dst && op->op==APPEND && native_header_list_type(instruction_type(op->imm)))
+            next=before>=0 && before<INT_MAX ? before+1 : HEADER_LENGTH_UNKNOWN;
+        else if (op->op==CATCH && take_group_range(groups,i->slots,root,op->dst,instruction_output_slots(op)))
+            next=HEADER_LENGTH_UNKNOWN;
+        if (pc<count && header_length_fallthrough(op)) header_length_merge(lengths,queue,&tail,limit,pc+1,next);
+        if (op->target && op->op!=LABEL) {
+            size_t target=op->target->position;
+            if (!target || target>count || ops[target]->op!=LABEL) return (HeaderOrigins){.unknown=true};
+            header_length_merge(lengths,queue,&tail,limit,target,before);
+        }
+    }
+    for (size_t pc=1;pc<=count;++pc) {
+        if (lengths[pc]==HEADER_LENGTH_UNREACHABLE) continue;
+        Instruction *op=ops[pc];
+        bool dst=op->dst>0 && op->dst<i->slots && text_origin_root(groups,op->dst)==root;
+        bool a=op->a>0 && op->a<i->slots && text_origin_root(groups,op->a)==root;
+        if (dst && op->op==APPEND && native_header_list_type(instruction_type(op->imm))) {
+            unsigned kind=header_store_source(i,uses,op,true);
+            int index=lengths[pc];
+            if (index<0 || !kind || (kind==HEADER_STATIC && index>=64)) facts.unknown=true;
+            else if (index<64) {
+                if (kind==HEADER_STATIC) facts.literals |= UINT64_C(1)<<index;
+                else facts.owners |= UINT64_C(1)<<index;
+            }
+        } else if ((dst && (op->op==SET || op->op==INSERT || op->op==REVERSE || op->op==SORT || op->op==EXTEND || op->op==CLONE)) ||
+                   (a && (op->op==POP || op->op==REMOVE || op->op==CLONE))) facts.unknown=true;
+    }
+    return facts;
+}
+
+static unsigned header_literal_position(OutcomeTextSite *site) {
+    HeaderOrigins *h=outcome_text_root(site)->headers;
+    if (!h || h->unknown || __builtin_popcountll(h->literals)!=1 || (h->literals & h->owners)) return 0;
+    return (unsigned)__builtin_ctzll(h->literals)+1;
 }
 
 static OutcomeTextProof *outcome_header_proof(Instance *i, struct OutcomeTextLayout **layouts) {
@@ -17106,10 +17270,34 @@ static OutcomeTextProof *outcome_header_proof(Instance *i, struct OutcomeTextLay
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || !text_origin_marked(groups, op->dst) || !native_header_list_type(instruction_type(op->imm))) continue;
         if (op->op != APPEND && op->op != SET && op->op != INSERT) continue;
-        unsigned kind = header_store_source(i, uses, op);
+        unsigned kind = header_store_source(i, uses, op,true);
         unsigned mode = kind == HEADER_STATIC ? OUTCOME_TEXT_STATIC :
                         kind == HEADER_DYNAMIC ? OUTCOME_TEXT_OWNED : OUTCOME_TEXT_UNKNOWN;
         outcome_text_root(&proof->sites[text_origin_root(groups, op->dst)])->kinds |= mode;
+    }
+    size_t count=0;
+    for (Instruction *op=i->first;op;op=op->next) ++count;
+    Instruction **ops=NULL;
+    int *lengths=NULL;
+    size_t *queue=NULL;
+    if (count && count<=4096 && (size_t)i->slots*count<=5000000) {
+        ops=allocate((count+1)*sizeof(*ops));
+        lengths=allocate((count+1)*sizeof(*lengths));
+        queue=allocate(3*(count+1)*sizeof(*queue));
+        size_t position=0;
+        for (Instruction *op=i->first;op;op=op->next) {
+            ops[++position]=op;
+            if (op->op==LABEL) op->target->position=position;
+        }
+    }
+    for (int j=1;j<i->slots;++j) {
+        if (text_origin_root(groups,j)!=j || !text_origin_marked(groups,j)) continue;
+        OutcomeTextSite *site=outcome_text_root(&proof->sites[j]);
+        HeaderOrigins facts=ops ? header_position_facts(i,groups,uses,j,ops,count,lengths,queue) : (HeaderOrigins){.unknown=true};
+        if (!site->headers) site->headers=allocate(sizeof(*site->headers));
+        site->headers->literals |= facts.literals;
+        site->headers->owners |= facts.owners;
+        site->headers->unknown |= facts.unknown;
     }
     return proof;
 }
@@ -17539,6 +17727,13 @@ void select_native_outcome_text_modes(Program *program) {
             if (!string(leaf) && !native_header_list_type(leaf)) continue;
             unsigned mode = outcome_text_root(&layout->sites[j])->kinds;
             if (!mode) mode = OUTCOME_TEXT_STATIC;
+            if (native_header_list_type(leaf) && mode == (OUTCOME_TEXT_STATIC | OUTCOME_TEXT_OWNED)) {
+                unsigned literal=header_literal_position(&layout->sites[j]);
+                if (!literal) unsupported(layout->record->name,"typed string-list outcome has incompatible or unproven string lifetimes: no fixed literal position");
+                layout->header_literals[j]=(uint8_t)literal;
+                program->has_native_pattern_outcomes=true;
+                mode=OUTCOME_TEXT_OWNED;
+            }
             if (mode != OUTCOME_TEXT_STATIC && mode != OUTCOME_TEXT_OWNED &&
                 !(string(leaf) && native_outcome_variants(layout->record->type) &&
                   mode == (OUTCOME_TEXT_STATIC | OUTCOME_TEXT_OWNED)))
@@ -17572,7 +17767,11 @@ void select_native_outcome_text_modes(Program *program) {
         for (int j = 1; j < i->slots; ++j) {
             if (!text_origin_marked(proof->groups, j)) continue;
             unsigned mode = outcome_text_root(&proof->sites[text_origin_root(proof->groups, j)])->kinds;
-            i->outcome_header_slots[j] = (uint8_t)(mode ? mode : OUTCOME_TEXT_STATIC);
+            if (mode == (OUTCOME_TEXT_STATIC | OUTCOME_TEXT_OWNED)) {
+                unsigned literal=header_literal_position(&proof->sites[text_origin_root(proof->groups,j)]);
+                if (!literal) unsupported(i->function->name,"typed string-list outcome has incompatible or unproven string lifetimes: no fixed literal position");
+                i->outcome_header_slots[j]=(uint8_t)(HEADER_PATTERN_BASE+literal-1);
+            } else i->outcome_header_slots[j] = (uint8_t)(mode ? mode : OUTCOME_TEXT_STATIC);
         }
     }
     for (OutcomeTextProof *proof = proofs; proof; proof = proof->next) {
@@ -18267,8 +18466,12 @@ void assign_storage(Instance *fn, Program *program) {
         }
         if ((op->op == APPEND || op->op == SET || op->op == INSERT) && fn->storage[op->dst].header_list_home) {
             Storage source = fn->storage[op->op == INSERT ? op->b : op->a];
-            if (fn->storage[op->dst].header_list_static ?
-                source.text_home != TEXT_HOME_LITERAL && source.text_home != TEXT_HOME_STATIC :
+            Storage list=fn->storage[op->dst];
+            bool static_source=source.text_home == TEXT_HOME_LITERAL || source.text_home == TEXT_HOME_STATIC;
+            if (list.header_literal && !list.header_list_static && op->op!=APPEND)
+                fatal("mixed native header list mutation lacks a fixed-position proof");
+            if (list.header_list_static ? !static_source :
+                list.header_literal ? (!static_source && (source.text_home!=TEXT_HOME_OWNED || !source.unique_owner)) :
                 source.text_home != TEXT_HOME_OWNED || !source.unique_owner)
                 fatal("native header list element escaped its planned storage");
         }

@@ -245,6 +245,10 @@ def commands(tool, large):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "10", "--quiet", "--multi-property", "-D", f"NESTED_OUTCOME_TAKE={take}",
                    "tests/verification/native_outcome_nested_ownership.c"]
+        for move in range(2):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+                   "--unwind", "7", "--quiet", "--multi-property", "-D", f"HEADER_PATTERN_MOVE={move}",
+                   "tests/verification/header_list_pattern.c"]
         for mode in range(3):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "10", "--quiet", "--multi-property", "-D", f"HEADER_OUTCOME_MODE={mode}",

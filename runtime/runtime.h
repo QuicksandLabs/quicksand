@@ -572,6 +572,7 @@ void rt_native_outcome_take_text(State *, unsigned char **, unsigned);
 void rt_native_outcome_take_list(State *, PackedList *, unsigned);
 void rt_native_outcome_take_nested_list(State *, PackedList *, unsigned);
 void rt_native_outcome_take_header_list(State *, PackedList *, unsigned);
+void rt_native_outcome_take_header_list_except(State *, PackedList *, unsigned, unsigned);
 int rt_task_spawn_native_owned_text_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_spawn_native_owned_list_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
@@ -622,10 +623,20 @@ void rt_release_reason_owned_nested_native(const ReasonPayload *reason);
 void rt_release_reason_nested_native_only(const ReasonPayload *reason);
 void release_unique_nested_list(PackedList list);
 void release_unique_header_list(PackedList list);
+int rt_format_unique_header_list(State *,unsigned char **,const PackedList *);
+int rt_format_unique_header_list16(State *,unsigned char **,const PackedList *);
+void release_header_list_except(PackedList list, unsigned literal);
+void rt_drop_header_list_except(PackedList *, unsigned);
+void rt_move_header_list_except(PackedList *, PackedList *, unsigned);
+int rt_new_header_list_except(State *, PackedList *, unsigned, unsigned);
 void rt_release_reason_owned_header_native(const ReasonPayload *reason);
 void rt_release_reason_header_native_only(const ReasonPayload *reason);
 void rt_release_reason_owned_nested_header_native(const ReasonPayload *reason);
 void rt_release_reason_nested_header_native_only(const ReasonPayload *reason);
+void rt_release_reason_pattern_header_native_only(const ReasonPayload *);
+void rt_release_reason_owned_pattern_header_native(const ReasonPayload *);
+void rt_release_reason_nested_pattern_header_native_only(const ReasonPayload *);
+void rt_release_reason_owned_nested_pattern_header_native(const ReasonPayload *);
 #define release_reason_payload rt_release_reason_payload
 static inline void replace_reason_payload(ReasonPayload *slot, ReasonPayload reason) {
     release_reason_payload(slot);

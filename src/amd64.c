@@ -202,6 +202,11 @@ static unsigned runtime_closure(const RuntimeImage *image, const Encoder *e, con
 }
 
 static unsigned native_outcome_release_helper(Program *p, bool native_only) {
+    if (p->has_native_pattern_outcomes) {
+        if (p->has_native_nested_outcomes)
+            return native_only ? rt_release_reason_nested_pattern_header_native_only : rt_release_reason_owned_nested_pattern_header_native;
+        return native_only ? rt_release_reason_pattern_header_native_only : rt_release_reason_owned_pattern_header_native;
+    }
     if (p->has_native_owned_header_outcomes) {
         if (p->has_native_nested_outcomes)
             return native_only ? rt_release_reason_nested_header_native_only : rt_release_reason_owned_nested_header_native;
@@ -1433,7 +1438,10 @@ static void move_outcome_fields_mask(Encoder *e, Type type, int slot, unsigned r
                 context(e);
                 address(e, SI, slot);
                 load_constant(e, DX, relative);
-                helper(e, headers && !home.header_list_static ? rt_native_outcome_take_header_list :
+                if (headers && !home.header_list_static && home.header_literal) {
+                    load_constant(e,CX,home.header_literal-1);
+                    helper(e,rt_native_outcome_take_header_list_except);
+                } else helper(e, headers && !home.header_list_static ? rt_native_outcome_take_header_list :
                            nested_scalar_list_type(type) ? rt_native_outcome_take_nested_list : rt_native_outcome_take_list);
             }
         } else if (mode == PAYLOAD_TO_CALLER) {
@@ -2594,6 +2602,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (e->function->storage[op->dst].header_list_home && op->op != CATCH) {
         bool static_cells = e->function->storage[op->dst].header_list_static;
+        unsigned literal = static_cells ? 0 : e->function->storage[op->dst].header_literal;
         if (e->function->storage[op->dst].header_list_alias) {
             if (op->op == DROP) return;
             if (op->op != COPY || !e->function->storage[op->a].header_list_home)
@@ -2615,14 +2624,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->op == COPY) {
                 if (!e->function->storage[op->a].header_list_home ||
                     e->function->storage[op->a].header_list_static != static_cells ||
+                    (!static_cells && e->function->storage[op->a].header_literal != literal) ||
                     (!transfer && op->a != op->dst && !op->inactive))
                     fatal("native header list copy must transfer ownership");
                 address(e, SI, op->a);
             }
-            invoke_helper(e, op, static_cells ? (op->op == COPY ? rt_move_unique_packed : rt_drop_unique_packed) :
+            if (literal) {
+                load_constant(e,op->op==COPY ? DX : SI,literal-1);
+                invoke_helper(e,op,op->op==COPY ? rt_move_header_list_except : rt_drop_header_list_except);
+            } else invoke_helper(e, op, static_cells ? (op->op == COPY ? rt_move_unique_packed : rt_drop_unique_packed) :
                              (op->op == COPY ? rt_move_header_list : rt_drop_header_list));
             return;
         }
+        if (literal && op->op!=NEW_LIST && op->op!=APPEND)
+            fatal("header literal position changed by an unproved operation");
         if (op->op == CLONE) {
             Storage source = e->function->storage[op->a];
             if (!source.header_list_home || source.header_list_static != static_cells)
@@ -2682,10 +2697,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             location(e, op->token);
             runtime_context(e, op);
             address(e, SI, op->dst);
+            bool literal_source=false;
             if (op->op == NEW_LIST) load_constant(e, DX, list_reserve((unsigned)op->imm));
-            else if (static_cells) whole_text_pointer(e, DX, op->a);
-            else address(e, DX, op->a);
-            invoke_helper(e, op, static_cells ?
+            else {
+                unsigned home=e->function->storage[op->a].text_home;
+                literal_source = static_cells || (literal && (home==TEXT_HOME_LITERAL || home==TEXT_HOME_STATIC));
+                if (literal_source) whole_text_pointer(e, DX, op->a);
+                else address(e, DX, op->a);
+            }
+            if (literal && op->op==NEW_LIST) {
+                load_constant(e,CX,literal-1);
+                invoke_helper(e,op,rt_new_header_list_except);
+            } else invoke_helper(e, op, static_cells || literal_source ?
                 (op->op == NEW_LIST ? rt_new_static_header_list : rt_push_static_header_list) :
                 (op->op == NEW_LIST ? rt_new_header_list : rt_push_header_list));
             check(e, op->target);
@@ -2725,6 +2748,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             invoke_helper(e, op, static_cells ? rt_remove_static_header_list : rt_remove_header_list);
         } else invoke_helper(e, op, static_cells ? rt_pop_static_header_list : rt_pop_header_list);
         if (op->reasons) check(e, op->target);
+        return;
+    }
+    if (op->op==FORMAT && native_header_list_type((Type)op->imm) && e->function->storage[op->a].header_list_home &&
+        e->function->storage[op->dst].text_home==TEXT_HOME_OWNED && e->function->storage[op->dst].unique_owner) {
+        location(e,op->token);
+        runtime_context(e,op);
+        address(e,SI,op->dst);
+        address(e,DX,op->a);
+        invoke_helper(e,op,wide_string(element((Type)op->imm)) ? rt_format_unique_header_list16 : rt_format_unique_header_list);
+        check(e,op->target);
         return;
     }
     if (op->op == GET && e->function->storage[op->a].header_list_home) {
@@ -5863,11 +5896,26 @@ static void function(Encoder *e, Instance *i) {
             context(e);
         }
         if (i->header_list_slots) {
-            unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots,
-                i->packed_slots + i->view_list_slots + i->unique_packed_slots);
-            frame_access(e, 0x8d, DI, offset);
-            load_constant(e, SI, i->header_list_slots);
-            helper(e, rt_release_header_list_frame);
+            bool patterned=false;
+            for (int j=i->arguments+1;j<i->slots;++j) {
+                Storage home=i->storage[j];
+                patterned |= home.header_list_home && !home.header_list_static && !home.header_list_alias && home.header_literal;
+            }
+            if (!patterned) {
+                unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots,
+                    i->packed_slots + i->view_list_slots + i->unique_packed_slots);
+                frame_access(e, 0x8d, DI, offset);
+                load_constant(e, SI, i->header_list_slots);
+                helper(e, rt_release_header_list_frame);
+            } else for (int j=i->arguments+1;j<i->slots;++j) {
+                Storage home=i->storage[j];
+                if (!home.header_list_home || home.header_list_static || home.header_list_alias) continue;
+                address(e,DI,j);
+                if (home.header_literal) {
+                    load_constant(e,SI,home.header_literal-1);
+                    helper(e,rt_drop_header_list_except);
+                } else helper(e,rt_drop_header_list);
+            }
             context(e);
         }
         if (i->nested_list_slots) {
@@ -6322,6 +6370,10 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
                 nested_scalar_list_type(type) ? NATIVE_DIAGNOSTIC_DROP_NESTED_LIST :
                 (native_header_list_type(type) && native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED) ?
                     NATIVE_DIAGNOSTIC_DROP_HEADER_LIST : NATIVE_DIAGNOSTIC_DROP_LIST};
+        if (native_header_list_type(type)) {
+            unsigned literal=native_outcome_header_literal(nominal,logical);
+            if (literal) field.drop_kind=NATIVE_DIAGNOSTIC_DROP_LITERAL_HEADER_BASE+literal-1;
+        }
         append(fields, &field, sizeof(field));
         return;
     }

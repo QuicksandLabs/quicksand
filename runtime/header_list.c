@@ -1,6 +1,7 @@
 #include "header_list_api.h"
 #include "text_join_copy.h"
 #include "scalar_cell.h"
+#include "unicode.h"
 
 /* A homogeneous owning text list has one pointer to the existing text
  * header per element. The compiler transfers freshly owned elements here;
@@ -12,6 +13,40 @@ void release_unique_header_list(PackedList list) {
     for (size_t j = 0; j < list.length; ++j)
         release_unique_whole_text(header_cell(list, j));
     release_unique_packed(list);
+}
+
+/* This list still has exactly two native words. Its compiler-proved
+ * literal position is a constant at the destruction site, not a bit
+ * stored beside an element. The ordinary length also bounds partial
+ * construction on a failed allocation. */
+void release_header_list_except(PackedList list, unsigned literal) {
+    size_t before = list.length < literal ? list.length : literal;
+    for (size_t j=0; j<before; ++j)
+        release_unique_whole_text(header_cell(list,j));
+    for (size_t j=(size_t)literal+1; j<list.length; ++j)
+        release_unique_whole_text(header_cell(list,j));
+    release_unique_packed(list);
+}
+
+void rt_drop_header_list_except(PackedList *list, unsigned literal) {
+    release_header_list_except(*list,literal);
+    *list=(PackedList){0};
+}
+
+void rt_move_header_list_except(PackedList *dst, PackedList *src, unsigned literal) {
+    if (dst==src) return;
+    release_header_list_except(*dst,literal);
+    *dst=*src;
+    *src=(PackedList){0};
+}
+
+int rt_new_header_list_except(State *s, PackedList *dst, unsigned capacity, unsigned literal) {
+    if (capacity>MAX_LENGTH) return failure(s,E_MEMORY);
+    Allocation *array=capacity ? acquire_unique(s,capacity*sizeof(unsigned char *)) : NULL;
+    if (capacity && !array) return failure(s,E_MEMORY);
+    release_header_list_except(*dst,literal);
+    *dst=(PackedList){.allocation=array};
+    return OK;
 }
 
 void rt_drop_header_list(PackedList *list) {
@@ -140,3 +175,44 @@ HEADER_JOIN(rt_join_header_list, 1, false)
 HEADER_JOIN(rt_join_header_list16, 2, false)
 HEADER_JOIN(rt_join_unique_header_list, 1, true)
 HEADER_JOIN(rt_join_unique_header_list16, 2, true)
+
+
+/* Native simulation/formatting consumes a read-only header packet and
+ * allocates only the final rendered string, including its punctuation. */
+static inline __attribute__((always_inline)) int format_headers(State *s,unsigned char **dst,const PackedList *list,bool wide) {
+    size_t length=2;
+    for (size_t j=0;j<list->length;++j) {
+        unsigned char *header=header_cell(*list,j);
+        size_t n=whole_text_length(header);
+        if (wide) {
+            n=from_utf16(NULL,whole_text_chars(header),n,false);
+            if (n==SIZE_MAX) return failure(s,E_ENCODING);
+        }
+        if (j && !checked_text_length(length,2,&length)) return failure(s,E_MEMORY);
+        if (!checked_text_length(length,n,&length)) return failure(s,E_MEMORY);
+    }
+    size_t bytes;
+    if (!checked_text_storage(length,1,&bytes)) return failure(s,E_MEMORY);
+    Allocation *fresh=acquire_unique(s,bytes);
+    if (!fresh) return failure(s,E_MEMORY);
+    unsigned char *header=fresh->data,*out=whole_text_chars(header);
+    *out++='[';
+    for (size_t j=0;j<list->length;++j) {
+        if (j) {*out++=',';*out++=' ';}
+        unsigned char *part=header_cell(*list,j);
+        size_t n=whole_text_length(part);
+        if (wide) out+=from_utf16(out,whole_text_chars(part),n,false);
+        else if (n) {copy_join_piece(out,whole_text_chars(part),n); out+=n;}
+    }
+    *out++=']';*out=0;
+    __builtin_memcpy(header,&length,TEXT_PREFIX);
+    release_unique_whole_text(*dst);
+    *dst=header;
+    return OK;
+}
+int rt_format_unique_header_list(State *s,unsigned char **dst,const PackedList *list) {
+    return format_headers(s,dst,list,false);
+}
+int rt_format_unique_header_list16(State *s,unsigned char **dst,const PackedList *list) {
+    return format_headers(s,dst,list,true);
+}

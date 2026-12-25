@@ -1274,6 +1274,12 @@ static void instance_key(Program *p, Instance *i) {
     hash_bytes(&h, &p->library, sizeof(p->library));
     hash_bytes(&h, &p->proof_budget, sizeof(p->proof_budget));
     hash_bytes(&h, &p->written_budget, sizeof(p->written_budget));
+    if (i->outcome_header_slots)
+        for (int j=1;j<i->slots;++j) if (i->outcome_header_slots[j]>=HEADER_PATTERN_BASE) {
+            unsigned pattern[]={ (unsigned)j,i->outcome_header_slots[j] };
+            hash_string(&h,"static-literal-header-list-position");
+            hash_bytes(&h,pattern,sizeof(pattern));
+        }
     bool unlocated = i->function->syntax->independent && !i->lowered && !i->reason_mask &&
                      !i->thread_entry && !i->function->depth_limit && !p->library && !p->testing;
     unsigned index = 0;

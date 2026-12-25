@@ -23,6 +23,8 @@ uint64_t rt_count_header_list_span(State *, const PackedList *, const unsigned c
 uint64_t rt_count_header_list_span16(State *, const PackedList *, const unsigned char *, size_t);
 uint64_t rt_contains_header_list_span(State *, const PackedList *, const unsigned char *, size_t, unsigned);
 uint64_t rt_contains_header_list_span16(State *, const PackedList *, const unsigned char *, size_t, unsigned);
+int rt_format_unique_header_list(State *,unsigned char **,const PackedList *);
+int rt_format_unique_header_list16(State *,unsigned char **,const PackedList *);
 int rt_print_header_list(State *s, const PackedList *list);
 int rt_print_header_list16(State *s, const PackedList *list);
 void rt_drop_header_list(PackedList *list);

@@ -629,6 +629,7 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
 }
 
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE, TEXT_HOME_BORROWED_HEADER };
+enum { HEADER_PATTERN_BASE = 8 }; /* compiler-only header outcome mode */
 enum { REASON_SPANS_NONE, REASON_SPANS_CODES, REASON_SPANS_HEADERS, REASON_SPANS_NATIVE_HEADERS };
 #include "table_result_mode.h"
 
@@ -643,6 +644,7 @@ typedef struct {
         struct { bool view_list_borrowed_source, view_list_unique, view_list_alias; };
         struct { uint32_t slice_width; uint32_t fixed_count; };
         struct { Type table_kind; uint32_t table_anchor; };
+        struct { uint32_t header_literal; uint32_t header_alias_anchor; }; // compiler-only, one plus fixed literal position
         Instruction *literal, *fixed_origin;
         const char *row_layout;
         const struct RowBorrow *row_borrow;
@@ -1114,7 +1116,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes, has_native_diagnostics, has_native_managed_outcomes, has_owned_native_outcomes, has_native_list_outcomes, has_native_nested_outcomes, has_native_header_outcomes, has_native_owned_header_outcomes, has_native_pattern_outcomes, has_failure_destroyers, has_native_cleanup_outcomes;
     bool has_typed_failures; // some err or panic can carry a record
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset, native_root_stack_extra;
@@ -1316,6 +1318,7 @@ void select_native_outcome_text_modes(Program *program);
 void select_native_outcome_list_homes(Program *program);
 void select_native_outcome_list_entries(Program *program);
 unsigned native_outcome_text_mode(Type nominal, int slot);
+unsigned native_outcome_header_literal(Type nominal, int slot);
 unsigned provisional_outcome_text_mode(Type nominal, unsigned variant, int slot);
 bool native_owned_text_source(Instruction *op);
 bool native_outcome_list_borrowed(Type nominal, int slot);

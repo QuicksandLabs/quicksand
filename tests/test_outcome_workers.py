@@ -676,6 +676,39 @@ test "real" (sched=Scheduler(threads=2)) { check(2); check(1) }
         self.assertIn(b"PASS simulated", result.stdout)
         self.assertIn(b"PASS real", result.stdout)
 
+    def test_later_handles_stay_usable_after_a_caught_failure(self):
+        self.source(self.worker + """struct Wide { long a; long b; long c; long d; list(str) names; double z }
+noinline str err(Wide | Bad | OutOfMemory) panic other(int n) {
+    if n == 1 { return err(Wide(1, 2, 3, 4, ["w", f"{n}"], 2.5)) }
+    if n == 2 { return err(Bad("from other", n)) }
+    return f"text {n}"
+}
+noinline int bare(int n) { return n }
+n = read_int(stdin)
+apply (sched=Scheduler(threads=3)) {
+    x = spawn work(n)
+    y = spawn other(n)
+    z = spawn bare(n)
+    match await y {
+        ok(v) => print("ok", v)
+        err(Wide w) => print("wide", w.a + w.d, w.names, w.z)
+        err(e) => print("err", e)
+        panic(p) => print("panic", p)
+    }
+    match await x {
+        ok(v) => print("ok", v)
+        err(Bad b) => print("bad", b.text, b.n)
+        err(e) => print("err", e)
+        panic(Halt h) => print("halt", h.why, h.n)
+        panic(p) => print("panic", p)
+    }
+    print(await z)
+}
+""")
+        self.outputs({0: "ok text 0\nok 1\n0\n", 1: "wide 5 [w, 1] 2.5\nbad value 1 1\n1\n",
+                      2: "err Bad(text=from other, n=2)\nbad value 2 2\n2\n", 9: "ok text 9\nhalt halt 9 9\n9\n"})
+
+
     def test_uncaught_failure_reaches_main_and_the_report(self):
         self.source(self.worker + """int err panic main() {
     apply (sched=Scheduler(threads=2)) {
