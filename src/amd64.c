@@ -1532,6 +1532,18 @@ static void typed_call_destination(Encoder *e, Instance *callee) {
     if (typed_outcome_indirect(callee)) frame_access(e, 0x8d, 8, e->function->outcome_payload_offset);
 }
 
+/* With a pinned state register, state_operand uses AX as its address.
+ * Restore the ordinary failure status after updating the state. */
+static void mark_leaf_failure(Encoder *e, unsigned family, bool reason) {
+    state_operand(e, 0xc7, 0, 0);
+    word(e, family);
+    if (reason) {
+        state_operand(e, 0xc7, 0, 8);
+        word(e, family == PANIC ? P_CUSTOM : E_CUSTOM);
+    }
+    if (uses_pin(e->function, PIN_STATE)) load_constant(e, AX, family);
+}
+
 static void typed_call_tag(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
     if (!typed_outcome_return(callee)) return;
@@ -1555,14 +1567,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
         frame_access(e, 0x89, DX, offset);
         encode(e, 0x66, 0x89);
         frame_bytes(e, AX, e->function->outcome_tag_offset);
-        if (callee->outcome_leaf) {
-            state_operand(e, 0xc7, 0, 0);
-            word(e, family);
-            if (!e->plain_typed_catches) {
-                state_operand(e, 0xc7, 0, 8);
-                word(e, family == PANIC ? P_CUSTOM : E_CUSTOM);
-            }
-        }
+        if (callee->outcome_leaf) mark_leaf_failure(e, family, !e->plain_typed_catches);
         mark(e, done);
         publish_called_outcome(e, op);
         return;
@@ -1581,15 +1586,7 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
             load_constant(e, AX, tag);
         }
         store_outcome_tag(e, active_outcome_tag(e, item.family, item.payload));
-        if (callee->outcome_leaf) {
-            // The pure leaf returned ordinary outcome registers. Only a
-            // failing call into the remaining legacy handler bridge needs
-            // the family marker; success writes no runtime state.
-            state_operand(e, 0xc7, 0, 0);
-            word(e, item.family);
-            state_operand(e, 0xc7, 0, 8);
-            word(e, item.family == PANIC ? P_CUSTOM : E_CUSTOM);
-        }
+        if (callee->outcome_leaf) mark_leaf_failure(e, item.family, true);
         branch(e, 0, done);
         mark(e, next);
     }
@@ -4104,8 +4101,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     case CATCH:
         if (typed_outcome_payload(op)) {
+            bool managed = managed_outcome_payload(typed_outcome_payload(op));
+            unsigned pins = managed || !e->plain_typed_catches ? op->pins : 0;
+            if (pins) preserve_pins(e, pins, false);
             store_outcome_tag(e, 0);
-            if (op->dst && managed_outcome_payload(typed_outcome_payload(op)))
+            if (op->dst && managed)
                 move_outcome_fields(e, typed_outcome_payload(op), op->dst, 0, PAYLOAD_TAKE_OWNERS);
             if (e->plain_typed_catches) {
                 // Closed, non-cleanup program: the dynamic diagnostic
@@ -4116,9 +4116,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 state_operand(e, 0xc7, 0, 8);
                 word(e, R_OK);
             } else {
-                runtime_context(e, op);
-                invoke_helper(e, op, rt_catch_discard);
+                context(e);
+                helper(e, rt_catch_discard);
             }
+            if (pins) preserve_pins(e, pins, true);
             // Publish scalar register homes after any helper's clobbers.
             if (op->dst) move_outcome_fields(e, typed_outcome_payload(op), op->dst, 0, PAYLOAD_TO_SLOTS);
             return;
@@ -4322,6 +4323,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         load_scalar(e, SI, op->dst);
         invoke_helper(e, op, rt_unwind);
+        if (e->function->diagnostic_stride && e->function->outcome_active.count)
+            remap_native_diagnostic(e, op);
         return;
     case ACQUIRE:
         if (op->resource->record->worker) {
@@ -5223,7 +5226,11 @@ static bool last_copy(Encoder *e, Instruction *op) {
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !op->target && !drop->target && !op->reasons && !drop->reasons &&
            !op->inactive && !drop->inactive &&
-           ((!op->pins && !drop->pins) || (op->pins==drop->pins &&
+           ((!op->pins && !drop->pins) || (op->pins==drop->pins && string((Type)op->imm) &&
+            e->function->storage[op->dst].text_home == TEXT_HOME_OWNED &&
+            e->function->storage[op->dst].unique_owner &&
+            e->function->storage[op->a].text_home == TEXT_HOME_OWNED &&
+            e->function->storage[op->a].unique_owner) || (op->pins==drop->pins &&
             (op->imm & LIST) && list_depth((Type)op->imm)==1 &&
             (integer(element((Type)op->imm)) || floating(element((Type)op->imm)) ||
              unqualified(element((Type)op->imm))==BOOL) &&

@@ -2684,14 +2684,14 @@ static void select_worker_word_packets(Program *p) {
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *target = target_at(op, j);
                 if (!target->compact_visit) continue;
-                if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch &&
+                if ((!simulation_only || sim_threads(i)) && !op->dispatch &&
                     (op->op == TASK_SPAWN || op->op == THREAD_START))
                     target->compact_visit |= op->op == TASK_SPAWN ? PACKET_TASK : PACKET_THREAD;
                 else if ((!simulation_only || sim_threads(i)) && direct_argument_edge(op) &&
                          !op->pins && !op->resource && !inline_call(op) && !target->compact_call)
                     target->compact_visit |= PACKET_DIRECT;
                 else if (op->op != SCHED_CLOSE && op->op != GROUP_EXIT &&
-                         (op->pins || op->dispatch || (op->op != TASK_AWAIT && op->op != THREAD_JOIN)))
+                         (op->dispatch || (op->op != TASK_AWAIT && op->op != THREAD_JOIN)))
                     target->compact_visit = 0;
             }
         }

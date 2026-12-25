@@ -296,3 +296,61 @@ print(thread.join(t))
         self.assertIn(b"\nrt_thread_start_native_outcome_words:", listing)
         self.assertIn(b"\nrt_thread_join_native_outcome_words:", listing)
         self.assertNotIn(b"\nrt_thread_start:", listing)
+
+    def test_native_failure_catches_preserve_every_pinnable_register(self):
+        source = """#import <thread>
+struct Small { int code }
+struct Bad { int code; str why }
+noinline int err(Small) small(int n) {
+    if n == 1 { return err(Small(n)) }
+    return n
+}
+noinline int err(Bad | OutOfMemory) work(int n) {
+    if n == 1 { return err(Bad(n, f"bad {n}")) }
+    return n
+}
+noinline long err panic test_pins(int n) {
+    arg0 long x = 101 + n
+    arg4 long y = 102 + n
+    arg5 long z = 103 + n
+    temp0 long a = 104 + n
+    temp1 long b = 105 + n
+    rbp long c = 106 + n
+    saved0 long d = 107 + n
+    saved1 long e = 108 + n
+    saved2 long f = 109 + n
+    saved3 long g = 110 + n
+    saved4 long h = 111 + n
+    match small(n) {
+        ok(v) => x += v
+        err(Small failure) => print(failure.code)
+    }
+    match work(n) {
+        ok(v) => y += v
+        err(Bad failure) => print(failure.code, failure.why)
+        err(_) => print("memory")
+    }
+    match work(n) {
+        ok(v) => z += v
+        err(_) => print("discard")
+    }
+    t = thread.start(work, n)
+    match thread.join(t) {
+        ok(v) => a += v
+        err(Bad failure) => print(failure.code, failure.why)
+        err(_) => print("other")
+    }
+    print(x,y,z,a,b,c,d,e,f,g,h)
+    return x+y+z+a+b+c+d+e+f+g+h
+}
+print(test_pins(0),test_pins(1),test_pins(2))
+"""
+        import re
+        plain = re.sub(r"^    (?:arg0|arg4|arg5|temp0|temp1|rbp|saved[0-4]) long", "    long", source, flags=re.M)
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                self.source(plain)
+                expected = self.command("run", "--target=" + target).stdout
+                self.assertIn(b"1166 1177 1196", expected)
+                self.source(source)
+                self.assertEqual(self.command("run", "--target=" + target).stdout, expected)

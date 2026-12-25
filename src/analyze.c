@@ -652,7 +652,7 @@ static void select_native_diagnostics(Program *program) {
         for (Instance *i = program->instances; i; i = i->next) i->ordinal = ordinals[i->ordinal];
     for (Instance *i = program->instances; i; i = i->next) {
         if (i->diagnostic_stride && (i->tail_slots || i->tail_loop || i->exported || i->external_variant ||
-                                     i->entry_dispatch || i->pin_slots || i->function->inlining == INLINE_CALL))
+                                     i->entry_dispatch || i->function->inlining == INLINE_CALL))
             unsupported(i->function->name, "native diagnostic output in this constrained entry");
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == PAR_FOR && op->callee->diagnostic_result_stride)
@@ -662,7 +662,7 @@ static void select_native_diagnostics(Program *program) {
 }
 
 static void prepare_outcome_layout(Program *program, Instance *i) {
-    if (typed_outcome_body(i) && (i->pin_slots || i->thread_entry || i->external_variant ||
+    if (typed_outcome_body(i) && (i->thread_entry || i->external_variant ||
         i->function->inlining == INLINE_CALL))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (program->arch != ARCH_AMD64) return;

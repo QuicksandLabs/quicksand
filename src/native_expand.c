@@ -5,9 +5,31 @@
 
 enum { MAX_EXPANSION = 131072, MAX_ENTRY_LANES = 16 };
 
+typedef struct ExpandedSlots {
+    const Instance *source;
+    int first, count, offset;
+    struct ExpandedSlots *next;
+} ExpandedSlots;
+
+typedef struct ExpandedResource {
+    const Resource *source;
+    Resource *copy;
+    struct ExpandedResource *next;
+} ExpandedResource;
+
+typedef struct ExpandedGroup {
+    const ThreadGroup *source;
+    ThreadGroup *copy;
+    int slot;
+    struct ExpandedGroup *next;
+} ExpandedGroup;
+
 typedef struct {
     Lowering *output;
     CoverPlan *coverage;
+    ExpandedSlots *slots;
+    ExpandedResource *resources;
+    ExpandedGroup *groups;
     unsigned work, depth;
     bool pins, scalar_owner_transfers;
     int checkpoints[MAX_DEPTH + 1];
@@ -55,12 +77,76 @@ static int reserve(Expansion *e, Token *site, int count) {
     return first;
 }
 
+static void remember_slot_modes(Expansion *e, const Instance *source, int first, int count, int offset) {
+    if (!source->outcome_text_slots && !source->outcome_list_slots && !source->outcome_header_slots &&
+        !source->worker_owned_text_slots) return;
+    if (first < 0 || count < 0 || first + count > source->slots || first + offset < 0 ||
+        first + offset + count > e->output->body.slots) fatal("invalid expanded native slot modes");
+    ExpandedSlots *map = allocate(sizeof(*map));
+    *map = (ExpandedSlots){source, first, count, offset, e->slots};
+    e->slots = map;
+}
+
+static void apply_slot_modes(Expansion *e) {
+    Instance *body = &e->output->body;
+    for (ExpandedSlots *map = e->slots; map; map = map->next) {
+#define COPY_MODES(field, type) do { \
+        if (map->source->field) { \
+            if (!body->field) body->field = allocate((size_t)body->slots * sizeof(type)); \
+            memcpy(body->field + map->first + map->offset, map->source->field + map->first, \
+                   (size_t)map->count * sizeof(type)); \
+        } \
+    } while (0)
+        COPY_MODES(outcome_text_slots, uint8_t);
+        COPY_MODES(outcome_list_slots, uint8_t);
+        COPY_MODES(outcome_header_slots, uint8_t);
+        COPY_MODES(worker_owned_text_slots, bool);
+#undef COPY_MODES
+    }
+}
+
 static int remap_slot(Invocation *call, Region *region, int slot) {
     if (!slot) return 0;
     for (Region *r = region; r; r = r->parent)
         if (slot >= r->first_slot && slot < r->past_slot) return slot + r->offset;
     if (call->arguments && slot <= call->source->arguments) return call->arguments + slot - 1;
     return call->offset + slot;
+}
+
+static Resource *remap_resource(Invocation *call, Region *region, Resource *source) {
+    if (!source || (!source->diagnostic_stride && (!source->cleanup || !source->cleanup->diagnostic_result_stride)))
+        return source;
+    Expansion *e = call->expansion;
+    int slot = remap_slot(call, region, source->slot);
+    for (ExpandedResource *r = e->resources; r; r = r->next)
+        if (r->source == source && r->copy->slot == slot) return r->copy;
+    Resource *copy = allocate(sizeof(*copy));
+    *copy = *source;
+    copy->slot = slot;
+    copy->flag = remap_slot(call, region, source->flag);
+    copy->diagnostic_offset = 0;
+    copy->next = e->output->body.resources;
+    e->output->body.resources = copy;
+    ExpandedResource *map = allocate(sizeof(*map));
+    *map = (ExpandedResource){source, copy, e->resources};
+    e->resources = map;
+    return copy;
+}
+
+static ThreadGroup *remap_group(Invocation *call, Instruction *op, const Instruction *copy) {
+    ThreadGroup *source = op->group;
+    if (!source || !source->diagnostic_stride) return source;
+    int slot = op->op == UNWIND_DUTIES ? copy->a : copy->dst;
+    Expansion *e = call->expansion;
+    for (ExpandedGroup *g = e->groups; g; g = g->next)
+        if (g->source == source && g->slot == slot) return g->copy;
+    ThreadGroup *group = allocate(sizeof(*group));
+    *group = *source;
+    group->diagnostic_offset = 0;
+    ExpandedGroup *map = allocate(sizeof(*map));
+    *map = (ExpandedGroup){source, group, slot, e->groups};
+    e->groups = map;
+    return group;
 }
 
 static Label *remap_label(Region *region, Label *source) {
@@ -170,6 +256,7 @@ static void expand_call(Invocation *outer, Instruction *op) {
     if (!call.managed || callee->receiver_result) call.arguments = op->a;
     int start = 1 + (call.arguments ? callee->arguments : 0);
     call.offset = reserve(e, op->token, callee->slots - start) - start;
+    remember_slot_modes(e, callee, start, callee->slots - start, call.offset);
     if (call.managed && !call.arguments) {
         int slot = 1;
         for (int j = 0; j < callee->function->count; ++j) {
@@ -199,6 +286,12 @@ static Instruction remap(Invocation *call, Region *region, Instruction *op) {
     if (op->op != IF_TAG && op->op != IF_REASON) copy.a = remap_slot(call, region, op->a);
     copy.b = remap_slot(call, region, op->b);
     copy.c = remap_slot(call, region, op->c);
+    copy.resource = remap_resource(call, region, op->resource);
+    switch (op->op) {
+    case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT: case SCHED_OPEN: case SCHED_CLOSE: case UNWIND_DUTIES:
+        copy.group = remap_group(call, op, &copy); break;
+    default: break;
+    }
     if (op->op == ITER_LOAD || op->op == ITER_NEXT) {
         for (Region *r = region; r; r = r->parent) {
             if (!r->cursor || r->cursor != op->b) continue;
@@ -412,6 +505,7 @@ static size_t unroll(Invocation *call, Region *parent, size_t pc) {
             r.first_slot = start->first_slot;
             r.past_slot = start->past_slot;
             r.offset = reserve(e, header->token, r.past_slot - r.first_slot) - r.first_slot;
+            remember_slot_modes(e, call->source, r.first_slot, r.past_slot - r.first_slot, r.offset);
         }
         expand_region(call, &r);
         if (copy + 1 == copies) {
@@ -684,12 +778,35 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_list_borrowed_result = instance->typed_list_borrowed_result;
     body->typed_table_result = instance->typed_table_result;
     body->profile = instance->profile;
+    body->outcome_active = instance->outcome_active;
+    body->outcome_result = instance->outcome_result;
+    body->outcome_register = instance->outcome_register;
+    body->outcome_leaf = instance->outcome_leaf;
+    body->typed_return_mask = instance->typed_return_mask;
+    body->legacy_custom_mask = instance->legacy_custom_mask;
+    body->diagnostic_stride = instance->diagnostic_stride;
+    body->diagnostic_result_stride = instance->diagnostic_result_stride;
+    body->diagnostic_scope_stride = instance->diagnostic_scope_stride;
+    body->native_cleanup_entry = instance->native_cleanup_entry;
+    body->native_thread_group = instance->native_thread_group;
+    body->thread_word_packet = instance->thread_word_packet;
+    body->task_word_packet = instance->task_word_packet;
+    body->tasks = instance->tasks;
+    body->task_reason_values = instance->task_reason_values;
+    body->task_reason_owned = instance->task_reason_owned;
+    if (typed_outcome_body(instance)) {
+        body->has_handlers = instance->has_handlers;
+        body->needs_cleanup = instance->needs_cleanup;
+        body->reason_mask = instance->reason_mask;
+    }
     Expansion e = {.output = output,
         .scalar_owner_transfers = program->arch==ARCH_AMD64 && !program->coverage && !program->testing};
     if (program->coverage) e.coverage = cover_plan(program->coverage, instance);
+    remember_slot_modes(&e, instance, 0, instance->slots, 0);
     Invocation call = {.source = instance, .expansion = &e, .managed = managed_slots(instance)};
     expand_body(&call, instance->first);
     if (e.pins) output->count = lower_pins(body);
+    apply_slot_modes(&e);
     if (select_expanded_scalar_slices(program,body)) {
         for (Instruction *op=body->first;op;op=op->next)
             if (op->slice_plan==SLICE_COPY) {
