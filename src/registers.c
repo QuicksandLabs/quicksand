@@ -1477,7 +1477,7 @@ static bool borrowed_list_copy(Instance *i, Instruction *op) {
 }
 
 static bool borrowed_list_view(Instance *i, Instruction *op) {
-    return op->op == VIEW && scalar_list_type(instruction_type(op->imm)) &&
+    return op->op == VIEW && op->slice_plan != SLICE_COPY && scalar_list_type(instruction_type(op->imm)) &&
            (op->a > i->arguments || candidate_list_slot(i, op->a)) &&
            op->a < i->slots && op->dst > i->arguments && op->dst < i->slots &&
            op->b > i->arguments && op->b < i->slots - 2 && !op->c;
@@ -1528,6 +1528,8 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
             continue;
         }
         if (!a && !b) continue;
+        if (a && !b && op->op==VIEW && op->native_slice_result && op->slice_plan==SLICE_COPY &&
+            instruction_input_slots(op)==1 && scalar_list_type(instruction_type(op->imm))) continue;
         if (a && !b && op->op==STACK_ARGS && !op->contract && !(op->imm&PACK_OWNED) &&
             op->spreads && scalar_list_type(instruction_type(op->imm))) {
             // A bounded mixed rest pack copies its spread elements into
@@ -7316,14 +7318,11 @@ void prepare_native_scalar_slice_results(Program *p) {
             if (op->op==FINISH && op->a>i->arguments && scalar_list_type((Type)op->imm))
                 text_origin_mark(groups,op->a);
         for (Instruction *op=i->first;op;op=op->next) {
-            if (op->op!=VIEW || op->a<=i->arguments || !scalar_list_type(instruction_type(op->imm)) ||
+            if (op->op!=VIEW || !op->a || !scalar_list_type(instruction_type(op->imm)) ||
                 op->contract || !text_origin_marked(groups,op->dst)) continue;
-            bool local=true;
-            for (int j=1;j<=i->arguments;++j)
-                if (text_origin_root(groups,j)==text_origin_root(groups,op->a)) local=false;
-            if (!local) continue;
-            // This result outlives the local source. Reserve an independent
-            // owner at the formation, then require the closed unique ABI.
+            // A returned range is independent of either a local source
+            // or a caller's read-only argument. The closed typed argument
+            // and result proofs must both accept the resulting packet.
             op->native_slice_result=true;
             op->slice_plan=SLICE_COPY;
         }
@@ -8036,7 +8035,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
     for (Instruction *op = fn->first; op; op = op->next) {
         if (slices_only) {
             if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm))) continue;
-            if (op->contract || op->a <= fn->arguments || op->dst <= fn->arguments ||
+            if (op->contract || (op->a <= fn->arguments && !candidate_list_slot(fn,op->a)) || op->dst <= fn->arguments ||
                 (op->pins && !scalar_pins) || op->resource) return false;
         } else {
             if (op->op != POINTER_VIEW) continue;
@@ -8064,8 +8063,21 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         if (slices_only ? (op->op == VIEW && scalar_list_type(instruction_type(op->imm))) :
                           op->op == POINTER_VIEW)
             text_origin_mark(groups, op->a);
-    for (int j = 1; j <= fn->arguments; ++j)
-        if (text_origin_marked(groups, j)) return false;
+    bool *borrowed=NULL;
+    for (int j = 1; j <= fn->arguments; ++j) {
+        if (!text_origin_marked(groups,j)) continue;
+        if (!slices_only || !fn->typed_list_result || !candidate_list_slot(fn,j)) return false;
+        if (!borrowed) borrowed=allocate((size_t)fn->slots);
+        int root=text_origin_root(groups,j);
+        borrowed[root]=true;
+        groups[root].defined=true;
+    }
+    // Initially admit returned snapshots only from typed read-only
+    // parameters. Other borrowed-argument views retain their existing
+    // selection until their complete lifetime proof is integrated.
+    if (borrowed)
+        for (Instruction *op=fn->first;op;op=op->next)
+            if (op->op==VIEW && borrowed[text_origin_root(groups,op->a)] && !op->native_slice_result) return false;
     bool valid = true;
     CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget, slices_only, scalar_pins);
     if (!valid) return false;
@@ -8109,7 +8121,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         for (unsigned j=0;j<PIN_COUNT;++j)
             if (fn->pin_slots[j] && text_origin_marked(groups,fn->pin_slots[j])) return false;
     for (int j = 1; j <= fn->arguments; ++j)
-        if (text_origin_marked(groups, j)) return false;
+        if (text_origin_marked(groups,j) && (!borrowed || !borrowed[text_origin_root(groups,j)])) return false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         bool dst = cell_group_range(groups, fn->slots, op->dst, instruction_output_slots(op));
@@ -8129,6 +8141,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         }
         if (cell_source_copy(op) && dst && a && !b && !c) {
             int root = text_origin_root(groups,op->dst);
+            if (borrowed && borrowed[root] && borrowed_list_copy(fn,op)) continue;
             if (slices && slices[root].view && !slices[root].copy) continue;
             if (!packed_owner_transfer(op)) {
                 if (!cell_print_alias(fn, groups, op) &&

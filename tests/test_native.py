@@ -3395,8 +3395,8 @@ run(int n) {
 run(5)
 """)
         report = self.command("lower").stdout
-        for name in (b"escape", b"edit"):
-            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+        self.assertIn(b"noinline escape, typed argument frame ABI, packed list arguments, packed list result", report)
+        self.assertNotIn(b"noinline edit, typed argument frame ABI, packed list arguments", report)
         self.assertEqual(self.command("run").stdout, b"[99, 3, 4, 5]\n[2, 3, 4, 5] 20 [1, 20, 3, 4, 5]\n")
 
     def test_borrowed_span_stride_invalidation(self):
@@ -4188,6 +4188,33 @@ print(a,b,c)
         lower=self.command("lower").stdout
         for name in (b"cut",b"relay",b"choose"):
             self.assertIn(b"noinline "+name+b", typed argument frame ABI, packed list result",lower)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_copy_packed>",listing)
+
+    def test_native_returned_borrowed_scalar_range_is_independent(self):
+        self.source("""
+noinline tail(list(int) values) { return values[1:] }
+noinline relay(list(int) values) { return tail(values) }
+noinline fixed(int n) {
+    int values[3] = [n,n+1,n+2]
+    return relay(values)
+}
+run(int n) {
+    values=[i for i in 1..n]
+    saved=relay(values)
+    values[1]=20
+    saved[0]=99
+    print(saved,values,fixed(n))
+}
+run(5)
+""")
+        self.assertEqual(self.command("run").stdout,b"[99, 3, 4, 5] [1, 20, 3, 4, 5] [6, 7]\n")
+        lower=self.command("lower").stdout
+        for name in (b"tail",b"relay"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, packed list arguments, packed list result",lower)
         listing=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_snapshot_unique_span>",listing)
         self.assertNotIn(b"<rt_view_words>",listing)

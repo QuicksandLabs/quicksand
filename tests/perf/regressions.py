@@ -1881,6 +1881,18 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-returned-borrowed-scalar-range": Case(f"""
+noinline tail(list(int) xs,int start) {{ return xs[start:] }}
+noinline relay(list(int) xs,int start) {{ return tail(xs,start) }}
+values=[i for i in 1..64]
+int64 total=0
+for i in 1..{loops} {{
+    saved=relay(values,i%8)
+    saved[0]=i%16
+    total+=(int64)saved[0]+saved[-1]+saved.len()
+}}
+print(total,values[0])
+""", f"{sum(i%16+128-i%8 for i in range(1,loops+1))} 1\n".encode()),
         "native-scalar-alias-failure-diamond": Case(f"""
 noinline inspect(list(int) values,int missing) {{
     return (int64)values.sum()+missing
