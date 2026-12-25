@@ -1228,24 +1228,35 @@ typedef struct DiagnosticLiteral {
     Instance *instance;
     size_t offset;
     bool active;
+    Type physical_type;
+    unsigned physical_family, physical_variant;
     struct DiagnosticLiteral *next;
 } DiagnosticLiteral;
 
+static Buffer native_outcome_plan_for(Instance *i, bool active, Type physical_type, unsigned physical_family, unsigned physical_variant);
 static Buffer native_outcome_plan(Instance *i, bool active);
 
-static void native_plan_address(Encoder *e, unsigned reg, Instance *i, bool active) {
+static void native_plan_address_for(Encoder *e, unsigned reg, Instance *i, bool active,
+                                    Type physical_type, unsigned physical_family, unsigned physical_variant) {
     DiagnosticLiteral *literal = e->diagnostic_plans;
-    while (literal && (literal->instance != i || literal->active != active)) literal = literal->next;
+    while (literal && (literal->instance != i || literal->active != active ||
+           literal->physical_type != physical_type || literal->physical_family != physical_family ||
+           literal->physical_variant != physical_variant)) literal = literal->next;
     if (!literal) {
-        Buffer plan = native_outcome_plan(i, active);
+        Buffer plan = native_outcome_plan_for(i, active, physical_type, physical_family, physical_variant);
         padding(&e->data, _Alignof(NativeDiagnosticPlan));
         literal = allocate(sizeof(*literal));
         *literal = (DiagnosticLiteral){.instance = i, .offset = e->data.size, .active = active,
-                                        .next = e->diagnostic_plans};
+                                        .physical_type = physical_type, .physical_family = physical_family,
+                                        .physical_variant = physical_variant, .next = e->diagnostic_plans};
         e->diagnostic_plans = literal;
         append(&e->data, plan.data, plan.size);
     }
     text_reference(e, reg, literal->offset);
+}
+
+static void native_plan_address(Encoder *e, unsigned reg, Instance *i, bool active) {
+    native_plan_address_for(e, reg, i, active, UNKNOWN, 0, 0);
 }
 
 static OutcomeRow native_outcome_result(Instance *i) {
@@ -1508,7 +1519,10 @@ static void diagnostic_destination(Encoder *e, unsigned reg) {
 
 static void publish_active_outcome(Encoder *e, Instruction *op) {
     runtime_context(e, op);
-    native_plan_address(e, SI, e->function, true);
+    if (op->op == FAIL && op->outcome_variant)
+        native_plan_address_for(e, SI, e->function, true, typed_outcome_payload(op),
+                                typed_outcome_family(op), op->outcome_variant);
+    else native_plan_address(e, SI, e->function, true);
     load_outcome_tag(e, DX);
     frame_access(e, 0x8d, CX, e->function->outcome_payload_offset);
     frame_access(e, 0x8d, 8, e->function->diagnostic_offset);
@@ -1517,6 +1531,11 @@ static void publish_active_outcome(Encoder *e, Instruction *op) {
 
 static void publish_called_outcome(Encoder *e, Instruction *op) {
     if (!e->function->diagnostic_stride) return;
+    if (op->callee->diagnostic_result_stride) {
+        OutcomeRow row = native_outcome_result(op->callee);
+        for (size_t j = 0; j < row.count; ++j)
+            if (native_outcome_variants(row.items[j].payload)) return;
+    }
     Label *ready = allocate(sizeof(Label));
     load_outcome_tag(e, CX);
     encode(e, 0x85, 0xc9);
@@ -4171,7 +4190,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_outcome_tag(e, AX);
             encode(e, 0x3d);
             word(e, active_outcome_tag(e, typed_outcome_family(op), typed_outcome_payload(op)));
-            branch(e, 0x84, op->target);
+            if (op->outcome_variant) {
+                Label *different = allocate(sizeof(Label));
+                branch(e, 0x85, different);
+                runtime_context(e, op);
+                invoke_helper(e, op, rt_native_outcome_variant);
+                encode(e, 0x3d);
+                word(e, op->outcome_variant);
+                branch(e, 0x84, op->target);
+                mark(e, different);
+            } else branch(e, 0x84, op->target);
         } else {
             Label *skip = NULL;
             if (e->function->outcome_active.count && (op->a == E_CUSTOM || op->a == P_CUSTOM)) {
@@ -6131,7 +6159,7 @@ typedef struct {
 } RootField;
 
 static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset, int logical,
-                        const char *name, bool hidden) {
+                        const char *name, bool hidden, const uint8_t *physical_modes) {
     hidden |= (type & TAINT) != 0;
     if (native_outcome_list_payload(type)) {
         RootField field = {.name = hidden ? "" : name, .type = type, .offset = offset,
@@ -6142,7 +6170,7 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
         return;
     }
     if (string(type)) {
-        bool owned = native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED;
+        bool owned = (physical_modes ? physical_modes[logical] : native_outcome_text_mode(nominal, logical)) == OUTCOME_TEXT_OWNED;
         if (hidden && !owned) return;
         RootField field = {.name = hidden ? "" : name, .type = type, .offset = offset,
                            .drop_kind = owned ? NATIVE_DIAGNOSTIC_DROP_TEXT : NATIVE_DIAGNOSTIC_DROP_NONE};
@@ -6164,7 +6192,7 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
         if (private && !managed_outcome_payload(f.type)) continue;
         const char *part = f.name ? f.name->text : format("out%d", j);
         root_fields(fields, nominal, f.type, offset + native_outcome_field_offset(type, j), logical + f.offset,
-                    name ? format("%s.%s", name, part) : part, private);
+                    name ? format("%s.%s", name, part) : part, private, physical_modes);
     }
 }
 
@@ -6187,7 +6215,7 @@ static unsigned root_stack_extra(Instance *i) {
     return (unsigned)((bytes + STACK_GRANULE - 1u) & ~(size_t)(STACK_GRANULE - 1u));
 }
 
-static Buffer native_outcome_plan(Instance *i, bool active) {
+static Buffer native_outcome_plan_for(Instance *i, bool active, Type physical_type, unsigned physical_family, unsigned physical_variant) {
     OutcomeRow row = active ? i->outcome_active : native_outcome_result(i);
     unsigned payload = 0;
     for (size_t j = 0; j < row.count; ++j) {
@@ -6196,8 +6224,12 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
         if (bytes > payload) payload = bytes;
     }
     size_t count = 0;
-    for (size_t j = 0; j < row.count; ++j) count += row.items[j].payload != 0;
-    NativeDiagnosticPlan plan = {.payload_bytes = payload, .stack_extra = active ? 0 : root_stack_extra(i),
+    for (size_t j = 0; j < row.count; ++j)
+        count += row.items[j].payload && (!physical_variant ||
+                 (row.items[j].payload == physical_type && row.items[j].family == physical_family));
+    const uint8_t *modes = native_outcome_variant_modes(physical_type, physical_variant);
+    if (physical_variant && (!active || count != 1 || !modes)) fatal("invalid physical outcome plan");
+    NativeDiagnosticPlan plan = {.payload_bytes = payload, .stack_extra = active ? physical_variant : root_stack_extra(i),
                            .secondary_bytes = i->diagnostic_result_stride, .scope_bytes = i->diagnostic_scope_stride,
                            .success_type = unit_storage(i->result),
                            .count = (uint16_t)count, .register_result = i->outcome_register,
@@ -6211,7 +6243,7 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
     size_t index = 0;
     for (size_t j = 0; j < row.count; ++j) {
         OutcomeAlternative item = row.items[j];
-        if (!item.payload) continue;
+        if (!item.payload || (physical_variant && (item.payload != physical_type || item.family != physical_family))) continue;
         NativeDiagnosticAlternative *entry = &entries[index];
         entry->plan_offset = (uint32_t)(sizeof(plan) + index++ * sizeof(*entry));
         if (!outcome_row_tag(row, item, &entry->tag)) fatal("invalid native typed outcome tag");
@@ -6222,7 +6254,7 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
         entry->name_length = (uint32_t)strlen(name);
         append(&blob, name, entry->name_length);
         Buffer fields = {0};
-        root_fields(&fields, item.payload, item.payload, 0, 0, NULL, false);
+        root_fields(&fields, item.payload, item.payload, 0, 0, NULL, false, modes);
         size_t n = fields.size / sizeof(RootField);
         if (n > UINT16_MAX) error(i->function->name, "too many root diagnostic fields");
         entry->fields = (uint16_t)n;
@@ -6243,6 +6275,10 @@ static Buffer native_outcome_plan(Instance *i, bool active) {
     }
     memcpy(blob.data + sizeof(plan), entries, count * sizeof(*entries));
     return blob;
+}
+
+static Buffer native_outcome_plan(Instance *i, bool active) {
+    return native_outcome_plan_for(i, active, UNKNOWN, 0, 0);
 }
 
 static unsigned launch_profile(Program *p) {

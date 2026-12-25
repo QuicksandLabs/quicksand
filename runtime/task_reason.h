@@ -49,6 +49,24 @@ static inline void replace_native_reason(ReasonPayload *reason, const NativeDiag
     } else replace_reason_payload(reason, reason_native_payload(plan, tag, storage));
 }
 
+/* A native callee already chose its physical alternative when it formed
+ * the failure. Preserve that semantic discriminator when forwarding, rather
+ * than rebuilding a destruction layout from the nominal tag. */
+static inline void return_native_reason(ReasonPayload *reason, const NativeDiagnosticPlan *plan,
+                                        unsigned tag, unsigned char *storage) {
+    const NativeDiagnosticPacket *actual = native_reason_packet(*reason);
+    const NativeDiagnosticAlternative *expected = native_outcome_alternative(plan, tag);
+    if (!expected) __builtin_trap();
+    if (actual) {
+        if (!actual->alternative || actual->alternative->payload_type != expected->payload_type ||
+            outcome_tag_family(actual->alternative->tag) != outcome_tag_family(expected->tag) ||
+            reason->address != storage) __builtin_trap();
+        return;
+    }
+    if (plan->secondary_bytes) __builtin_trap();
+    replace_native_reason(reason, plan, tag, storage);
+}
+
 static inline bool copy_native_reason(ReasonPayload *reason, unsigned char *dst, size_t capacity) {
     if (reason->form != REASON_NATIVE) return true;
     const NativeDiagnosticPacket *packet = native_reason_packet(*reason);

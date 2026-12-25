@@ -1308,6 +1308,37 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         *tail = NULL;
         ordered = cases;
     }
+    uint16_t *physical = NULL;
+    size_t physical_cases = 0;
+    bool specialized = false;
+    for (Node *arm = case_arms; arm; arm = arm->next) {
+        unsigned variants = arm->type >= 256 && (arm->b || (arm->name && !is(arm->name, "_"))) ?
+                            native_outcome_variants(arm->type) : 0;
+        physical_cases += variants ? variants : 1;
+        specialized |= variants != 0;
+    }
+    if (specialized) {
+        if (physical_cases > 32768) error(n->token, "physical outcome match is too large; name fewer alternatives");
+        physical = allocate(physical_cases * sizeof(*physical));
+        Label **entries = allocate(physical_cases * sizeof(*entries));
+        Node *expanded = NULL, **tail = &expanded;
+        size_t source = 0, dest = 0;
+        for (Node *arm = case_arms; arm; arm = arm->next, ++source) {
+            unsigned variants = arm->type >= 256 && (arm->b || (arm->name && !is(arm->name, "_"))) ?
+                                native_outcome_variants(arm->type) : 0;
+            for (unsigned j = 0; j < (variants ? variants : 1); ++j) {
+                Node *copy = allocate(sizeof(*copy));
+                *copy = *arm;
+                *tail = copy;
+                tail = &copy->next;
+                entries[dest] = variants ? label() : ordered[source];
+                physical[dest++] = variants ? (uint16_t)(j+1) : 0;
+            }
+        }
+        *tail = NULL;
+        case_arms = expanded;
+        ordered = entries;
+    }
     ReceiverWrite *writes = s->writes;
     if (!(handled & PANIC_MASK & ~covered)) s->writes = start;
     Label *dispatch = s->handler;
@@ -1352,6 +1383,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                 arm->mode == PANIC ? P_CUSTOM : E_CUSTOM, 0,
                 ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
             test->target = destination;
+            if (physical) test->outcome_variant = physical[index-1];
         } else if (arm->type) jump(s, arm->token, IF_REASON, arm->type, destination);
         else if (!separate || arm->mode != OK) jump(s, arm->token, IF_TAG, arm->mode, destination);
     }
@@ -1386,7 +1418,8 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
             if (arm->type >= 256) {
                 if (!native_outcome_payload_supported(arm->type)) unsupported(arm->token, "a nonplain typed outcome payload");
                 int slot = binding ? slots(s, arm->token, value_slots(arm->type)) : 0;
-                emit(s, arm->token, CATCH, slot, 0, 0, ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
+                Instruction *catch = emit(s, arm->token, CATCH, slot, 0, 0, ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
+                if (physical) catch->outcome_variant = physical[index-1];
                 payload = reference(slot, arm->type);
             } else if (binding && arm->type && arm->type != E_CUSTOM && arm->type != P_CUSTOM) {
                 emit(s, arm->token, CATCH, 0, 0, 0, 0);

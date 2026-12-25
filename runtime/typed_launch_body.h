@@ -56,8 +56,8 @@ int QS_TYPED_LAUNCH(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned 
     int code = return_code ? (int)(result.payload & 255u) : 0;
     if (result.tag >= OUTCOME_ERROR_TAG) {
         if (plan->register_result) __builtin_memcpy(payload, &result.payload, WHOLE_SLOT_SIZE);
-        ReasonPayload reason = reason_native_payload(plan, (unsigned)result.tag, scratch);
-        report_native_reason(outcome_tag_family((uint16_t)result.tag), state.line, state.problem, &reason);
+        return_native_reason(&state.reason, plan, (unsigned)result.tag, scratch);
+        report_native_reason(outcome_tag_family((uint16_t)result.tag), state.line, state.problem, &state.reason);
         code = 1;
     } else if (result.tag) {
         report_native_reason((unsigned)result.tag, state.line, state.problem, &state.reason);

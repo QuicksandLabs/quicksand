@@ -55,7 +55,7 @@ static inline void call_native_task_outcome(State *s, const NativeDiagnosticPlan
         if (plan->register_result) __builtin_memcpy(payload, &result.payload, item->payload_bytes);
         s->tag = outcome_tag_family(item->tag);
         s->problem = s->tag == PANIC ? P_CUSTOM : E_CUSTOM;
-        replace_native_reason(&s->reason, plan, item->tag, packet);
+        return_native_reason(&s->reason, plan, item->tag, packet);
     } else if (!result.tag && !s->tag && plan->register_result &&
                plan->success_type != VOID && plan->success_type != NEVER) {
         *out = scalar_cell_bits((const unsigned char *)&result.payload, plan->success_type);

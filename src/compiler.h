@@ -178,6 +178,7 @@ struct Record {
     Type type, *flat, tag_type;
     uint32_t *inline_sizes;
     struct OutcomeTextLayout *outcome_text;
+    struct OutcomePhysicalLayout *outcome_physical;
     struct BorrowField *borrows;
     LinkPair *links;
     struct PoolLayout *pool;
@@ -455,6 +456,7 @@ struct Instruction {
     uint8_t proven_sum_count; // exact small scalar span count plus one; zero means unknown
     uint8_t nested_extension_plan; // compile-time short-lived child-cell loan
     uint16_t parallel_owner_slot; // source owner of a proved single-chunk writable borrow
+    uint16_t outcome_variant; // physical alternative within the same nominal outcome (zero for uniform layout)
     bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed, native_thread_whole_span;
     union {
         int region_boundary;
@@ -1247,6 +1249,9 @@ ThreadGroup *task_group(Type type);
 bool has_pending_tasks(Instance *i);
 void index_callers(Program *program);
 void solve_graph(Program *program);
+bool discover_native_outcome_variants(Program *program);
+unsigned native_outcome_variants(Type nominal);
+const uint8_t *native_outcome_variant_modes(Type nominal, unsigned variant);
 void select_native_outcome_text_modes(Program *program);
 void select_native_outcome_list_homes(Program *program);
 unsigned native_outcome_text_mode(Type nominal, int slot);

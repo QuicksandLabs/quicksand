@@ -18,7 +18,9 @@ typedef struct {
 } NativeDiagnosticAlternative;
 
 typedef struct NativeDiagnosticPlan {
-    uint32_t payload_bytes, stack_extra, secondary_bytes, scope_bytes;
+    uint32_t payload_bytes;
+    union { uint32_t stack_extra; uint32_t physical_variant; }; /* entry vs construction plan */
+    uint32_t secondary_bytes, scope_bytes;
     Type success_type;
     uint16_t count;
     bool register_result;

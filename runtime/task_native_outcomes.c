@@ -21,6 +21,11 @@ uint64_t rt_native_outcome_extract(State *s, unsigned char *dst, unsigned capaci
     return ((uint64_t)s->tag << 32) | item->payload_type;
 }
 
+unsigned rt_native_outcome_variant(const State *s) {
+    const NativeDiagnosticPacket *packet = native_reason_packet(s->reason);
+    return packet && packet->alternative ? native_diagnostic_plan(packet->alternative)->physical_variant : 0;
+}
+
 int rt_native_outcome_publish(State *s, const NativeDiagnosticPlan *plan, unsigned tag,
                               const unsigned char *payload, unsigned char *storage) {
     const NativeDiagnosticAlternative *item = native_outcome_alternative(plan, tag);

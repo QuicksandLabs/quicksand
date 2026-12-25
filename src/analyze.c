@@ -126,6 +126,9 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->reason_mask = 0;
     instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
+    instance->outcome_uses = NULL;
+    instance->outcome_text_slots = instance->outcome_list_slots = instance->outcome_header_slots = NULL;
+    instance->diagnostic_stride = instance->diagnostic_result_stride = instance->diagnostic_scope_stride = 0;
     instance->typed_return_mask = instance->legacy_custom_mask = 0;
     instance->outcome_register = instance->outcome_leaf = instance->native_cell_pointers = instance->has_scalar_slices = false;
     instance->active = true;
@@ -301,6 +304,26 @@ static void stabilize_results(Program *program) {
         }
         ++rounds;
     } while (changed || program->pending_slots);
+}
+
+static void specialize_physical_outcomes(Program *program) {
+    unsigned rounds = 0;
+    while (discover_native_outcome_variants(program)) {
+        if (++rounds > 16) fatal("physical outcome alternatives did not stabilize");
+        bool rebuilt = false;
+        for (Instance *i = program->instances; i; i = i->next) {
+            bool mixed = false;
+            for (Instruction *op = i->first; op; op = op->next)
+                if (op->op == CATCH && op->dst && native_outcome_variants(typed_outcome_payload(op))) {
+                    mixed = true;
+                    break;
+                }
+            if (!mixed) continue;
+            lower_body(program, i, 0);
+            rebuilt = true;
+        }
+        if (rebuilt) stabilize_results(program);
+    }
 }
 
 Instance *specialize(Program *program, Function *f, Type *args, int depth) {
@@ -867,6 +890,7 @@ void analyze(Program *program) {
         }
     }
     stabilize_results(program);
+    specialize_physical_outcomes(program);
     if (program->has_invariants) validate_invariants(program);
     if (program->contexts) resolve_view_calls(program);
     if (program->conformance) prepare_conformance(program);

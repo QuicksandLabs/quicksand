@@ -15960,6 +15960,121 @@ static TextOrigin *outcome_text_groups(Instance *i) {
     return groups;
 }
 
+/* Static physical alternatives refine the nominal outcome identity. They
+ * describe complete destruction layouts, not per-instance ownership bits.
+ * A constructor's local origins establish its alternative; a handler that
+ * can receive more than one such layout is lowered once per alternative. */
+struct OutcomePhysicalLayout {
+    Record *owner;
+    unsigned count, capacity;
+    uint8_t *modes;
+};
+
+unsigned native_outcome_variants(Type nominal) {
+    Record *r = record(nominal);
+    return r && r->outcome_physical && r->outcome_physical->owner == r &&
+           r->outcome_physical->count > 1 ? r->outcome_physical->count : 0;
+}
+
+const uint8_t *native_outcome_variant_modes(Type nominal, unsigned variant) {
+    Record *r = record(nominal);
+    struct OutcomePhysicalLayout *layout = r ? r->outcome_physical : NULL;
+    if (!layout || layout->owner != r || !variant || variant > layout->count) return NULL;
+    return layout->modes + (size_t)(variant - 1) * r->slots;
+}
+
+static unsigned outcome_variant_index(Record *r, const uint8_t *modes) {
+    struct OutcomePhysicalLayout *layout = r->outcome_physical;
+    if (!layout || layout->owner != r) return 0;
+    for (unsigned j = 0; j < layout->count; ++j)
+        if (!memcmp(layout->modes + (size_t)j * r->slots, modes, (size_t)r->slots)) return j + 1;
+    return 0;
+}
+
+static bool append_outcome_variant(Record *r, const uint8_t *modes, Token *site) {
+    if (outcome_variant_index(r, modes)) return false;
+    struct OutcomePhysicalLayout *layout = r->outcome_physical;
+    if (!layout || layout->owner != r) {
+        layout = allocate(sizeof(*layout));
+        layout->owner = r;
+        r->outcome_physical = layout;
+    }
+    if (layout->count == 64) error(site, "more than 64 physical layouts for a nominal outcome; simplify its fields");
+    if (layout->count == layout->capacity) {
+        unsigned capacity = layout->capacity ? 2 * layout->capacity : 2;
+        size_t bytes = (size_t)layout->count * r->slots;
+        layout->modes = resize_array(layout->modes, bytes, (size_t)layout->capacity * r->slots,
+                                     (size_t)capacity * r->slots);
+        layout->capacity = capacity;
+    }
+    memcpy(layout->modes + (size_t)layout->count++ * r->slots, modes, (size_t)r->slots);
+    return true;
+}
+
+static const uint8_t *catch_variant_modes(Instruction *op) {
+    Type type = typed_outcome_payload(op);
+    if (!type) return NULL;
+    Record *r = record(type);
+    if (!r || !r->outcome_physical || r->outcome_physical->owner != r) return NULL;
+    if (op->outcome_variant) return native_outcome_variant_modes(type, op->outcome_variant);
+    return r->outcome_physical->count == 1 ? r->outcome_physical->modes : NULL;
+}
+
+bool discover_native_outcome_variants(Program *program) {
+    if (program->arch != ARCH_AMD64 || !program->has_typed_failures) return false;
+    bool grew = false;
+    size_t budget = 50000000;
+    for (Instance *i = program->instances; i; i = i->next) {
+        TextOrigin *groups = outcome_text_groups(i);
+        if (!groups) continue;
+        if ((size_t)i->slots > budget) error(i->function->name, "physical outcome layout analysis limit reached");
+        budget -= (size_t)i->slots;
+        uint8_t *kinds = allocate((size_t)i->slots);
+        for (int j = 1; j <= i->arguments; ++j)
+            if (text_origin_marked(groups, j)) kinds[text_origin_root(groups, j)] |= OUTCOME_TEXT_UNKNOWN;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (!budget--) error(i->function->name, "physical outcome layout analysis limit reached");
+            Type type = typed_outcome_payload(op);
+            if (op->op == CATCH && type && op->dst) {
+                Record *r = record(type);
+                const uint8_t *modes = catch_variant_modes(op);
+                for (int j = 0; j < r->slots; ++j)
+                    if (string(r->flat[j]))
+                        kinds[text_origin_root(groups, op->dst + j)] |= modes ? modes[j] : OUTCOME_TEXT_UNKNOWN;
+                continue;
+            }
+            if (op->op == FAIL || !op->dst || op->op == DROP || op->op >= KEEP_ALIVE || op->op == COPY) continue;
+            int output = instruction_output_slots(op);
+            for (int j = 0; j < output && op->dst+j < i->slots; ++j) {
+                int slot = op->dst+j;
+                if (!text_origin_marked(groups, slot)) continue;
+                unsigned mode = OUTCOME_TEXT_UNKNOWN;
+                if (output == 1 && (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons)
+                    mode = OUTCOME_TEXT_STATIC;
+                else if (output == 1 && (outcome_text_producer(i, op) ||
+                         (native_format_shape_words(op) && !(op->imm >> 16)))) mode = OUTCOME_TEXT_OWNED;
+                kinds[text_origin_root(groups, slot)] |= mode;
+            }
+        }
+        for (Instruction *op = i->first; op; op = op->next) {
+            Type type = typed_outcome_payload(op);
+            if (op->op != FAIL || !type || !op->a) continue;
+            Record *r = record(type);
+            bool any = false, known = true;
+            uint8_t *modes = allocate((size_t)r->slots);
+            for (int j = 0; j < r->slots; ++j) {
+                if (!string(r->flat[j])) continue;
+                any = true;
+                unsigned kind = kinds[text_origin_root(groups, op->a + j)];
+                if (kind != OUTCOME_TEXT_STATIC && kind != OUTCOME_TEXT_OWNED) { known = false; break; }
+                modes[j] = (uint8_t)kind;
+            }
+            if (any && known) grew |= append_outcome_variant(r, modes, op->token);
+        }
+    }
+    return grew;
+}
+
 static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
@@ -16033,6 +16148,11 @@ static struct OutcomeTextLayout *outcome_text_layout(Type nominal, struct Outcom
         struct OutcomeTextLayout *layout = allocate(sizeof(*layout) + slots * sizeof(*layout->sites));
         layout->record = r;
         layout->modes = allocate(slots * sizeof(*layout->modes));
+        for (unsigned variant = 1; variant <= native_outcome_variants(nominal); ++variant) {
+            const uint8_t *modes = native_outcome_variant_modes(nominal, variant);
+            for (size_t j = 0; j < slots; ++j)
+                layout->sites[j].kinds |= modes[j];
+        }
         layout->next = *layouts;
         *layouts = r->outcome_text = layout;
     }
@@ -16051,7 +16171,7 @@ bool native_outcome_has_owned_fields(Type nominal) {
     Record *r = record(nominal);
     if (!r || !r->outcome_text) fatal("missing native outcome lifetime layout");
     for (int j = 0; j < r->slots; ++j)
-        if (native_outcome_list_payload(r->flat[j]) || r->outcome_text->modes[j] == OUTCOME_TEXT_OWNED)
+        if (native_outcome_list_payload(r->flat[j]) || (r->outcome_text->modes[j] & OUTCOME_TEXT_OWNED))
             return true;
     return false;
 }
@@ -16149,9 +16269,18 @@ void select_native_outcome_text_modes(Program *program) {
                 int base = op->op == FAIL ? op->a : op->dst;
                 if (!base) continue;
                 struct OutcomeTextLayout *layout = outcome_text_layout(type, &layouts);
-                for (int j = 0; j < layout->record->slots; ++j)
-                    if (string(layout->record->flat[j]))
-                        link_outcome_text(&proof->sites[text_origin_root(groups, base + j)], &layout->sites[j]);
+                const uint8_t *variant = native_outcome_variant_modes(type, op->outcome_variant);
+                bool mixed = native_outcome_variants(type) != 0;
+                for (int j = 0; j < layout->record->slots; ++j) {
+                    if (!string(layout->record->flat[j])) continue;
+                    OutcomeTextSite *site = &proof->sites[text_origin_root(groups, base+j)];
+                    if (mixed) {
+                        if (op->op == CATCH) {
+                            if (!variant) unsupported(op->token, "typed catch lacks a closed physical alternative");
+                            outcome_text_root(site)->kinds |= variant[j];
+                        }
+                    } else link_outcome_text(site, &layout->sites[j]);
+                }
                 continue;
             }
             if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE || op->op == COPY) continue;
@@ -16173,10 +16302,12 @@ void select_native_outcome_text_modes(Program *program) {
             if (!string(leaf) && !native_header_list_type(leaf)) continue;
             unsigned mode = outcome_text_root(&layout->sites[j])->kinds;
             if (!mode) mode = OUTCOME_TEXT_STATIC;
-            if (mode != OUTCOME_TEXT_STATIC && mode != OUTCOME_TEXT_OWNED)
+            if (mode != OUTCOME_TEXT_STATIC && mode != OUTCOME_TEXT_OWNED &&
+                !(string(leaf) && native_outcome_variants(layout->record->type) &&
+                  mode == (OUTCOME_TEXT_STATIC | OUTCOME_TEXT_OWNED)))
                 unsupported(layout->record->name, "typed outcome field has incompatible or unproven string lifetimes");
             layout->modes[j] = (uint8_t)mode;
-            program->has_owned_native_outcomes |= mode == OUTCOME_TEXT_OWNED;
+            program->has_owned_native_outcomes |= (mode & OUTCOME_TEXT_OWNED) != 0;
             if (native_header_list_type(leaf)) {
                 program->has_native_header_outcomes = true;
                 program->has_native_owned_header_outcomes |= mode == OUTCOME_TEXT_OWNED;
@@ -16205,6 +16336,22 @@ void select_native_outcome_text_modes(Program *program) {
             if (!text_origin_marked(groups, j)) continue;
             unsigned mode = outcome_text_root(&proof->sites[text_origin_root(groups, j)])->kinds;
             i->outcome_text_slots[j] = (uint8_t)(mode ? mode : OUTCOME_TEXT_STATIC);
+        }
+        for (Instruction *op = i->first; op; op = op->next) {
+            Type type = typed_outcome_payload(op);
+            if (op->op != FAIL || !type || !native_outcome_variants(type)) continue;
+            Record *r = record(type);
+            uint8_t *modes = allocate((size_t)r->slots);
+            for (int j = 0; j < r->slots; ++j) {
+                if (!string(r->flat[j])) continue;
+                unsigned mode = i->outcome_text_slots[op->a+j];
+                if (mode != OUTCOME_TEXT_STATIC && mode != OUTCOME_TEXT_OWNED)
+                    unsupported(op->token, "mixed local string origins before typed outcome construction");
+                modes[j] = (uint8_t)mode;
+            }
+            unsigned variant = outcome_variant_index(r, modes);
+            if (!variant) unsupported(op->token, "physical outcome layout changed after ownership analysis");
+            op->outcome_variant = (uint16_t)variant;
         }
         verify_outcome_text_groups(i, groups);
     }
