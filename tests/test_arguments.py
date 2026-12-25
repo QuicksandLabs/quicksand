@@ -606,6 +606,7 @@ relay()
             report=self.command("lower").stdout
             self.assertEqual(report,self.command("lower","--no-cache").stdout)
             self.assertEqual(report.count(b"native caller-borrowed list result"),1 if text==source else 0)
+            self.assertEqual(report.count(b"register span result"),1 if text==source else 0)
 
     def test_rest_borrow_result_survives_callee_scalar_read_loop_expansion(self):
         self.source("""
@@ -819,3 +820,24 @@ work()
 """)
         self.assertEqual(self.command("run").stdout,b"[1, 11, 21] [1, 11, 21]\n[1, 11, 21] [2, 12, 22]\n[1, 11, 21] [3, 13, 23]\n")
         self.assertNotIn(b"native caller-borrowed list result",self.command("lower").stdout)
+
+    def test_borrowed_rest_register_result_empty_discard_and_larger_argument_packet(self):
+        self.source("""
+noinline trim(int ...xs) { return xs[1:] }
+noinline window(int lo,int hi,int ...xs) { return xs[lo:hi] }
+noinline work() heap(0, static) {
+    a=trim(1,2,3)
+    b=trim()
+    c=window(1,3,10,20,30,40)
+    print(a,b,c)
+    _ = trim(7,8,9)
+}
+work()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"[2, 3] [] [20, 30]\n")
+            report=self.command("lower",*flags).stdout
+            self.assertEqual(report.count(b"register span result"),4)
+            self.assertEqual(report.count(b"register span result, 2-word register arguments"),3)
+            self.assertEqual(report,self.command("lower","--no-cache",*flags).stdout)

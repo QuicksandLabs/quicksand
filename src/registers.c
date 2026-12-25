@@ -3395,6 +3395,31 @@ void select_typed_register_results(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         Instance *body = native_body(i);
         if (i->typed_plain_packet || i->typed_list_take_arguments) continue;
+        if (i->typed_list_borrowed_result) {
+            // The closed borrow ABI already proves the two result words
+            // refer to live caller storage. Return both in registers only
+            // through an unaccounted leaf exit that preserves those words.
+            bool valid = i->typed_arguments && body == i && native_frame(body) == LEAF_SPILLS &&
+                         !body->directives && !i->pin_slots && !body->pin_slots &&
+                         !(invalid_expanded && invalid_expanded[i->ordinal]) && i->caller_count;
+            bool returns = false;
+            for (unsigned j = 0; j < i->caller_count && valid; ++j) {
+                Caller via = i->callers[j];
+                valid = via.op && direct_argument_edge(via.op) && !via.op->pins &&
+                        !native_body(via.instance)->directives;
+            }
+            for (Instruction *op = body->first; op && valid; op = op->next) {
+                if (op->op != FINISH) continue;
+                returns = true;
+                valid = op->a && !op->split_result && !op->pins &&
+                        body->storage[op->a].borrowed_list && body->storage[op->a].packed;
+            }
+            i->typed_register_span_result = valid && returns;
+            size_t words = typed_argument_packet_word(typed_pair_arguments(i), (size_t)i->arguments);
+            if (i->typed_register_span_result && words && words <= 2)
+                i->typed_register_arguments = (uint8_t)words;
+            continue;
+        }
         if (i->native_frame_register_result) {
             // Early result selection must not erase the small incoming
             // packet optimization when placement still produced a leaf.

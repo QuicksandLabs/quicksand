@@ -613,6 +613,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_arguments = instance->typed_arguments;
     body->typed_plain_packet = instance->typed_plain_packet;
     body->typed_register_result = instance->typed_register_result;
+    body->typed_register_span_result = instance->typed_register_span_result;
     body->native_frame_register_result = instance->native_frame_register_result;
     body->typed_text_result = instance->typed_text_result;
     body->typed_text_unique_result = instance->typed_text_unique_result;

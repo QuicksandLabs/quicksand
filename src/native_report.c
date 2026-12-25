@@ -243,6 +243,7 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_table_result == TABLE_RESULT_STATIC_TEXT ? ", unique native table result (static text)" :
                           op->callee->typed_table_result ? ", unique native table result" : "",
                           op->callee->typed_text_spans ? ", 16-byte borrowed text span" : "",
+                          op->callee->typed_register_span_result ? ", register span result" :
                           op->callee->typed_register_result ? ", register scalar result" : "",
                           op->callee->typed_register_arguments == 1 ? ", 1-word register arguments" :
                           op->callee->typed_register_arguments == 2 ? ", 2-word register arguments" : "",

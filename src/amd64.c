@@ -644,7 +644,7 @@ static bool register_cell_leaf(const Instance *i) {
 }
 
 static bool saved_result_register(Instance *i, bool leaf) {
-    return (!i->typed_register_result || ((i->typed_plain_packet || i->native_frame_register_result) && !leaf)) && !i->outcome_leaf;
+    return !i->typed_register_span_result && (!i->typed_register_result || ((i->typed_plain_packet || i->native_frame_register_result) && !leaf)) && !i->outcome_leaf;
 }
 
 static unsigned frame_header(Instance *i, bool leaf) {
@@ -1203,6 +1203,14 @@ static void finish_typed_call(Encoder *e, Instruction *op) {
     } else {
         check(e, op->target);
         if (op->callee->typed_register_result && op->dst) store_scalar(e, op->dst, DX);
+        if (op->callee->typed_register_span_result && op->dst) {
+            Storage result = e->function->storage[op->dst];
+            if (!result.borrowed_list || !result.packed) fatal("invalid register span destination");
+            unsigned dest = displacement(e, op->dst);
+            frame_access(e, 0x89, DX, dest);
+            frame_access(e, 0x89, CX, dest + 8);
+            if (result.length_reg) move_scalar(e, result.length_reg, CX, false);
+        }
     }
 }
 
@@ -4073,6 +4081,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 fatal("native scalar list result is not a unique owner");
             if (e->function->typed_table_result && !table_result_matches(e->function, source))
                 fatal("native table result is not a unique owner");
+            if (e->function->typed_register_span_result) {
+                borrowed_span_words(e, op->a, source.slice_width);
+                move_scalar(e, CX, DX, false);
+                move_scalar(e, DX, AX, false);
+                branch(e, 0, e->leave);
+                return;
+            }
             if (op->pins) preserve_pins(e, op->pins, false);
             result_address(e);
             encode(e, 0x48, 0x85, 0xf6);
@@ -4694,7 +4709,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 }
             }
             runtime_context(e, op);
-            if (!op->callee->typed_register_result) {
+            if (!op->callee->typed_register_result && !op->callee->typed_register_span_result) {
                 if (forward_product) result_address(e);
                 else if (product) {
                     encode(e, 0x48, 0x8d);
@@ -5182,7 +5197,7 @@ static void function(Encoder *e, Instance *i) {
     if (i->saved >= 3) encode(e, 0x41, 0x57);
     unsigned header = e->frame_mode == BORROWED_ARGUMENTS ? 0 : frame_header(i, leaf);
     if (!leaf_state_in_di(i)) encode(e, 0x49, 0x89, 0xfc);
-    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x49, 0x89, 0xf5);
+    if (!i->typed_register_result && !i->typed_register_span_result && !i->outcome_leaf) encode(e, 0x49, 0x89, 0xf5);
     if (i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xd3);
     if (accounted) account_stack(e, budget, true);
     if (!leaf) {
