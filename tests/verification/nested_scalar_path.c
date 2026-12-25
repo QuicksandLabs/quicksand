@@ -10,7 +10,7 @@ extern unsigned nondet_unsigned(void);
 
 static _Alignas(uintptr_t) unsigned char outer_mem[sizeof(Allocation)+2*sizeof(NestedCell)];
 static _Alignas(uintptr_t) unsigned char child_mem[2][sizeof(Allocation)+3*sizeof(uint32_t)];
-static _Alignas(uintptr_t) unsigned char grown_mem[sizeof(Allocation)+3*sizeof(uint32_t)];
+static _Alignas(uintptr_t) unsigned char grown_mem[sizeof(Allocation)+4*sizeof(uint32_t)];
 static unsigned selected, calls;
 static bool refuse;
 static Reason diagnostic;
@@ -32,6 +32,17 @@ int rt_push_unique_packed(State *s, PackedList *list, uint64_t bits, Type type) 
     if (refuse) return failure(s, E_MEMORY);
     list->allocation = (Allocation *)(void *)grown_mem;
     ++list->length;
+    return OK;
+}
+
+/* The separately verified extension receives the very same owner
+ * address for both source and destination, even when it relocates. */
+int rt_extend_unique_packed_list(State *s, PackedList *home, const PackedList *source, Type type) {
+    assert(++calls == 1 && home == source && home->allocation == child(selected));
+    assert(home->length == 2 && type == (LIST | U32));
+    if (refuse) return failure(s, E_MEMORY);
+    home->allocation = (Allocation *)(void *)grown_mem;
+    home->length = 4;
     return OK;
 }
 
@@ -59,7 +70,11 @@ int main(void) {
     refuse = nondet_unsigned() % 2;
     int result;
 #if NESTED_PATH_PUSH
+#if NESTED_PATH_PUSH == 2
+    result = rt_extend_nested_scalar_self(NULL,&list,args[0],flags);
+#else
     result = rt_push_nested_scalar(NULL,&list,args,flags);
+#endif
     bool changed = outer_valid && !refuse;
     assert(result == (!outer_valid ? PANIC : refuse ? ERROR : OK));
     assert(calls == outer_valid);
@@ -76,7 +91,7 @@ int main(void) {
     for (unsigned k = 0; k < 2; ++k) {
         bool moved = NESTED_PATH_PUSH && changed && k == selected;
         assert(nested_cells(list)[k].allocation == (moved ? (Allocation *)(void *)grown_mem : child(k)));
-        assert(nested_cells(list)[k].length == (moved ? 3 : 2));
+        assert(nested_cells(list)[k].length == (moved ? (NESTED_PATH_PUSH == 2 ? 4 : 3) : 2));
         assert(child(k)->references == 17+k);
         for (unsigned j = 0; j < 2; ++j) {
             bool set = !NESTED_PATH_PUSH && changed && k == selected && j == inner;

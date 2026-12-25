@@ -59,6 +59,18 @@ int rt_push_nested_scalar(State *s, PackedList *list, const uint64_t *args, uint
     return OK;
 }
 
+/* Self-extension is selected by the compiler from equal index origins.
+ * The source and destination are the same local owner so a relocating
+ * reserve updates both before the appended copy reads the old prefix. */
+int rt_extend_nested_scalar_self(State *s, PackedList *list, uint64_t index, uint64_t flags) {
+    NestedCell *cell = nested_scalar_child(list, index, flags);
+    if (!cell) return failure(s, P_INDEX);
+    PackedList child = {cell->allocation, cell->length};
+    if (rt_extend_unique_packed_list(s, &child, &child, instruction_type(flags))) return ERROR;
+    *cell = (NestedCell){child.allocation, child.length};
+    return OK;
+}
+
 int rt_set_nested_list(State *s, PackedList *list, PackedList *source, uint64_t index, unsigned flags) {
     uint32_t position;
     if (!scalar_mutation_index((uint32_t)list->length, index, flags & RELATIVE, false, &position))

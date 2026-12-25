@@ -3563,6 +3563,17 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)visit(i)}
 print(total)
 """,f"{sum(len(str(i+9))+len(str(i))+len(str(i+1)) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-scalar-self-extension": Case("""
+noinline measure(int n) {
+    xs=[[n,n+1],[n+2]]
+    xs[0].extend(xs[0])
+    return sum(xs[0])+xs[1][0]
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i)}
+print(total)
+""",f"{5*loops*(loops+1)//2+4*loops}\n".encode(),f"{loops}\n".encode()),
         "native-nested-scalar-path-mutation": Case(f"""
 noinline measure(int n) {{
     xs=[[1,2],[3,4],[5]]

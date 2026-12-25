@@ -1855,6 +1855,38 @@ print(xs)
             self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
             self.assertNotIn(b"<rt_list_path>",self.command("build","--asm").stdout)
 
+    def test_native_nested_scalar_self_extension(self):
+        self.source("""
+noinline extend_at(int i) {
+    xs=[[1,2],[3,4]]
+    xs[i].extend(xs[i])
+    xs[-1].extend(xs[-1])
+    print(xs)
+}
+extend_at(0)
+extend_at(1)
+""")
+        expected=b"[[1, 2, 1, 2], [3, 4, 3, 4]]\n[[1, 2], [3, 4, 3, 4, 3, 4, 3, 4]]\n"
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_extend_nested_scalar_self>",asm)
+            self.assertNotIn(b"<rt_list_path>",asm)
+            self.assertNotIn(b"<rt_extend>",asm)
+        self.source("""
+noinline extend_other(int i, int j) {
+    xs=[[1,2],[3,4]]
+    xs[i].extend(xs[j])
+    print(xs)
+}
+extend_other(0,1)
+extend_other(1,1)
+""")
+        self.assertEqual(self.command("run").stdout,b"[[1, 2, 3, 4], [3, 4]]\n[[1, 2], [3, 4, 3, 4]]\n")
+        self.assertNotIn(b"<rt_extend_nested_scalar_self>",self.command("build","--asm").stdout)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

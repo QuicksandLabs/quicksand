@@ -4116,7 +4116,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         if (op->op == KEEP_ALIVE && op->parallel_owner_slot) continue;
         Type type = instruction_type(op->imm);
         if (nested_scalar_path(op) && native_nested_list_home(fn->storage[op->dst])) {
-            pin_layout(ranges, op->a, 1, true);
+            if (op->op != EXTEND) pin_layout(ranges, op->a, 1, true);
             pin_layout(ranges, op->b, 1, true);
             pin_layout(ranges, op->c, 1, true);
             continue;
@@ -6118,10 +6118,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->b) touch(&ranges[op->b], pc, block, weight, false);
             } else if (nested_scalar_path(op) && native_nested_list_home(fn->storage[op->dst])) {
                 ranges[op->dst].pinned = true;
-                touch(&ranges[op->a], pc, block, weight, false);
+                if (op->op == EXTEND) ranges[op->a].pinned = true;
+                else touch(&ranges[op->a], pc, block, weight, false);
                 touch(&ranges[op->c], pc, block, weight, false);
                 if (op->b) touch(&ranges[op->b], pc, block, weight, false);
-                if (fn->call_stack_bytes < 32) fn->call_stack_bytes = 32;
+                if (op->op != EXTEND && fn->call_stack_bytes < 32) fn->call_stack_bytes = 32;
             } else if (nested_list_store_operand(op) && native_nested_list_home(fn->storage[op->dst])) {
                 int source = nested_list_store_operand(op), index = op->op == INSERT ? op->a : op->b;
                 ranges[op->dst].pinned = ranges[source].pinned = true;
@@ -7868,7 +7869,7 @@ static void outgoing_frames(Instance *fn) {
         else if (op->op == VIEW && op->row_slice_plan)
             bytes = op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a]) ? 32 : 16;
         else if (op->op == VIEW && native_nested_list_home(fn->storage[op->dst])) bytes = 16;
-        else if (nested_scalar_path(op) && native_nested_list_home(fn->storage[op->dst])) bytes = 32;
+        else if (nested_scalar_path(op) && op->op != EXTEND && native_nested_list_home(fn->storage[op->dst])) bytes = 32;
         else if (op->op == VIEW && (fn->storage[op->dst].borrowed_list || op->slice_plan == SLICE_COPY ||
                                       text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 16;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
@@ -10556,7 +10557,12 @@ static void nested_item_uses(NestedItemUse *items, int slots, int first, int cou
             if (item->consumer) item->blocked = true;
             else if (transfer || store) item->consumer = op;
             else if (!primary || !nested_item_read(op, item->type)) item->blocked = true;
-        } else if (!primary || !nested_item_read(op, item->type)) item->blocked = true;
+        } else {
+            bool extension = primary && op->op == EXTEND && nested_scalar_path(op);
+            if (item->consumer || !primary || (!nested_item_read(op, item->type) && !extension))
+                item->blocked = true;
+            if (extension) item->consumer = op;
+        }
         item->last_read = op;
         item->last = pc;
     }
@@ -10581,7 +10587,41 @@ static bool nested_fresh_chain(NestedItemUse *items, int slot, Instruction *cons
     }
 }
 
-static bool nested_read_closed(Instance *fn, TextOrigin *groups, NestedItemUse *item, Instruction *get) {
+/* An index's single-definition copy chain resolves to a stable scalar
+ * origin. Distinct constants can also be equal without shared slots.
+ * No runtime alias comparison is needed for a self-extension. */
+static int nested_index_origin(Instance *fn, const HeaderUse *uses, int slot, int before) {
+    for (int steps = 0; steps < fn->slots && slot > 0 && slot < fn->slots; ++steps) {
+        const HeaderUse *use = &uses[slot];
+        if (!use->definitions) return slot <= fn->arguments ? slot : 0;
+        if (use->definitions != 1 || use->position >= before) return 0;
+        Instruction *op = use->definition;
+        if (op->op != COPY || !integer(op->imm) || op->a == slot) return slot;
+        before = use->position;
+        slot = op->a;
+    }
+    return 0;
+}
+
+static bool nested_path_self_extension(Instance *fn, const HeaderUse *indices, NestedItemUse *item,
+                                       Instruction *extend) {
+    Instruction *get = item->producer;
+    if (!indices || item->blocked || !get || get->op != GET || item->last_read != extend ||
+        !nested_scalar_path(extend) || extend->op != EXTEND ||
+        get->dst != extend->a || get->a != extend->dst ||
+        element(instruction_type(get->imm)) != instruction_type(extend->imm) ||
+        !!(get->imm & RELATIVE) != !!((extend->imm >> 40) & 1) ||
+        !nested_clean_drop(extend->next, get->dst, extend)) return false;
+    int a = nested_index_origin(fn, indices, get->b, item->born);
+    int b = nested_index_origin(fn, indices, extend->c, item->last);
+    if (a && a == b) return true;
+    uint64_t first, second;
+    return header_index_constant(indices, fn->slots, get->b, item->born, &first) &&
+           header_index_constant(indices, fn->slots, extend->c, item->last, &second) && first == second;
+}
+
+static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse *indices,
+                               NestedItemUse *item, Instruction *get) {
     if (item->blocked || item->producer != get) return false;
     if (get->op == POP || get->op == REMOVE) {
         item->take = true;
@@ -10591,14 +10631,16 @@ static bool nested_read_closed(Instance *fn, TextOrigin *groups, NestedItemUse *
     // evaluating their RHS. The unused temporary simply validates
     // the outer index; an immediate drop needs no ownership transfer.
     if (item->last <= item->born) return nested_clean_drop(get->next, get->dst, get);
-    bool take = nested_clean_drop(get->next, get->a, get) &&
+    bool extend = item->last_read->op == EXTEND && nested_scalar_path(item->last_read);
+    if (extend && !nested_path_self_extension(fn, indices, item, item->last_read)) return false;
+    bool take = !extend && nested_clean_drop(get->next, get->a, get) &&
                 nested_clean_drop(item->last_read->next, get->dst, item->last_read);
     int root = text_origin_root(groups, get->a), pc = item->born;
     for (Instruction *op = get->next; op && pc < item->last; op = op->next) {
         ++pc;
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
-        if (take) continue;
+        if (take || (extend && op == item->last_read)) continue;
         if ((op->op == POP || op->op == REMOVE) && text_origin_root(groups, op->a) == root) return false;
         for (int j = op->dst; j && j < fn->slots && j - op->dst < instruction_output_slots(op); ++j)
             if (text_origin_root(groups, j) == root) return false;
@@ -10669,8 +10711,9 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
     bool outcome = typed_nested_payloads(fn);
     if (!outcome && (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
         fn->tail_slots || fn->tail_loop)) return;
-    bool any = outcome;
+    bool any = outcome, extensions = false;
     for (Instruction *op = fn->first; op; op = op->next) {
+        extensions |= op->op == EXTEND && nested_scalar_path(op);
         if (!outcome && (op->resource || op->tail || op->pins || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
             op->op == EXIT_SCOPE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
             op->op == UNWIND_DUTIES || op->op == OPEN_NODES)) return;
@@ -10681,6 +10724,7 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
     Instruction **snapshots = !outcome ? nested_snapshot_candidates(fn, proof_budget) : NULL;
     TextOrigin *groups = allocate(n * sizeof(*groups));
     NestedItemUse *items = allocate(n * sizeof(*items));
+    HeaderUse *indices = extensions ? allocate(n * sizeof(*indices)) : NULL;
     Type *types = allocate(n * sizeof(*types));
     bool *required = outcome ? allocate(n) : NULL;
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
@@ -10717,6 +10761,11 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
             continue;
         }
         for (int j = op->dst; j && j < fn->slots && j - op->dst < instruction_output_slots(op); ++j) {
+            if (indices) {
+                ++indices[j].definitions;
+                indices[j].definition = op;
+                indices[j].position = pc;
+            }
             NestedItemUse *item = &items[j];
             if (!item->producer) continue;
             if (item->producer == op) {
@@ -10775,7 +10824,8 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         }
         int source = nested_list_store_operand(op);
         if (source > fn->arguments && nested_fresh_chain(items, source, op)) continue;
-        if (nested_scalar_path(op) && op->dst > fn->arguments) {
+        if (nested_scalar_path(op) && op->dst > fn->arguments &&
+            (op->op != EXTEND || nested_path_self_extension(fn, indices, &items[op->a], op))) {
             int root = text_origin_root(groups, op->dst);
             Type outer = instruction_type(op->imm) + LIST_LEVEL;
             if (types[root] && types[root] != outer) groups[root].blocked = true;
@@ -10789,7 +10839,7 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         bool read = op->op == LENGTH || op->op == CHECK_INDEX ||
                     (nested && op->op == PRINT && !(op->imm & END_PRINT)) ||
                     (nested && (op->op == GET || op->op == POP || op->op == REMOVE) &&
-                     nested_read_closed(fn, groups, &items[op->dst], op));
+                     nested_read_closed(fn, groups, indices, &items[op->dst], op));
         int bn = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                  op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;

@@ -2838,6 +2838,26 @@ static void native_nested_scalar_paths(State *s) {
     memcpy(&first, child.allocation->data, sizeof(first));
     memcpy(&last, child.allocation->data + 64 * sizeof(last), sizeof(last));
     assert(first == 55 && last == 63);
+    size_t capacity = payload_bytes(child.allocation) / sizeof(uint64_t);
+    for (size_t j = child.length; j < capacity; ++j) {
+        args[1] = j;
+        assert(!rt_push_nested_scalar(s, &outer, args, type | (1ull << 40)));
+    }
+    memcpy(&child, outer.allocation->data + sizeof(child), sizeof(child));
+    assert(child.length == capacity);
+    used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_extend_nested_scalar_self(s, &outer, (uint64_t)-1, type | (1ull << 40)) == ERROR);
+    PackedList unchanged;
+    memcpy(&unchanged, outer.allocation->data + sizeof(child), sizeof(child));
+    assert(unchanged.allocation == child.allocation && unchanged.length == child.length && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(!rt_extend_nested_scalar_self(s, &outer, (uint64_t)-1, type | (1ull << 40)));
+    memcpy(&child, outer.allocation->data + sizeof(child), sizeof(child));
+    assert(child.length == 2 * capacity);
+    assert(!memcmp(child.allocation->data, child.allocation->data + capacity*sizeof(uint64_t),
+                   capacity*sizeof(uint64_t)));
     rt_drop_nested_list(&outer);
     assert(s->heap == baseline);
 }

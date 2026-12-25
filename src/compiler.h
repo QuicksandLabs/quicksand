@@ -670,7 +670,7 @@ static inline bool nested_scalar_path(const Instruction *op) {
     return path_indices(op) == 1 && !op->contract && !op->resource &&
            native_outcome_scalar_list(instruction_type(op->imm)) &&
            op->dst && op->a &&
-           ((op->op == SET && op->b) || (op->op == APPEND && !op->b));
+           ((op->op == SET && op->b) || ((op->op == APPEND || op->op == EXTEND) && !op->b));
 }
 
 static inline int nested_list_store_operand(Instruction *op) {

@@ -2335,6 +2335,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             return;
         }
         if (nested_scalar_path(op)) {
+            if (op->op == EXTEND) {
+                if (!e->function->storage[op->a].borrowed_list)
+                    fatal("native nested self-extension lacks a proven source loan");
+                location(e, op->token);
+                runtime_scalar_context(e, op, op->c, 0);
+                address(e, SI, op->dst);
+                load_constant(e, CX, op->imm);
+                invoke_helper(e, op, rt_extend_nested_scalar_self);
+                if (op->reasons) check(e, op->target);
+                return;
+            }
             if (e->temporary_stack || e->function->call_stack_bytes < 32)
                 fatal("invalid native nested scalar path packet");
             adjust_frame(e, 32, true);
