@@ -27,9 +27,16 @@ static bool same_failure(TrialCase *best, TrialRun *run) {
     if (result.flags != prior.flags || result.status != prior.status ||
         result.problem != prior.problem || result.line != prior.line ||
         result.secondary != prior.secondary || result.secondary_problem != prior.secondary_problem ||
-        result.secondary_line != prior.secondary_line || result.secondary_length != prior.secondary_length ||
-        result.reason != prior.reason) return false;
-    return !best->reason.size || !memcmp(best->reason.data, run->reason, best->reason.size);
+        result.secondary_line != prior.secondary_line || result.outcome != prior.outcome ||
+        result.secondary_outcome != prior.secondary_outcome) return false;
+    // A nominal packet can change its fields while preserving the exact
+    // failure type and site. Legacy textual reasons still compare bytes.
+    if (!prior.outcome && (result.reason != prior.reason ||
+        (prior.reason && memcmp(best->reason.data, run->reason, prior.reason)))) return false;
+    if (!prior.secondary_outcome && (result.secondary_length != prior.secondary_length ||
+        (prior.secondary_length && memcmp(best->reason.data + prior.reason,
+         run->reason + result.reason, prior.secondary_length)))) return false;
+    return true;
 }
 
 static bool finished_shrinking(Shrink *search) {

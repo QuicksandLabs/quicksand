@@ -4,7 +4,7 @@
 #include "numeric.h"
 
 enum {
-    TRIAL_VERSION = 2,
+    TRIAL_VERSION = 3,
     TRIAL_TRACE = 1 << 18,
     TRIAL_OUTPUT = 1 << 20,
     TRIAL_DRAWS = 65536,
@@ -119,6 +119,9 @@ typedef struct {
     uint32_t version, index, message, status, problem, line, flags, site;
     uint32_t draws, notes, reason, events, divergence, observations, tasks;
     uint32_t secondary, secondary_problem, secondary_line, secondary_length;
+    /* Nominal native failure identities, independent of physical
+     * destruction alternatives and printed payload values. */
+    uint32_t outcome, secondary_outcome;
 } TrialResult;
 
 static inline uint64_t trial_order(Type t, uint64_t bits) {

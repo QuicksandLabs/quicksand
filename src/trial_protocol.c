@@ -165,8 +165,11 @@ bool trial_execute(TrialSuite *suite, TrialTest *test, TrialRequest request, con
         result->flags & ~(TRIAL_DECLINED | TRIAL_EXHAUSTED | TRIAL_DIVERGED | TRIAL_IMPOSSIBLE |
                           TRIAL_MORE | TRIAL_TRUNCATED) ||
         !valid_status(result->status) || !valid_status(result->secondary) ||
-        (!result->secondary && (result->secondary_length || (result->flags & TRIAL_MORE))) ||
-        (!result->status && (result->secondary || result->reason || result->notes)) ||
+        (!result->secondary && (result->secondary_length || result->secondary_outcome || (result->flags & TRIAL_MORE))) ||
+        (!result->status && (result->secondary || result->reason || result->notes || result->outcome)) ||
+        (result->outcome && (result->outcome < 256 || (result->problem != P_CUSTOM && result->problem != E_CUSTOM))) ||
+        (result->secondary_outcome && (result->secondary_outcome < 256 ||
+          (result->secondary_problem != P_CUSTOM && result->secondary_problem != E_CUSTOM))) ||
         result->problem >= R_COUNT || result->secondary_problem >= R_COUNT ||
         (result->site && result->site >= test->count) ||
         !trial_receive(suite, run->draws, result->draws * sizeof(TrialDraw)) ||

@@ -11,7 +11,7 @@ Digest trial_outcome(TrialResult result, const unsigned char *text) {
     Hash hash = hash_start();
     const unsigned identity[] = {result.status, result.problem, result.line, result.flags, result.reason,
                                  result.secondary, result.secondary_problem, result.secondary_line,
-                                 result.secondary_length};
+                                 result.secondary_length, result.outcome, result.secondary_outcome};
     hash_bytes(&hash, identity, sizeof(identity));
     if (result.reason || result.secondary_length) hash_field(&hash, text, result.reason + result.secondary_length);
     return hash_end(&hash);

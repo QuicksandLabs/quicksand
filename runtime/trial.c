@@ -493,7 +493,10 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
         if (state.reason.form == REASON_NATIVE && plan) {
             unsigned char *buffer = scratch + 2 * (size_t)h.diagnostic_stride;
             NativeDiagnosticText text = {.data = buffer, .capacity = TRIAL_MESSAGE};
-            native_diagnostic_text(&text, native_reason_packet(state.reason));
+            const NativeDiagnosticPacket *packet = native_reason_packet(state.reason);
+            if (!packet || !packet->alternative) return false;
+            result->outcome = packet->alternative->payload_type;
+            native_diagnostic_text(&text, packet);
             reason = buffer;
             length = text.count;
         } else {
@@ -510,7 +513,10 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
             if (other.reason.form == REASON_NATIVE && plan) {
                 unsigned char *buffer = scratch + 2 * (size_t)h.diagnostic_stride + TRIAL_MESSAGE;
                 NativeDiagnosticText text = {.data = buffer, .capacity = TRIAL_MESSAGE};
-                native_diagnostic_text(&text, native_reason_packet(other.reason));
+                const NativeDiagnosticPacket *packet = native_reason_packet(other.reason);
+                if (!packet || !packet->alternative) return false;
+                result->secondary_outcome = packet->alternative->payload_type;
+                native_diagnostic_text(&text, packet);
                 secondary_reason = buffer;
                 length = text.count;
             } else {
