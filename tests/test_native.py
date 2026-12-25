@@ -4221,6 +4221,34 @@ run(5)
         self.assertNotIn(b"<rt_view_packed>",listing)
         self.assertNotIn(b"<rt_copy_packed>",listing)
 
+    def test_native_returned_scalar_range_abi_rejection_reselects_arguments(self):
+        source="""
+noinline escape(list(int) values) { return values[1:] }
+run(int n) {
+    values=[i for i in 1..n]
+    saved=escape(values)
+    values[1]=20
+    print(saved,values)
+}
+run(5)
+"""
+        self.source(source)
+        self.assertIn(b"noinline escape, typed argument frame ABI, packed list arguments, packed list result",
+                      self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout,b"[2, 3, 4, 5] [1, 20, 3, 4, 5]\n")
+        # This consumer cannot yet accept the typed unique result. The
+        # direct argument packet must be reselected as well; otherwise the
+        # generic range operation would receive pointer/count storage.
+        self.source(source.replace("saved=escape(values)","saved=[escape(values)]"))
+        self.assertNotIn(b"noinline escape, typed argument frame ABI, packed list arguments",self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout,b"[[2, 3, 4, 5]] [1, 20, 3, 4, 5]\n")
+        self.command("build")
+        cached=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),cached)
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"[2, 3, 4, 5] [1, 20, 3, 4, 5]\n")
+
     def test_packed_list_result_view_uses_generic_fallback(self):
         self.source("""
 noinline make(int n) { return [n,n+1,n+2] }
@@ -4231,8 +4259,39 @@ run(int n) {
 }
 run(3)
 """)
-        self.assertNotIn(b", packed list result", self.command("lower").stdout)
+        # Preserve the historical replay identity while requiring the
+        # replacement native path rather than the former fallback.
+        report=self.command("lower").stdout
+        self.assertIn(b", packed list result, statically unique result owner",report)
+        self.assertIn(b"16-byte statically selected borrowed scalar snapshot",report)
         self.assertEqual(self.command("run").stdout, b'[3, 4, 5]\n')
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_copy_packed>",listing)
+
+    def test_native_slice_of_unique_result_survives_source_change(self):
+        self.source("""
+noinline make(int n) { return [n,n+1,n+2,n+3] }
+noinline relay(int n) { return make(n) }
+run(int n) {
+    xs=relay(n)
+    saved=xs[1:]
+    xs[1]=44
+    saved[1]=55
+    print(saved,xs)
+}
+run(3)
+""")
+        self.assertEqual(self.command("run").stdout,b"[4, 55, 6] [3, 44, 5, 6]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b", packed list result, statically unique result owner",report)
+        self.assertIn(b"16-byte statically selected independent scalar snapshot",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
+        self.assertNotIn(b"<rt_copy_packed>",listing)
 
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""

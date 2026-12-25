@@ -1881,6 +1881,19 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-slice-of-unique-result": Case(f"""
+noinline make(int n) {{ return [n,n+1,n+2,n+3] }}
+noinline relay(int n) {{ return make(n) }}
+noinline scan(int n) {{
+    xs=relay(n)
+    past=xs[1:]
+    xs[1]=44
+    return (int64)past[0]+past[-1]+xs[1]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=scan(i) }}
+print(total)
+""", f"{loops*(loops+1)+48*loops}\n".encode()),
         "native-returned-borrowed-scalar-range": Case(f"""
 noinline tail(list(int) xs,int start) {{ return xs[start:] }}
 noinline relay(list(int) xs,int start) {{ return tail(xs,start) }}

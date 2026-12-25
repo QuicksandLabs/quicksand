@@ -1640,6 +1640,11 @@ static bool read_packed_results(Instance *i, ArgumentGraph *graph, bool incoming
         if (i->typed_list_result && op->op == FINISH && a && !b && instruction_input_slots(op) == 1) continue;
         if ((local_list_copy(i, op) || clone || packed_extension(op) ||
              (op->native_slice_result && op->slice_plan==SLICE_COPY)) && dst && a && !b) continue;
+        // The source is a typed result and the slice is an independent
+        // local layout. The post-flow snapshot proof must succeed before
+        // this provisional edge can be retained.
+        if (a && !b && !dst && op->op==VIEW && op->native_slice_call_source &&
+            instruction_input_slots(op)==1 && scalar_list_type(instruction_type(op->imm))) continue;
         if (packed_comparison(op) && a && b) continue;
         if (direct_argument_edge(op) && a && !b && op->callee->typed_list_arguments) {
             int count = instruction_input_slots(op);
@@ -7296,17 +7301,20 @@ static bool snapshot_platform(Program *p) {
 
 bool native_scalar_slice_result_candidates(Program *p) {
     if (!scalar_snapshot_platform(p)) return false;
-    for (Instance *i=p->instances;i;i=i->next)
-        if (i->has_scalar_slices && list_result_signature(i) &&
-            !i->external_imports && !i->external_variant && !i->exported &&
-            i->function->inlining!=INLINE_CALL) return true;
+    for (Instance *i=p->instances;i;i=i->next) {
+        if (!i->has_scalar_slices || i->external_imports || i->external_variant ||
+            i->exported || i->function->inlining==INLINE_CALL) continue;
+        if (list_result_signature(i)) return true;
+        for (Instruction *op=i->first;op;op=op->next)
+            if (direct_argument_edge(op) && op->dst && list_result_signature(op->callee)) return true;
+    }
     return false;
 }
 
 void prepare_native_scalar_slice_results(Program *p) {
     if (!native_scalar_slice_result_candidates(p)) return;
     for (Instance *i=p->instances;i;i=i->next) {
-        if (!i->has_scalar_slices || !list_result_signature(i) || i->external_imports ||
+        if (!i->has_scalar_slices || i->external_imports ||
             i->external_variant || i->exported || i->function->inlining==INLINE_CALL ||
             i->directives || i->pin_slots) continue;
         TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
@@ -7314,12 +7322,16 @@ void prepare_native_scalar_slice_results(Program *p) {
         for (Instruction *op=i->first;op;op=op->next)
             if (op->op==COPY && scalar_list_type((Type)op->imm) && op->a && op->dst && !op->b && !op->c &&
                 !op->reasons && !op->target) text_origin_link(groups,op->a,op->dst);
-        for (Instruction *op=i->first;op;op=op->next)
-            if (op->op==FINISH && op->a>i->arguments && scalar_list_type((Type)op->imm))
-                text_origin_mark(groups,op->a);
         for (Instruction *op=i->first;op;op=op->next) {
-            if (op->op!=VIEW || !op->a || !scalar_list_type(instruction_type(op->imm)) ||
-                op->contract || !text_origin_marked(groups,op->dst)) continue;
+            if (list_result_signature(i) && op->op==FINISH && op->a>i->arguments && scalar_list_type((Type)op->imm))
+                text_origin_mark(groups,op->a);
+            if (direct_argument_edge(op) && op->dst && list_result_signature(op->callee))
+                groups[text_origin_root(groups,op->dst)].result=true;
+        }
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (op->op!=VIEW || !op->a || !scalar_list_type(instruction_type(op->imm)) || op->contract) continue;
+            if (groups[text_origin_root(groups,op->a)].result) op->native_slice_call_source=true;
+            if (!text_origin_marked(groups,op->dst)) continue;
             // A returned range is independent of either a local source
             // or a caller's read-only argument. The closed typed argument
             // and result proofs must both accept the resulting packet.
@@ -8444,8 +8456,11 @@ void select_native_cells(Program *p) {
         if (i->restored && i->has_scalar_slices) clear_snapshot_plan(i);
         for (Instruction *op=i->first;op;op=op->next)
             if (op->native_slice_result) {
-                if (i->typed_list_result) op->slice_plan=SLICE_COPY;
-                else { op->native_slice_result=false; op->slice_plan=SLICE_LEGACY; }
+                // Keep an unselected provisional result marked until the
+                // closed ABI rejection pass. The argument-only graph may
+                // already rely on this snapshot being independent; clearing
+                // it here would leave a borrowed packet with generic VIEW.
+                op->slice_plan=i->typed_list_result?SLICE_COPY:SLICE_LEGACY;
             }
     }
     if (!scalar_snapshot_platform(p)) return;
@@ -8480,12 +8495,28 @@ void select_native_cells(Program *p) {
 bool reject_unproved_scalar_slice_results(Program *p) {
     bool rejected=false;
     for (Instance *i=p->instances;i;i=i->next) {
-        bool fail=false;
-        for (Instruction *op=i->first;op;op=op->next)
+        bool fail=false, sources=false;
+        for (Instruction *op=i->first;op;op=op->next) {
             if (op->native_slice_result && (!i->typed_list_result ||
                 !i->typed_list_unique_result || op->slice_plan!=SLICE_COPY)) fail=true;
+            if (op->native_slice_call_source) {
+                sources=true;
+                if (op->slice_plan==SLICE_LEGACY) fail=true;
+            }
+        }
+        if (sources && !fail) {
+            TextOrigin *groups=allocate((size_t)i->slots*sizeof(*groups));
+            for (int j=0;j<i->slots;++j) groups[j].parent=j;
+            for (Instruction *op=i->first;op;op=op->next)
+                if (cell_source_copy(op)) text_origin_link(groups,op->a,op->dst);
+            for (Instruction *op=i->first;op;op=op->next)
+                if (op->native_slice_call_source) text_origin_mark(groups,op->a);
+            for (Instruction *op=i->first;op;op=op->next)
+                if (direct_argument_edge(op) && op->dst && list_result_signature(op->callee) &&
+                    text_origin_marked(groups,op->dst) && !op->callee->typed_list_unique_result) fail=true;
+        }
         if (!fail) continue;
-        for (Instruction *op=i->first;op;op=op->next) op->native_slice_result=false;
+        for (Instruction *op=i->first;op;op=op->next) op->native_slice_result=op->native_slice_call_source=false;
         clear_snapshot_plan(i);
         rejected=true;
     }
