@@ -1790,6 +1790,69 @@ consume()
         for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
             self.assertNotIn(helper,asm)
 
+    def test_growing_whole_text_join_remaps_dead_self_aliases(self):
+        self.source("""
+noinline raw(int n) {
+    text="x"*n+"a"
+    text=text+text+":"+text
+    print(text.len(),text[n],text[2*n+1],text[2*n+2],text[-1])
+}
+noinline wide(int n) {
+    text=utf16("x"*n+"𐐨")
+    text=text+text+utf16(":")+text
+    print(text.len(),text[n:n+2],text[2*n+2:2*n+4],text[2*n+4:2*n+5],text[-2:])
+}
+n=read_int(stdin)
+raw(n)
+wide(n)
+""")
+        for target in ("--target=v1","--target=v3"):
+            for n in (1,17,200000):
+                self.assertEqual(self.command("run",target,stdin=f"{n}\n".encode()).stdout,
+                    f"{3*n+4} 97 97 58 97\n{3*n+7} 𐐨 𐐨 : 𐐨\n".encode())
+            asm=self.command("build","--asm","--no-cache",target).stdout
+            for helper in (b"<rt_unique_extend_text_spans>",b"<rt_unique_extend_wide_spans>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",target)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        (self.work/"main").unlink(missing_ok=True)
+        self.reject("""
+noinline grow(str a,str b) {
+    text=a+b
+    old=text
+    text=text+text+":"+b
+    print(old,text)
+}
+grow("ab","cd")
+""","use of moved value")
+
+    def test_growing_self_join_failure_preserves_explicit_snapshot(self):
+        self.source("""
+noinline grow(str a,str b) {
+    text=a+b
+    saved=copy(text)
+    text=text+text+":"+b
+    print(text,saved,sep="|")
+    return saved.len()
+}
+small() heap(32) {
+    match grow("ab","cd") {ok(v)=>print(v);err(e)=>print(e)}
+}
+large() heap(256) {
+    match grow("ab","cd") {ok(v)=>print(v);err(e)=>print(e)}
+}
+small()
+large()
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\nabcdabcd:cd|abcd\n4\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_extend_text_spans>",asm)
+        for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
+
     def test_dead_piece_list_rebindings_keep_separate_backing_origins(self):
         self.source("""
 noinline raw() {

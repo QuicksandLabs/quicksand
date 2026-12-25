@@ -7,6 +7,32 @@
 
 extern size_t nondet_size_t(void);
 
+/* Multiple same-owner suffixes use source-unit offsets, remapped
+ * to the relocated prefix. All appended writes start after that prefix,
+ * so earlier suffix writes cannot invalidate later original reads. */
+static void self_parts(void) {
+    size_t start=nondet_size_t()&7, width=(nondet_size_t()&1)+1;
+    size_t lengths[JOIN_PARTS],offsets[JOIN_PARTS],length=start;
+    uintptr_t old=nondet_size_t(),fresh=nondet_size_t();
+    if (!old || old>UINTPTR_MAX-start*width || !fresh || fresh>UINTPTR_MAX-64) return;
+    for (unsigned j=0;j<JOIN_PARTS;++j) {
+        offsets[j]=nondet_size_t()%(start+1);
+        lengths[j]=nondet_size_t()%(start-offsets[j]+1);
+        assert(checked_text_length(length,lengths[j],&length));
+    }
+    size_t cursor=start;
+    for (unsigned j=0;j<JOIN_PARTS;++j) {
+        size_t remap=SIZE_MAX;
+        uintptr_t source=old+offsets[j]*width;
+        assert(checked_text_alias_offset(old,start*width,source,lengths[j]*width,&remap));
+        assert(remap==offsets[j]*width);
+        assert(fresh+remap+lengths[j]*width<=fresh+start*width);
+        assert(cursor>=start && cursor+lengths[j]<=length);
+        cursor+=lengths[j];
+    }
+    assert(cursor==length);
+}
+
 int main(void) {
     size_t start = nondet_size_t() & MAX_LENGTH, length = start;
     size_t parts[JOIN_PARTS], total = start;
@@ -44,5 +70,6 @@ int main(void) {
             assert(offset <= start && copied <= start - offset);
         } else assert(offset == SIZE_MAX);
     }
+    self_parts();
     return 0;
 }

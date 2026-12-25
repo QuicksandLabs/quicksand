@@ -1707,6 +1707,53 @@ static void independent_native_text_transforms(State *s) {
     assert(!s->heap);
 }
 
+/* Several statically dead self aliases can appear in one growing
+ * concatenation. Both byte and wide packets must remap the original
+ * prefix after growth, while failure keeps that prefix unchanged. */
+static void multiple_self_text_spans(State *s) {
+    for (unsigned width=1;width<=2;++width) {
+        unsigned char *owner=NULL;
+        size_t count=DIRECT_THRESHOLD/width+100,limit=*heap_limit(s);
+        assert(width==1 ? reserve_unique_whole_text(s,&owner,count,count) :
+                          reserve_unique_whole_text16(s,&owner,count,count));
+        memcpy(owner,&count,TEXT_PREFIX);
+        unsigned char *data=whole_text_chars(owner);
+        if (width==1) {
+            memset(data,'x',count);
+            data[0]='a';data[count-1]='b';data[count]=0;
+        } else {
+            for (size_t j=0;j<count;++j) store_unit16(data+2*j,'x');
+            store_unit16(data,'a');store_unit16(data+2*(count-1),'b');store_unit16(data+2*count,0);
+        }
+        const unsigned char colon8=':';
+        const uint16_t colon16=':';
+        TextBytes parts[]={{(uintptr_t)data,count},
+            {(uintptr_t)(width==1 ? &colon8 : (const unsigned char *)&colon16),1},
+            {(uintptr_t)(data+width),count-1}};
+        unsigned char *original=owner;
+        size_t used=s->heap;
+        *heap_limit(s)=used;
+        int (*extend)(State *,unsigned char **,const TextBytes *,unsigned)=
+            width==1?rt_unique_extend_text_spans:rt_unique_extend_wide_spans;
+        assert(extend(s,&owner,parts,3)==ERROR && s->problem==E_MEMORY);
+        assert(owner==original && s->heap==used && whole_text_length(owner)==count);
+        assert(width==1 ? data[0]=='a' && data[count-1]=='b' :
+                          read_unit16(data)=='a' && read_unit16(data+2*(count-1))=='b');
+        rt_catch(s,NULL);
+        *heap_limit(s)=limit;
+        assert(extend(s,&owner,parts,3)==OK && whole_text_length(owner)==3*count);
+        data=whole_text_chars(owner);
+        for (size_t j=0;j<3*count;++j) {
+            unsigned char expected=j==2*count?':':j==0||j==count?'a':
+                j==count-1||j==2*count-1||j==3*count-1?'b':'x';
+            assert((width==1?data[j]:read_unit16(data+2*j))==expected);
+        }
+        assert(width==1?!data[3*count]:!read_unit16(data+6*count));
+        rt_drop_unique_whole_text(&owner);
+        assert(!s->heap);
+    }
+}
+
 static void native_text_edits(State *s) {
     unsigned char *ascii = NULL;
     assert(rt_clone_native_text(s, &ascii, (const unsigned char *)"abc", 3) == OK);
@@ -5923,6 +5970,7 @@ int main(void) {
     native_reversals(&s);
     native_text_copies(&s);
     independent_native_text_transforms(&s);
+    multiple_self_text_spans(&s);
     native_text_edits(&s);
     native_wide_count(&s);
     native_validation(&s);

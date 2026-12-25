@@ -181,6 +181,18 @@ int64 total=0
 for i in 1..n {total+=work(i)}
 print(total)
 """, f"{sum(2*len(str(j))+1 for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-multiple-self-join": Case("""
+noinline work(int i) {
+    text=str(i)+"x"
+    saved=copy(text)
+    text=text+text+":"+text
+    return text.len()+saved.len()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(4*(len(str(i))+1)+1 for i in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-last-alias-self-extension": Case("""
 noinline work(int i) {
     initial=str(i)

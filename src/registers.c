@@ -4819,8 +4819,16 @@ unsigned text_span_parts(Instance *fn, Instruction *op) {
     }
     if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         unsigned count = whole_join_parts(fn, op);
-        for (unsigned j = 0; j < count; ++j)
-            if (text_range_home(fn->storage[op->a + (int)j])) return count;
+        for (unsigned j = 0; j < count; ++j) {
+            int slot = op->a + (int)j;
+            if (text_range_home(fn->storage[slot])) return count;
+            // A proven last-read alias of a growing whole header may
+            // point into the allocation that reserve relocates. The
+            // native span kernel remaps its bytes across that move.
+            if ((op->imm & GROW_TEXT) && fn->whole_text_borrows &&
+                fn->storage[slot].text_home == TEXT_HOME_BORROWED_HEADER &&
+                fn->whole_text_borrows[slot] == op->dst) return count;
+        }
     } else if ((op->op == CONCAT || op->op == TEXT_EXTEND) &&
                fn->storage[op->dst].text_home == TEXT_HOME_OWNED &&
                (text_range_home(fn->storage[op->a]) || text_range_home(fn->storage[op->b])))
@@ -13611,12 +13619,16 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
     for (size_t j = 0; j < count; ++j)
         if (!members[ids[j]].drop) return false;
     pc = 0;
-    bool read = false;
+    bool read = false, control = false;
+    Instruction *self_growth = NULL;
     size_t source_drop_pc = 0;
     Instruction *previous = NULL;
     for (Instruction *op = fn->first; op; previous = op, op = op->next) {
         ++pc;
         bool inside = loan_region_inside(first, last, pc);
+        if (inside && (op->target || op->op == LABEL || op->op == JUMP ||
+                       op->op == IF_TRUE || op->op == IF_FALSE || op->op == IF_COMPARE ||
+                       op->op == IF_TAG || op->op == IF_REASON)) control = true;
         if (op->target && op->op != LABEL) {
             size_t target = op->target->position;
             if (op != copy && loan_region_external_entry(first, last, pc, target)) return false;
@@ -13635,6 +13647,10 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
             bool b = table_loan_range(members, fn->slots, op->b, bn);
             bool c = table_loan_range(members, fn->slots, op->c, cn);
             if (d || a || b || c) {
+                // After a growing self join the alias's old address
+                // is no longer valid. All subsequent alias operations
+                // must be non-owning deaths, with no looping back.
+                if (self_growth && (op->op != DROP || !d || a || b || c)) return false;
                 if (op == copy) {
                     if (!d || a || b || c) return false;
                 } else if (op->op == COPY && d && !b && !c && members[op->dst].definition == op &&
@@ -13667,7 +13683,12 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                     }
                     read = true;
                 } else if (text && !d && a && !b && !c &&
-                           ((whole_join_parts(fn, op) && !(op->imm & GROW_TEXT)) || native_format_shape_words(op))) {
+                           (whole_join_parts(fn, op) || native_format_shape_words(op))) {
+                    if (op->op == TEXT_JOIN && (op->imm & GROW_TEXT)) {
+                        if (op->dst != source || op->b != source ||
+                            whole_join_parts(fn, op) < 2 || control || op->target) return false;
+                        self_growth = op;
+                    }
                     // A join or interpolation reads a contiguous packet
                     // of input headers; a loan need not be its first part.
                     int parts = instruction_input_slots(op);
@@ -13757,13 +13778,13 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
             unsigned field = (unsigned)(source - op->a);
             failure_move = field >= 64 || !(op->outcome_local_loans & (UINT64_C(1) << field));
         }
-        if (writes || failure_move || (op->op == TABLE_REMOVE && op->a == source) ||
+        if ((writes && op != self_growth) || failure_move || (op->op == TABLE_REMOVE && op->a == source) ||
             (text && (repeat_last_use_shape(op) || validation_last_use_shape(op)) && op->a == source) ||
             (op->op == COPY && op->a == source && owner_transfer_shape(op, text) &&
              members[op->dst].definition != op)) return false;
         if (end.source_drop && (op->a == source || op->b == source || op->c == source)) return false;
     }
-    if (!read) return false;
+    if (!read || (self_growth && control)) return false;
     if (source_drop_pc) {
         if (!allow_defer || instructions > *budget) return false;
         *budget -= instructions;
