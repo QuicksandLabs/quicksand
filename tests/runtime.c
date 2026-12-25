@@ -2753,6 +2753,50 @@ static void native_nested_mutation(State *s) {
     assert(s->heap == baseline);
 }
 
+static void native_nested_snapshots(State *s) {
+    size_t baseline = s->heap, prior = *heap_limit(s);
+    PackedList source = {0}, destination = {0};
+    for (unsigned j = 0; j < 3; ++j) {
+        PackedList item = nested_test_item(s, 10+j);
+        item.allocation->references = 63+j;
+        assert(!rt_push_nested_list(s, &source, &item));
+    }
+    PackedList old = nested_test_item(s, 99);
+    assert(!rt_push_nested_list(s, &destination, &old));
+    Allocation *before = destination.allocation;
+    int64_t bounds[2] = {1,3};
+    unsigned flags = LIST_LEVEL | LIST | U64;
+    size_t used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_snapshot_nested_list(s, &destination, &source, bounds, flags) == ERROR);
+    assert(destination.allocation == before && destination.length == 1 && source.length == 3 && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    int64_t invalid[2] = {-1,3};
+    assert(rt_snapshot_nested_list(s, &destination, &source, invalid, flags) == PANIC);
+    assert(destination.allocation == before && destination.length == 1 && source.length == 3 && s->heap == used);
+    rt_catch(s, NULL);
+    assert(!rt_snapshot_nested_list(s, &destination, &source, bounds, flags));
+    assert(destination.length == 2 && source.length == 3);
+    for (unsigned j = 0; j < 2; ++j) {
+        PackedList src, dst;
+        memcpy(&src, source.allocation->data + (j+1)*sizeof(src), sizeof(src));
+        memcpy(&dst, destination.allocation->data + j*sizeof(dst), sizeof(dst));
+        assert(src.allocation != dst.allocation && nested_test_word(src) == 11+j &&
+               nested_test_word(dst) == 11+j && src.allocation->references == 64+j);
+    }
+    assert(!rt_reverse_nested_list(s, &destination));
+    PackedList first;
+    memcpy(&first, destination.allocation->data, sizeof(first));
+    assert(nested_test_word(first) == 12);
+    bounds[0] = bounds[1] = 1;
+    assert(!rt_snapshot_nested_list(s, &destination, &source, bounds, flags));
+    assert(!destination.allocation && !destination.length && source.length == 3);
+    rt_drop_nested_list(&source);
+    rt_drop_nested_list(&destination);
+    assert(s->heap == baseline);
+}
+
 static void native_nested_lists(State *s) {
     size_t baseline = s->heap, prior = *heap_limit(s);
     PackedList outer = {0}, child = {0}, moved = {0};
@@ -5211,6 +5255,7 @@ int main(void) {
     native_header_sort(&s);
     native_header_insert(&s);
     native_nested_lists(&s);
+    native_nested_snapshots(&s);
     native_nested_mutation(&s);
     unique_plain_rows(&s, 1);
     unique_plain_rows(&s, 0);

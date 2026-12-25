@@ -2,6 +2,7 @@
 #include "swiss.h"
 #include "native_swiss.h"
 #include "native_print_buffer.h"
+#include "nested_list_cells.h"
 
 NATIVE_PRINT_WRITER
 
@@ -262,15 +263,13 @@ int rt_print_header_list(State *s, const PackedList *list) {
     return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
 }
 
-static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, Type item, RealText real) {
-    unsigned char buffer[PRINT_BYTES];
-    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
-    start_output(s);
-    bool ok = add_print_bytes(&output, "[", 1);
+static inline __attribute__((always_inline)) bool append_packed_cells(Writer *output, const unsigned char *cursor,
+                                                                        size_t count, Type item, RealText real) {
+    bool ok = add_print_bytes(output, "[", 1);
     for (size_t i = 0; ok && i < count; ++i) {
         uint64_t bits = scalar_cell_bits(cursor + i * element_bytes(item), item);
-        if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
-        if (item == BOOL) ok = add_print_bytes(&output, bits ? "true" : "false", bits ? 4 : 5);
+        if (i && !add_print_bytes(output, ", ", 2)) { ok = false; break; }
+        if (item == BOOL) ok = add_print_bytes(output, bits ? "true" : "false", bits ? 4 : 5);
         else {
             char text[48];
             size_t length;
@@ -279,8 +278,28 @@ static inline __attribute__((always_inline)) int print_packed(State *s, const un
                 bool sign = negative(item, bits);
                 length = decimal(text, sign ? -bits : bits, sign);
             }
-            ok = add_print_bytes(&output, text, length);
+            ok = add_print_bytes(output, text, length);
         }
+    }
+    return ok && add_print_bytes(output, "]", 1);
+}
+
+static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, Type item, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
+    start_output(s);
+    return print_result(s, append_packed_cells(&output, cursor, count, item, real) && flush(&output));
+}
+
+static inline __attribute__((always_inline)) int print_nested_cells(State *s, const PackedList *list, Type item, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
+    start_output(s);
+    bool ok = add_print_bytes(&output, "[", 1);
+    for (size_t i = 0; ok && i < list->length; ++i) {
+        if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
+        NestedCell cell = nested_cells(*list)[i];
+        ok = append_packed_cells(&output, cell.allocation ? cell.allocation->data : NULL, cell.length, item, real);
     }
     return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
 }
@@ -288,6 +307,9 @@ static inline __attribute__((always_inline)) int print_packed(State *s, const un
 #define PACKED_PRINTER(name, type, real) \
     int rt_print_packed_##name(State *s, const unsigned char *cursor, size_t count) { \
         return print_packed(s, cursor, count, type, real); \
+    } \
+    int rt_print_nested_##name(State *s, const PackedList *list) { \
+        return print_nested_cells(s, list, type, real); \
     }
 PACKED_PRINTER(bool, BOOL, NULL)
 PACKED_PRINTER(i8, I8, NULL)

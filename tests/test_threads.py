@@ -678,9 +678,11 @@ a=[1,2,3,4,5]
 x=thread.start(worker,a[:],1,4)
 y=thread.start(worker,a[:],0,0)
 a[2]=99
-print(join(y),join(x),a)
+xs=join(x)
+xs.append(99)
+print(join(y),xs,a)
 """
-        expected=b"[] [2, 3, 4] [1, 2, 99, 4, 5]\n"
+        expected=b"[] [2, 3, 4, 99] [1, 2, 99, 4, 5]\n"
         for text,suffix,native in (
             (source,b"",True),
             (source+"\nprint(worker([6,7,8],1,3))",b"[7, 8]\n",False),

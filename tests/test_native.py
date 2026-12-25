@@ -1754,6 +1754,47 @@ visit(3)
             self.assertNotIn(b"<rt_clone>",asm)
             self.assertNotIn(b"<rt_copy_packed>",asm)
 
+    def test_native_nested_scalar_list_independent_slice_and_print(self):
+        for mutate,expected in (
+            ("ys.reverse()",b"[[1, 2], [3, 4], [5, 6], [7, 8]] [[5, 6], [3, 4]]\n"),
+            ("xs.reverse()",b"[[7, 8], [5, 6], [3, 4], [1, 2]] [[3, 4], [5, 6]]\n")):
+            self.source(f"""
+xs=[[1,2],[3,4],[5,6],[7,8]]
+ys=xs[1:3]
+{mutate}
+print(xs,ys)
+""")
+            for target in ("v1","v3"):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+                self.assertEqual(self.command("run",*flags).stdout,expected)
+                report=self.command("lower",*flags).stdout
+                self.assertIn(b"independent native nested-list snapshot",report)
+                self.assertEqual(report,self.command("lower","--no-cache",*flags).stdout)
+                asm=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_snapshot_nested_list>",asm)
+                self.assertIn(b"<rt_print_nested_i32>",asm)
+                for generic in (b"<rt_view_words>",b"<rt_clone>",b"<rt_print_list>",b"<rt_drop>"):
+                    self.assertNotIn(generic,asm)
+        self.source("""
+xs=[[1,2],[3,4],[5,6]]
+ys=xs[1:]
+print(ys,xs)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[[3, 4], [5, 6]] [[1, 2], [3, 4], [5, 6]]\n")
+        self.assertNotIn(b"independent native nested-list snapshot",self.command("lower").stdout)
+        self.source("""
+noinline broken(int lo) {
+    xs=[[1],[2]]
+    ys=xs[lo:]
+    ys.reverse()
+    print(xs,ys)
+}
+broken(-1)
+""")
+        self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+        self.assertIn(b"independent native nested-list snapshot",self.command("lower").stdout)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

@@ -3563,6 +3563,18 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)visit(i)}
 print(total)
 """,f"{sum(len(str(i+9))+len(str(i))+len(str(i+1)) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-scalar-list-snapshot": Case("""
+noinline measure(int n) {
+    xs=[[n,n+1],[n+2,n+3],[n+4,n+5],[n+6,n+7]]
+    ys=xs[1:3]
+    ys.reverse()
+    return sum(ys[0])+sum(xs[1])
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i)}
+print(total)
+""",f"{2*loops*(loops+1)+14*loops}\n".encode(),f"{loops}\n".encode()),
         "native-nested-scalar-list-clone": Case("""
 noinline visit(int n) {
     mut xs=[[n,n+1],[n+2,n+3]]

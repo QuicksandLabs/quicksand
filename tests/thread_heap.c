@@ -1,4 +1,5 @@
 #include "pages.h"
+#include "local_snapshot.h"
 #include "swiss.h"
 #include "thread_span_layout.h"
 #include <assert.h>
@@ -207,6 +208,20 @@ static int take_span_worker(State *s, uint64_t *out, const uint64_t *args) {
     return OK;
 }
 
+#ifndef QS_ASAN
+static int take_subrange_worker(State *s, uint64_t *out, const uint64_t *args) {
+    PackedList *stage = (PackedList *)(uintptr_t)args[1];
+    PackedList owner = {0}, range = {0};
+    rt_move_unique_packed(&owner, stage);
+    Allocation *original = owner.allocation;
+    int64_t bounds[] = {1,3};
+    assert(!rt_take_unique_range(s, &range, &owner, bounds, LIST | U32));
+    assert(!owner.allocation && range.allocation == original && range.length == 2);
+    rt_move_unique_packed((PackedList *)(void *)out, &range);
+    return OK;
+}
+#endif
+
 static void taken_thread_span(void) {
     State root = {.limit = MAX_HEAP};
     uint32_t data[] = {10, 20, 30};
@@ -249,6 +264,26 @@ static void taken_thread_span(void) {
     assert(!rt_thread_start_taken_span_words(&root, &handle, args, entry, layout, NULL));
     assert(!rt_thread_join_typed_words(&root, NULL, &handle));
     assert(!root.heap && !root.thread_bytes);
+    // Join a nonzero-origin range of the very allocation moved out of
+    // the child. Its adopted payload must remain writable and growable,
+    // and the subsequent parent drop must reclaim it exactly once.
+    descriptor.entry = take_subrange_worker;
+    size_t stable_mapped = 0, stable_team = 0;
+    for (unsigned j = 0; j < 32; ++j) {
+        assert(!rt_thread_start_taken_span_words(&root, &handle, args, entry, layout, NULL));
+        assert(!rt_thread_join_typed_words(&root, &result, &handle));
+        assert(result.length == 2 && result.allocation && root.heap && !root.thread_bytes);
+        uint32_t cells[3] = {0};
+        memcpy(cells, result.allocation->data, 2 * sizeof(uint32_t));
+        assert(cells[0] == 20 && cells[1] == 30);
+        assert(!rt_push_unique_packed(&root, &result, 99, LIST | U32));
+        memcpy(cells, result.allocation->data, sizeof(cells));
+        assert(result.length == 3 && cells[0] == 20 && cells[1] == 30 && cells[2] == 99);
+        rt_drop_unique_packed(&result);
+        assert(!root.heap && !root.thread_bytes);
+        if (!j) { stable_mapped = root.mapped; stable_team = root.team_mapped; }
+        else assert(root.mapped == stable_mapped && root.team_mapped == stable_team);
+    }
 #endif
     shutdown_heap(&root);
     assert(!root.mapped && !root.team_mapped);

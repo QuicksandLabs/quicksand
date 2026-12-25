@@ -1,5 +1,6 @@
 #include "nested_list_api.h"
 #include "nested_list_cells.h"
+#include "slice_layout.h"
 
 void release_unique_nested_list(PackedList list) {
     for (size_t j = 0; j < list.length; ++j)
@@ -40,13 +41,14 @@ int rt_push_nested_list(State *s, PackedList *list, PackedList *source) {
     return OK;
 }
 
-int rt_clone_nested_list(State *s, PackedList *dst, const PackedList *src, Type type) {
+static inline __attribute__((always_inline)) int clone_nested_range(State *s, PackedList *dst,
+        const PackedList *src, size_t first, size_t count, Type child_type) {
     PackedList copy = {0};
-    if (rt_new_nested_list(s, &copy, (unsigned)src->length)) return ERROR;
-    for (size_t j = 0; j < src->length; ++j) {
-        NestedCell cell = nested_cells(*src)[j];
+    if (rt_new_nested_list(s, &copy, (unsigned)count)) return ERROR;
+    for (size_t j = 0; j < count; ++j) {
+        NestedCell cell = nested_cells(*src)[first + j];
         PackedList item = {cell.allocation, cell.length}, child = {0};
-        if (rt_clone_unique_packed(s, &child, &item, element(type))) {
+        if (rt_clone_unique_packed(s, &child, &item, child_type)) {
             release_unique_nested_list(copy);
             return ERROR;
         }
@@ -55,4 +57,15 @@ int rt_clone_nested_list(State *s, PackedList *dst, const PackedList *src, Type 
     release_unique_nested_list(*dst);
     *dst = copy;
     return OK;
+}
+
+int rt_clone_nested_list(State *s, PackedList *dst, const PackedList *src, Type type) {
+    return clone_nested_range(s, dst, src, 0, src->length, element(type));
+}
+
+int rt_snapshot_nested_list(State *s, PackedList *dst, const PackedList *src, const int64_t *bounds, unsigned flags) {
+    SliceWindow window;
+    Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &window);
+    if (reason != R_OK) return failure(s, reason);
+    return clone_nested_range(s, dst, src, window.first, window.length, element(instruction_type(flags)));
 }

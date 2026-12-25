@@ -2301,6 +2301,28 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             invoke_helper(e, op, op->op == COPY ? rt_move_nested_list : rt_drop_nested_list);
             return;
         }
+        if (op->op == VIEW) {
+            if (!native_nested_list_home(e->function->storage[op->a]) || e->temporary_stack ||
+                e->function->call_stack_bytes < 16) fatal("invalid native nested snapshot");
+            adjust_frame(e, 16, true);
+            e->temporary_stack = 16;
+            for (int j = 0; j < 2; ++j) {
+                load_scalar(e, AX, op->b + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
+            }
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            encode(e, 0x48, 0x89, 0xe1);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, rt_snapshot_nested_list);
+            adjust_frame(e, 16, false);
+            e->temporary_stack = 0;
+            check(e, op->target);
+            return;
+        }
         if (op->op == CLONE) {
             if (!native_nested_list_home(e->function->storage[op->a])) fatal("nested list clone lacks native source");
             if (op->reasons) location(e, op->token);
@@ -3809,6 +3831,22 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->a);
         invoke_helper(e, op, wide_string(element(instruction_type(op->imm))) ? rt_print_header_list16 : rt_print_header_list);
+        check(e, op->target);
+        return;
+    }
+    if (op->op == PRINT && native_nested_list_home(e->function->storage[op->a])) {
+        if (op->imm & END_PRINT) fatal("invalid native nested print");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->a);
+        static const size_t printers[] = {
+            rt_print_nested_bool, rt_print_nested_i8, rt_print_nested_u8, rt_print_nested_i16,
+            rt_print_nested_u16, rt_print_nested_i32, rt_print_nested_u32, rt_print_nested_i64,
+            rt_print_nested_u64, rt_print_nested_f32, rt_print_nested_f64
+        };
+        Type item = unqualified(element(element(instruction_type(op->imm)))) & ~WRAP;
+        if (item < BOOL || item > F64) fatal("invalid native nested print type");
+        invoke_helper(e, op, printers[item - BOOL]);
         check(e, op->target);
         return;
     }

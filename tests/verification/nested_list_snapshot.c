@@ -1,0 +1,113 @@
+#include "../../runtime/nested_list.c"
+#include <assert.h>
+
+enum { SOURCE, OLD, NEW, CELLS = 3 };
+static _Alignas(uintptr_t) unsigned char lists[3][sizeof(Allocation) + CELLS * sizeof(NestedCell)];
+static _Alignas(uintptr_t) unsigned char children[3][CELLS][sizeof(Allocation) + 8];
+static unsigned outer_drops[3], child_drops[3][CELLS], attempts, allocations;
+static unsigned first, count, fail;
+static Reason diagnostic;
+
+extern unsigned nondet_unsigned(void);
+static Allocation *outer(unsigned group) { return (Allocation *)(void *)lists[group]; }
+static Allocation *inner(unsigned group, unsigned j) { return (Allocation *)(void *)children[group][j]; }
+
+int rt_fail_code(State *s, Reason reason) {
+    (void)s;
+    diagnostic = reason;
+    assert(reason == E_MEMORY || reason == P_INDEX);
+    return reason == P_INDEX ? PANIC : ERROR;
+}
+
+Allocation *acquire_unique(State *s, size_t bytes) {
+    (void)s;
+    ++allocations;
+    assert(count && bytes == count * sizeof(NestedCell) && allocations == 1);
+    return fail == 0 ? NULL : outer(NEW);
+}
+
+int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
+    (void)s;
+    assert(type == (LIST | I32) && !dst->allocation && !dst->length);
+    unsigned j = attempts++;
+    assert(j < count && first + j < CELLS);
+    assert(src->allocation == inner(SOURCE, first + j) && src->length == first + j + 1);
+    if (fail == j + 1) return ERROR;
+    *dst = (PackedList){inner(NEW,j),src->length};
+    return OK;
+}
+
+void release_unique_packed(PackedList list) {
+    if (!list.allocation) return;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (list.allocation == outer(i)) {
+            assert(!outer_drops[i]);
+            ++outer_drops[i];
+            return;
+        }
+        for (unsigned j = 0; j < CELLS; ++j)
+            if (list.allocation == inner(i,j)) {
+                assert(!child_drops[i][j]);
+                ++child_drops[i][j];
+                return;
+            }
+    }
+    assert(false);
+}
+
+static unsigned reference_bound(int64_t x, bool relative) {
+    int64_t at = relative ? CELLS + x : x;
+    if (at <= 0) return 0;
+    return at >= CELLS ? CELLS : (unsigned)at;
+}
+
+int main(void) {
+    PackedList source = {outer(SOURCE), CELLS}, destination = {outer(OLD), 1};
+    for (unsigned j = 0; j < CELLS; ++j) {
+        nested_cells(source)[j] = (NestedCell){inner(SOURCE,j),j+1};
+        inner(SOURCE,j)->references = 41+j;
+    }
+    nested_cells(destination)[0] = (NestedCell){inner(OLD,0),1};
+    unsigned bits = nondet_unsigned();
+    unsigned flags = LIST_LEVEL | LIST | I32 |
+        ((bits & 1) ? RELATIVE : 0) | ((bits & 2) ? REL_END : 0) |
+        ((bits & 4) ? OMIT_START : 0) | ((bits & 8) ? OMIT_END : 0);
+    int64_t bounds[2] = {(int)(nondet_unsigned()%7)-2, (int)(nondet_unsigned()%7)-2};
+    fail = nondet_unsigned() % (CELLS+2);
+    bool bad = (bounds[0] < 0 && !(flags & RELATIVE)) || (bounds[1] < 0 && !(flags & REL_END));
+    first = flags & OMIT_START ? 0 : reference_bound(bounds[0], flags & RELATIVE);
+    unsigned end = flags & OMIT_END ? CELLS : reference_bound(bounds[1], flags & REL_END);
+    count = end > first ? end - first : 0;
+    bool fails = !bad && count && fail <= count;
+    int result = rt_snapshot_nested_list(NULL,&destination,&source,bounds,flags);
+    assert(source.allocation == outer(SOURCE) && source.length == CELLS && !outer_drops[SOURCE]);
+    for (unsigned j = 0; j < CELLS; ++j)
+        assert(nested_cells(source)[j].allocation == inner(SOURCE,j) &&
+               nested_cells(source)[j].length == j+1 && !child_drops[SOURCE][j] &&
+               inner(SOURCE,j)->references == 41+j);
+    if (bad || fails) {
+        assert(result == (bad ? PANIC : ERROR));
+        assert(destination.allocation == outer(OLD) && destination.length == 1);
+        assert(nested_cells(destination)[0].allocation == inner(OLD,0) && !outer_drops[OLD] && !child_drops[OLD][0]);
+        assert(allocations == !bad);
+        assert(outer_drops[NEW] == (fails && fail > 0));
+        for (unsigned j = 0; j < CELLS; ++j)
+            assert(child_drops[NEW][j] == (fails && fail > j+1));
+        if (bad) assert(diagnostic == P_INDEX);
+    } else {
+        assert(result == OK && destination.length == count);
+        assert(outer_drops[OLD] == 1 && child_drops[OLD][0] == 1);
+        if (!count) assert(!destination.allocation && !allocations && !attempts);
+        else {
+            assert(destination.allocation == outer(NEW) && allocations == 1 && attempts == count);
+            for (unsigned j = 0; j < count; ++j)
+                assert(nested_cells(destination)[j].allocation == inner(NEW,j) &&
+                       nested_cells(destination)[j].length == first+j+1 && !child_drops[NEW][j]);
+        }
+    }
+    rt_drop_nested_list(&source);
+    rt_drop_nested_list(&destination);
+    assert(outer_drops[SOURCE] == 1 && outer_drops[OLD] == 1);
+    for (unsigned j = 0; j < CELLS; ++j) assert(child_drops[SOURCE][j] == 1);
+    assert(!source.allocation && !destination.allocation);
+}
