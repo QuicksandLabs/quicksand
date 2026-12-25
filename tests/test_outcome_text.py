@@ -254,3 +254,63 @@ match again(n) {
         for before in (48, 60):
             self.source(program(before))
             self.outputs({1: "1\n", 7: "x7\n"})
+
+    def test_stored_text_must_be_whole(self):
+        source = """struct Gone { str name }
+int err(Gone | OutOfMemory) panic(OutOfBounds) check(str s, int n) {
+    if n > 3 { err(Gone(TEXT)) }
+    return n
+}
+n = read_int(stdin)
+print(match check("name" + str(n), n) { ok(v) => str(v) err(Gone g) => g.name err(e) => e })
+"""
+        self.reject(source.replace("TEXT", "s[1:]"), "use copy(view)")
+        self.source(source.replace("TEXT", "copy(s[1:])"))
+        self.outputs({1: "1\n", 7: "ame7\n"})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.identical_builds()
+
+    def test_panics_and_generic_payloads(self):
+        self.source("""struct Missing { str key; int at }
+struct Taken { int key; int at }
+struct Broken { str what }
+refuse(e, int n) {
+    if n > 3 { err(e) }
+    return n
+}
+int err(OutOfMemory) panic(Broken) check(int n) {
+    if n > 3 { panic(Broken("n=" + str(n))) }
+    return n
+}
+n = read_int(stdin)
+key = "k" + str(n)
+print(match refuse(Missing(key, n), n) { ok(v) => str(v) err(m) => m.key })
+print(match refuse(Taken(n, n), n) { ok(v) => v err(m) => m.key * 2 })
+print(match check(n) { ok(v) => str(v) panic(Broken b) => b.what err(e) => e })
+""")
+        self.outputs({1: "1\n1\n1\n", 7: "k7\n14\nn=7\n"})
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"\nrt_copy:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.identical_builds()
+
+    def test_text_join_single_consumer_keeps_coverage_at_source_site(self):
+        self.source("""struct Gone { str name }
+int err(Gone | OutOfMemory) check(int n) {
+    if n > 3 { err(Gone("x" + str(n))) }
+    return n
+}
+show(int n) {
+    print(match check(n) { ok(v) => str(v) err(Gone g) => g.name err(e) => e })
+}
+test "all" {
+    show(1)
+    show(7)
+}
+""")
+        self.assertEqual(self.command("test").stdout, b"1\nx7\nPASS all\n")
+        report = self.command("cover").stdout
+        self.assertEqual(report.count(b"main.q:7:10 show(int) check ok 2 exercised"), 2)
+        self.assertNotIn(b"main.q:7:10 show(int) check ok 1 exercised", report)

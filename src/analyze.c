@@ -22,6 +22,7 @@
 #include "trial.h"
 #include "coverage_requirements.h"
 #include "native_ops.h"
+#include "instruction_slots.h"
 #include "range.h"
 #include "usage.h"
 #include "notebook.h"
@@ -933,11 +934,95 @@ static void prepare_outcome_layout(Program *program, Instance *i) {
     }
 }
 
+/* A joined text value that is immediately consumed by a single read
+ * does not require a common owning representation. Split its native
+ * home at each incoming edge and sink the read after the arm's binding
+ * cleanup. Flow then schedules destruction separately on each edge.
+ * Never cross an executable operation or duplicate a shared result. */
+static bool join_slot_in(int slot, int first, int count) {
+    return first > 0 && slot >= first && slot - first < count;
+}
+
+static bool split_text_print_join(Program *program, Instance *i, Instruction *print, size_t *budget) {
+    int slot = print->a;
+    if (slot <= i->arguments || !string((Type)print->imm) || text_view_type((Type)print->imm) ||
+        (print->imm & END_PRINT) || print->b || print->c || print->dst ||
+        print->pins || print->resource || print->inactive || print->test_copy) return false;
+    Instruction *before = NULL, *join = NULL, *prior = NULL, *at = NULL;
+    for (Instruction *op = i->first; op && op != print; op = op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op->op == LABEL) { join = op; prior = before; }
+        else if (op->op != CONSTANT && op->op != TEXT && op->op != TEXT16) join = NULL;
+        else if (op->target || op->reasons || op->pins || op->resource || op->inactive) join = NULL;
+        before = op;
+    }
+    if (!join || !prior || !before || prior->op != JUMP || prior->target != join->target ||
+        loop_directive(join->target) || join->target->detached || join->target->resume) return false;
+    struct ArmRead { Instruction *store, *end; } arms[MAX_ARGS];
+    unsigned count = 0, incoming = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!*budget) return false;
+        --*budget;
+        if (op == print) { at = op; continue; }
+        if (op->op == JUMP && op->target == join->target) ++incoming;
+        else if (op->op != LABEL && op->target == join->target) return false;
+        if (op->op == LABEL || op->op == JUMP || op->op == IF_TAG || op->op == IF_REASON ||
+            op->op == PROPAGATE) continue;
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if (join_slot_in(slot, op->a, instruction_input_slots(op)) ||
+            join_slot_in(slot, op->b, bn) || join_slot_in(slot, op->c, cn)) return false;
+        if (!join_slot_in(slot, op->dst, instruction_output_slots(op))) continue;
+        if (at || count == MAX_ARGS || op->dst != slot || instruction_output_slots(op) != 1 ||
+            op->target || op->reasons || op->resource || op->pins || op->inactive ||
+            op->profile != print->profile ||
+            !((op->op == COPY && string((Type)op->imm)) || op->op == TEXT || op->op == TEXT16)) return false;
+        Instruction *end = op;
+        while (end->next && end->next->op == END_BINDING && !end->next->target &&
+               !end->next->reasons && !end->next->pins && !end->next->resource) end = end->next;
+        if (!end->next || end->next->op != JUMP || end->next->target != join->target ||
+            end->next->profile != print->profile) return false;
+        for (unsigned j = 0; j < count; ++j) if (arms[j].end == end) return false;
+        arms[count++] = (struct ArmRead){op, end};
+    }
+    if (count < 2 || count != incoming || !at || i->slots > MAX_SLOTS - (int)count + 1) return false;
+    // The original observed instruction is kept as the first edge read;
+    // duplicate counters in test mode refer to that same source probe.
+    before->next = print->next;
+    if (i->last == print) i->last = before;
+    Instruction original = *print;
+    for (unsigned j = 0; j < count; ++j) {
+        int local = j ? i->slots++ : slot;
+        Instruction *read = j ? allocate(sizeof(*read)) : print;
+        *read = original;
+        read->a = local;
+        if (j && program->testing) { read->test_copy = true; read->test_origin = print; }
+        arms[j].store->dst = local;
+        read->next = arms[j].end->next;
+        arms[j].end->next = read;
+    }
+    return true;
+}
+
+static void split_native_text_joins(Program *p, Instance *i) {
+    if (p->arch != ARCH_AMD64 || !p->has_native_managed_outcomes || i->resources ||
+        i->needs_cleanup || i->pointers || i->directives || i->pin_slots || i->has_handlers) return;
+    size_t budget = 5000000;
+    for (Instruction *op = i->first; op && budget;) {
+        Instruction *next = op->next;
+        if (op->op == PRINT) split_text_print_join(p, i, op, &budget);
+        op = next;
+    }
+}
+
 static void prepare_instance(Program *program, Instance *i) {
     if (!program->has_native_diagnostics) prepare_outcome_layout(program, i);
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);
+        split_native_text_joins(program, i);
         check_flow(i);
     }
     if (i->arrays) prepare_first_touch(i);
