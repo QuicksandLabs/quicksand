@@ -2571,6 +2571,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     }
+    if (op->op==GET && native_nested_header_home(e->function->storage[op->a])) {
+        Storage child=e->function->storage[op->dst];
+        if (!child.header_list_home || !child.header_list_alias || !child.header_list_static)
+            fatal("nested header child read lacks a closed static packet loan");
+        machine_op(e,op);
+        return;
+    }
     if (native_nested_header_home(e->function->storage[op->dst]) &&
         (op->op==NEW_LIST || op->op==APPEND || op->op==CLONE)) {
         Storage home=e->function->storage[op->dst];

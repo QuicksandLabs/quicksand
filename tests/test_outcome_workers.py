@@ -1191,6 +1191,36 @@ print(run(0))
 
 
 
+    def test_nested_immortal_header_packets_across_task_scopes(self):
+        self.source("""#from <sched> import Scheduler
+struct Bad { int length; str why }
+noinline int err(Bad) parse(str line) {
+    if line == "deny" { err(Bad(line.len(), "denied")) }
+    return line.len()
+}
+int err panic total(list(str) lines) {
+    int sum=0
+    for line in lines {
+        t=spawn parse(line)
+        match await t {
+            ok(n)=>sum+=n
+            err(Bad b)=>{ assert b.why=="denied";sum+=b.length }
+        }
+    }
+    return sum
+}
+void err panic cases() {
+    int sum=0
+    for lines in [["a","bb"],["deny","ccc"]] { sum+=total(lines) }
+    assert sum==10
+}
+test "real" (sched=Scheduler(threads=2)) { cases() }
+test "simulated" (sched=Sim(threads=2)) { cases() }
+""")
+        result=self.command("test","--no-cache")
+        self.assertIn(b"PASS real",result.stdout)
+        self.assertIn(b"PASS simulated",result.stdout)
+
     def test_real_and_simulated_tests_agree(self):
         self.source(self.worker + """int err panic pair(int a, int b) {
     x = spawn work(a)

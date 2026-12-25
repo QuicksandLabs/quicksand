@@ -346,11 +346,11 @@ race: build/team-race build/compiler-memory-race build/qs-race
 	QS=build/qs-race python3 -B -m unittest discover -s tests -p test_parallel_imports.py
 
 build/team-race: tests/race.c tests/thread_heap.c tests/parallel.c tests/tasks.c tests/outcome_tasks.c $(filter-out tests/%.c,$(RUNTIME_TEST)) $(RUNTIME_HEADERS) | build
-	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) -D_GNU_SOURCE -DQS_THREADS $(RACE) \
+	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) -D_GNU_SOURCE -DQS_THREADS -DQS_TEST_NATIVE_REASON_RELEASE $(RACE) \
 	    -no-pie -Iruntime $(filter %.c %.S,$^) -Wl,--wrap=linux_call -o $@
 
 build/team-test build/team-sanitize: CPPFLAGS += -DQS_THREADS -DQS_TEST_NATIVE_REASON_RELEASE
-build/team-test build/team-sanitize: tests/thread_heap.c tests/parallel.c tests/tasks.c
+build/team-test build/team-sanitize: tests/thread_heap.c tests/parallel.c tests/tasks.c tests/outcome_tasks.c
 
 build/runtime-test build/team-test: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) -Iruntime $(filter %.c %.S,$^) -o $@
