@@ -9494,12 +9494,13 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         }
         if ((op->op == NEW_LIST && dst && !op->c) || (op->native_fixed_owner && dst) ||
             (op->op == CLONE && (a || fn->storage[op->a].borrowed_list) && dst && !op->c) ||
+            (op->op == VIEW && op->slice_plan == SLICE_COPY && dst) ||
             (unique_list_result_edge(op) && dst)) {
             if (loans[op->dst].born) {
                 loans[op->dst].blocked = true;
                 continue;
             }
-            if (op->op == CLONE) packed_loan_use(loans, op->a, pc);
+            if (op->op == CLONE || op->op == VIEW) packed_loan_use(loans, op->a, pc);
             if (unique_list_result_edge(op))
                 for (int j = 0; j < instruction_input_slots(op); ++j) packed_loan_use(loans, op->a + j, pc);
             loans[op->dst] = (PackedLoan){.owner = op->dst, .born = pc,
@@ -13147,7 +13148,8 @@ typedef struct ParallelOutputView {
 /* Prove the derived range is formed once per use interval and is
  * consumed only as a read-only local snapshot. A mutable or escaping
  * range is not converted by this late parallel source proof. */
-static bool parallel_local_snapshot_reads(Instance *fn, TextOrigin *groups, Instruction *view) {
+static bool parallel_local_snapshot_reads(Instance *fn, TextOrigin *groups, Instruction *view,
+                                          bool *parallel_conflict) {
     int root = text_origin_root(groups, view->dst);
     for (int j = 1; j <= fn->arguments; ++j)
         if (text_origin_root(groups, j) == root) return false;
@@ -13172,6 +13174,20 @@ static bool parallel_local_snapshot_reads(Instance *fn, TextOrigin *groups, Inst
         else if (dst && a && cell_source_copy(op) && !op->target && !op->reasons && op->dst > fn->arguments)
             last = pc;
         else if (!dst && a && list_read_operation(op, op->a)) {
+            read = true;
+            last = pc;
+        } else if (!dst && a && (parallel_output_owner(op) || parallel_read_argument_edge(op)) &&
+                   op->callee->typed_arguments && op->callee->typed_list_arguments) {
+            int inputs = call_inputs(op), owner = parallel_output_owner(op);
+            if (op->a <= 0 || op->a >= fn->slots || inputs > fn->slots - op->a ||
+                (owner && text_origin_root(groups, owner) == root)) return false;
+            for (int j = 0; j < inputs; ++j)
+                if (text_origin_root(groups, op->a + j) == root &&
+                    (!typed_list_argument(op->callee, j) || typed_list_take_argument(op->callee, j) ||
+                     (owner && j == op->callee->arguments - 1))) return false;
+            if (parallel_conflict && owner &&
+                text_origin_root(groups, owner) == text_origin_root(groups, view->a))
+                *parallel_conflict = true;
             read = true;
             last = pc;
         } else if (!dst && a && direct_argument_edge(op) && op->callee->typed_arguments &&
@@ -13225,9 +13241,22 @@ static void propose_parallel_output_views(Instance *i, Program *p, ParallelOutpu
             view->slice_plan = SLICE_COPY;
             continue;
         }
-        if (!text_origin_marked(groups, view->a) || !parallel_local_snapshot_reads(i, groups, view)) continue;
+        bool parallel_conflict = false;
+        if (!text_origin_marked(groups, view->a) ||
+            !parallel_local_snapshot_reads(i, groups, view, &parallel_conflict)) continue;
         bool stack_source = false;
         if (snapshot_cfg_copy(i, groups, destination, source, view, NULL, &budget)) {
+            // A proven read of the snapshot in the very parallel call
+            // that writes its source requires independence at formation.
+            // Unlike a conservative CFG failure, this is an actual
+            // conflicting read/write, not a speculative allocation.
+            if (parallel_conflict) {
+                ParallelOutputView *plan = allocate(sizeof(*plan));
+                *plan = (ParallelOutputView){*plans, i, view, false, SLICE_COPY};
+                *plans = plan;
+                view->slice_plan = SLICE_COPY;
+                continue;
+            }
             // A unique inline scalar array's binding may end before
             // the read. Its physical payload still lives in the frame.
             // Ignore only the one exact logical drop, never a write or
@@ -13356,7 +13385,7 @@ static void propose_parallel_caller_views(Instance *from, Program *p, Instance *
             !scalar_list_type(instruction_type(view->imm)) || view->a <= from->arguments ||
             view->dst <= from->arguments || !needed[text_origin_root(origins, view->a)]) continue;
         int source = text_origin_root(groups, view->a), destination = text_origin_root(groups, view->dst);
-        if (source == destination || !parallel_local_snapshot_reads(from, groups, view) ||
+        if (source == destination || !parallel_local_snapshot_reads(from, groups, view, NULL) ||
             snapshot_cfg_copy(from, groups, destination, source, view, NULL, &budget)) continue;
         ParallelOutputView *plan = allocate(sizeof(*plan));
         *plan = (ParallelOutputView){*plans, from, view, false, SLICE_BORROW};

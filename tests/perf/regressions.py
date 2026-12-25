@@ -3268,6 +3268,12 @@ a=[i%17 for i in 1..{size}]
 b=scale(a,3)
 print(b[0],b[-1],b.sum(),a[0])
 """,f"3 {3*(size%17)} {3*((size//17)*136+sum(range(1,size%17+1)))} 1\n".encode()),
+        "native-parallel-independent-snapshot-capture": Case(f"""
+x=[i%17 for i in 0..{size+4095}]
+y=x[:]
+par for i in 0..{size+4095} {{x[i]+=y[i]}}
+print(x[1],y[1],x[-1],y[-1])
+""",f"2 1 {2*((size+4095)%17)} {(size+4095)%17}\n".encode()),
         "native-parallel-first-touch-fixed-output": Case(f"""
 int xs[{8192+min(size,65536)}]
 par for first_touch i in 0..{8191+min(size,65536)} {{if i%2==0 {{xs[i]=i%17}}}}

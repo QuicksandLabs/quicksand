@@ -229,9 +229,11 @@ print(work(-20,20,2),work(3,2,7),work(1,32,3),average(200))
 """
         expected=b"10 10 1594 10050.5\n"
         for text in (source,source+"""
-x=[0 for i in 0..8999]
-y=x[:]
-par for i in 0..8999 {x[i]=y[i]+i}
+noinline legacy_output(list(int) x) {
+    par for i in 0..8999 {x[i]=i}
+    return x
+}
+x=legacy_output([0 for i in 0..8999])
 print(x[8999],work(1,10,3))
 """,source):
             self.source(text)
@@ -377,8 +379,58 @@ print(x[1],y[1],x[-1],y[-1])
             self.assertEqual(self.command("run","--no-cache").stdout,b"2 1 12 6\n")
             self.assertEqual(self.command("run").stdout,b"2 1 12 6\n")
             report=self.command("lower").stdout
-            if explicit: self.assertIn(b"native disjoint output span",report)
+            self.assertIn(b"native disjoint output span",report)
+            if not explicit: self.assertIn(b"statically selected independent scalar snapshot",report)
             self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            listing=self.command("build","--asm","--no-cache").stdout
+            self.assertNotIn(b"<rt_thread_parallel>",listing)
+            self.assertNotIn(b"<rt_view_words>",listing)
+        self.source("""
+int x[9000]
+for i in 0..8999 {x[i]=i%17}
+y=x[:]
+par for i in 0..8999 {x[i]+=y[i]}
+print(x[1],y[1],x[-1],y[-1])
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"2 1 12 6\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"native disjoint output span",report)
+        self.assertIn(b"statically selected independent scalar snapshot",report)
+        self.source("""
+int x[4]=[1,2,3,4]
+y=x[:]
+par for i in 0..3 {x[i]+=y[i]}
+print(x,y)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[2, 4, 6, 8] [1, 2, 3, 4]\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"single chunk on caller, native disjoint output span",report)
+        self.assertIn(b"statically selected independent scalar snapshot",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_parallel_unique>",listing)
+        self.assertNotIn(b"<rt_view_words>",listing)
+
+    def test_parallel_snapshot_cross_chunk_permutation(self):
+        for n,shift in ((7,3),(9001,4096)):
+            initial=(f"int x[{n}]="+str(list(range(100,100+n))) if n<10 else
+                     f"int x[{n}]\nfor i in 0..{n-1} {{x[i]=i+100}}")
+            source=f"""
+{initial}
+y=x[:]
+par for i in 0..{n-1} {{x[i]=y[(i+{shift})%{n}]}}
+print(x,y)
+"""
+            expected=(str([100+(i+shift)%n for i in range(n)])+" "+str(list(range(100,100+n)))+"\n").encode()
+            for text in (source,source.replace("x[:]","copy(x)")):
+                self.source(text)
+                self.assertEqual(self.command("run","--no-cache").stdout,expected)
+                report=self.command("lower").stdout
+                if text==source:
+                    self.assertIn(b"native disjoint output span",report)
+                    self.assertIn(b"independent scalar snapshot",report)
+                    listing=self.command("build","--asm","--no-cache").stdout
+                    self.assertNotIn(b"<rt_view_words>",listing)
+                    self.assertNotIn(b"<rt_thread_parallel>",listing)
 
     def test_native_single_chunk_parallel_writable_snapshot(self):
         source="""
