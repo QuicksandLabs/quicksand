@@ -6225,3 +6225,108 @@ print(keep(1))
         self.assertNotIn(b"move dead scalar owner into independent range, no allocation",report)
         listing=self.command("build","--asm","--no-cache").stdout
         self.assertNotIn(b"<rt_array_unique_packed>",listing)
+
+    def test_explicit_copy_list_argument_moves_private_native_owner(self):
+        source = """
+noinline edit(copy list(int) xs,int n) {
+    xs[0]=n
+    xs.append(n+1)
+    return xs
+}
+mut a=[1,2,3]
+let b=edit(a,9)
+print(a,b)
+a[0]=99
+print(a,b)
+"""
+        expected=b"[1, 2, 3] [9, 2, 3, 10]\n[99, 2, 3] [9, 2, 3, 10]\n"
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            previous=None
+            for program,selected in ((source,True),(source.replace("copy list(int)","list(int)"),False),(source,True)):
+                self.source(program)
+                self.assertEqual(self.command("run",*flags).stdout,expected)
+                lower=self.command("lower",*flags).stdout
+                self.assertEqual(b"private native list argument transfer" in lower,selected)
+                listing=self.command("build","--asm","-j4",*flags).stdout
+                image=(self.work/"main").read_bytes()
+                self.command("build","--no-cache","-j1",*flags)
+                self.assertEqual((self.work/"main").read_bytes(),image)
+                if selected:
+                    self.assertIn(b"<rt_clone_unique_span>",listing)
+                    self.assertIn(b"<rt_move_unique_packed>",listing)
+                    for helper in (b"<rt_copy_packed>",b"<rt_set_packed>",b"<rt_push_packed>",b"<rt_enter>"):
+                        self.assertNotIn(helper,listing)
+                    if previous is not None:
+                        self.assertEqual(image,previous)
+                    previous=image
+
+    def test_native_copy_parameter_preserves_owner_on_entry_and_body_failures(self):
+        self.source("""
+noinline stack_fail(copy list(int) xs) stack(1) {
+    xs[0]=99
+    return xs[0]
+}
+noinline heap_fail(copy list(int) xs) heap(0) {
+    for i in 0..100 { xs.append(i) }
+    return xs.len()
+}
+noinline run_stack(int n) {
+    a=[n,n+1]
+    return stack_fail(a)
+}
+noinline run_heap(int n) {
+    a=[n,n+1]
+    return heap_fail(a)
+}
+noinline repeat() heap(128) {
+    for i in 1..1000 {
+        match run_stack(i) { ok(_)=>assert false panic(e)=>assert e=="StackOverflow" }
+        match run_heap(i) { ok(_)=>assert false err(e)=>assert e=="OutOfMemory" }
+    }
+    print("done")
+}
+repeat()
+""")
+        self.assertEqual(self.command("run").stdout,b"done\n")
+        lower=self.command("lower").stdout
+        for name in (b"stack_fail",b"heap_fail"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, private native list argument transfer",lower)
+        self.source("""
+noinline edit(copy list(int) xs) {
+    print("entered")
+    xs[0]=99
+    return xs[0]
+}
+noinline run() heap(16) {
+    a=[1,2]
+    return edit(a)
+}
+match run() { ok(v)=>print(v) err(e)=>print(e) }
+""")
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\n")
+        self.assertIn(b"private native list argument transfer",self.command("lower").stdout)
+
+    def test_native_copy_parameter_discard_and_closed_callers(self):
+        self.source("""
+noinline edit(copy list(int) xs) {
+    xs[0]=99
+    return xs
+}
+noinline run() heap(48) {
+    a=[1,2]
+    for i in 1..1000 { edit(a) }
+    print(a)
+}
+run()
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 2]\n")
+        self.assertIn(b"private native list argument transfer",self.command("lower").stdout)
+        self.source("""
+noinline edit(copy list(int) xs) { xs[0]=99; return xs }
+noinline forward(list(int) xs) { return edit(xs) }
+a=[1,2]
+print(edit(a),forward(a),a)
+""")
+        self.assertEqual(self.command("run").stdout,b"[99, 2] [99, 2] [1, 2]\n")
+        self.assertNotIn(b"private native list argument transfer",self.command("lower").stdout)

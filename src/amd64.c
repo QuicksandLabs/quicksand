@@ -909,7 +909,12 @@ static void runtime_scalar_context(Encoder *e, Instruction *op, int dx, int cx) 
 // A one-word packet is a scalar, a whole-text header address, or a
 // fixed typed array pointer. Compute pointer words before assigning context.
 static void typed_single_word(Encoder *e, Instance *callee, int index, int slot) {
-    if (typed_list_argument(callee, index)) {
+    if (typed_list_take_argument(callee, index)) {
+        Storage home = e->function->storage[slot];
+        if (!home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home)
+            fatal("private list argument escaped its native owner home");
+        address(e, AX, slot);
+    } else if (typed_list_argument(callee, index)) {
         if (!typed_fixed_argument(callee, index)) fatal("multiword borrowed list argument");
         borrowed_span_pointer(e, slot);
     } else if (typed_table_argument(callee, index)) {
@@ -937,7 +942,7 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
 static bool typed_register_packet(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
     unsigned words = callee->typed_register_arguments;
-    if (!words || typed_result_packet(callee)) return false;
+    if (!words || typed_result_packet(callee) || callee->typed_list_take_arguments) return false;
     if (op->pins || op->dispatch || op->tail) fatal("invalid typed register packet");
     int slot = op->a;
     if (callee->arguments == 1) {
@@ -2612,14 +2617,24 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == CLONE && (e->function->storage[op->dst].list_home || e->function->storage[op->dst].slice_home)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
-        if (destination.list_home != source.list_home || destination.slice_home != source.slice_home)
+        bool span = source.borrowed_list || source.fixed_array;
+        if (span ? (!destination.unique_owner || !destination.list_home || destination.borrowed_list) :
+            (destination.list_home != source.list_home || destination.slice_home != source.slice_home))
             fatal("invalid compact collection clone");
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
-        address(e, DX, op->a);
-        load_constant(e, CX, (unsigned)op->imm);
-        invoke_helper(e, op, destination.slice_home ? rt_clone_slice : destination.unique_owner ? rt_clone_unique_packed : rt_clone_packed);
+        if (span) {
+            borrowed_span_words(e, op->a, element_bytes(element((Type)op->imm)));
+            move_scalar(e, CX, DX, false);
+            move_scalar(e, DX, AX, false);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, rt_clone_unique_span);
+        } else {
+            address(e, DX, op->a);
+            load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, destination.slice_home ? rt_clone_slice : destination.unique_owner ? rt_clone_unique_packed : rt_clone_packed);
+        }
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -4586,7 +4601,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 for (int j = 0; j < op->callee->arguments; ++j) {
                     int slot = op->a + j;
                     unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(op->callee), (size_t)j);
-                    if (typed_list_argument(op->callee, j)) {
+                    if (typed_list_argument(op->callee, j) && !typed_list_take_argument(op->callee, j)) {
                         bool fixed = typed_fixed_argument(op->callee, j);
                         if (fixed) borrowed_span_pointer(e, slot);
                         else borrowed_span_words(e, slot, typed_list_width(op->callee, j));
@@ -5179,6 +5194,23 @@ static void function(Encoder *e, Instance *i) {
             if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(i, j - 1)) continue;
             unsigned base = e->frame_mode == TYPED_BORROWED_SPILLS ? BX : SI;
             unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(i), (size_t)j - 1);
+            if (typed_list_take_argument(i, j - 1)) {
+                if (!slot.list_home || !slot.unique_owner || slot.borrowed_list || slot.slice_home)
+                    fatal("taken list parameter escaped its native owner home");
+                // Frame entry succeeded. Take the independent caller
+                // temporary, leaving its scheduled cleanup an empty home.
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, base, AX, offset);
+                encode(e, 0x48, 0x8b, 0x10);
+                encode(e, 0x48, 0x8b, 0x48, 8);
+                frame_access(e, 0x89, DX, displacement(e, j));
+                frame_access(e, 0x89, CX, displacement(e, j) + sizeof(uint64_t));
+                encode(e, 0x31, 0xd2);
+                encode(e, 0x48, 0x89, 0x10);
+                encode(e, 0x48, 0x89, 0x50, 8);
+                if (slot.length_reg) move_scalar(e, slot.length_reg, CX, false);
+                continue;
+            }
             if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1)) {
                 encode(e, 0x48, 0x8b);
                 address_bytes(e, base, AX, offset);

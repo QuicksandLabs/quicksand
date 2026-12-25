@@ -86,6 +86,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->typed_register_arguments = 0;
     instance->typed_table_result = TABLE_RESULT_NONE;
     instance->typed_text_arguments = instance->typed_list_arguments = instance->typed_text_spans = instance->typed_fixed_arguments = instance->typed_table_arguments = 0;
+    instance->typed_list_take_arguments = 0;
     instance->typed_text_result = TEXT_HOME_VALUE;
     instance->escapes = NULL;
     instance->uses = NULL;
@@ -934,6 +935,7 @@ void analyze(Program *program) {
             if (native_unique_text_result_candidates(program)) select_native_unique_text_results(program);
             if (native_unique_list_result_candidates(program)) select_native_unique_list_results(program);
         }
+        select_native_list_take_calls(program);
         if (owned_tasks) select_native_owned_worker_packets(program);
         if (program->has_native_task_outcomes) {
             for (Instance *i = program->instances; i; i = i->next)

@@ -54,6 +54,22 @@ result=choose(a,b,flag)
 print(result.len())
 """
     return {
+        "native-explicit-copy-parameter": Case("""
+noinline edit(copy list(int) xs,int n) {
+    xs[0]=n
+    xs.append(n+1)
+    return xs
+}
+noinline iteration(int i) {
+    a=[i,i+1,i+2]
+    b=edit(a,i+3)
+    return b[0]+b[-1]+b.len()+a[0]
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=iteration(i) }
+print(total)
+""", f"{3*loops*(loops+1)//2+11*loops}\n".encode(), f"{loops}\n".encode()),
         "native-fixed-heap-returned-range": Case("""
 noinline make(int n) heap(32, static) {
     int xs[4]=[n,n+1,n+2,n+3]

@@ -2893,6 +2893,19 @@ static void unique_scalar_lists(State *s) {
     BorrowedSpan view = {0};
     assert(!rt_view_borrowed_words(s, &view, source->data, list.length, bounds, type));
     assert(view.data == source->data + 4 && view.length == 3 && source->references == references);
+    PackedList copied_view = {0};
+    assert(!rt_clone_unique_span(s, &copied_view, view.data, view.length, type));
+    assert(copied_view.length == view.length && copied_view.allocation != source &&
+           source->references == references && !memcmp(packed_data(&copied_view), view.data, view.length * 4));
+    Allocation *copied_owner = copied_view.allocation;
+    size_t copied_heap = s->heap;
+    *heap_limit(s) = copied_heap;
+    assert(rt_clone_unique_span(s, &copied_view, view.data, view.length, type) == ERROR);
+    assert(s->problem == E_MEMORY && copied_view.allocation == copied_owner &&
+           copied_view.length == view.length && s->heap == copied_heap && source->references == references);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    rt_drop_unique_packed(&copied_view);
     uint64_t snapshot = scalar_cell_bits(slice.allocation->data, I32);
     store_scalar_cell(source->data + 4, 99, I32);
     assert(scalar_cell_bits(slice.allocation->data, I32) == snapshot);

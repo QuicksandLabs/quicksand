@@ -803,6 +803,7 @@ struct Instance {
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
+    uint64_t typed_list_take_arguments; /* static transfer of a private native list home */
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     uint64_t immortal_text_arguments; /* compile-time immortal whole-text argument origins */
     bool thread_word_packet;
@@ -876,12 +877,16 @@ static inline bool typed_result_packet(const Instance *i) {
 }
 
 static inline uint64_t typed_pair_arguments(Instance *i) {
-    return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments, i->typed_text_spans);
+    return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments | i->typed_list_take_arguments, i->typed_text_spans);
 }
 
 static inline bool typed_list_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 &&
            (i->typed_list_arguments & (UINT64_C(1) << index));
+}
+
+static inline bool typed_list_take_argument(Instance *i, int index) {
+    return typed_list_argument(i, index) && (i->typed_list_take_arguments & (UINT64_C(1) << index));
 }
 
 static inline bool table_result_matches(const Instance *i, Storage slot) {
@@ -1195,6 +1200,7 @@ void select_typed_arguments(Program *program);
 bool projected_cell_candidates(Program *program);
 bool native_table_call_candidates(Program *program);
 void select_native_table_calls(Program *program);
+void select_native_list_take_calls(Program *program);
 bool native_unique_text_result_candidates(Program *program);
 void select_native_unique_text_results(Program *program);
 bool native_owned_worker_candidates(Program *program);

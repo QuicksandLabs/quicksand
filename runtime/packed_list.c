@@ -135,14 +135,23 @@ int rt_array_unique_packed(State *s, PackedList *dst, const uint64_t *values, ui
     return OK;
 }
 
-int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
-    size_t length = src->length, width = element_bytes(element(type));
+static inline __attribute__((always_inline)) int clone_unique_scalar_span(
+        State *s, PackedList *dst, const unsigned char *data, size_t length, Type type) {
+    size_t width = element_bytes(element(type));
     Allocation *owner = length ? acquire_unique(s, length * width) : NULL;
     if (length && !owner) return failure(s, E_MEMORY);
-    if (length) move_bytes(owner->data, packed_data(src), length * width);
+    if (length) move_bytes(owner->data, data, length * width);
     release_unique_packed(*dst);
     *dst = (PackedList){owner, length};
     return OK;
+}
+
+int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
+    return clone_unique_scalar_span(s, dst, packed_data(src), src->length, type);
+}
+
+int rt_clone_unique_span(State *s, PackedList *dst, const unsigned char *data, size_t length, Type type) {
+    return clone_unique_scalar_span(s, dst, data, length, type);
 }
 
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info) {

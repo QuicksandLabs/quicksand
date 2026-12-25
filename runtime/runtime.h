@@ -907,6 +907,7 @@ int rt_new_unique_order(State *, PackedList *, const PackedList *, unsigned);
 int rt_sort_unique_rows(State *, PackedList *, PackedList *, const RowLayout *);
 int rt_reverse_unique_rows(State *, PackedList *, const RowLayout *);
 int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type);
+int rt_clone_unique_span(State *s, PackedList *dst, const unsigned char *data, size_t length, Type type);
 int rt_snapshot_unique_span(State *, PackedList *, const unsigned char *, size_t, const int64_t *, unsigned);
 int rt_push_unique_packed(State *s, PackedList *list, uint64_t bits, Type type);
 int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type);
