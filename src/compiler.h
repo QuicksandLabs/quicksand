@@ -402,7 +402,7 @@ static inline bool loop_directive(const Label *label) {
 
 enum { TAIL_NONE, TAIL_LOOP, TAIL_CALL, TAIL_RESULT };
 enum { SLICE_LEGACY, SLICE_BORROW, SLICE_COPY };
-enum { NESTED_EXTENSION_NONE, NESTED_EXTENSION_SELF, NESTED_EXTENSION_DISJOINT };
+enum { NESTED_EXTENSION_NONE, NESTED_EXTENSION_CELL };
 
 struct OutcomeUse {
     Instruction *op;
@@ -453,7 +453,7 @@ struct Instruction {
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
     uint8_t form, cell_type, slice_plan, row_slice_plan;
     uint8_t proven_sum_count; // exact small scalar span count plus one; zero means unknown
-    uint8_t nested_extension_plan; // compile-time relation between checked child indices
+    uint8_t nested_extension_plan; // compile-time short-lived child-cell loan
     uint16_t parallel_owner_slot; // source owner of a proved single-chunk writable borrow
     bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed, native_thread_whole_span;
     union {

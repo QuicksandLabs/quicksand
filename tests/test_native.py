@@ -1872,7 +1872,7 @@ extend_at(1)
             self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
             self.assertEqual(self.command("run",*flags).stdout,expected)
             asm=self.command("build","--asm","--no-cache",*flags).stdout
-            self.assertIn(b"<rt_extend_nested_scalar_self>",asm)
+            self.assertIn(b"<rt_extend_nested_scalar_cell>",asm)
             self.assertNotIn(b"<rt_list_path>",asm)
             self.assertNotIn(b"<rt_extend>",asm)
         self.source("""
@@ -1886,8 +1886,29 @@ extend_other(1,1)
 """)
         self.assertEqual(self.command("run").stdout,b"[[1, 2, 3, 4], [3, 4]]\n[[1, 2], [3, 4, 3, 4]]\n")
         asm=self.command("build","--asm").stdout
-        self.assertNotIn(b"<rt_extend_nested_scalar_self>",asm)
-        self.assertNotIn(b"<rt_extend_nested_scalar_span>",asm)
+        self.assertIn(b"<rt_extend_nested_scalar_cell>",asm)
+        self.assertNotIn(b"<rt_list_path>",asm)
+        self.assertNotIn(b"<rt_extend>",asm)
+
+        self.source("""
+noinline mixed(int i) {
+    xs=[[1,2],[3,4]]
+    xs[i].extend(xs[-1])
+    xs[-1].extend(xs[i])
+    print(xs)
+}
+mixed(0)
+mixed(1)
+""")
+        expected=(b"[[1, 2, 3, 4], [3, 4, 1, 2, 3, 4]]\n"
+                  b"[[1, 2], [3, 4, 3, 4, 3, 4, 3, 4]]\n")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_extend_nested_scalar_cell>",asm)
+            self.assertNotIn(b"<rt_list_path>",asm)
 
     def test_native_nested_scalar_disjoint_extension(self):
         for ty, values, expected in (
@@ -1911,7 +1932,7 @@ print(xs)
                 self.assertEqual(self.command("run","--no-cache",*flags).stdout,(expected+"\n").encode())
                 self.assertEqual(self.command("run",*flags).stdout,(expected+"\n").encode())
                 asm=self.command("build","--asm","--no-cache",*flags).stdout
-                self.assertIn(b"<rt_extend_nested_scalar_span>",asm)
+                self.assertIn(b"<rt_extend_nested_scalar_cell>",asm)
                 self.assertNotIn(b"<rt_list_path>",asm)
                 self.assertNotIn(b"<rt_extend>",asm)
         self.source("""
@@ -1921,11 +1942,43 @@ xs[0].extend(xs[1])
 print(xs)
 """)
         self.assertEqual(self.command("run").stdout,b"[[3, 4], [3, 4]]\n")
-        self.assertIn(b"<rt_extend_nested_scalar_span>",self.command("build","--asm").stdout)
+        self.assertIn(b"<rt_extend_nested_scalar_cell>",self.command("build","--asm").stdout)
         for expr in ("xs[2].extend(xs[0])", "xs[0].extend(xs[2])", "xs[-3].extend(xs[-1])"):
             self.source("xs=[[1,2],[3,4]]\n"+expr+"\nprint(xs)\n")
             self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
             self.assertNotIn(b"<rt_list_path>",self.command("build","--asm").stdout)
+
+    def test_native_nested_scalar_extension_between_closed_owners(self):
+        source="""
+noinline extend_between(int i,int j) {
+    xs=[[1,2],[3,4]]
+    ys=[[5,6],[7,8]]
+    zs=[[9],[10]]
+    xs[i].extend(ys[j])
+    zs[1].extend(xs[i])
+    print(xs,ys,zs)
+}
+extend_between(0,1)
+extend_between(1,0)
+"""
+        expected=(b"[[1, 2, 7, 8], [3, 4]] [[5, 6], [7, 8]] [[9], [10, 1, 2, 7, 8]]\n"
+                  b"[[1, 2], [3, 4, 5, 6]] [[5, 6], [7, 8]] [[9], [10, 3, 4, 5, 6]]\n")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.source(source)
+            self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_extend_nested_scalar_cell>",asm)
+            self.assertNotIn(b"<rt_list_path>",asm)
+        # If one home escapes to an unplanned ABI, both extensions in
+        # the dependent layout component must stay on the old path.
+        self.source("noinline opaque(list(list(int)) xs) { print(xs) }\n"+
+                    source.replace("xs[i].extend(ys[j])","opaque(ys); xs[i].extend(ys[j])"))
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_extend_nested_scalar_cell>",asm)
+        self.assertEqual(self.command("run").stdout,b"[[5, 6], [7, 8]]\n"+expected.splitlines(keepends=True)[0]+
+                         b"[[5, 6], [7, 8]]\n"+expected.splitlines(keepends=True)[1])
 
     def test_native_nested_child_independent_snapshot(self):
         self.source("""
@@ -1945,7 +1998,7 @@ print(a, b, c)
             cold=self.command("lower","--no-cache",*flags).stdout
             self.assertEqual(cold,self.command("lower",*flags).stdout)
             asm=self.command("build","--asm","--no-cache",*flags).stdout
-            for native in (b"<rt_snapshot_nested_list>",b"<rt_snapshot_unique_span>",b"<rt_extend_nested_scalar_self>",
+            for native in (b"<rt_snapshot_nested_list>",b"<rt_snapshot_unique_span>",b"<rt_extend_nested_scalar_cell>",
                            b"<rt_set_nested_scalar>",b"<rt_print_nested_i32>"):
                 self.assertIn(native,asm)
             for generic in (b"<rt_view_words>",b"<rt_list_path>",b"<rt_drop>",b"<rt_clone>",b"<rt_print_list>"):

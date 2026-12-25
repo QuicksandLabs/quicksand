@@ -2360,22 +2360,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         if (nested_scalar_path(op)) {
             if (op->op == EXTEND) {
-                if (!e->function->storage[op->a].borrowed_list || !op->nested_extension_plan)
-                    fatal("native nested extension lacks a proven source loan");
+                if (!e->function->storage[op->a].borrowed_list ||
+                    op->nested_extension_plan != NESTED_EXTENSION_CELL)
+                    fatal("native nested extension lacks a proven child cell loan");
                 location(e, op->token);
                 runtime_scalar_context(e, op, op->c, 0);
                 address(e, SI, op->dst);
-                if (op->nested_extension_plan == NESTED_EXTENSION_SELF) {
-                    load_constant(e, CX, op->imm);
-                    invoke_helper(e, op, rt_extend_nested_scalar_self);
-                } else {
-                    move_scalar(e, 8, DX, false);
-                    borrowed_span_words(e, op->a, element_bytes(element(instruction_type(op->imm))));
-                    move_scalar(e, CX, DX, false);
-                    move_scalar(e, DX, AX, false);
-                    load_constant(e, 9, op->imm);
-                    invoke_helper(e, op, rt_extend_nested_scalar_span);
-                }
+                frame_access(e, 0x8b, CX, displacement(e, op->a));
+                load_constant(e, 8, op->imm);
+                invoke_helper(e, op, rt_extend_nested_scalar_cell);
                 if (op->reasons) check(e, op->target);
                 return;
             }

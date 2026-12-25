@@ -59,28 +59,25 @@ int rt_push_nested_scalar(State *s, PackedList *list, const uint64_t *args, uint
     return OK;
 }
 
-/* Self-extension is selected by the compiler from equal index origins.
- * The source and destination are the same local owner so a relocating
- * reserve updates both before the appended copy reads the old prefix. */
-int rt_extend_nested_scalar_self(State *s, PackedList *list, uint64_t index, uint64_t flags) {
+/* Both child cells belong to statically unique, stationary outer
+ * allocations (possibly the same one). The source cell address is
+ * stable even if the destination child grows. Publish the new child handle before reading
+ * the source: when both indices refer to the same cell, this reads the
+ * relocated prefix. No alias comparison or ownership metadata is needed. */
+int rt_extend_nested_scalar_cell(State *s, PackedList *list, uint64_t index,
+                                 const void *source_cell, uint64_t flags) {
     NestedCell *cell = nested_scalar_child(list, index, flags);
     if (!cell) return failure(s, P_INDEX);
+    const NestedCell *source = source_cell;
+    size_t count = source->length;
+    if (!count) return OK;
+    size_t width = element_bytes(element(instruction_type(flags)));
     PackedList child = {cell->allocation, cell->length};
-    if (rt_extend_unique_packed_list(s, &child, &child, instruction_type(flags))) return ERROR;
+    if (reserve_unique_packed(s, &child, count, width)) return ERROR;
     *cell = (NestedCell){child.allocation, child.length};
-    return OK;
-}
-
-/* The caller has proved the source span is a different child. Growth
- * may relocate the selected destination but cannot invalidate the
- * source. Commit the destination home only after successful reserve. */
-int rt_extend_nested_scalar_span(State *s, PackedList *list, const unsigned char *data,
-                                 size_t count, uint64_t index, uint64_t flags) {
-    NestedCell *cell = nested_scalar_child(list, index, flags);
-    if (!cell) return failure(s, P_INDEX);
-    PackedList child = {cell->allocation, cell->length};
-    if (rt_extend_unique_packed_span(s, &child, data, count, instruction_type(flags))) return ERROR;
-    *cell = (NestedCell){child.allocation, child.length};
+    move_bytes(cell->allocation->data + cell->length * width,
+               source->allocation->data, count * width);
+    cell->length += count;
     return OK;
 }
 

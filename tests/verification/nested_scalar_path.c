@@ -35,26 +35,16 @@ int rt_push_unique_packed(State *s, PackedList *list, uint64_t bits, Type type) 
     return OK;
 }
 
-/* The separately verified extension receives the very same owner
- * address for both source and destination, even when it relocates. */
-int rt_extend_unique_packed_list(State *s, PackedList *home, const PackedList *source, Type type) {
-    assert(++calls == 1 && home == source && home->allocation == child(selected));
-    assert(home->length == 2 && type == (LIST | U32));
-    if (refuse) return failure(s, E_MEMORY);
-    home->allocation = (Allocation *)(void *)grown_mem;
-    home->length = 4;
-    return OK;
-}
-
-/* A distinct child span stays live after a relocating reserve; only the
- * destination handle can change, and failure leaves both unchanged. */
-int rt_extend_unique_packed_span(State *s, PackedList *home, const unsigned char *data,
-                                 size_t count, Type type) {
+/* Model the separately checked reserve contract, but execute the actual
+ * extension, including the source read after relocating the destination.
+ * The source cell may be the destination cell or a different one. */
+int reserve_unique_packed(State *s, PackedList *home, size_t extra, size_t width) {
     assert(++calls == 1 && home->allocation == child(selected));
-    assert(home->length == 2 && data == child(1-selected)->data && count == 2 && type == (LIST | U32));
+    assert(home->length == 2 && extra == 2 && width == sizeof(uint32_t));
     if (refuse) return failure(s, E_MEMORY);
-    home->allocation = (Allocation *)(void *)grown_mem;
-    home->length = 4;
+    Allocation *grown = (Allocation *)(void *)grown_mem;
+    move_bytes(grown->data, home->allocation->data, home->length * width);
+    home->allocation = grown;
     return OK;
 }
 
@@ -82,10 +72,9 @@ int main(void) {
     refuse = nondet_unsigned() % 2;
     int result;
 #if NESTED_PATH_PUSH
-#if NESTED_PATH_PUSH == 2
-    result = rt_extend_nested_scalar_self(NULL,&list,args[0],flags);
-#elif NESTED_PATH_PUSH == 3
-    result = rt_extend_nested_scalar_span(NULL,&list,child(1-selected)->data,2,args[0],flags);
+#if NESTED_PATH_PUSH >= 2
+    unsigned source = NESTED_PATH_PUSH == 2 ? selected : 1-selected;
+    result = rt_extend_nested_scalar_cell(NULL,&list,args[0],nested_cells(list)+source,flags);
 #else
     result = rt_push_nested_scalar(NULL,&list,args,flags);
 #endif
@@ -107,6 +96,12 @@ int main(void) {
         assert(nested_cells(list)[k].allocation == (moved ? (Allocation *)(void *)grown_mem : child(k)));
         assert(nested_cells(list)[k].length == (moved ? (NESTED_PATH_PUSH >= 2 ? 4 : 3) : 2));
         assert(child(k)->references == 17+k);
+#if NESTED_PATH_PUSH >= 2
+        if (moved) for (unsigned j = 0; j < 2; ++j) {
+            assert(scalar_cell_bits(nested_cells(list)[k].allocation->data+j*sizeof(uint32_t),U32) == 10*k+j);
+            assert(scalar_cell_bits(nested_cells(list)[k].allocation->data+(j+2)*sizeof(uint32_t),U32) == 10*source+j);
+        }
+#endif
         for (unsigned j = 0; j < 2; ++j) {
             bool set = !NESTED_PATH_PUSH && changed && k == selected && j == inner;
             assert(scalar_cell_bits(child(k)->data+j*sizeof(uint32_t), U32) == (set ? args[1] : 10*k+j));

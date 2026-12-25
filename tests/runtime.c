@@ -2876,13 +2876,13 @@ static void native_nested_scalar_paths(State *s) {
     assert(child.length == capacity);
     used = s->heap;
     *heap_limit(s) = used;
-    assert(rt_extend_nested_scalar_self(s, &outer, (uint64_t)-1, type | (1ull << 40)) == ERROR);
+    assert(rt_extend_nested_scalar_cell(s, &outer, (uint64_t)-1, outer.allocation->data + sizeof(child), type | (1ull << 40)) == ERROR);
     PackedList unchanged;
     memcpy(&unchanged, outer.allocation->data + sizeof(child), sizeof(child));
     assert(unchanged.allocation == child.allocation && unchanged.length == child.length && s->heap == used);
     rt_catch(s, NULL);
     *heap_limit(s) = prior;
-    assert(!rt_extend_nested_scalar_self(s, &outer, (uint64_t)-1, type | (1ull << 40)));
+    assert(!rt_extend_nested_scalar_cell(s, &outer, (uint64_t)-1, outer.allocation->data + sizeof(child), type | (1ull << 40)));
     memcpy(&child, outer.allocation->data + sizeof(child), sizeof(child));
     assert(child.length == 2 * capacity);
     assert(!memcmp(child.allocation->data, child.allocation->data + capacity*sizeof(uint64_t),
@@ -2898,21 +2898,20 @@ static void native_nested_scalar_paths(State *s) {
     assert(child.length == capacity && nested_test_word(after) == 77);
     used = s->heap;
     *heap_limit(s) = used;
-    assert(rt_extend_nested_scalar_span(s, &outer, after.allocation->data, after.length,
-                                        (uint64_t)-1, type | (1ull << 40)) == ERROR);
+    assert(rt_extend_nested_scalar_cell(s, &outer, (uint64_t)-1, outer.allocation->data, type | (1ull << 40)) == ERROR);
     memcpy(&unchanged, outer.allocation->data + sizeof(child), sizeof(child));
     assert(unchanged.allocation == child.allocation && unchanged.length == child.length &&
            s->heap == used && nested_test_word(after) == 77);
     rt_catch(s, NULL);
     *heap_limit(s) = prior;
-    assert(!rt_extend_nested_scalar_span(s, &outer, after.allocation->data, after.length,
-                                         (uint64_t)-1, type | (1ull << 40)));
+    assert(!rt_extend_nested_scalar_cell(s, &outer, (uint64_t)-1, outer.allocation->data, type | (1ull << 40)));
     memcpy(&child, outer.allocation->data + sizeof(child), sizeof(child));
     memcpy(&last, child.allocation->data + capacity*sizeof(last), sizeof(last));
     assert(child.length == capacity+1 && last == 77 && nested_test_word(after) == 77);
-    assert(!rt_extend_nested_scalar_span(s, &outer, NULL, 0, (uint64_t)-1, type | (1ull << 40)));
-    assert(rt_extend_nested_scalar_span(s, &outer, after.allocation->data, after.length,
-                                        2, type) == PANIC);
+    PackedList empty = {0};
+    assert(!rt_push_nested_list(s, &outer, &empty));
+    assert(!rt_extend_nested_scalar_cell(s, &outer, 1, outer.allocation->data + 2*sizeof(child), type));
+    assert(rt_extend_nested_scalar_cell(s, &outer, 3, outer.allocation->data, type) == PANIC);
     rt_catch(s, NULL);
     rt_drop_nested_list(&outer);
     assert(s->heap == baseline);

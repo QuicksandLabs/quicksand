@@ -14,8 +14,7 @@ int rt_borrow_nested_span(State *, BorrowedSpan *, const BorrowedSpan *, const i
 int rt_set_nested_scalar(State *, PackedList *, const uint64_t *, uint64_t);
 int rt_stream_nested_scalar(State *, PackedList *, const uint64_t *, uint64_t);
 int rt_push_nested_scalar(State *, PackedList *, const uint64_t *, uint64_t);
-int rt_extend_nested_scalar_self(State *, PackedList *, uint64_t, uint64_t);
-int rt_extend_nested_scalar_span(State *, PackedList *, const unsigned char *, size_t, uint64_t, uint64_t);
+int rt_extend_nested_scalar_cell(State *, PackedList *, uint64_t, const void *, uint64_t);
 int rt_set_nested_list(State *, PackedList *, PackedList *, uint64_t, unsigned);
 int rt_insert_nested_list(State *, PackedList *, PackedList *, uint64_t, unsigned);
 int rt_pop_nested_list(State *, PackedList *, PackedList *);

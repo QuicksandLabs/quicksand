@@ -1013,9 +1013,17 @@ static void get_nested_span(Encoder *e, Instruction *op) {
     position(e, op, source);
     memory(e, 0x8b, DX, source);
     encode(e, 0x48, 0xc1, 0xe1, 4);
-    encode(e, 0x48, 0x8b);
     bool borrowed = e->function->storage[op->a].borrowed_list;
     unsigned header = borrowed ? 0 : ALLOCATION_HEADER;
+    if (op->nested_extension_plan == NESTED_EXTENSION_CELL) {
+        if (!e->function->storage[op->dst].borrowed_list)
+            fatal("nested child cell address requires a statically closed loan");
+        encode(e, 0x48, 0x8d);
+        element_address(e, AX, DX, 0, header);
+        frame_access(e, 0x89, AX, destination);
+        return;
+    }
+    encode(e, 0x48, 0x8b);
     element_address(e, AX, DX, 0, header);
     bool take = e->function->storage[op->dst].unique_owner;
     if (take && borrowed) fatal("cannot transfer a native child from a borrowed nested span");

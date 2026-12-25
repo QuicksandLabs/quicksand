@@ -3638,6 +3638,29 @@ n=read_int(stdin)
 for i in 1..n {total+=(int64)measure(i)}
 print(total)
 """,f"{9*loops*(loops+1)//2+22*loops}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-scalar-cross-owner-extension": Case("""
+noinline measure(int n,int destination,int source) {
+    xs=[[n,n+1],[n+2]]
+    ys=[[n+3],[n+4,n+5]]
+    xs[destination].extend(ys[source])
+    return sum(xs[0])+sum(xs[1])+sum(ys[0])+sum(ys[1])
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i,i&1,(i>>1)&1)}
+print(total)
+""",f"{sum(6*i+15+(2*i+9 if (i>>1)&1 else i+3) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-nested-scalar-dynamic-extension": Case("""
+noinline measure(int n,int destination,int source) {
+    xs=[[n,n+1],[n+2]]
+    xs[destination].extend(xs[source])
+    return sum(xs[0])+sum(xs[1])
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)measure(i,i&1,(i>>1)&1)}
+print(total)
+""",f"{sum(3*i+3+(i+2 if (i>>1)&1 else 2*i+1) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
         "native-nested-scalar-disjoint-extension": Case("""
 noinline measure(int n) {
     xs=[[n,n+1],[n+2]]

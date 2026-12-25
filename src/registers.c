@@ -10560,6 +10560,7 @@ typedef struct {
     Instruction *producer, *consumer, *last_read;
     Type type;
     int born, last, parent;
+    unsigned reads;
     bool blocked, dropped, take, fresh;
 } NestedItemUse;
 
@@ -10595,6 +10596,7 @@ static void nested_item_uses(NestedItemUse *items, int slots, int first, int cou
                 item->blocked = true;
             if (extension || snapshot) item->consumer = op;
         }
+        ++item->reads;
         item->last_read = op;
         item->last = pc;
     }
@@ -10619,44 +10621,24 @@ static bool nested_fresh_chain(NestedItemUse *items, int slot, Instruction *cons
     }
 }
 
-/* An index's single-definition copy chain resolves to a stable scalar
- * origin. Distinct constants can also be equal without shared slots.
- * Equal origins select self-extension. Distinct constants in the same
- * index coordinate system select a disjoint child span. */
-static int nested_index_origin(Instance *fn, const HeaderUse *uses, int slot, int before) {
-    for (int steps = 0; steps < fn->slots && slot > 0 && slot < fn->slots; ++steps) {
-        const HeaderUse *use = &uses[slot];
-        if (!use->definitions) return slot <= fn->arguments ? slot : 0;
-        if (use->definitions != 1 || use->position >= before) return 0;
-        Instruction *op = use->definition;
-        if (op->op != COPY || !integer(op->imm) || op->a == slot) return slot;
-        before = use->position;
-        slot = op->a;
-    }
-    return 0;
-}
-
-static unsigned nested_path_extension_plan(Instance *fn, const HeaderUse *indices, NestedItemUse *item,
-                                       Instruction *extend) {
+/* A direct child read used solely by extension can keep the address of
+ * the child cell instead of a possibly stale payload pointer. The
+ * destination reserve updates that actual cell before reading the
+ * source, so equal and unequal dynamic indices use the same operation.
+ * The outer allocation must remain live and stationary through use. */
+static unsigned nested_path_extension_plan(TextOrigin *groups, bool cross_owners,
+                                           NestedItemUse *item, Instruction *extend) {
     Instruction *get = item->producer;
-    if (!indices || item->blocked || !get || get->op != GET || item->last_read != extend ||
-        !nested_scalar_path(extend) || extend->op != EXTEND ||
-        get->dst != extend->a || get->a != extend->dst ||
-        element(instruction_type(get->imm)) != instruction_type(extend->imm) ||
-        !!(get->imm & RELATIVE) != !!((extend->imm >> 40) & 1) ||
+    if (item->blocked || item->reads != 1 || !get || get->op != GET ||
+        item->last_read != extend || !nested_scalar_path(extend) || extend->op != EXTEND ||
+        get->dst != extend->a || element(instruction_type(get->imm)) != instruction_type(extend->imm) ||
         !nested_clean_drop(extend->next, get->dst, extend)) return NESTED_EXTENSION_NONE;
-    int a = nested_index_origin(fn, indices, get->b, item->born);
-    int b = nested_index_origin(fn, indices, extend->c, item->last);
-    if (a && a == b) return NESTED_EXTENSION_SELF;
-    uint64_t first, second;
-    if (!header_index_constant(indices, fn->slots, get->b, item->born, &first) ||
-        !header_index_constant(indices, fn->slots, extend->c, item->last, &second))
-        return NESTED_EXTENSION_NONE;
-    /* On the checked path both absolute indices, or both end-relative
-     * indices, are valid; their logical positions differ iff the
-     * original constants differ. The outer length cannot change
-     * while the short-lived child read is live. */
-    return first == second ? NESTED_EXTENSION_SELF : NESTED_EXTENSION_DISJOINT;
+    if (get->a == extend->dst) return NESTED_EXTENSION_CELL;
+    /* Distinct closed origin groups have distinct child allocations.
+     * The layout dependency below selects both native homes or neither;
+     * it does not merge their ownership or lifetime graph. */
+    return cross_owners && text_origin_root(groups, get->a) != text_origin_root(groups, extend->dst) ?
+        NESTED_EXTENSION_CELL : NESTED_EXTENSION_NONE;
 }
 
 /* A nested child view borrows the actual outer owner, not a temporary
@@ -10721,7 +10703,7 @@ static unsigned nested_child_slice_plan(Instance *fn, TextOrigin *aliases, Neste
     return mutated ? SLICE_LEGACY : SLICE_BORROW;
 }
 
-static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse *indices,
+static bool nested_read_closed(Instance *fn, TextOrigin *groups, bool cross_owners,
                                Instruction **child_snapshots, bool *borrowed, NestedItemUse *item, Instruction *get) {
     if (item->blocked || item->producer != get) return false;
     if (get->op == POP || get->op == REMOVE) {
@@ -10734,7 +10716,7 @@ static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse
     if (item->last <= item->born) return nested_clean_drop(get->next, get->dst, get);
     bool extend = item->last_read->op == EXTEND && nested_scalar_path(item->last_read);
     bool snapshot = item->last_read->op == VIEW;
-    if (extend && !nested_path_extension_plan(fn, indices, item, item->last_read)) return false;
+    if (extend && !nested_path_extension_plan(groups, cross_owners, item, item->last_read)) return false;
     if (snapshot && (!child_snapshots || child_snapshots[item->last_read->dst] != item->last_read)) return false;
     bool take = !extend && !snapshot && !(borrowed && borrowed[get->a]) &&
                 nested_clean_drop(get->next, get->a, get) &&
@@ -10894,13 +10876,39 @@ static Instruction **nested_borrow_candidates(Instance *fn, Instruction **snapsh
     return selected;
 }
 
+/* A native cross-owner extension reads a cell from one outer home and
+ * mutates another. If either layout cannot be closed, leave the whole
+ * connected component on its old representation. This union-find
+ * graph is for layout compatibility only, never an alias proof. */
+static void close_nested_extension_layouts(Instance *fn, TextOrigin *groups, NestedItemUse *items) {
+    TextOrigin *dependencies = NULL;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != EXTEND || op->nested_extension_plan != NESTED_EXTENSION_CELL) continue;
+        int source = text_origin_root(groups, items[op->a].producer->a);
+        int dest = text_origin_root(groups, op->dst);
+        if (source == dest) continue;
+        if (!dependencies) {
+            dependencies = allocate((size_t)fn->slots * sizeof(*dependencies));
+            for (int j = 0; j < fn->slots; ++j) dependencies[j].parent = j;
+        }
+        text_origin_link(dependencies, source, dest);
+    }
+    if (!dependencies) return;
+    for (int j = 1; j < fn->slots; ++j)
+        if (text_origin_root(groups, j) == j && !text_origin_whole(groups, j))
+            text_origin_block(dependencies, j);
+    for (int j = 1; j < fn->slots; ++j)
+        if (text_origin_root(groups, j) == j && dependencies[text_origin_root(dependencies, j)].blocked)
+            groups[j].blocked = true;
+}
+
 static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget) {
     bool outcome = typed_nested_payloads(fn);
     if (!outcome && (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
         fn->tail_slots || fn->tail_loop)) return;
-    bool any = outcome, extensions = false, child_views = false;
+    bool any = outcome, child_views = false;
     for (Instruction *op = fn->first; op; op = op->next) {
-        extensions |= op->op == EXTEND && nested_scalar_path(op);
+        if (op->op == GET || op->op == EXTEND) op->nested_extension_plan = NESTED_EXTENSION_NONE;
         child_views |= op->op == VIEW && scalar_list_type(instruction_type(op->imm));
         if (!outcome && (op->resource || op->tail || op->pins || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
             op->op == EXIT_SCOPE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
@@ -10915,7 +10923,6 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
     Instruction **borrows = nested_borrow_candidates(fn, snapshots, proof_budget, &borrowed, &borrow_anchors);
     TextOrigin *groups = allocate(n * sizeof(*groups));
     NestedItemUse *items = allocate(n * sizeof(*items));
-    HeaderUse *indices = extensions ? allocate(n * sizeof(*indices)) : NULL;
     Type *types = allocate(n * sizeof(*types));
     bool *required = outcome ? allocate(n) : NULL;
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
@@ -10953,11 +10960,6 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
             continue;
         }
         for (int j = op->dst; j && j < fn->slots && j - op->dst < instruction_output_slots(op); ++j) {
-            if (indices) {
-                ++indices[j].definitions;
-                indices[j].definition = op;
-                indices[j].position = pc;
-            }
             NestedItemUse *item = &items[j];
             if (!item->producer) continue;
             if (item->producer == op) {
@@ -11044,7 +11046,7 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         if (source > fn->arguments && nested_fresh_chain(items, source, op)) continue;
         if (nested_scalar_path(op) && op->dst > fn->arguments &&
             (op->op != EXTEND || (op->nested_extension_plan =
-                nested_path_extension_plan(fn, indices, &items[op->a], op)))) {
+                nested_path_extension_plan(groups, !outcome, &items[op->a], op)))) {
             int root = text_origin_root(groups, op->dst);
             Type outer = instruction_type(op->imm) + LIST_LEVEL;
             if (types[root] && types[root] != outer) groups[root].blocked = true;
@@ -11058,7 +11060,7 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         bool read = op->op == LENGTH || op->op == CHECK_INDEX ||
                     (nested && op->op == PRINT && !(op->imm & END_PRINT)) ||
                     (nested && (op->op == GET || op->op == POP || op->op == REMOVE) &&
-                     nested_read_closed(fn, groups, indices, child_snapshots, borrowed, &items[op->dst], op));
+                     nested_read_closed(fn, groups, !outcome, child_snapshots, borrowed, &items[op->dst], op));
         int bn = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                  op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
@@ -11072,6 +11074,7 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
             fn->storage[j].text_home || compact_list_storage(&fn->storage[j]) || fn->storage[j].fixed_array)
             groups[j].blocked = true;
     text_origin_finish(groups, fn->slots);
+    close_nested_extension_layouts(fn, groups, items);
     for (int j = fn->arguments + 1; j < fn->slots; ++j)
         if (text_origin_whole(groups, j) && (!outcome || required[text_origin_root(groups, j)])) {
         fn->storage[j].list_home = fn->storage[j].packed = true;
@@ -11120,6 +11123,11 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
                 child->list_home = child->unique_owner = child->packed = true;
                 child->slice_width = width;
             } else borrowed_list_layout(child, width);
+            Instruction *consumer = items[op->dst].last_read;
+            if (op->op == GET && consumer && consumer->op == EXTEND &&
+                consumer->nested_extension_plan == NESTED_EXTENSION_CELL &&
+                native_nested_list_home(fn->storage[consumer->dst]))
+                op->nested_extension_plan = NESTED_EXTENSION_CELL;
             ranges[op->dst].pinned = true;
         }
     }

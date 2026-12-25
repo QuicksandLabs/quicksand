@@ -592,9 +592,7 @@ void native_report(Program *p, Instance *i) {
                    "native nested scalar list print";
         if (nested_scalar_path(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
             name = op->op == SET ? (op->imm & STREAM_STORE ? "movnti, sfence through 1 native nested scalar cell" :
-                   "set native nested scalar cell") : op->op == EXTEND ? (op->nested_extension_plan == NESTED_EXTENSION_DISJOINT ?
-                   "extend native nested scalar cell from statically disjoint child span" :
-                   "extend native nested scalar cell from itself") :
+                   "set native nested scalar cell") : op->op == EXTEND ? "extend native nested scalar cell through static cell loan" :
                    "append native nested scalar cell";
         if (nested_list_store_operand(op) && i->storage && native_nested_list_home(i->storage[op->dst]))
             name = op->op == SET ? "replace native nested scalar-list owner" :
@@ -604,7 +602,8 @@ void native_report(Program *p, Instance *i) {
         if (op->op == REVERSE && i->storage && native_nested_list_home(i->storage[op->dst]))
             name = "reverse native nested scalar-list cells";
         if (op->op == GET && i->storage && native_nested_list_home(i->storage[op->a]))
-            name = i->storage[op->dst].unique_owner ? "take last-use native nested scalar-list owner" :
+            name = op->nested_extension_plan == NESTED_EXTENSION_CELL ? "borrow native nested child-cell address" :
+                   i->storage[op->dst].unique_owner ? "take last-use native nested scalar-list owner" :
                    "borrow native nested scalar-list span";
         if (op->op == INSERT && i->storage && i->storage[op->dst].header_list_home)
             name = "insert native string-header cell without retaining";

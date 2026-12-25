@@ -378,6 +378,7 @@ class Verification(unittest.TestCase):
             self.assertEqual(len(nested_path), 4)
             for mode, command in enumerate(nested_path):
                 self.assertIn(f"NESTED_PATH_PUSH={mode}", command)
+                self.assertEqual(command[command.index("--unwind")+1], "10" if mode >= 2 else "5")
                 self.assertIn("--unsigned-overflow-check", command)
             self.assertEqual(len(nested_update), 6)
             for mode, command in enumerate(nested_update):
