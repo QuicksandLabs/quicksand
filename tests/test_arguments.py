@@ -621,3 +621,47 @@ print(trim(1,2,3),trim(-1,-2,-3))
         report=self.command("lower").stdout
         self.assertIn(b"unroll(2)",report)
         self.assertEqual(report.count(b"native caller-borrowed list result"),2)
+
+    def test_native_rest_borrow_accepts_scalar_prefix_and_empty_packet(self):
+        self.source("""
+noinline window(int lo,int hi,int ...xs) { return xs[lo:hi] }
+noinline exercise() heap(0, static) {
+    print(window(1,3,10,20,30,40),window(0,9,4,5,6),window(0,5))
+}
+exercise()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"[20, 30] [4, 5, 6] []\n")
+            report=self.command("lower",*flags).stdout
+            self.assertEqual(report.count(b"native caller-borrowed list result"),3)
+            self.assertIn(b"native pointer/count pack int arguments on stack, at most 0 elements",report)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_stack_args>",b"<rt_view_words>",b"<rt_clone>",b"<rt_result>",b"<rt_enter>"):
+                self.assertNotIn(helper,listing)
+
+    def test_native_rest_borrow_keeps_computed_negative_bound_panic(self):
+        self.source("""
+noinline window(int lo,int hi,int ...xs) { return xs[lo:hi] }
+noinline work(int lo) heap(0, static) { return window(lo,2,3,4,5).len() }
+print(work(1))
+match work(-1) { ok(v)=>print(v) panic(e)=>print(e) }
+""")
+        self.assertEqual(self.command("run").stdout,b"1\nOutOfBounds\n")
+        self.assertIn(b"native caller-borrowed list result",self.command("lower").stdout)
+
+    def test_rest_packet_generation_cannot_overwrite_live_old_result(self):
+        self.source("""
+noinline get(int ...xs) { return xs[:] }
+noinline work() {
+    list(int) old=[]
+    for i in 1..3 {
+        a=get(i,i+1)
+        if i==1 { old=a }
+        print(old,a)
+    }
+}
+work()
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 2] [1, 2]\n[1, 2] [2, 3]\n[1, 2] [3, 4]\n")
+        self.assertNotIn(b"native caller-borrowed list result",self.command("lower").stdout)

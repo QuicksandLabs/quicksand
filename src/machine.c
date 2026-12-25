@@ -1248,9 +1248,17 @@ static void stack_arguments(Encoder *e, Instruction *op) {
     Type type = element(instruction_type(op->imm));
     unsigned stride = element_bytes(type), count = stack_count(op->imm);
     unsigned base = displacement(e, op->dst);
+    Storage destination = e->function->storage[op->dst];
+    if (!count && destination.borrowed_list) {
+        memory(e, 0xc7, 0, base);
+        word(e, 0);
+        memory(e, 0xc7, 0, base + 8);
+        word(e, 0);
+        if (destination.length_reg) load_constant(e, destination.length_reg, 0);
+        return;
+    }
     frame_access(e, 0x8d, DX, op->scratch);
     memory(e, 0x89, DX, base);
-    Storage destination = e->function->storage[op->dst];
     if (op->spreads) {
         if (!destination.borrowed_list) fatal("native mixed rest requires a borrowed stack span");
         mixed_stack_arguments(e, op, type, base);

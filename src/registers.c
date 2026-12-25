@@ -12893,16 +12893,20 @@ void select_native_list_take_calls(Program *p) {
  * separate offset for each STACK_ARGS instruction. Return a span of
  * that packet only when its complete use graph is local and read-only.
  * No heap ownership crosses the call; no runtime owner tag is needed. */
-static bool rest_borrow_result_signature(Program *p, Instance *i) {
+static uint64_t rest_borrow_result_signature(Program *p, Instance *i) {
     Function *f = i->function;
     if (i == p->main || i->typed_arguments || i->typed_list_result || typed_product_result_mask(i) ||
-        i->arguments != 1 || f->count != 1 || !f->params[0].rest || f->params[0].copy ||
-        !scalar_list_type(i->args[0]) || i->result != i->args[0] || i->resources || i->needs_cleanup ||
+        i->arguments != f->count || !f->rest || f->count > MAX_ARGS || f->rest > f->count ||
+        f->params[f->rest - 1].rest != TYPED_REST || f->params[f->rest - 1].copy ||
+        !scalar_list_type(i->args[f->rest - 1]) || i->result != i->args[f->rest - 1] ||
+        i->resources || i->needs_cleanup ||
         i->pointers || i->has_handlers || i->directives || i->pin_slots || i->recursive ||
         i->compact_call || i->scalar_locals || i->tail_slots || i->tail_loop || i->exported ||
         i->external_variant || i->entry_dispatch || i->thread_entry || i->receiver_result ||
         i->profile || f->receiver || f->captures || f->test || f->inlining == INLINE_CALL ||
         typed_outcome_body(i)) return false;
+    for (int j = 0; j < f->count; ++j)
+        if (j != f->rest - 1 && !abi_scalar(i->args[j])) return 0;
     bool returned = false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == INVOKE || op->op == THREAD_START || op->op == TASK_SPAWN ||
@@ -12910,7 +12914,7 @@ static bool rest_borrow_result_signature(Program *p, Instance *i) {
             (op->op == VIEW && op->slice_plan)) return false;
         if (op->op == FINISH && op->a) returned = true;
     }
-    return returned;
+    return returned ? UINT64_C(1) << (f->rest - 1) : 0;
 }
 
 static bool rest_borrow_edge(Instruction *op) {
@@ -12935,14 +12939,25 @@ static bool generated_rest_clone(Instance *i, Instruction *pack, Instruction *ca
     return false;
 }
 
+static int rest_borrow_argument(Instruction *call) {
+    return call->a + (int)__builtin_ctzll(call->callee->typed_list_arguments);
+}
+
+static bool native_empty_rest(Instruction *op) {
+    return op->op == NEW_LIST && !op->a && !op->b && !op->c && !op->contract &&
+           !op->reasons && !op->target && !list_reserve((unsigned)op->imm) &&
+           scalar_list_type(instruction_type(op->imm));
+}
+
 static Instruction *local_rest_borrow(Instance *i, Instruction *call) {
-    if (call->a <= i->arguments || call->a >= i->slots ||
+    int argument = rest_borrow_argument(call);
+    if (argument <= i->arguments || argument >= i->slots ||
         (call->dst && (call->dst <= i->arguments || call->dst >= i->slots))) return NULL;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
         if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
-    int source = text_origin_root(groups, call->a);
+    int source = text_origin_root(groups, argument);
     int result = call->dst ? text_origin_root(groups, call->dst) : 0;
     if (!source || source == result) return NULL;
     for (int j = 1; j <= i->arguments; ++j)
@@ -12967,13 +12982,15 @@ static Instruction *local_rest_borrow(Instance *i, Instruction *call) {
         if (op->pins || op->resource || op->inactive) return NULL;
         if (op == call) {
             if (input != 2 || output != (result ? 1u : 0u) || !producer || call_at) return NULL;
+            for (int j = 0; j < instruction_input_slots(call); ++j)
+                if (call->a + j != argument && text_origin_root(groups, call->a + j) == source) return NULL;
             call_at = last = pc;
             continue;
         }
         if (input) {
             if (call_at || output) return NULL;
-            if (op->op == STACK_ARGS && input == 1 && !producer &&
-                !op->contract && scalar_list_type(instruction_type(op->imm))) {
+            if (input == 1 && !producer && (native_empty_rest(op) ||
+                (op->op == STACK_ARGS && !op->contract && scalar_list_type(instruction_type(op->imm))))) {
                 if ((op->imm & PACK_OWNED) && !generated_rest_clone(i, op, call)) return NULL;
                 producer = pc;
                 pack = op;
@@ -13010,14 +13027,15 @@ void select_native_rest_borrow_results(Program *p) {
     enum { REST_SEEN = 1, REST_BLOCKED = 2 };
     typedef struct RestPromotion {
         struct RestPromotion *next;
-        Instruction *pack, *clone, original;
+        Instruction *pack, *clone, original_pack, original_clone;
         Instance *caller;
     } RestPromotion;
     bool any = false;
     for (Instance *i = p->instances; i; i = i->next) {
-        if (!rest_borrow_result_signature(p, i)) continue;
+        uint64_t rest = rest_borrow_result_signature(p, i);
+        if (!rest) continue;
         i->typed_arguments = i->typed_list_result = i->typed_list_borrowed_result = true;
-        i->typed_list_arguments = 1;
+        i->typed_list_arguments = rest;
         if (!read_packed_arguments(i, NULL)) {
             i->typed_arguments = i->typed_list_result = i->typed_list_borrowed_result = false;
             i->typed_list_arguments = 0;
@@ -13050,20 +13068,32 @@ void select_native_rest_borrow_results(Program *p) {
             for (Instruction *op = i->first; op; op = op->next) {
                 if (!rest_borrow_edge(op)) continue;
                 Instruction *pack = local_rest_borrow(i, op);
-                if (!pack || !(pack->imm & PACK_OWNED)) continue;
+                if (!pack || (!(pack->imm & PACK_OWNED) && !native_empty_rest(pack))) continue;
                 RestPromotion *plan = allocate(sizeof(*plan));
-                *plan = (RestPromotion){.next = promotions, .pack = pack, .clone = pack->next,
-                                       .original = *pack->next, .caller = i};
+                *plan = (RestPromotion){.next = promotions, .pack = pack,
+                                       .original_pack = *pack, .caller = i};
                 promotions = plan;
-                pack->imm &= ~((uint64_t)PACK_OWNED);
-                plan->clone->op = COPY;
-                plan->clone->native = false;
-                plan->clone->reasons = 0;
-                plan->clone->target = NULL;
+                if (native_empty_rest(pack)) {
+                    // Zero rest elements need no stack payload and no
+                    // owner. Form exactly the same native empty span
+                    // as a nonempty stack packet which has been sliced
+                    // down to zero length.
+                    pack->op = STACK_ARGS;
+                    pack->imm = instruction_type(pack->imm);
+                    pack->scratch = 0;
+                } else {
+                    plan->clone = pack->next;
+                    plan->original_clone = *plan->clone;
+                    pack->imm &= ~((uint64_t)PACK_OWNED);
+                    plan->clone->op = COPY;
+                    plan->clone->native = false;
+                    plan->clone->reasons = 0;
+                    plan->clone->target = NULL;
+                }
             }
             Storage *layout = unique_list_result_layout(i);
             if (i->typed_list_borrowed_result) {
-                if (!rest_borrow_home(layout, 1)) i->compact_visit |= REST_BLOCKED;
+                if (!rest_borrow_home(layout, 1 + (int)__builtin_ctzll(i->typed_list_arguments))) i->compact_visit |= REST_BLOCKED;
                 for (Instruction *op = i->first; op; op = op->next)
                     if (op->op == FINISH && op->a && !rest_borrow_home(layout, op->a))
                         i->compact_visit |= REST_BLOCKED;
@@ -13074,7 +13104,7 @@ void select_native_rest_borrow_results(Program *p) {
                 callee->compact_visit |= REST_SEEN;
                 if (i->typed_list_arguments || i->typed_table_arguments || i->typed_text_arguments ||
                     typed_product_result_mask(i) || i->typed_text_result || i->typed_list_result ||
-                    !rest_borrow_home(layout, op->a) || (op->dst && !rest_borrow_home(layout, op->dst)) ||
+                    !rest_borrow_home(layout, rest_borrow_argument(op)) || (op->dst && !rest_borrow_home(layout, op->dst)) ||
                     !local_rest_borrow(i, op)) callee->compact_visit |= REST_BLOCKED;
             }
             reset_argument_storage(i);
@@ -13088,9 +13118,9 @@ void select_native_rest_borrow_results(Program *p) {
         }
         for (RestPromotion *plan = promotions; plan; plan = plan->next) {
             if (changed) {
-                plan->pack->imm |= PACK_OWNED;
-                *plan->clone = plan->original;
-            } else {
+                *plan->pack = plan->original_pack;
+                if (plan->clone) *plan->clone = plan->original_clone;
+            } else if (plan->clone) {
                 // The self-copy was only a dry-layout stand-in. The
                 // actual native packet has no promotion or destruction.
                 plan->pack->next = plan->clone->next;
