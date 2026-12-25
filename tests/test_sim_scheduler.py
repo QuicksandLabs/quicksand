@@ -621,6 +621,12 @@ for n in 0..7 { print(show(n)) }
         self.source(source.replace("CHECKS", "".join(f'    assert show({n}) == "{x}"\n' for n, x in enumerate(expected))))
         self.assertEqual(self.command("run").stdout.decode().splitlines(), expected)
         self.assertIn(b"PASS blocks", self.command("test").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_catch_native_header_span:", listing)
+        self.assertIn(b"\nrt_unique_format_native_parts_plain:", listing)
+        self.assertIn(b"\nrt_move_unique_whole_text:", listing)
+        self.assertNotIn(b"\nrt_move_whole_text:", listing)
+        self.assertNotIn(b"\nrt_catch:", listing)
 
     def test_a_nested_scheduler_block_is_explored_to_its_end(self):
         source = """atomic int x

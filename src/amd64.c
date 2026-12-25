@@ -234,6 +234,9 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     if (live[image->helpers[rt_catch_static_header_span]] && !runtime_reason_static_headers_only(outside,generic,owned_header))
         fatal("native static reason span escaped immutable header image proof");
     bool native = program->has_native_diagnostics;
+    if (live[image->helpers[rt_catch_native_header_span]] &&
+        (!native || external || generic || owned_header))
+        fatal("native diagnostic reason span escaped immutable header image proof");
     if (!native && !runtime_reason_headers_only(outside, generic)) return NULL;
     const unsigned pairs[][2] = {
         {rt_fail_code, !native && codes ? rt_fail_code_only : rt_fail_code},
@@ -4169,7 +4172,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
             runtime_context(e,op);
             address(e,SI,op->dst);
-            invoke_helper(e,op,e->reason_span_mode == REASON_SPANS_HEADERS ? rt_catch_static_header_span : rt_catch_code_span);
+            invoke_helper(e,op,e->reason_span_mode == REASON_SPANS_NATIVE_HEADERS ? rt_catch_native_header_span :
+                              e->reason_span_mode == REASON_SPANS_HEADERS ? rt_catch_static_header_span : rt_catch_code_span);
             return;
         }
         status = false;

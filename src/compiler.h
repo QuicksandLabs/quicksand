@@ -619,7 +619,7 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
 }
 
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE, TEXT_HOME_BORROWED_HEADER };
-enum { REASON_SPANS_NONE, REASON_SPANS_CODES, REASON_SPANS_HEADERS };
+enum { REASON_SPANS_NONE, REASON_SPANS_CODES, REASON_SPANS_HEADERS, REASON_SPANS_NATIVE_HEADERS };
 #include "table_result_mode.h"
 
 typedef struct {
@@ -841,6 +841,7 @@ struct Instance {
     struct WholeTextLoanPlan *whole_text_plan;
     bool *worker_owned_text_slots;
     uint8_t *outcome_text_slots, *outcome_list_slots, *outcome_header_slots;
+    bool *native_reason_span_slots, *native_unique_text_slots;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, nested_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;

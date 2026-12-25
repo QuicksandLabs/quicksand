@@ -1267,7 +1267,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             i->storage[op->dst].view_list_home && op->a > i->arguments)
             text_origin_mark(groups, op->a);
         if (text_result_call(op)) {
-            if (!whole_owner || op->dst <= i->arguments || op->dst >= i->slots || instruction_output_slots(op) != 1) return false;
+            if ((!whole_owner && !(op->callee->typed_text_result == TEXT_HOME_OWNED && !i->tail_slots && !i->tail_loop && !i->pointers)) || op->dst <= i->arguments || op->dst >= i->slots || instruction_output_slots(op) != 1) return false;
             text_origin_mark(groups, op->dst);
         }
         if (product_result_call(op)) {
@@ -1312,6 +1312,23 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                 kinds[root] = kind;
                 aliases[slot].defined = true;
             }
+        } else if (op->op == CATCH && op->dst && typed_outcome_payload(op) && i->outcome_text_slots) {
+            for (int j = 0; j < instruction_output_slots(op); ++j) {
+                int slot = op->dst + j;
+                if (!text_argument_member(groups, slot)) continue;
+                unsigned char kind = i->outcome_text_slots[slot];
+                if (kind != OUTCOME_TEXT_STATIC && kind != OUTCOME_TEXT_OWNED) return false;
+                int root = text_origin_root(aliases, slot);
+                if (kinds[root] && kinds[root] != kind) return false;
+                kinds[root] = kind;
+                aliases[slot].defined = true;
+            }
+        } else if (op->op == CATCH && op->dst && i->native_reason_span_slots &&
+                   i->native_reason_span_slots[op->dst] && text_argument_member(groups, op->dst)) {
+            int root = text_origin_root(aliases, op->dst);
+            if (kinds[root] && kinds[root] != 1) return false;
+            kinds[root] = 1;
+            aliases[op->dst].defined = true;
         } else if (text_argument_range(groups, i->slots, op->dst, instruction_output_slots(op))) {
             if (op->dst <= i->arguments || instruction_output_slots(op) != 1) return false;
             int root = text_origin_root(aliases, op->dst);
@@ -1340,7 +1357,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                 }
                 unsigned char kind = (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons ? 1 :
                                      whole_owner && result_sources ? result_kind :
-                                     whole_owner && text_result_call(op) ?
+                                     text_result_call(op) && (whole_owner || op->callee->typed_text_result == TEXT_HOME_OWNED) ?
                                          ((op->callee->typed_text_result == TEXT_HOME_STATIC || op->callee->typed_text_result == TEXT_HOME_SPAN) ? 1 :
                                           op->callee->typed_text_result == TEXT_HOME_SLICE ? 3 : 2) :
                                      whole_owner && native_format_words(op) && (op->imm >> 16) ? 1 :
@@ -3060,8 +3077,8 @@ static void select_typed_arguments_inner(Program *p) {
     }
     if (p->arch == ARCH_AMD64 && !p->coverage)
         for (Instance *i = p->instances; i; i = i->next) prove_repeat_sources(i);
-    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
-        p->contexts || p->cpu_regions) {
+    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions ||
+        (!p->has_native_diagnostics && (p->coverage || p->testing || p->has_tasks || p->contexts))) {
         select_plain_call_components(p);
         return;
     }
@@ -5883,6 +5900,17 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         text_slot_width(fn, ranges, slot, (unsigned)text_width(record(typed_outcome_payload(op))->flat[j]));
                     } else touch(&ranges[slot], pc, block, weight, false);
                 }
+            } else if (op->op == CATCH && op->dst && fn->native_reason_span_slots &&
+                       fn->native_reason_span_slots[op->dst]) {
+                Range *r = &ranges[op->dst];
+                r->text_use = r->text_literal = true;
+                text_slot_width(fn, ranges, op->dst, 1);
+                fn->storage[op->dst].text_home = TEXT_HOME_SPAN;
+            } else if (op->op == COPY && op->dst && fn->native_reason_span_slots &&
+                       fn->native_reason_span_slots[op->dst]) {
+                ranges[op->dst].text_use = ranges[op->dst].text_literal = true;
+                ranges[op->a].text_use = true;
+                fn->storage[op->dst].text_home = TEXT_HOME_SPAN;
             } else if (op->op == CATCH && typed_outcome_payload(op)) {
                 if (op->dst) for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j) {
                     int slot = op->dst + j;
@@ -6210,7 +6238,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->c) touch(&ranges[op->c], pc, block, weight, false);
             } else if (text_predicate_shape(fn, op) &&
-                       (whole_owner || (fn->outcome_text_slots &&
+                       (whole_owner || fn->storage[op->a].text_home == TEXT_HOME_OWNED ||
+                        fn->storage[op->b].text_home == TEXT_HOME_OWNED ||
+                        (fn->outcome_text_slots &&
                                        (fn->outcome_text_slots[op->a] || fn->outcome_text_slots[op->b])) ||
                         fn->storage[op->a].text_home == TEXT_HOME_BORROWED_HEADER ||
                         fn->storage[op->b].text_home == TEXT_HOME_BORROWED_HEADER)) {
@@ -6436,7 +6466,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             }
             if (native_format_words(op)) {
                 for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
-                    if (byte_string((unsigned char)op->text[j])) link_layout(ranges, op->dst, op->a + (int)j);
+                    if (byte_string((unsigned char)op->text[j]) &&
+                        !(fn->native_reason_span_slots && fn->native_reason_span_slots[op->a + (int)j]))
+                        link_layout(ranges, op->dst, op->a + (int)j);
                 unsigned home = op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED;
                 if (fn->storage[op->dst].text_home != home) ranges[op->dst].pinned = true;
                 continue;
@@ -7025,7 +7057,8 @@ static bool code_reason_copy(Instruction *op) {
 }
 
 static bool custom_reason_failure(Instruction *op) {
-    return op->op == FAIL && ((uint32_t)op->imm == E_CUSTOM || (uint32_t)op->imm == P_CUSTOM);
+    return op->op == FAIL && !typed_outcome_payload(op) &&
+           ((uint32_t)op->imm == E_CUSTOM || (uint32_t)op->imm == P_CUSTOM);
 }
 
 /* A header that originates only from locally defined literals and has
@@ -7039,7 +7072,7 @@ static bool static_failure_headers(Instance *i) {
     for (Instruction *op=i->first;op;op=op->next) {
         if (op->resource || op->tail || op->pins || inline_call(op) || op->op == PIN || op->op == UNPIN ||
             (op->op == LABEL && expand_loop(op->target))) return false;
-        if (custom_reason_failure(op) && (typed_outcome_payload(op) || !whole_reason_slot(i,op,&origins,false)))
+        if (custom_reason_failure(op) && !whole_reason_slot(i,op,&origins,false))
             return false;
     }
     if (!origins) return true;
@@ -7072,17 +7105,19 @@ static bool static_failure_headers(Instance *i) {
  * into immutable executable data. Inspect all producers rather than
  * trusting reason masks that may not include transitive calls yet. */
 static uint8_t reason_span_program_mode(Program *p) {
-    if (p->arch != ARCH_AMD64 || p->library || p->coverage || p->testing || p->trials ||
-        p->contexts || p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return REASON_SPANS_NONE;
+    bool native = p->has_native_diagnostics;
+    if (p->arch != ARCH_AMD64 || p->library || p->cpu_regions ||
+        (!native && (p->coverage || p->testing || p->trials ||
+        p->contexts || p->has_context || p->has_tasks || p->threaded))) return REASON_SPANS_NONE;
     const unsigned custom=(1u << E_CUSTOM) | (1u << P_CUSTOM);
     bool caught=false, possible_custom=false, static_custom=false;
     for (Instance *i=p->instances;i;i=i->next) {
-        if (i->external_imports || i->external_variant || i->exported || i->resources || i->needs_cleanup) return REASON_SPANS_NONE;
+        if (i->external_imports || i->external_variant || i->exported || (!native && (i->resources || i->needs_cleanup))) return REASON_SPANS_NONE;
         possible_custom |= ((i->reason_mask | i->function->reason_mask) & custom) != 0;
         bool producer=false;
         for (Instruction *op=i->first;op;op=op->next) {
-            if (op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
-                op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES) return REASON_SPANS_NONE;
+            if (!native && (op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+                op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES)) return REASON_SPANS_NONE;
             possible_custom |= (op->reasons & custom) != 0;
             producer |= custom_reason_failure(op);
             caught |= op->op == CATCH && op->dst && !typed_outcome_payload(op);
@@ -7092,13 +7127,28 @@ static uint8_t reason_span_program_mode(Program *p) {
             static_custom=true;
         }
     }
+    if (native && caught) return REASON_SPANS_NATIVE_HEADERS;
     return caught && (!possible_custom || static_custom) ?
         (static_custom ? REASON_SPANS_HEADERS : REASON_SPANS_CODES) : REASON_SPANS_NONE;
 }
 
+static TextOrigin *static_reason_span_groups(Instance *fn, Program *p);
+
 void prepare_reason_spans(Program *p) {
     uint8_t previous=p->reason_span_mode;
     p->reason_span_mode=reason_span_program_mode(p);
+    if (p->reason_span_mode == REASON_SPANS_NATIVE_HEADERS)
+        for (Instance *i = p->instances; i; i = i->next) {
+            TextOrigin *groups = static_reason_span_groups(i, p);
+            i->native_reason_span_slots = NULL;
+            if (!groups) continue;
+            i->native_reason_span_slots = allocate((size_t)i->slots * sizeof(bool));
+            text_origin_finish(groups, i->slots);
+            for (int j = i->arguments + 1; j < i->slots; ++j)
+                i->native_reason_span_slots[j] = text_origin_whole(groups, j);
+        }
+    if (p->reason_span_mode != REASON_SPANS_NATIVE_HEADERS)
+        for (Instance *i=p->instances;i;i=i->next) i->native_reason_span_slots = NULL;
     if (previous == p->reason_span_mode) return;
     // A later closed-call proof can admit or reject native reason spans.
     // Invalidate affected frames before selecting final register results.
@@ -7113,13 +7163,13 @@ void prepare_reason_spans(Program *p) {
 /* A caught reason component is an ordinary pointer/count view of static
  * text. Every definition must be a catch or transparent copy, every
  * use a local read or drop. Unsupported escapes keep their old layout. */
-static void select_static_reason_spans(Instance *fn, Range *ranges, Program *p) {
+static TextOrigin *static_reason_span_groups(Instance *fn, Program *p) {
     if (!p->reason_span_mode || fn->pointers || fn->resources || fn->needs_cleanup ||
-        fn->receiver_result || fn->directives || fn->pin_slots || fn->tail_slots || fn->tail_loop) return;
+        fn->receiver_result || fn->directives || fn->pin_slots || fn->tail_slots || fn->tail_loop) return NULL;
     bool any=false;
     for (Instruction *op=fn->first;op;op=op->next)
         any |= op->op == CATCH && op->dst && !typed_outcome_payload(op);
-    if (!any) return;
+    if (!any) return NULL;
     TextOrigin *groups=allocate((size_t)fn->slots*sizeof(*groups));
     for (int j=0;j<fn->slots;++j) groups[j].parent=j;
     for (Instruction *op=fn->first;op;op=op->next)
@@ -7138,6 +7188,12 @@ static void select_static_reason_spans(Instance *fn, Range *ranges, Program *p) 
             ((op->op == PRINT && byte_string((Type)op->imm)) ||
              op->op == LENGTH ||
              (op->op == COUNT && byte_string(instruction_type(op->imm))));
+        if (p->reason_span_mode == REASON_SPANS_NATIVE_HEADERS && native_format_shape_words(op)) {
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                if (!byte_string((unsigned char)op->text[j]))
+                    fixed_block_range(groups, fn->slots, op->a + (int)j, 1);
+            read = true;
+        }
         if (!read) fixed_block_range(groups,fn->slots,op->a,instruction_input_slots(op));
         int other=op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                   op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op,2) : 1;
@@ -7145,6 +7201,23 @@ static void select_static_reason_spans(Instance *fn, Range *ranges, Program *p) 
         fixed_block_range(groups,fn->slots,op->b,other);
         fixed_block_range(groups,fn->slots,op->c,third);
     }
+    return groups;
+}
+
+static void select_static_reason_spans(Instance *fn, Range *ranges, Program *p) {
+    if (p->reason_span_mode == REASON_SPANS_NATIVE_HEADERS) {
+        if (fn->native_reason_span_slots)
+            for (int j = fn->arguments + 1; j < fn->slots; ++j)
+                if (fn->native_reason_span_slots[j]) {
+                    Range *r = &ranges[j];
+                    fn->storage[j].text_home = TEXT_HOME_SPAN;
+                    r->pinned = r->text_use = r->text_literal = r->literal_span = true;
+                    r->text_width = 1;
+                }
+        return;
+    }
+    TextOrigin *groups = static_reason_span_groups(fn, p);
+    if (!groups) return;
     for (int j=fn->arguments+1;j<fn->slots;++j) {
         Range *r=&ranges[j];
         Storage *slot=&fn->storage[j];
@@ -13079,14 +13152,16 @@ void select_native_table_calls(Program *p) {
  * of introducing a shared count or testing ownership at execution time. */
 static bool unique_text_result_signature(const Instance *i) {
     return i->typed_arguments && i->typed_text_result == TEXT_HOME_OWNED &&
-           !i->resources && !i->needs_cleanup && !i->pointers && !i->has_handlers &&
+           !i->resources && !i->needs_cleanup && !i->pointers &&
+           (!i->has_handlers || i->outcome_text_slots || i->native_reason_span_slots) &&
            !i->directives && !i->tail_slots && !i->tail_loop && !i->recursive &&
            !i->external_variant && !i->exported && !i->entry_dispatch &&
-           !typed_outcome_body(i);
+           !typed_outcome_return(i);
 }
 
 bool native_unique_text_result_candidates(Program *p) {
-    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks)
+    if (p->arch != ARCH_AMD64 || p->library ||
+        (!p->has_native_diagnostics && (p->coverage || p->testing || p->has_tasks)))
         return false;
     for (Instance *i = p->instances; i; i = i->next)
         if (unique_text_result_signature(i)) return true;
@@ -13104,7 +13179,9 @@ struct WholeTextLoanPlan {
 };
 
 static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
-    if (i->needs_cleanup || i->resources || i->pointers || i->has_handlers || i->directives ||
+    bool native_frame_input = i->diagnostic_stride || i->diagnostic_scope_stride || sim_threads(i);
+    if (i->pointers || ((i->needs_cleanup || i->resources) && !native_frame_input) ||
+        (i->has_handlers && !i->outcome_text_slots && !i->native_reason_span_slots) || i->directives ||
         i->tail_slots || i->tail_loop) return NULL;
     bool incoming = false;
     size_t instructions = 0;
@@ -13113,10 +13190,10 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
         ++instructions;
         if (op->target && op->op != LABEL) ++index.branches;
         if (op->op == COPY && string((Type)op->imm)) ++index.copies;
-        if (op->pins || op->resource || op->tail || inline_call(op) ||
-            op->op == PIN || op->op == UNPIN || op->op == ACQUIRE ||
-            op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
-            op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES ||
+        if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN ||
+            ((!native_frame_input || i->typed_text_unique_result) && (op->resource || op->op == ACQUIRE ||
+            op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == SCHED_OPEN ||
+            op->op == GROUP_ENTER || op->op == OPEN_NODES)) ||
             (op->op == LABEL && expand_loop(op->target))) return NULL;
         incoming |= text_result_call(op) || product_result_call(op);
     }
@@ -13255,6 +13332,7 @@ void select_native_unique_text_results(Program *p) {
     for (unsigned pass = 0; pass < 8; ++pass) {
         for (Instance *i = p->instances; i; i = i->next) {
             i->whole_text_plan = NULL;
+            i->native_unique_text_slots = NULL;
             if (i->typed_text_unique_result) i->compact_visit = 0;
         }
         for (Instance *i = p->instances; i; i = i->next) {
@@ -13270,6 +13348,12 @@ void select_native_unique_text_results(Program *p) {
             }
             if (!inspect) continue;
             TextOrigin *origins = unique_text_result_origins(i, p->proof_budget);
+            i->native_unique_text_slots = NULL;
+            if (origins) {
+                i->native_unique_text_slots = allocate((size_t)i->slots * sizeof(bool));
+                for (int j = i->arguments + 1; j < i->slots; ++j)
+                    i->native_unique_text_slots[j] = text_origin_whole(origins, j);
+            }
             bool returned = false;
             for (Instruction *op = i->first; op; op = op->next) {
                 if (i->typed_text_unique_result && op->op == FINISH && op->a) {
@@ -13297,6 +13381,7 @@ void select_native_unique_text_results(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next) {
         i->typed_text_unique_result = false;
+        i->native_unique_text_slots = NULL;
         i->whole_text_plan = NULL;
     }
 }
@@ -16108,6 +16193,13 @@ static void verify_outcome_text_groups(Instance *i, TextOrigin *groups) {
             groups[op->dst].defined = true;
             continue;
         }
+        if (!dst && a && !b && !c && native_format_shape_words(op)) {
+            bool valid = true;
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                if (text_argument_member(groups, op->a + (int)j) &&
+                    !byte_string((unsigned char)op->text[j])) valid = false;
+            if (valid) continue;
+        }
         if (!dst && !c && input == 1) {
             if ((a || b) && text_predicate_shape(i, op)) continue;
             if (a && !b && (op->op == LENGTH || text_read_shape(op) || native_trial_text_read(op) ||
@@ -16541,7 +16633,8 @@ void assign_storage(Instance *fn, Program *program) {
     if (program->arch == ARCH_AMD64 && sim_threads(fn)) {
         sim_text = fn->typed_text_arguments || fn->typed_text_result || fn->worker_owned_text_slots || fn->outcome_text_slots || fn->outcome_header_slots;
         for (Instruction *op = fn->first; op && !sim_text; op = op->next)
-            if (worker_packet_edge(op) || op->op == TASK_AWAIT || op->op == THREAD_JOIN)
+            if (text_result_call(op)) sim_text = true;
+            else if (worker_packet_edge(op) || op->op == TASK_AWAIT || op->op == THREAD_JOIN)
                 sim_text = (op->callee->task_word_packet || op->callee->thread_word_packet) &&
                            (op->callee->typed_text_arguments || op->callee->typed_text_result);
     }
@@ -16606,6 +16699,10 @@ void assign_storage(Instance *fn, Program *program) {
         if (removed && !(kept & (1u << E_MEMORY)) && !fn->resources && !fn->needs_cleanup)
             fn->reason_mask &= ~(1u << E_MEMORY);
     }
+    if (program->has_native_diagnostics && fn->native_unique_text_slots)
+        for (int j = fn->arguments + 1; j < fn->slots; ++j)
+            if (fn->native_unique_text_slots[j] && fn->storage[j].text_home == TEXT_HOME_OWNED)
+                fn->storage[j].unique_owner = true;
     if (fn->worker_owned_text_slots)
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
             if (fn->worker_owned_text_slots[j]) {

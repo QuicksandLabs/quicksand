@@ -480,6 +480,20 @@ void rt_catch_static_header_span(State *s, BorrowedSpan *dst) {
     clear_caught_static(s);
 }
 
+/* The closed native diagnostic image proves every legacy primary
+ * reason is immortal. Unlike a code-only image, a secondary typed
+ * outcome can still own fields and must be destroyed. */
+void rt_catch_native_header_span(State *s, BorrowedSpan *dst) {
+    if (custom_reason(s->problem)) {
+        const unsigned char *header = s->reason.address;
+        *dst = (BorrowedSpan){header ? header + TEXT_PREFIX : NULL, whole_text_length(header)};
+    } else {
+        ReasonText text = reason_text(s->problem);
+        *dst = (BorrowedSpan){(const unsigned char *)text.bytes, text.length};
+    }
+    clear_caught(s);
+}
+
 void rt_catch(State *s, Value *dst) {
     if (!dst) {
         rt_catch_discard(s);
