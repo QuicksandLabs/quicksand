@@ -54,6 +54,19 @@ result=choose(a,b,flag)
 print(result.len())
 """
     return {
+        "native-fixed-heap-returned-range": Case("""
+noinline make(int n) heap(32, static) {
+    int xs[4]=[n,n+1,n+2,n+3]
+    return xs[1:]
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {
+    xs=make(i)
+    total+=xs[0]+xs.len()
+}
+print(total)
+""", f"{loops*(loops+1)//2+4*loops}\n".encode(), f"{loops}\n".encode()),
         "native-rebound-parameter-subviews": Case("""
 noinline trim(list(int) xs, int rounds) heap(0, static) {
     let original=xs

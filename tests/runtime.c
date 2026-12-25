@@ -2448,6 +2448,23 @@ static void fixed_arrays(State *s) {
         assert(result.length == 3 && target.length == 3 && result.stride == width && target.stride == width);
         assert(!memcmp(data(result), data(target), 3 * width));
         for (int j = 0; j < 3; ++j) assert(list_value(target, j, t).bits == cells[j].bits);
+        uint64_t words[] = {x.bits, 0, x.bits};
+        PackedList packed = {0};
+        assert(!rt_array_unique_packed(s, &packed, words, info | PACK_OWNED));
+        assert(packed.length == 3 && !memcmp(packed_data(&packed), data(target), 3 * width));
+        Allocation *first = packed.allocation;
+        size_t previous_limit = *heap_limit(s), previous_heap = s->heap;
+        *heap_limit(s) = previous_heap;
+        assert(rt_array_unique_packed(s, &packed, words, info | PACK_OWNED) == ERROR);
+        assert(s->problem == E_MEMORY && packed.allocation == first && packed.length == 3 &&
+               s->heap == previous_heap && !memcmp(packed_data(&packed), data(target), 3 * width));
+        rt_catch(s, NULL);
+        *heap_limit(s) = previous_limit;
+        assert(!rt_array_unique_packed(s, &packed, NULL,
+            (UINT64_C(17) << 32) | (ARRAY_ZERO << 8) | LIST | t | PACK_OWNED));
+        assert(packed.length == 17);
+        for (unsigned j = 0; j < 17 * width; ++j) assert(!packed_data(&packed)[j]);
+        rt_drop_unique_packed(&packed);
         replace(&target, (Value){0});
         replace(&result, (Value){0});
         assert(!s->heap);

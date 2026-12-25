@@ -451,7 +451,7 @@ struct Instruction {
     bool narrow : 1, owned_text_elements : 1, native_cell : 1, cell_read_alias : 1, owned_element_read : 1, tuple_stage : 1;
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
     uint8_t form, cell_type, slice_plan, row_slice_plan;
-    bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy;
+    bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner;
     union {
         int region_boundary;
         unsigned scratch;

@@ -1953,6 +1953,34 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (e->reporting) return;
+    if (op->native_fixed_owner) {
+        Storage home = e->function->storage[op->dst];
+        if (!home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home)
+            fatal("native heap fixed array escaped its unique owner layout");
+        unsigned count = array_mode(op->imm) == ARRAY_VALUES ? (unsigned)(op->imm >> 32) : 0;
+        unsigned reserve = (unsigned)typed_argument_bytes(count);
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack)
+            fatal("invalid native fixed array initializer frame");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        for (unsigned j = 0; j < count; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+        }
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        if (count) encode(e, 0x48, 0x89, 0xe2);
+        else load_constant(e, DX, 0);
+        load_constant(e, CX, op->imm);
+        invoke_helper(e, op, rt_array_unique_packed);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        check(e, op->target);
+        if (home.length_reg) frame_access(e, 0x8b, home.length_reg, displacement(e, op->dst) + 8);
+        return;
+    }
     Type native_table = native_table_operation(e->function->storage, op);
     if (native_table) {
         emit_native_table(e, op, native_table);

@@ -116,6 +116,25 @@ int rt_new_unique_packed(State *s, PackedList *dst, unsigned info) {
     return OK;
 }
 
+/* Construct the same fixed-width heap payload as the scalar array
+ * operation, but directly from typed scalar words into its sole owner. */
+int rt_array_unique_packed(State *s, PackedList *dst, const uint64_t *values, uint64_t info) {
+    size_t count = info >> 32;
+    Type type = instruction_type(info), item = element(type);
+    unsigned mode = array_mode(info), width = element_bytes(item);
+    if (!count || count > MAX_LENGTH || !(type & LIST) || width > 8 ||
+        (mode != ARRAY_ZERO && mode != ARRAY_VALUES) ||
+        (mode == ARRAY_VALUES && (!values || count > 64))) return failure(s, P_STACK);
+    Allocation *owner = acquire_unique(s, count * width);
+    if (!owner) return failure(s, E_MEMORY);
+    if (mode == ARRAY_ZERO) __builtin_memset(owner->data, 0, count * width);
+    else for (size_t j = 0; j < count; ++j)
+        store_scalar_cell(owner->data + j * width, values[j], item);
+    release_unique_packed(*dst);
+    *dst = (PackedList){owner, count};
+    return OK;
+}
+
 int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
     size_t length = src->length, width = element_bytes(element(type));
     Allocation *owner = length ? acquire_unique(s, length * width) : NULL;

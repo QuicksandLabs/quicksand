@@ -884,6 +884,7 @@ void rt_copy_packed(PackedList *dst, const PackedList *src);
 void rt_move_packed(PackedList *dst, PackedList *src);
 int rt_new_packed(State *s, PackedList *dst, unsigned info);
 int rt_new_unique_packed(State *s, PackedList *dst, unsigned info);
+int rt_array_unique_packed(State *s, PackedList *dst, const uint64_t *values, uint64_t info);
 int reserve_unique_packed(State *s, PackedList *list, size_t extra, size_t width);
 int rt_new_unique_rows(State *, PackedList *, const RowLayout *, size_t);
 int rt_push_unique_rows(State *, PackedList *, const RowLayout *, const uint64_t *);

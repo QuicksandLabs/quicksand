@@ -1,3 +1,4 @@
+#include "native_snapshot_move.h"
 #include "amd64.h"
 #include "native_outcome.h"
 #include "check.h"
@@ -262,6 +263,14 @@ static void argument_dependency(ArgumentGraph *graph, Instance *required, Instan
 
 static bool scalar_list_type(Type type) {
     return (type & LIST) && element_bytes(element(type)) < SLOT_SIZE && abi_scalar(element(type));
+}
+
+static bool heap_fixed_scalar(Instruction *op) {
+    return op->op == ARRAY_STORAGE && !op->contract && !op->pack_layout &&
+           (op->imm & PACK_OWNED) && !(op->imm & PACK_LAZY) &&
+           scalar_list_type(instruction_type(op->imm)) &&
+           (array_mode(op->imm) == ARRAY_ZERO ||
+            (array_mode(op->imm) == ARRAY_VALUES && (op->imm >> 32) <= MAX_ARGS));
 }
 
 static bool candidate_list_slot(Instance *i, int slot) {
@@ -3834,6 +3843,16 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             layout_root(ranges, op->dst);
             continue;
         }
+        if (op->native_fixed_owner) {
+            Range *r = &ranges[op->dst];
+            r->list_create = true;
+            mark_list_width(r, width);
+            layout_root(ranges, op->dst);
+            if (array_mode(op->imm) == ARRAY_VALUES)
+                for (unsigned j = 0; j < op->imm >> 32; ++j)
+                    pin_layout(ranges, op->a + (int)j, 1, true);
+            continue;
+        }
         if (slice_candidate(fn, ranges, op)) {
             if (op->slice_plan) {
                 ranges[op->dst].snapshot_length = true;
@@ -5365,7 +5384,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (level) loop_branch(ranges, op);
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
-            if (op->op == COV_SAMPLE) {
+            if (op->native_fixed_owner) {
+                ranges[op->dst].pinned = ranges[op->dst].length_mutated = true;
+                unsigned count = array_mode(op->imm) == ARRAY_VALUES ? (unsigned)(op->imm >> 32) : 0;
+                for (unsigned j = 0; j < count; ++j)
+                    touch(&ranges[op->a + (int)j], pc, block, weight, false);
+                unsigned reserve = (unsigned)typed_argument_bytes(count);
+                if (fn->call_stack_bytes < reserve) fn->call_stack_bytes = reserve;
+            } else if (op->op == COV_SAMPLE) {
                 for (unsigned j = 0; j < op->imm; ++j)
                     touch(&ranges[op->a + (int)j], pc, block, weight, false);
                 unsigned reserve = (unsigned)typed_argument_bytes(op->imm);
@@ -7254,6 +7280,8 @@ static void outgoing_frames(Instance *fn) {
         unsigned parts = text_span_parts(fn, op);
         if (parts) bytes = (unsigned)typed_argument_bytes(2 * parts);
         else if (op->op == COV_SAMPLE) bytes = (unsigned)typed_argument_bytes(op->imm);
+        else if (op->native_fixed_owner && array_mode(op->imm) == ARRAY_VALUES)
+            bytes = (unsigned)typed_argument_bytes(op->imm >> 32);
         else if (native_format_words(op) && fn->storage[op->dst].text_home ==
                  (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
             bytes = (unsigned)typed_argument_bytes(native_format_words(op));
@@ -8293,7 +8321,9 @@ static void forward_scalar_slice_aliases(Instance *fn, size_t budget) {
     }
 }
 
-static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget, bool scalar_pins) {
+static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget, bool scalar_pins, bool fixed_owner) {
+    if (slices_only)
+        for (Instruction *op = fn->first; op; op = op->next) op->native_fixed_owner = false;
     bool found = false, row_cells = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (slices_only) {
@@ -8357,6 +8387,18 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
             if (op->op==VIEW && borrowed[text_origin_root(groups,op->a)] &&
                 !op->native_slice_result && !op->native_slice_argument_copy && !borrowed_list_view(fn,op)) return false;
     }
+    // A returned range of a heap-backed fixed scalar array can use an
+    // ordinary native allocation instead of a generic Value-backed
+    // fixed array. Only source groups of provisional returned ranges
+    // may select this representation; the final unique-home check below
+    // validates the producer and both sides of the result ABI.
+    bool *fixed_sources = NULL;
+    if (slices_only && fixed_owner && fn->typed_list_result && !fn->typed_product_lists)
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (op->op == VIEW && op->native_slice_result && op->a > fn->arguments) {
+                if (!fixed_sources) fixed_sources = allocate((size_t)fn->slots);
+                fixed_sources[text_origin_root(groups, op->a)] = true;
+            }
     bool valid = true;
     CellSlice *slices = plan_cell_slices(fn, groups, borrowed, &valid, budget, slices_only, scalar_pins);
     if (!valid) return false;
@@ -8449,7 +8491,9 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
         bool fresh = (op->op == NEW_LIST && scalar_list_type(instruction_type(op->imm))) ||
                      (op->op == ROW_NEW && op->contract && row_cells) ||
                      (op->op == ARRAY_STORAGE && scalar_list_type(instruction_type(op->imm)) && !op->contract &&
-                      !(op->imm & (PACK_OWNED | PACK_LAZY)) &&
+                      !(op->imm & PACK_LAZY) &&
+                      (!(op->imm & PACK_OWNED) || (heap_fixed_scalar(op) && fixed_sources &&
+                         fixed_sources[text_origin_root(groups, op->dst)])) &&
                       (array_mode(op->imm) == ARRAY_VALUES || array_mode(op->imm) == ARRAY_ZERO));
         if (op->op == CLONE && scalar_list_type((Type)op->imm) && !b && !c) {
             if (dst) groups[text_origin_root(groups, op->dst)].defined = true;
@@ -8530,6 +8574,10 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget,
                     (borrowed && borrowed[root] && borrowed[source] && !plan->copy)))
                     op->slice_plan = plan->copy ? SLICE_COPY : SLICE_BORROW;
             }
+    if (fixed_sources)
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (heap_fixed_scalar(op) && fixed_sources[text_origin_root(groups, op->dst)])
+                op->native_fixed_owner = true;
     if (alias_drops) apply_text_owner_drops(fn,alias_drops,operations,false);
     if (slices_only && slices) {
         bool *heap=allocate((size_t)fn->slots), *blocked=allocate((size_t)fn->slots);
@@ -8584,7 +8632,7 @@ bool select_expanded_scalar_slices(Program *p, Instance *body) {
             op->op==SCHED_OPEN || op->op==GROUP_ENTER || op->op==OPEN_NODES) return false;
     }
     if (!any) return false;
-    if (!cell_sources_stable(body,true,p->proof_budget,scalar_pins)) {
+    if (!cell_sources_stable(body,true,p->proof_budget,scalar_pins,false)) {
         clear_snapshot_plan(body);
         return false;
     }
@@ -8619,7 +8667,7 @@ static bool pointer_cells_eligible(Program *p, Instance *i) {
     if (i->pointers && (i->external_imports || i->external_variant || i->exported)) return false;
     for (Instruction *op = i->first; op; op = op->next)
         if (op->op == POINTER_VIEW && projected_width(op->imm)) { plan_rows(i); break; }
-    if (!cell_sources_stable(i, false, p->proof_budget, false)) return false;
+    if (!cell_sources_stable(i, false, p->proof_budget, false, false)) return false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||
             op->op == ARENA_RESET || (op->op >= NODE_NEW && op->op <= NODE_WRITE_VALUE)) return false;
@@ -8742,6 +8790,7 @@ static void clear_snapshot_plan(Instance *i) {
         }
         op->slice_plan = SLICE_LEGACY;
         op->cell_read_alias = false;
+        op->native_fixed_owner = false;
         kept |= op->reasons & ~op->handled;
     }
     if (removed && !(kept & (1u << E_MEMORY)) && !i->resources && !i->needs_cleanup)
@@ -8783,7 +8832,7 @@ void select_native_cells(Program *p) {
             if (op->op==ACQUIRE || op->op==ENTER_SCOPE || op->op==EXIT_SCOPE ||
                 op->op==SCHED_OPEN || op->op==GROUP_ENTER || op->op==OPEN_NODES) {scoped=true;break;}
         if (scoped) continue;
-        if (!cell_sources_stable(i, true, p->proof_budget, false)) { clear_snapshot_plan(i); continue; }
+        if (!cell_sources_stable(i, true, p->proof_budget, false, aggregate_pointers)) { clear_snapshot_plan(i); continue; }
         for (Instruction *op = i->first; op; op = op->next)
             if (op->slice_plan == SLICE_COPY) {
                 op->reasons |= 1u << E_MEMORY;
@@ -8796,8 +8845,9 @@ void select_native_cells(Program *p) {
 bool reject_unproved_scalar_slice_results(Program *p) {
     bool rejected=false;
     for (Instance *i=p->instances;i;i=i->next) {
-        bool fail=false, sources=false, argument_copies=false, product_copies=false;
+        bool fail=false, sources=false, argument_copies=false, product_copies=false, fixed_owners=false;
         for (Instruction *op=i->first;op;op=op->next) {
+            fixed_owners |= op->native_fixed_owner;
             if (op->native_slice_result) {
                 if (i->typed_product_lists) product_copies=true;
                 if ((!i->typed_product_lists && (!i->typed_list_result || !i->typed_list_unique_result)) ||
@@ -8812,11 +8862,21 @@ bool reject_unproved_scalar_slice_results(Program *p) {
                 if (op->slice_plan==SLICE_LEGACY) fail=true;
             }
         }
-        if ((argument_copies || product_copies) && !fail) {
+        if ((argument_copies || product_copies || fixed_owners) && !fail) {
             Storage *layout=unique_list_result_layout(i);
             for (Instruction *op=i->first;op;op=op->next)
-                if ((op->native_slice_argument_copy || (product_copies && op->native_slice_result)) &&
+                if ((op->native_fixed_owner || op->native_slice_argument_copy ||
+                    (product_copies && op->native_slice_result)) &&
                     !unique_list_result_home(layout,op->dst)) fail=true;
+            if (fixed_owners && !fail) {
+                Storage *old = i->storage;
+                i->storage = layout;
+                size_t budget = (size_t)p->proof_budget * 16;
+                for (Instruction *op = i->first; op && !fail; op = op->next)
+                    if (op->native_slice_result && !native_snapshot_move_available(i, op, &budget))
+                        fail = true;
+                i->storage = old;
+            }
             reset_argument_storage(i);
         }
         if (sources && !fail) {
@@ -8901,7 +8961,8 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
             }
             continue;
         }
-        if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c) ||
+        if ((op->op == NEW_LIST && dst && !op->c) || (op->native_fixed_owner && dst) ||
+            (op->op == CLONE && a && dst && !op->c) ||
             (unique_list_result_edge(op) && dst)) {
             if (loans[op->dst].born || (op->op == CLONE && loans[op->a].alias)) {
                 loans[op->dst].blocked = true;
@@ -8990,7 +9051,8 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
         if (op->op == FINISH && fn->typed_product_lists && op->a) continue;
         if (op->op == FINISH && a && fn->typed_list_unique_result) continue;
         if (op->op == VIEW && op->slice_plan == SLICE_BORROW && a && fn->storage[op->dst].borrowed_list) continue;
-        if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c) ||
+        if ((op->op == NEW_LIST && dst && !op->c) || (op->native_fixed_owner && dst) ||
+            (op->op == CLONE && a && dst && !op->c) ||
             (op->op == TABLE_COLLECT && dst && native_table_operation(fn->storage, op)) ||
             (op->op == VIEW && op->slice_plan == SLICE_COPY && dst)) {
             groups[op->dst].defined = groups[op->dst].whole = true;

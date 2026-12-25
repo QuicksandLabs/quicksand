@@ -1213,6 +1213,10 @@ static void instance_key(Program *p, Instance *i) {
             hash_string(&h, "forward-caller-product-packet");
             hash_bytes(&h, &index, sizeof(index));
         }
+        if (op->native_fixed_owner) {
+            hash_string(&h, "native-unique-fixed-array");
+            hash_bytes(&h, &index, sizeof(index));
+        }
         if (op->native_owner_move) {
             unsigned move[] = {index, op->dst, op->a};
             hash_string(&h, op->op==VIEW ? "native-unique-range-move" : "native-unique-order-move");

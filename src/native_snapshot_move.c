@@ -59,10 +59,10 @@ static bool no_reentry_after(Instruction *view,size_t *budget) {
     return true;
 }
 
-static bool dead_origin(Instance *fn,Instruction *view,TextOrigin *groups,size_t *budget) {
+static bool dead_origin(Instance *fn,Instruction *view,TextOrigin *groups,size_t *budget,bool final) {
     int root=text_origin_root(groups,view->a);
     if (root==text_origin_root(groups,view->dst) ||
-        fn->storage[view->a].offset==fn->storage[view->dst].offset ||
+        (final && fn->storage[view->a].offset==fn->storage[view->dst].offset) ||
         view->contract || path_indices(view) || view->c ||
         in_group(groups,fn->slots,root,view->b,2)) return false;
     bool past=false;
@@ -84,6 +84,7 @@ static bool dead_origin(Instance *fn,Instruction *view,TextOrigin *groups,size_t
         if (past || b || c || op->pins || op->resource || op->contract || path_indices(op)) return false;
         if (op->op==COPY && dst && a && owner_copy(fn,op) && owner_transfer(op)) continue;
         if (op->op==NEW_LIST && dst && !a && scalar_sequence(instruction_type(op->imm))) continue;
+        if (op->native_fixed_owner && dst && !a) continue;
         if (op->op==CLONE && (dst!=a) && scalar_sequence((Type)op->imm)) continue;
         if (op->op==VIEW && a && !dst && op->slice_plan==SLICE_COPY) continue;
         if (op->op==VIEW && dst && !a && op->slice_plan==SLICE_COPY) continue;
@@ -94,6 +95,24 @@ static bool dead_origin(Instance *fn,Instruction *view,TextOrigin *groups,size_t
         return false;
     }
     return past;
+}
+
+/* The provisional fixed-owner layout is permitted only for a range
+ * that can transfer the old allocation. This avoids introducing a
+ * second allocation merely to fit the result ABI. The final emitter
+ * proof repeats this test after actual physical frame placement. */
+bool native_snapshot_move_available(Instance *fn, Instruction *view, size_t *budget) {
+    if (!fn->storage || fn->resources || fn->needs_cleanup || fn->has_handlers ||
+        fn->pointers || fn->pin_slots || fn->tail_loop || fn->tail_slots ||
+        fn->directives || fn->recursive || view->op != VIEW || view->slice_plan != SLICE_COPY ||
+        view->a <= 0 || view->dst <= 0 || view->a == view->dst ||
+        view->pins || view->resource || view->inactive ||
+        !unique_scalar_home(fn->storage[view->a]) || !unique_scalar_home(fn->storage[view->dst])) return false;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (owner_copy(fn, op)) text_origin_link(groups, op->a, op->dst);
+    return dead_origin(fn, view, groups, budget, false) && no_reentry_after(view, budget);
 }
 
 void select_native_snapshot_moves(Program *program) {
@@ -119,7 +138,7 @@ void select_native_snapshot_moves(Program *program) {
             if (op->op==VIEW && op->slice_plan==SLICE_COPY && op->a>0 && op->dst>0 &&
                 op->a!=op->dst && !op->pins && !op->resource && !op->inactive &&
                 unique_scalar_home(fn->storage[op->a]) && unique_scalar_home(fn->storage[op->dst]) &&
-                dead_origin(fn,op,groups,&budget) && no_reentry_after(op,&budget)) {
+                dead_origin(fn,op,groups,&budget,true) && no_reentry_after(op,&budget)) {
                 op->native_owner_move=true;
                 removed |= (op->reasons&(1u<<E_MEMORY))!=0;
                 op->discharged |= op->reasons&(1u<<E_MEMORY);

@@ -6174,3 +6174,54 @@ print(a,ys)
                 if previous is not None:
                     self.assertEqual(image, previous)
                 previous = image
+
+    def test_native_fixed_heap_owner_moves_returned_range_under_one_allocation_budget(self):
+        source = """
+noinline make(int x,int start) heap(32, static) {
+    int xs[4]=[x,x+1,x+2,x+3]
+    return xs[start:]
+}
+noinline zeros(int n) heap(48, static) {
+    int xs[8]
+    xs[-1]=n
+    return xs[-2:]
+}
+print(make(3,0),make(9,1),make(2,4),make(7,9))
+match make(3,-1) { ok(v)=>print(v) panic(e)=>print(e) }
+print(zeros(7),zeros(9))
+mut v=make(10,1)
+v[0]=77
+print(v,make(10,1))
+"""
+        expected = (b"[3, 4, 5, 6] [10, 11, 12] [] []\nOutOfBounds\n"
+                    b"[0, 7] [0, 9]\n[77, 12, 13] [11, 12, 13]\n")
+        for target in ("v1", "v3"):
+            self.source(source)
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            lower=self.command("lower",*flags).stdout
+            self.assertEqual(lower.count(b"escaping heap storage, statically unique scalar owner"),2)
+            self.assertEqual(lower.count(b"move dead scalar owner into independent range, no allocation"),2)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_array_unique_packed>",listing)
+            self.assertIn(b"<rt_take_unique_range>",listing)
+            self.assertNotIn(b"<rt_array>",listing)
+            self.assertNotIn(b"<rt_view_words>",listing)
+
+    def test_fixed_heap_owner_with_live_source_is_not_moved_early(self):
+        source = """
+noinline keep(int n) {
+    let int xs[4]=[n,n+1,n+2,n+3]
+    let tail=xs[1:]
+    print(xs)
+    return tail
+}
+print(keep(1))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"[1, 2, 3, 4]\n[2, 3, 4]\n")
+        report=self.command("lower").stdout
+        self.assertNotIn(b"escaping heap storage, statically unique scalar owner",report)
+        self.assertNotIn(b"move dead scalar owner into independent range, no allocation",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_array_unique_packed>",listing)

@@ -643,7 +643,9 @@ void native_report(Program *p, Instance *i) {
             name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static element width" :
                    format("16-byte scalar slice, static element width %u", i->storage[op->dst].slice_width);
         if (p->arch == ARCH_AMD64 && i->storage) {
-            if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)
+            if (op->native_fixed_owner)
+                name = format("%s, statically unique scalar owner", name);
+            else if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)
                 name = i->storage[op->dst].fixed_origin == op ? format("%s, descriptor-free frame", name) :
                        "read-only fixed-array alias, no payload copy";
             else if (op->op == SET && i->storage[op->dst].fixed_array)
