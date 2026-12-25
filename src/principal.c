@@ -2508,7 +2508,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Context *outer = NULL;
         Function *arm = scope->handler_context_known ?
                         context_principal_arm(s->program, scope->context, n->name, &outer) : NULL;
-        type_effect_add(s->solver, scope->effects, 0, true);
+        type_effect_open(s->solver, scope->effects, arm ? 0 : ~0u);
         if (arm) {
             if ((unsigned)arm->count != count)
                 error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
@@ -6060,7 +6060,7 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_database(s->solver, infer_database_operation, s);
     type_solve(s->solver);
     type_check_value_requirements(s->solver);
-    if (s->concrete && s->program->has_typed_failures) type_close_payload_bindings(s->solver);
+    if (s->concrete && s->program->has_typed_failures) type_close_payload_bindings(s->solver, type->result);
     if (s->concrete)
         for (const PrincipalKeywordFallback *entry = s->keyword_fallbacks; entry; entry = entry->next)
             if (!type_term(s->solver, entry->requirement)->indexed)

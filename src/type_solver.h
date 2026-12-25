@@ -246,7 +246,7 @@ void type_effect_open(TypeSolver *s, EffectRowId row, unsigned hidden);
 unsigned type_hidden_reasons(const TypeSolver *s, EffectRowId row);
 unsigned type_left_reasons(const TypeSolver *s, EffectRowId row);
 void type_operator_lowered(TypeSolver *s, EffectRowId row);
-void type_close_payload_bindings(const TypeSolver *s);
+void type_close_payload_bindings(const TypeSolver *s, TypeTermId result);
 void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId row);
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site);
 void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site);

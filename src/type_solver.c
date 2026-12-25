@@ -1042,9 +1042,39 @@ static bool solve_payload_bindings(TypeSolver *s) {
     return s->edge_count != before;
 }
 
-void type_close_payload_bindings(const TypeSolver *s) {
+/* An unresolved family can still be safely observed or discarded if it
+ * cannot select a representation. Every concrete alternative is checked
+ * in the specialized arm by native lowering; its open effect row stays
+ * open. Do not infer a representation from an unknown field, operator,
+ * store, function argument, or returned aggregate. */
+static bool payload_observation_only(const TypeSolver *s, TypeTermId id, TypeTermId result) {
+    if (id == result) return false;
+    const TypeSlot *slot = &s->nodes[id];
+    for (unsigned e = slot->outgoing; e; e = s->edges[e].next_out)
+        if (s->nodes[s->edges[e].upper].term.kind != PRINTABLE_SHAPE) return false;
+    for (const TypeOperation *op = s->operations; op; op = op->next) {
+        if (op->left == id || (op->binary && op->right == id)) return false;
+        for (unsigned j = 0; op->arguments && j < op->count; ++j)
+            if (op->arguments[j] == id) return false;
+    }
+    for (const TypeStore *store = s->stores; store; store = store->next)
+        if (store->edge.lower == id || store->edge.upper == id) return false;
+    for (const TypeValueRequirement *requirement = s->value_requirements; requirement; requirement = requirement->next)
+        if (requirement->value == id && requirement->kind != VALUE_DISCARDABLE &&
+            requirement->kind != VALUE_OBSERVABLE) return false;
+    for (TypeTermId i = 0; i < s->node_count; ++i) {
+        const TypeTerm *term = &s->nodes[i].term;
+        if (term->result == id) return false;
+        for (unsigned j = 0; j < term->count; ++j)
+            if (type_arguments_of(term)[j] == id) return false;
+    }
+    return true;
+}
+
+void type_close_payload_bindings(const TypeSolver *s, TypeTermId result) {
     for (const PayloadBinding *binding = s->payload_bindings; binding; binding = binding->next)
-        if ((binding->hidden & TYPED_FAILURES) || (binding->typed && !binding->text && binding->hidden))
+        if (((binding->hidden & TYPED_FAILURES) || (binding->typed && !binding->text && binding->hidden)) &&
+            !payload_observation_only(s, binding->term, result))
             unsupported(binding->site, "a failure binding over unresolved outcomes in principal inference");
 }
 
