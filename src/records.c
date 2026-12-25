@@ -707,12 +707,12 @@ Ref aggregate(Check *s, Node *n, Record *r) {
     int dst = slots(s, t, r->slots);
     if (base) {
         Ref parent = initialize_base(s, t, base);
-        if (prefix) emit(s, t, COPY, dst, parent.slot, 0, base->type);
+        if (prefix) emit(s, t, COPY, dst, parent.slot, 0, base->type)->persistent_owner_copy = true;
     }
     if (!r->count) emit(s, t, CONSTANT, dst, 0, 0, 0);
     for (int j = prefix; j < count; ++j) {
         Ref v = values[j];
-        emit(s, t, COPY, dst + r->fields[j].offset, v.slot, 0, v.type);
+        emit(s, t, COPY, dst + r->fields[j].offset, v.slot, 0, v.type)->persistent_owner_copy = true;
     }
     Ref object = reference(dst, r->type);
     for (int j = prefix; j < count; ++j) inherit_text_view_origins(&object, values[j]);

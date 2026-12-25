@@ -1034,11 +1034,15 @@ static void owner_successors(Graph *g, int pc, int length, bool *seen, int *queu
 
 /* Check use of the exact binding, not a later reinitialization of the
  * same slot. Include every continuation, including handled failures. */
-static bool owner_used_after(Graph *g, int call, int slot, bool *seen, int *queue) {
+static bool owner_used_after(Graph *g, int call, int slot, bool *seen, int *queue, bool success_only) {
     int length = g->blocks[g->count-1].end;
     memset(seen, 0, (size_t)length);
     int end = 0;
-    owner_successors(g, call, length, seen, queue, &end);
+    if (success_only) {
+        Instruction *op = g->code[call];
+        if (falls_through(op->op) && op->direction != ONLY_JUMP)
+            owner_enqueue(call + 1, length, seen, queue, &end);
+    } else owner_successors(g, call, length, seen, queue, &end);
     for (int j = 0; j < end; ++j) {
         int pc = queue[j];
         Instruction *op = g->code[pc];
@@ -1089,7 +1093,9 @@ static bool owner_pairs_overlap(Graph *g, Work *work, Token *site) {
  * neither following explicit CLONEs nor conflating a reinitialized slot
  * with the old value. Across joins, check paired reaching definitions.
  * A later read of any surviving alias prohibits moving the original. */
-static bool live_owner_argument(Graph *g, Instance *fn, int call, int packet) {
+static bool persistent_owner_binding(Graph *g, Instance *fn, int pc, int slot);
+
+static bool live_owner_alias_after(Graph *g, Instance *fn, int call, int packet, bool success_only) {
     size_t *origin = allocate((size_t)fn->slots * sizeof(*origin));
     size_t next = (size_t)fn->slots;
     for (int j = 1; j < fn->slots; ++j) origin[j] = (size_t)j;
@@ -1124,14 +1130,157 @@ static bool live_owner_argument(Graph *g, Instance *fn, int call, int packet) {
     for (int j = 1; j < fn->slots; ++j) {
         bool immediate = origin[j] == owner;
         if ((!immediate && (!block || !copies[j])) || j == packet) continue;
-        if (!owner_used_after(g, call, j, seen, queue)) continue;
+        if (!owner_used_after(g, call, j, seen, queue, success_only)) continue;
+        if (success_only && !persistent_owner_binding(g, fn, call, j)) continue;
         if (immediate) return true;
         pending_key_fact(&pairs, block, packet, j, call, g->code[call]->token);
     }
     return owner_pairs_overlap(g, &pairs, g->code[call]->token);
 }
 
+/* Fixed arrays have value-copy semantics even when the legacy backend
+ * temporarily represents them with an owner descriptor. Prove that a
+ * mutated binding is a dynamic collection on every reaching path
+ * before applying the owning-collection assignment rule. */
+static bool dynamic_list_formal(Instance *fn, int slot) {
+    int base = 1;
+    for (int j = 0; j < fn->function->count; ++j) {
+        Param parameter = fn->function->params[j];
+        Type type = fn->args[j];
+        if (base == slot && (type & LIST) && !pointer_type(type) && !table_type(type) &&
+            !parameter.shape && !parameter.rest && !parameter.reference) return true;
+        base += value_slots(type);
+    }
+    return false;
+}
+
+/* A compiler-created evaluation snapshot may retain the earlier
+ * value for the remainder of an expression, an old() contract, or a
+ * stored iterator. Those are independent semantic values, not a
+ * source-level owning assignment. Only persistent named/field COPY
+ * bindings (and ordinary formals) participate in this alias error. */
+static bool persistent_owner_binding(Graph *g, Instance *fn, int pc, int slot) {
+    prepare_origin_inputs(g);
+    Work work = {0};
+    Token *site = g->code[pc]->token;
+    pending_fact(&work, value_block(g, pc), slot, pc, site);
+    bool known = false;
+    size_t steps = 0;
+    while (work.queue) {
+        Fact *f = work.queue;
+        work.queue = f->next;
+        int block = f->pc, source = f->first;
+        bool resolved = false;
+        for (int before = f->second; before > g->blocks[block].begin;) {
+            Instruction *op = g->code[--before];
+            if (++steps > 200000) return false;
+            if (op->inactive) continue;
+            if (op->op == DROP && op->dst == source) return false;
+            if (!value_defines(op, source)) continue;
+            if (list_owner_copy(op, source) && op->persistent_owner_copy) {
+                known = resolved = true;
+                break;
+            }
+            return false;
+        }
+        if (resolved) continue;
+        if (!block) {
+            if (!dynamic_list_formal(fn, source)) return false;
+            known = true;
+        } else if (!g->table_inputs[block]) return false;
+        for (Incoming *link = g->table_inputs[block]; link; link = link->next)
+            pending_fact(&work, link->predecessor, source, g->blocks[link->predecessor].end, site);
+    }
+    return known;
+}
+
+static bool dynamic_owner_generation(Graph *g, Instance *fn, int pc, int slot) {
+    prepare_origin_inputs(g);
+    Work work = {0};
+    Token *site = g->code[pc]->token;
+    pending_fact(&work, value_block(g, pc), slot, pc, site);
+    bool known = false;
+    size_t steps = 0;
+    while (work.queue) {
+        Fact *f = work.queue;
+        work.queue = f->next;
+        int block = f->pc, source = f->first;
+        bool resolved = false;
+        for (int before = f->second; before > g->blocks[block].begin;) {
+            Instruction *op = g->code[--before];
+            if (++steps > 200000) return false;
+            if (op->inactive) continue;
+            if (op->op == DROP && op->dst == source) return false;
+            if (!value_defines(op, source)) continue;
+            if (op->dst == source && (op->op == NEW_LIST || op->op == VIEW) &&
+                (instruction_type(op->imm) & LIST) && !table_type(instruction_type(op->imm))) {
+                known = resolved = true;
+                break;
+            }
+            if (list_owner_copy(op, source) || (op->op == CLONE && op->dst == source &&
+                ((Type)op->imm & LIST) && !table_type((Type)op->imm))) {
+                source = op->a;
+                continue;
+            }
+            return false;
+        }
+        if (resolved) continue;
+        if (!block) {
+            if (!dynamic_list_formal(fn, source)) return false;
+            known = true;
+        } else if (!g->table_inputs[block]) return false;
+        for (Incoming *link = g->table_inputs[block]; link; link = link->next)
+            pending_fact(&work, link->predecessor, source, g->blocks[link->predecessor].end, site);
+    }
+    return known;
+}
+
+static int explicit_collection_mutation(Instruction *op) {
+    if (op->op == PAR_FOR || op->op == PAR_STORE || op->op == PAR_UNIQUE) return 0;
+    return list_owner_mutation(op);
+}
+
+/* Flattened record fields can have owning handles even though no
+ * source-level binding event was emitted for the implicit field COPY.
+ * Apply the same assignment rule to the actual owner generations,
+ * before selecting any physical layout. No implicit copy-on-write
+ * is introduced for these fields. */
+static void check_dynamic_owner_alias_mutations(Program *program) {
+    for (Instance *fn = program->instances; fn; fn = fn->next) {
+        if (!fn->first || fn->function->parallel || fn->function->captures) continue;
+        bool copies = false, writes = false;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (op->inactive) continue;
+            copies |= op->persistent_owner_copy && list_owner_copy(op, op->dst) && op->dst != op->a;
+            writes |= explicit_collection_mutation(op) != 0;
+        }
+        if (!copies || !writes) continue;
+        bool *copy_slots = allocate((size_t)fn->slots);
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (!op->inactive && list_owner_copy(op, op->dst) && op->dst != op->a)
+                copy_slots[op->a] = copy_slots[op->dst] = true;
+        ValueOwnerLabel *saved = NULL;
+        Graph body = value_owner_graph(fn, &saved);
+        int length = body.blocks[body.count-1].end;
+        bool prior_copy = false;
+        for (int pc = 0; pc < length; ++pc) {
+            Instruction *op = body.code[pc];
+            if (op->inactive) continue;
+            prior_copy |= list_owner_copy(op, op->dst) && op->dst != op->a;
+            int slot = explicit_collection_mutation(op);
+            if (!slot || !copy_slots[slot] || (!prior_copy && body.count == 1)) continue;
+            if (persistent_owner_binding(&body, fn, pc, slot) &&
+                live_owner_alias_after(&body, fn, pc, slot, true) &&
+                dynamic_owner_generation(&body, fn, pc, slot))
+                error(op->token, "cannot mutate a dynamic collection while an owning alias is still used; use copy(...) before modifying an alias");
+        }
+        for (ValueOwnerLabel *entry = saved; entry; entry = entry->next)
+            entry->label->block = entry->block;
+    }
+}
+
 void check_mutating_value_calls(Program *program) {
+    check_dynamic_owner_alias_mutations(program);
     /* First compute the mutation summary for closed ordinary void
      * functions, including direct forwarding and recursion. Other
      * result/call shapes retain their existing checker until their
@@ -1192,7 +1341,7 @@ void check_mutating_value_calls(Program *program) {
                 unsigned j = (unsigned)__builtin_ctzll(writes);
                 writes &= writes - 1;
                 int packet = op->a + table_parameter_slot(op->callee, j) - 1;
-                if (live_owner_argument(g, fn, pc, packet))
+                if (live_owner_alias_after(g, fn, pc, packet, false))
                     error(op->token, "mutating value parameter '%s' of '%s' requires copy(argument) when the original owner is still used",
                           op->callee->function->params[j].name->text, op->callee->function->name->text);
             }

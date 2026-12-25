@@ -88,6 +88,22 @@ mutate(xs)
 print(xs)
 ""","[3, 9]\n[1, 2]\n")
 
+    def test_owning_record_fields_require_copy_if_original_is_live(self):
+        source="""
+struct Box { list(int) data }
+noinline run(bool flag) {
+    xs=[1,2]
+    b=Box(xs)
+    if flag { print(0) }
+    b.data.append(3)
+    print(xs,b.data)
+}
+run(true)
+"""
+        self.reject(source,"cannot mutate a dynamic collection")
+        self.output(source.replace("Box(xs)","Box(copy(xs))"),"0\n[1, 2] [1, 2, 3]\n")
+        self.output(source.replace("print(xs,b.data)","print(b.data)"),"0\n[1, 2, 3]\n")
+
     def test_generic_bindings_and_nested_comprehensions(self):
         self.output("""generic T
 T panic first(list(list(T)) rows) { return rows[0][0] }

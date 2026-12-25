@@ -448,7 +448,7 @@ struct Instruction {
     unsigned handled, reasons, required, discharged;
     bool native : 1, discarded : 1, loaded_branch : 1, guard : 1, writes_receiver : 1;
     uint8_t encoding : 3;
-    bool narrow : 1, owned_text_elements : 1, native_cell : 1, cell_read_alias : 1, owned_element_read : 1, tuple_stage : 1, native_stream_owner : 1;
+    bool narrow : 1, owned_text_elements : 1, native_cell : 1, cell_read_alias : 1, owned_element_read : 1, tuple_stage : 1, native_stream_owner : 1, persistent_owner_copy : 1;
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
     uint8_t form, cell_type, slice_plan, row_slice_plan;
     uint8_t proven_sum_count; // exact small scalar span count plus one; zero means unknown

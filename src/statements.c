@@ -171,7 +171,7 @@ void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
         if (other && other->borrowed) error(name, "cannot alias a list during iteration, use copy");
         if (other) alias = other->collection ? other->collection : other->ref.slot;
     }
-    emit(s, name, COPY, var->ref.slot, v.slot, 0, v.type);
+    emit(s, name, COPY, var->ref.slot, v.slot, 0, v.type)->persistent_owner_copy = true;
     emit(s, name, WRITE_BINDING, var->ref.slot, alias, 0, 0);
 }
 

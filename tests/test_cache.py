@@ -77,6 +77,28 @@ main() {
         self.assertEqual(self.command("run","-j4").stdout,b"[1, 2, 9]\n[1, 2]\n")
         self.assertEqual(self.command("run","--no-cache","-j1").stdout,b"[1, 2, 9]\n[1, 2]\n")
 
+    def test_persistent_record_owner_alias_check_survives_cache(self):
+        template="""
+struct Box { list(int) data }
+noinline run(int n) {
+    values=[n,n+1]
+    b=Box(%s)
+    b.data.append(9)
+    print(values,b.data)
+}
+run(3)
+"""
+        self.source(template % "copy(values)")
+        expected=b"[3, 4] [3, 4, 9]\n"
+        self.assertEqual(self.command("run","-j4").stdout,expected)
+        self.assertEqual(self.command("run","-j4").stdout,expected)
+        self.source(template % "values")
+        cached=self.command("check","-j4",status=1).stderr
+        self.assertIn(b"cannot mutate a dynamic collection",cached)
+        self.assertEqual(self.command("check","--no-cache","-j1",status=1).stderr,cached)
+        self.source(template % "copy(values)")
+        self.assertEqual(self.command("run","-j4").stdout,expected)
+
     def test_layout_invalidation_through_forwarders(self):
         for suffix, expected in [
             ("", "10 20 30 40"),

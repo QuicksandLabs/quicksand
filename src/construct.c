@@ -51,7 +51,7 @@ void begin_constructor(Check *s, Function *f) {
     if (base) {
         Ref parent = initialize_base(s, f->name, base);
         if (base->count) {
-            emit(s, f->name, COPY, self.slot, parent.slot, 0, base->type);
+            emit(s, f->name, COPY, self.slot, parent.slot, 0, base->type)->persistent_owner_copy = true;
             emit(s, f->name, MUTATE_BINDING, self.slot, 0, 0, field_mask(base->count));
         }
     }
@@ -83,5 +83,5 @@ void store_field(Check *s, Token *site, Variable *root, Ref base, Ref dest, Ref 
     while (root->owner) root = root->owner;
     inherit_text_view_origins(&root->ref, input);
     emit(s, site, MUTATE_BINDING, root->ref.slot, 0, 0, mask);
-    emit(s, site, COPY, dest.slot, input.slot, 0, input.type);
+    emit(s, site, COPY, dest.slot, input.slot, 0, input.type)->persistent_owner_copy = true;
 }
