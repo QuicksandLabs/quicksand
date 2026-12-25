@@ -7,6 +7,9 @@
 #ifndef SNAPSHOT_FINAL_DROP
 #define SNAPSHOT_FINAL_DROP 0
 #endif
+#ifndef SNAPSHOT_SPAN
+#define SNAPSHOT_SPAN 0
+#endif
 enum { SOURCE, OLD, NEW, CELLS = 3 };
 static _Alignas(uintptr_t) unsigned char lists[3][sizeof(Allocation) + CELLS * sizeof(NestedCell)];
 static _Alignas(uintptr_t) unsigned char children[3][CELLS][sizeof(Allocation) + 8];
@@ -82,10 +85,10 @@ void release_unique_packed(PackedList list) {
     assert(false);
 }
 
-static unsigned reference_bound(int64_t x, bool relative) {
-    int64_t at = relative ? CELLS + x : x;
+static unsigned reference_bound(int64_t x, bool relative, unsigned length) {
+    int64_t at = relative ? length + x : x;
     if (at <= 0) return 0;
-    return at >= CELLS ? CELLS : (unsigned)at;
+    return at >= length ? length : (unsigned)at;
 }
 
 int main(void) {
@@ -102,11 +105,16 @@ int main(void) {
     int64_t bounds[2] = {(int)(nondet_unsigned()%7)-2, (int)(nondet_unsigned()%7)-2};
     fail = SNAPSHOT_FAIL;
     bool bad = (bounds[0] < 0 && !(flags & RELATIVE)) || (bounds[1] < 0 && !(flags & REL_END));
-    first = flags & OMIT_START ? 0 : reference_bound(bounds[0], flags & RELATIVE);
-    unsigned end = flags & OMIT_END ? CELLS : reference_bound(bounds[1], flags & REL_END);
-    count = end > first ? end - first : 0;
+    unsigned offset = SNAPSHOT_SPAN ? 1 : 0, length = CELLS-offset;
+    unsigned relative_first = flags & OMIT_START ? 0 : reference_bound(bounds[0], flags & RELATIVE,length);
+    unsigned end = flags & OMIT_END ? length : reference_bound(bounds[1], flags & REL_END,length);
+    first = offset+relative_first;
+    count = end > relative_first ? end-relative_first : 0;
     bool fails = !bad && count && fail <= count;
-    int result = rt_snapshot_nested_list(NULL,&destination,&source,bounds,flags);
+    BorrowedSpan span = {source.allocation->data+offset*sizeof(NestedCell),length};
+    int result = SNAPSHOT_SPAN ? rt_snapshot_nested_span(NULL,&destination,&span,bounds,flags) :
+                                rt_snapshot_nested_list(NULL,&destination,&source,bounds,flags);
+    assert(span.data == source.allocation->data+offset*sizeof(NestedCell) && span.length == length);
     assert(source.allocation == outer(SOURCE) && source.length == CELLS && !outer_drops[SOURCE]);
     for (unsigned j = 0; j < CELLS; ++j)
         assert(nested_cells(source)[j].allocation == inner(SOURCE,j) &&

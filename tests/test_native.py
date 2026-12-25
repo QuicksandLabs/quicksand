@@ -2031,6 +2031,98 @@ broken(-1)
         self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
         self.assertIn(b"native contiguous nested-list borrow",self.command("lower").stdout)
 
+    def test_native_nested_child_readonly_borrow_and_snapshot(self):
+        for type in ("bool","int8","uint8","int16","uint16","int","uint32","int64","uint64","float","double"):
+            a,b,c,d,e=("true","false","true","false","true") if type=="bool" else ("1","2","3","4","5")
+            self.source(f"""
+list(list({type})) xs=[[{a},{b},{c}],[{d},{e}]]
+ys=xs[0][1:]
+print(ys,xs)
+""")
+            expect=(b"[false, true] [[true, false, true], [false, true]]\n" if type=="bool" else
+                    b"[2.0, 3.0] [[1.0, 2.0, 3.0], [4.0, 5.0]]\n" if type in ("float","double") else
+                    b"[2, 3] [[1, 2, 3], [4, 5]]\n")
+            for target in ("v1","v3"):
+                flags=("--target="+target,)
+                self.assertEqual(self.command("run","--no-cache",*flags).stdout,expect)
+                self.assertEqual(self.command("run",*flags).stdout,expect)
+                report=self.command("lower",*flags).stdout
+                self.assertIn(b"statically selected borrowed scalar snapshot",report)
+                self.assertEqual(report,self.command("lower","--no-cache",*flags).stdout)
+                asm=self.command("build","--asm","--no-cache",*flags).stdout
+                self.assertIn(b"<rt_view_borrowed_words>",asm)
+                for generic in (b"<rt_snapshot_unique_span>",b"<rt_view_words>",b"<rt_drop>"):
+                    self.assertNotIn(generic,asm)
+        self.source("""
+xs=[[1,2],[3,4]]
+ys=xs[0][:]
+xs[0].extend(xs[0])
+print(ys,xs)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[1, 2] [[1, 2, 1, 2], [3, 4]]\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>",asm)
+        self.assertNotIn(b"<rt_view_words>",asm)
+        self.source("""
+xs=[[1,2],[3,4]]
+ys=xs[0][:]
+print(ys)
+xs[0].extend(xs[0])
+print(xs)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[1, 2]\n[[1, 2, 1, 2], [3, 4]]\n")
+        self.assertNotIn(b"<rt_snapshot_unique_span>",self.command("build","--asm","--no-cache").stdout)
+        self.assertIn(b"statically selected borrowed scalar snapshot",self.command("lower").stdout)
+
+    def test_native_nested_chained_borrow_and_copy(self):
+        self.source("""
+xs=[[1,2],[3,4],[5,6],[7,8]]
+ys=xs[1:]
+zs=ys[1:2]
+cs=zs[0][1:]
+print(cs,zs,ys,xs)
+""")
+        expected=b"[6] [[5, 6]] [[3, 4], [5, 6], [7, 8]] [[1, 2], [3, 4], [5, 6], [7, 8]]\n"
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for native in (b"<rt_borrow_nested_list>",b"<rt_borrow_nested_span>",b"<rt_view_borrowed_words>"):
+                self.assertIn(native,asm)
+            for generic in (b"<rt_view_words>",b"<rt_snapshot_nested_list>",b"<rt_snapshot_unique_span>",b"<rt_drop>"):
+                self.assertNotIn(generic,asm)
+        self.source("""
+xs=[[1,2],[3,4],[5,6],[7,8]]
+ys=xs[1:]
+zs=ys[1:2]
+zs[0][0]=99
+cs=copy(ys)
+xs.reverse()
+print(zs,cs,xs)
+""")
+        expected=b"[[99, 6]] [[3, 4], [5, 6], [7, 8]] [[7, 8], [5, 6], [3, 4], [1, 2]]\n"
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run","--no-cache",*flags).stdout,expected)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for native in (b"<rt_borrow_nested_list>",b"<rt_snapshot_nested_span>",b"<rt_clone_nested_span>"):
+                self.assertIn(native,asm)
+            self.assertNotIn(b"<rt_view_words>",asm)
+            self.assertNotIn(b"<rt_drop>",asm)
+        self.source("""
+noinline broken(int lo) {
+    xs=[[1],[2],[3]]
+    ys=xs[1:]
+    zs=ys[lo:]
+    print(zs,ys,xs)
+}
+broken(-1)
+""")
+        self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+        self.assertIn(b"<rt_borrow_nested_span>",self.command("build","--asm").stdout)
+
     def test_native_nested_scalar_list_named_child_moves(self):
         self.source("""
 noinline named(int i) {

@@ -2316,9 +2316,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             return;
         }
         if (op->op == VIEW) {
+            bool parent_borrow = e->function->storage[op->a].borrowed_list;
             if (!native_nested_list_home(e->function->storage[op->a]) ||
-                e->function->storage[op->a].borrowed_list || e->temporary_stack ||
-                e->function->call_stack_bytes < 16) fatal("invalid native nested slice");
+                e->temporary_stack || e->function->call_stack_bytes < 16) fatal("invalid native nested slice");
             if (borrowed && (op->imm & (OMIT_START|OMIT_END)) == (OMIT_START|OMIT_END)) {
                 borrowed_span_words(e, op->a, 2 * WHOLE_SLOT_SIZE);
                 unsigned dst = displacement(e, op->dst);
@@ -2339,7 +2339,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, DX, op->a);
             encode(e, 0x48, 0x89, 0xe1);
             load_constant(e, 8, (unsigned)op->imm);
-            invoke_helper(e, op, borrowed ? rt_borrow_nested_list : rt_snapshot_nested_list);
+            invoke_helper(e, op, borrowed ? (parent_borrow ? rt_borrow_nested_span : rt_borrow_nested_list) :
+                          (parent_borrow ? rt_snapshot_nested_span : rt_snapshot_nested_list));
             adjust_frame(e, 16, false);
             e->temporary_stack = 0;
             check(e, op->target);
@@ -2352,7 +2353,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->dst);
             address(e, DX, op->a);
             load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, rt_clone_nested_list);
+            invoke_helper(e, op, e->function->storage[op->a].borrowed_list ?
+                          rt_clone_nested_span : rt_clone_nested_list);
             if (op->reasons) check(e, op->target);
             return;
         }

@@ -479,15 +479,20 @@ class Verification(unittest.TestCase):
                 self.assertIn("--unsigned-overflow-check", command)
                 self.assertIn("--multi-property", command)
             nested_borrows = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/nested_list_borrow.c"]
-            self.assertEqual(len(nested_borrows), 1)
-            self.assertIn("--unsigned-overflow-check", nested_borrows[0])
+            self.assertEqual(len(nested_borrows), 2)
+            for span, command in enumerate(nested_borrows):
+                self.assertIn(f"NESTED_BORROW_SPAN={span}", command)
+                self.assertIn("--unsigned-overflow-check", command)
             nested_snapshots = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/nested_list_snapshot.c"]
-            self.assertEqual(len(nested_snapshots), 5)
-            for failure, command in enumerate(nested_snapshots):
+            self.assertEqual(len(nested_snapshots), 10 if large else 7)
+            for failure, command in enumerate(nested_snapshots[:5]):
                 self.assertIn(f"SNAPSHOT_FAIL={failure}", command)
                 self.assertIn(f"SNAPSHOT_FINAL_DROP={int(large)}", command)
                 self.assertIn("--unsigned-overflow-check", command)
                 self.assertIn("--multi-property", command)
+            for failure, command in zip(range(5) if large else (2,4), nested_snapshots[5:]):
+                self.assertIn(f"SNAPSHOT_FAIL={failure}", command)
+                self.assertIn("SNAPSHOT_SPAN=1", command)
             risc_outcomes = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/risc_outcome_layout.c"]
             self.assertEqual(len(risc_outcomes), 1)
             self.assertIn("--unsigned-overflow-check", risc_outcomes[0])

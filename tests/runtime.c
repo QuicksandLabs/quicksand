@@ -2773,6 +2773,12 @@ static void native_nested_snapshots(State *s) {
     PackedList borrowed;
     memcpy(&borrowed, span.data, sizeof(borrowed));
     assert(nested_test_word(borrowed) == 11 && borrowed.allocation->references == 64);
+    BorrowedSpan tail = {0};
+    int64_t tail_bounds[2] = {1,2};
+    assert(!rt_borrow_nested_span(s, &tail, &span, tail_bounds, flags));
+    assert(tail.length == 1 && tail.data == span.data + sizeof(PackedList) && s->heap == used);
+    memcpy(&borrowed, tail.data, sizeof(borrowed));
+    assert(nested_test_word(borrowed) == 12 && borrowed.allocation->references == 65);
     int64_t bad_bounds[2] = {-1,3};
     assert(rt_borrow_nested_list(s, &span, &source, bad_bounds, flags) == PANIC);
     assert(span.data == source.allocation->data + sizeof(PackedList) && span.length == 2 && s->heap == used);
@@ -2795,6 +2801,19 @@ static void native_nested_snapshots(State *s) {
         assert(src.allocation != dst.allocation && nested_test_word(src) == 11+j &&
                nested_test_word(dst) == 11+j && src.allocation->references == 64+j);
     }
+    PackedList span_copy = {0};
+    assert(!rt_clone_nested_span(s, &span_copy, &span, flags));
+    assert(span_copy.length == 2);
+    PackedList cloned;
+    memcpy(&cloned, span_copy.allocation->data, sizeof(cloned));
+    memcpy(&borrowed, span.data, sizeof(borrowed));
+    assert(cloned.allocation != borrowed.allocation && nested_test_word(cloned) == 11);
+    assert(!rt_snapshot_nested_span(s, &span_copy, &span, tail_bounds, flags));
+    assert(span_copy.length == 1);
+    memcpy(&cloned, span_copy.allocation->data, sizeof(cloned));
+    memcpy(&borrowed, tail.data, sizeof(borrowed));
+    assert(cloned.allocation != borrowed.allocation && nested_test_word(cloned) == 12);
+    rt_drop_nested_list(&span_copy);
     assert(!rt_reverse_nested_list(s, &destination));
     PackedList first;
     memcpy(&first, destination.allocation->data, sizeof(first));

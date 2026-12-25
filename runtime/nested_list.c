@@ -42,11 +42,11 @@ int rt_push_nested_list(State *s, PackedList *list, PackedList *source) {
 }
 
 static inline __attribute__((always_inline)) int clone_nested_range(State *s, PackedList *dst,
-        const PackedList *src, size_t first, size_t count, Type child_type) {
+        const NestedCell *cells, size_t first, size_t count, Type child_type) {
     PackedList copy = {0};
     if (rt_new_nested_list(s, &copy, (unsigned)count)) return ERROR;
     for (size_t j = 0; j < count; ++j) {
-        NestedCell cell = nested_cells(*src)[first + j];
+        NestedCell cell = cells[first + j];
         PackedList item = {cell.allocation, cell.length}, child = {0};
         if (rt_clone_unique_packed(s, &child, &item, child_type)) {
             release_unique_nested_list(copy);
@@ -60,25 +60,50 @@ static inline __attribute__((always_inline)) int clone_nested_range(State *s, Pa
 }
 
 int rt_clone_nested_list(State *s, PackedList *dst, const PackedList *src, Type type) {
-    return clone_nested_range(s, dst, src, 0, src->length, element(type));
+    return clone_nested_range(s, dst, src->allocation ? nested_cells(*src) : NULL,
+                              0, src->length, element(type));
+}
+
+int rt_clone_nested_span(State *s, PackedList *dst, const BorrowedSpan *src, Type type) {
+    return clone_nested_range(s, dst, (const NestedCell *)(const void *)src->data,
+                              0, src->length, element(type));
 }
 
 /* Read-only nested slices carry the actual first child cell and
  * count. All child owners remain in the statically live source. */
-int rt_borrow_nested_list(State *s, BorrowedSpan *dst, const PackedList *src,
-                          const int64_t *bounds, unsigned flags) {
+static inline __attribute__((always_inline)) int borrow_nested_range(
+        State *s, BorrowedSpan *dst, const unsigned char *data, size_t length,
+        const int64_t *bounds, unsigned flags) {
     SliceWindow window;
-    Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &window);
+    Reason reason = contiguous_window((uint32_t)length, bounds[0], bounds[1], flags, &window);
     if (reason != R_OK) return failure(s, reason);
-    const unsigned char *data = src->allocation ? src->allocation->data : NULL;
     if (window.first) data += (size_t)window.first * sizeof(NestedCell);
     *dst = (BorrowedSpan){data, window.length};
     return OK;
+}
+
+int rt_borrow_nested_list(State *s, BorrowedSpan *dst, const PackedList *src,
+                          const int64_t *bounds, unsigned flags) {
+    return borrow_nested_range(s, dst, src->allocation ? src->allocation->data : NULL, src->length, bounds, flags);
+}
+
+int rt_borrow_nested_span(State *s, BorrowedSpan *dst, const BorrowedSpan *src,
+                          const int64_t *bounds, unsigned flags) {
+    return borrow_nested_range(s, dst, src->data, src->length, bounds, flags);
 }
 
 int rt_snapshot_nested_list(State *s, PackedList *dst, const PackedList *src, const int64_t *bounds, unsigned flags) {
     SliceWindow window;
     Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &window);
     if (reason != R_OK) return failure(s, reason);
-    return clone_nested_range(s, dst, src, window.first, window.length, element(instruction_type(flags)));
+    return clone_nested_range(s, dst, src->allocation ? nested_cells(*src) : NULL,
+                              window.first, window.length, element(instruction_type(flags)));
+}
+
+int rt_snapshot_nested_span(State *s, PackedList *dst, const BorrowedSpan *src, const int64_t *bounds, unsigned flags) {
+    SliceWindow window;
+    Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &window);
+    if (reason != R_OK) return failure(s, reason);
+    return clone_nested_range(s, dst, (const NestedCell *)(const void *)src->data,
+                              window.first, window.length, element(instruction_type(flags)));
 }

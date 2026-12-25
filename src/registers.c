@@ -10652,12 +10652,13 @@ static bool nested_path_self_extension(Instance *fn, const HeaderUse *indices, N
            header_index_constant(indices, fn->slots, extend->c, item->last, &second) && first == second;
 }
 
-/* A view of a nested child must not outlive the child loan unless its
- * independent value is actually required by the CFG. Close all uses
- * of that new scalar owner (including last-use moves) before selecting
- * its native layout; reject any escaping or unplanned aggregate use. */
-static bool nested_child_copy_closed(Instance *fn, TextOrigin *aliases, NestedItemUse *item,
-                                     Instruction *view, size_t *budget) {
+/* A nested child view borrows the actual outer owner, not a temporary
+ * child projection. Use the CFG to decide whether every derived read
+ * remains within that lifetime or needs an independent value. Close
+ * all destination uses (including last-use moves) before selecting
+ * its layout; reject escaping or unplanned aggregate uses. */
+static unsigned nested_child_slice_plan(Instance *fn, TextOrigin *aliases, NestedItemUse *item,
+                                        Instruction *view, int outer_anchor, size_t *budget) {
     Instruction *get = item->producer;
     if (item->blocked || !get || get->op != GET || item->last_read != view || view->op != VIEW ||
         get->dst != view->a || view->dst <= fn->arguments || view->a <= fn->arguments ||
@@ -10666,15 +10667,16 @@ static bool nested_child_copy_closed(Instance *fn, TextOrigin *aliases, NestedIt
         view->native_slice_argument_copy || view->native_slice_call_source ||
         !nested_clean_drop(view->next, get->dst, view)) return false;
     int source = text_origin_root(aliases, view->a), dest = text_origin_root(aliases, view->dst);
-    if (source == dest) return false;
+    int parent = text_origin_root(aliases, outer_anchor ? outer_anchor : get->a);
+    if (source == dest || parent == dest) return SLICE_LEGACY;
     bool parent_observed = false, mutated = false;
     for (Instruction *op = view->next; op; op = op->next) {
         if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
-        parent_observed |= (op->a && get->a >= op->a && get->a - op->a < instruction_input_slots(op)) ||
+        parent_observed |= snapshot_group_access(aliases, fn->slots, op->a, instruction_input_slots(op), parent) ||
                            ((op->op == APPEND || op->op == SET || op->op == EXTEND || op->op == INSERT ||
-                             op->op == REVERSE || op->op == SORT) && op->dst == get->a);
+                             op->op == REVERSE || op->op == SORT) && op->dst &&
+                             text_origin_root(aliases, op->dst) == parent);
     }
-    if (!parent_observed) return false;
     bool formed = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op == view) { formed = true; continue; }
@@ -10702,9 +10704,14 @@ static bool nested_child_copy_closed(Instance *fn, TextOrigin *aliases, NestedIt
         if (a && !d && nested_item_read(op, item->type)) continue;
         return false;
     }
-    if (!mutated) return false;
     size_t before = *budget;
-    return snapshot_cfg_copy(fn, aliases, dest, source, view, NULL, budget) && before != *budget;
+    // The temporary child span ending does not end the child owner.
+    // Trace the *outer owner's* logical binding through every use of
+    // the resulting scalar slice, including all last-use moves.
+    bool copy = snapshot_cfg_copy(fn, aliases, dest, parent, view, NULL, budget);
+    if (before == *budget) return SLICE_LEGACY;
+    if (copy) return parent_observed ? SLICE_COPY : SLICE_LEGACY;
+    return mutated ? SLICE_LEGACY : SLICE_BORROW;
 }
 
 static bool nested_read_closed(Instance *fn, TextOrigin *groups, const HeaderUse *indices,
@@ -10800,16 +10807,18 @@ static Instruction **nested_snapshot_candidates(Instance *fn, unsigned proof_bud
 
 /* A nested borrow is a separate logical binding with a native cell
  * pointer/count. Do not retain the outer owner, or treat a borrowed
- * child as a movable child owner. Initially close the direct view
- * component; a view of a view or a clone of a borrowed outer requires
- * an additional transitive owner proof. */
+ * child as a movable child owner. Chained views all prove their own
+ * last use against the same original owner, never the lifetime of an
+ * intermediate borrowed binding. Copies from a borrowed outer still
+ * need their own independent-child transfer plan. */
 static Instruction **nested_borrow_candidates(Instance *fn, Instruction **snapshots,
-                                              unsigned proof_budget, bool **borrowed_slots) {
+                                              unsigned proof_budget, bool **borrowed_slots, int **borrow_anchors) {
     if (!snapshots) return NULL;
     size_t n = (size_t)fn->slots;
     TextOrigin *aliases = allocate(n * sizeof(*aliases));
     Instruction **selected = allocate(n * sizeof(*selected));
     bool *borrowed = allocate(n), *roots = allocate(n);
+    int *root_owner = allocate(n * sizeof(*root_owner)), *anchors = allocate(n * sizeof(*anchors));
     for (int j = 0; j < fn->slots; ++j) aliases[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->op == COPY && nested_scalar_list_type((Type)op->imm) && op->a && op->dst && !op->b && !op->c)
@@ -10822,6 +10831,30 @@ static Instruction **nested_borrow_candidates(Instance *fn, Instruction **snapsh
             !view->b || view->b >= fn->slots - 1 || view->c) continue;
         int source = text_origin_root(aliases, view->a), destination = text_origin_root(aliases, view->dst);
         if (source == destination || roots[destination]) continue;
+        int owner = roots[source] ? root_owner[source] : source;
+        bool proved_borrow = false;
+        if (roots[source]) {
+            // A suffix that must diverge from a borrowed outer value
+            // snapshots exactly its selected children while the
+            // original owner is still alive. Do not copy if a
+            // last-use transfer could instead satisfy the lifetime.
+            size_t before = budget;
+            bool copy = snapshot_cfg_copy(fn, aliases, destination, owner, view, NULL, &budget);
+            if (before == budget) continue;
+            if (copy) {
+                bool observed = false;
+                for (Instruction *op = view->next; op; op = op->next) {
+                    if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
+                    observed |= snapshot_group_access(aliases, fn->slots, op->a, instruction_input_slots(op), owner) ||
+                                ((op->op == APPEND || op->op == SET || op->op == EXTEND || op->op == INSERT ||
+                                  op->op == REVERSE || op->op == SORT) && op->dst &&
+                                  text_origin_root(aliases, op->dst) == owner);
+                }
+                if (observed) snapshots[view->dst] = view;
+                continue;
+            }
+            proved_borrow = true;
+        }
         bool closed = true;
         for (Instruction *op = fn->first; op && closed; op = op->next) {
             if (op == view || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
@@ -10831,17 +10864,26 @@ static Instruction **nested_borrow_candidates(Instance *fn, Instruction **snapsh
             if (op->op == DROP && d && !a) continue;
             if (op->op == COPY && d && a && nested_scalar_list_type((Type)op->imm) && packed_owner_transfer(op)) continue;
             if (a && !d && (op->op == GET || op->op == LENGTH || op->op == CHECK_INDEX ||
-                (op->op == PRINT && !(op->imm & END_PRINT)))) continue;
+                (op->op == PRINT && !(op->imm & END_PRINT)) ||
+                ((op->op == VIEW || op->op == CLONE) && nested_scalar_list_type(instruction_type(op->imm))))) continue;
             closed = false;
         }
         if (!closed) continue;
-        size_t before = budget;
-        if (snapshot_cfg_copy(fn, aliases, destination, source, view, NULL, &budget) || before == budget) continue;
+        if (!proved_borrow) {
+            size_t before = budget;
+            if (snapshot_cfg_copy(fn, aliases, destination, owner, view, NULL, &budget) || before == budget) continue;
+        }
         selected[view->dst] = view;
         roots[destination] = true;
+        root_owner[destination] = owner;
     }
-    for (int j = 1; j < fn->slots; ++j) borrowed[j] = roots[text_origin_root(aliases,j)];
+    for (int j = 1; j < fn->slots; ++j) {
+        int root = text_origin_root(aliases,j);
+        borrowed[j] = roots[root];
+        anchors[j] = root_owner[root];
+    }
     *borrowed_slots = borrowed;
+    *borrow_anchors = anchors;
     return selected;
 }
 
@@ -10862,7 +10904,8 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
     size_t n = (size_t)fn->slots;
     Instruction **snapshots = !outcome ? nested_snapshot_candidates(fn, proof_budget) : NULL;
     bool *borrowed = NULL;
-    Instruction **borrows = nested_borrow_candidates(fn, snapshots, proof_budget, &borrowed);
+    int *borrow_anchors = NULL;
+    Instruction **borrows = nested_borrow_candidates(fn, snapshots, proof_budget, &borrowed, &borrow_anchors);
     TextOrigin *groups = allocate(n * sizeof(*groups));
     NestedItemUse *items = allocate(n * sizeof(*items));
     HeaderUse *indices = extensions ? allocate(n * sizeof(*indices)) : NULL;
@@ -10925,12 +10968,15 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         nested_item_uses(items, fn->slots, op->c, cn, op, pc, false);
     }
     Instruction **child_snapshots = NULL;
+    unsigned char *child_modes = NULL;
     if (child_views && !outcome) {
         TextOrigin *aliases = allocate(n * sizeof(*aliases));
         child_snapshots = allocate(n * sizeof(*child_snapshots));
+        child_modes = allocate(n);
         for (int j = 0; j < fn->slots; ++j) aliases[j].parent = j;
         for (Instruction *op = fn->first; op; op = op->next)
-            if (cell_source_copy(op) && scalar_list_type((Type)op->imm))
+            if ((cell_source_copy(op) && scalar_list_type((Type)op->imm)) ||
+                (op->op == COPY && nested_scalar_list_type((Type)op->imm) && op->a && op->dst && !op->b && !op->c))
                 text_origin_link(aliases, op->a, op->dst);
         size_t budget = (size_t)proof_budget * 16;
         for (Instruction *op = fn->first; op; op = op->next) {
@@ -10938,8 +10984,12 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
                 !items[op->a].producer || items[op->a].producer->op != GET) continue;
             if (!op->native_slice_result && !op->native_slice_argument_copy && !op->native_slice_call_source)
                 op->slice_plan = SLICE_LEGACY;
-            if (nested_child_copy_closed(fn, aliases, &items[op->a], op, &budget))
+            int outer_anchor = borrow_anchors ? borrow_anchors[items[op->a].producer->a] : 0;
+            unsigned mode = nested_child_slice_plan(fn, aliases, &items[op->a], op, outer_anchor, &budget);
+            if (mode) {
                 child_snapshots[op->dst] = op;
+                child_modes[op->dst] = (unsigned char)mode;
+            }
         }
     }
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -11069,9 +11119,11 @@ static void nested_list_homes(Instance *fn, Range *ranges, unsigned proof_budget
         for (Instruction *op = fn->first; op; op = op->next)
             if (op->op == VIEW && child_snapshots[op->dst] == op &&
                 fn->storage[op->a].borrowed_list) {
-                op->slice_plan = SLICE_COPY;
-                op->reasons |= 1u << E_MEMORY;
-                fn->reason_mask |= op->reasons & ~op->handled;
+                op->slice_plan = child_modes[op->dst];
+                if (op->slice_plan == SLICE_COPY) {
+                    op->reasons |= 1u << E_MEMORY;
+                    fn->reason_mask |= op->reasons & ~op->handled;
+                }
             }
 }
 
