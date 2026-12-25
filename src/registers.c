@@ -317,6 +317,26 @@ static bool direct_argument_edge(Instruction *op) {
     return op->op == INVOKE && !op->dispatch && !op->tail && !op->writes_receiver;
 }
 
+/* PAR_FOR synchronously joins every chunk. A read-only typed list
+ * capture has the same caller-lifetime obligation as a direct borrow,
+ * provided the kernel does not have a writable list output. */
+static bool parallel_read_argument_edge(Instruction *op) {
+    if (op->op != PAR_FOR || op->dispatch || op->pins || op->resource || (op->imm & LIST)) return false;
+    Instance *i = op->callee;
+    if (!i->function->parallel || !i->typed_list_arguments || i->typed_text_arguments ||
+        i->typed_list_take_arguments || i->typed_list_result || i->resources || i->needs_cleanup ||
+        i->pointers || i->directives || i->pin_slots || typed_outcome_body(i) ||
+        i->arguments != i->function->count || i->results != 1 ||
+        !(abi_scalar(i->result) || i->result == VOID || i->result == NEVER)) return false;
+    for (int j = 0; j < i->arguments; ++j)
+        if (!abi_scalar(i->args[j]) && (!scalar_list_type(i->args[j]) || parameter_shape(i, j))) return false;
+    return true;
+}
+
+static bool borrowed_argument_edge(Instruction *op) {
+    return direct_argument_edge(op) || parallel_read_argument_edge(op);
+}
+
 unsigned typed_list_width(Instance *i, int index) {
     return element_bytes(element(packet_argument_type(i, index)));
 }
@@ -1755,7 +1775,7 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
                     !(op->spreads & (UINT64_C(1)<<j))) return false;
             continue;
         }
-        if (direct_argument_edge(op) && a && !b && op->callee->typed_list_arguments) {
+        if (borrowed_argument_edge(op) && a && !b && op->callee->typed_list_arguments) {
             // The dependency must be tracked by the argument graph; a
             // standalone proof cannot assume another tentative ABI.
             if (!graph) return false;
@@ -2224,7 +2244,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
             ordinals[count] = i->ordinal;
             i->ordinal = count++;
             for (Instruction *op = i->first; op; op = op->next)
-                if (direct_argument_edge(op) && (op->callee->typed_text_arguments || op->callee->typed_list_arguments || op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_piece_result || typed_product_result_mask(op->callee))) ++graph.capacity;
+                if (borrowed_argument_edge(op) && (op->callee->typed_text_arguments || op->callee->typed_list_arguments || op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_piece_result || typed_product_result_mask(op->callee))) ++graph.capacity;
         }
         size_t own = 2 * (size_t)count + 1;
         if (own > SIZE_MAX / sizeof(*graph.edges) ||
@@ -2255,7 +2275,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->typed_arguments = false;
         for (Instruction *op = i->first; op; op = op->next) {
-            if (direct_argument_edge(op)) {
+            if (borrowed_argument_edge(op)) {
                 Instance *callee = op->callee;
                 callee->compact_visit = 3;
                 if (callee->typed_list_arguments) {
@@ -3094,14 +3114,17 @@ static void select_parallel_word_packets(Program *p) {
         p->contexts || p->cpu_regions) return;
     bool any = false;
     for (Instance *i = p->instances; i && !any; i = i->next)
-        for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == PAR_FOR) { any = true; break; }
+        if (i->function->parallel) any = true;
     if (!any) return;
     for (Instance *i = p->instances; i; i = i->next) i->parallel_word_packet = false;
     for (Instance *caller = p->instances; caller; caller = caller->next)
         for (Instruction *op = caller->first; op; op = op->next) {
             if (op->op != PAR_FOR || op->dispatch || op->pins || op->resource) continue;
             Instance *i = op->callee;
+            if (i->typed_arguments && parallel_read_argument_edge(op)) {
+                i->parallel_word_packet = true;
+                continue;
+            }
             if (!i->function->parallel || i->compact_call || i->typed_plain_packet ||
                 i->typed_register_arguments || i->typed_register_result || typed_outcome_body(i) ||
                 i->arguments != i->function->count || i->results != 1 ||
@@ -3115,9 +3138,14 @@ static void select_parallel_word_packets(Program *p) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->parallel_word_packet = false;
         for (Instruction *op = i->first; op; op = op->next)
-            for (size_t j = 0; j < target_count(op); ++j)
-                if (op->op != PAR_FOR || op->pins || op->dispatch || op->resource)
-                    target_at(op, j)->parallel_word_packet = false;
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *target = target_at(op, j);
+                // The ordinary borrowed argument graph has already
+                // validated any direct call to the same list kernel.
+                bool direct_list = target->typed_arguments && target->typed_list_arguments && direct_argument_edge(op);
+                if (!direct_list && (op->op != PAR_FOR || op->pins || op->dispatch || op->resource))
+                    target->parallel_word_packet = false;
+            }
     }
     for (Instance *i = p->instances; i; i = i->next)
         if (i->parallel_word_packet) {
@@ -3893,7 +3921,7 @@ static bool private_stack_span_packet(Instance *fn, PacketUse *uses, Instruction
 static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bool text) {
     bool calls = false;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (direct_argument_edge(op) && op->callee->typed_arguments &&
+        if (borrowed_argument_edge(op) && op->callee->typed_arguments &&
             ((lists && op->callee->typed_list_arguments) || (text && op->callee->typed_text_spans))) calls = true;
     if (!calls || fn->pointers || fn->resources) return;
     PacketUse *uses = allocate((size_t)fn->slots * sizeof(*uses));
@@ -3908,9 +3936,9 @@ static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bo
             !packet_use_range(uses, fn->slots, op->c, third, op, false)) return;
     }
     for (Instruction *call = fn->first; call; call = call->next) {
-        if (!direct_argument_edge(call) || !call->callee->typed_arguments ||
+        if (!borrowed_argument_edge(call) || !call->callee->typed_arguments ||
             (!(lists && call->callee->typed_list_arguments) && !(text && call->callee->typed_text_spans))) continue;
-        for (int j = 0; j < call->callee->arguments; ++j) {
+        for (int j = 0; j < call_inputs(call); ++j) {
             bool span = text && typed_text_span_argument(call->callee, j);
             if (typed_list_take_argument(call->callee, j) ||
                 (!span && !(lists && typed_list_argument(call->callee, j)))) continue;
@@ -4160,10 +4188,11 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             if (op->dst <= fn->arguments) ranges[op->dst].snapshot_length = true;
             continue;
         }
-        if ((op->op == INVOKE || (op->op == THREAD_START && native_thread_span_packet(op->callee))) &&
+        if ((op->op == INVOKE || parallel_read_argument_edge(op) ||
+             (op->op == THREAD_START && native_thread_span_packet(op->callee))) &&
             op->callee->typed_arguments &&
             (op->callee->typed_list_arguments || op->callee->typed_list_result || op->callee->typed_product_lists)) {
-            for (int j = 0; j < op->callee->arguments; ++j) {
+            for (int j = 0; j < call_inputs(op); ++j) {
                 int slot = op->a + j;
                 if (typed_list_argument(op->callee, j)) {
                     Type list = packet_argument_type(op->callee, j);
@@ -4189,7 +4218,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
                 if (r->list_borrowed) r->snapshot_length = true;
                 mark_list_width(r, element_bytes(element(op->callee->result)));
                 layout_root(ranges, op->dst);
-            } else pin_layout(ranges, op->dst, call_outputs(op), true);
+            } else if (!parallel_read_argument_edge(op)) pin_layout(ranges, op->dst, call_outputs(op), true);
             continue;
         }
         if (op->op == FINISH && op->native_product_forward) continue;
@@ -5507,7 +5536,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (((op->op == NEW_LIST || (op->op == TABLE_COLLECT && native_table_operation(fn->storage, op))) &&
              scalar_list(instruction_type(op->imm))) ||
             (op->op == VIEW && op->slice_plan) ||
-            (op->op == INVOKE && (op->callee->typed_list_arguments || op->callee->typed_list_result || op->callee->typed_product_lists)) ||
+            ((op->op == INVOKE || parallel_read_argument_edge(op)) &&
+             (op->callee->typed_list_arguments || op->callee->typed_list_result || op->callee->typed_product_lists)) ||
             (op->op == THREAD_START && native_thread_span_packet(op->callee))) packed_lists = true;
         if (op->op == LABEL) {
             op->target->position = (size_t)n;
@@ -5810,9 +5840,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
                 if (op->op == SCHED_OPEN) touch(&ranges[op->a], pc, block, weight, false);
             } else if (op->op == PAR_FOR && op->callee->parallel_word_packet) {
-                unsigned outgoing = (unsigned)typed_argument_bytes((size_t)call_inputs(op) + (op->dst != 0));
+                unsigned outgoing = (unsigned)typed_argument_bytes(parallel_packet_words(op) + (op->dst != 0));
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
-                for (int j = 0; j < call_inputs(op); ++j) touch(&ranges[op->a + j], pc, block, weight, false);
+                for (int j = 0; j < call_inputs(op); ++j) {
+                    if (typed_list_argument(op->callee, j)) ranges[op->a + j].pinned = true;
+                    else touch(&ranges[op->a + j], pc, block, weight, false);
+                }
                 if (op->dst) {
                     touch(&ranges[op->dst], pc, block, weight, false);
                     touch(&ranges[op->dst], pc, block + 1, weight, true);
@@ -7249,7 +7282,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, b
                     (op->op == PRINT && !(op->imm & END_PRINT) && scalar_list_type(instruction_type(op->imm))) ||
                     (op->op == COPY && op->cell_read_alias && fn->storage[op->dst].borrowed_list);
         if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
-        if (direct_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
+        if (borrowed_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
             op->a > 0 && op->a < fn->slots && input <= fn->slots - op->a) {
             for (int j = 0; j < input; ++j)
                 if (!typed_list_argument(op->callee, j)) fixed_block_range(groups, fn->slots, op->a + j, 1);
@@ -7727,7 +7760,7 @@ static void outgoing_frames(Instance *fn) {
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0)) +
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
         else if (op->op == PAR_FOR && op->callee->parallel_word_packet)
-            bytes = (unsigned)typed_argument_bytes((size_t)call_inputs(op) + (op->dst != 0));
+            bytes = (unsigned)typed_argument_bytes(parallel_packet_words(op) + (op->dst != 0));
         else if (op->op == THREAD_START)
             bytes = (op->callee->thread_word_packet ? (unsigned)typed_argument_bytes(thread_packet_words(op->callee)) : 0) +
                     (op->b ? THREAD_OPTIONS_BYTES : 0) +
@@ -9427,7 +9460,7 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         if (op->op == STACK_ARGS && fn->storage[op->dst].borrowed_list && op->spreads)
             for (unsigned j = 0; j < stack_count(op->imm) && j < 64; ++j)
                 if (op->spreads & (UINT64_C(1) << j)) packed_loan_use(loans, op->a + (int)j, pc);
-        if ((direct_argument_edge(op) && op->callee->typed_arguments) ||
+        if ((borrowed_argument_edge(op) && op->callee->typed_arguments) ||
             (native_format_words(op) && fn->storage[op->dst].text_home ==
                 (op->imm>>16?TEXT_HOME_STATIC:TEXT_HOME_OWNED)))
             for (int j = 1; j < instruction_input_slots(op); ++j) packed_loan_use(loans, op->a + j, pc);
@@ -9567,7 +9600,7 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
                     groups[op->a + (int)j].blocked = true;
             continue;
         }
-        if (direct_argument_edge(op) && op->callee->typed_arguments) {
+        if (borrowed_argument_edge(op) && op->callee->typed_arguments) {
             if (product_result_call(op)) {
                 for (int j = 0; j < op->callee->results; ++j) {
                     if (op->callee->typed_product_lists & (UINT64_C(1) << j))

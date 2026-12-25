@@ -3215,6 +3215,16 @@ noinline work(int n,int factor,int offset) {{
 }}
 print(work({size},3,5))
 """,f"{10+3*size*(size+1)//2+5*size}\n".encode()),
+        "native-parallel-read-span-reduction": Case(f"""
+noinline reduce_pair(list(int) a,list(int) b,int factor) {{
+    int64 total=7
+    par for det(grain=64) i in 0..a.len()-1 reduce(+) {{total+=((int64)a[i]+b[i])*factor}}
+    return total
+}}
+a=[i%17 for i in 1..{size}]
+b=[i%11 for i in 1..{size}]
+print(reduce_pair(a,b,3))
+""",f"{7+3*((size//17)*136+sum(range(1,size%17+1))+(size//11)*55+sum(range(1,size%11+1)))}\n".encode()),
         "parallel-array-captures": Case(f"""
 list(int) xs=[0 for i in 0..{size+4095}]
 par for i in 0..{size+4095} {{xs[i]=i}}

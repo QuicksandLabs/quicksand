@@ -4304,17 +4304,28 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (!e->threaded) fatal("parallel code needs a thread-capable image");
         location(e, op->token);
         bool words = op->callee->parallel_word_packet;
-        unsigned count = (unsigned)call_inputs(op);
+        unsigned inputs = (unsigned)call_inputs(op);
+        unsigned count = words ? (unsigned)parallel_packet_words(op) : inputs;
         unsigned reserve = words ? (unsigned)typed_argument_bytes(count + (op->dst != 0)) : 0;
         if (words) {
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->pins)
                 fatal("invalid native parallel arguments");
             adjust_frame(e, reserve, true);
             e->temporary_stack = reserve;
-            for (unsigned j = 0; j < count; ++j) {
-                load_scalar(e, AX, op->a + (int)j);
-                encode(e, 0x48, 0x89);
-                address_bytes(e, SP, AX, j * WHOLE_SLOT_SIZE);
+            uint64_t pairs = typed_pair_arguments(op->callee);
+            for (unsigned j = 0; j < inputs; ++j) {
+                unsigned offset = (unsigned)typed_argument_packet_offset(pairs, j);
+                if (typed_list_argument(op->callee, (int)j)) {
+                    borrowed_span_words(e, op->a + (int)j, typed_list_width(op->callee, (int)j));
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SP, AX, offset);
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SP, DX, offset + WHOLE_SLOT_SIZE);
+                } else {
+                    load_scalar(e, AX, op->a + (int)j);
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SP, AX, offset);
+                }
             }
             if (op->dst) {
                 load_scalar(e, AX, op->dst);
@@ -4337,7 +4348,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         patch(e)->instance = op->callee;
         size_t stack = op->callee->stack_bound;
         encode(e, 0x49, 0xb8);
-        word(e, (unsigned)call_inputs(op));
+        word(e, count);
         word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
         encode(e, 0x49, 0xb9);
         word(e, (unsigned)op->imm);

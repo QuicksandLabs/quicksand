@@ -106,7 +106,7 @@ static void execute_values(State *s, Lane *lane) {
 static void execute_words(State *s, Lane *lane) {
     Job *job = lane->job;
     WordJob *words = (WordJob *)job;
-    uint64_t args[PAR_ARGUMENTS];
+    uint64_t args[PAR_WORD_ARGUMENTS];
     for (unsigned i = 2; i < job->inputs; ++i) args[i] = words->args[i];
     if (job->type) args[job->inputs] = 0;
     lane->failed = UINT64_MAX;
@@ -330,7 +330,7 @@ int rt_thread_parallel_words(State *s, uint64_t *dst, const uint64_t *args, Word
     bool reduce = flags & PAR_REDUCE;
     unsigned inputs = (unsigned)layout;
     size_t stack = layout >> 32;
-    if (!integer(counter) || !parallel_scalar_packet_inputs(inputs, reduce) || !stack || stack > MAX_STACK ||
+    if (!integer(counter) || !parallel_word_packet_inputs(inputs, reduce) || !stack || stack > MAX_STACK ||
         (reduce && (!dst || !(integer(type) || floating(type)) || ((plan >> 24) & 255) != ADD ||
                     (flags & PAR_ADAPTIVE))) || (!reduce && type)) return failure(s, E_DENIED);
     uint64_t first = args[0], last = args[1];

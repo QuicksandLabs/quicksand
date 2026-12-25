@@ -1071,6 +1071,10 @@ static inline int call_inputs(Instruction *op) {
     return op->op == THREAD_JOIN || op->op == TASK_AWAIT ? 1 : op->callee->arguments;
 }
 
+static inline size_t parallel_packet_words(Instruction *op) {
+    return typed_argument_packet_word(typed_pair_arguments(op->callee), (size_t)call_inputs(op));
+}
+
 static inline int call_outputs(Instruction *op) {
     if (op->op == PAR_FOR) return op->dst != 0;
     return op->op == THREAD_START || op->op == TASK_SPAWN ? 1 : op->callee->results;

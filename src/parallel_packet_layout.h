@@ -5,8 +5,10 @@
 
 /* The launch packet excludes the reduction accumulator. Every worker
  * receives its own zero-initialized accumulator in the next word. */
-static inline bool parallel_scalar_packet_inputs(unsigned inputs, bool reduce) {
-    return inputs >= 2 && inputs <= (unsigned)PAR_ARGUMENTS - (unsigned)reduce;
+enum { PAR_WORD_ARGUMENTS = 2 * PAR_ARGUMENTS };
+
+static inline bool parallel_word_packet_inputs(unsigned inputs, bool reduce) {
+    return inputs >= 2 && inputs <= (unsigned)PAR_WORD_ARGUMENTS - (unsigned)reduce;
 }
 
 /* The partition chooses span > bias and ceil((length + bias) / span)

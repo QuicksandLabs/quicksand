@@ -245,6 +245,41 @@ print(x[8999],work(1,10,3))
             if mixed: self.assertIn(b"<rt_thread_parallel>",listing)
             else: self.assertNotIn(b"<rt_thread_parallel>",listing)
 
+    def test_native_read_only_parallel_spans(self):
+        source="""
+noinline reduce_pair(list(int) a,list(int) b,int factor) {
+    int64 total=7
+    par for det(grain=2) i in 0..a.len()-1 reduce(+) {
+        total+=((int64)a[i]+b[i])*factor
+    }
+    return total
+}
+a=[1,2,3,4]
+b=[5,6,7,8]
+print(reduce_pair(a,b,2),reduce_pair(a[:0],b[:0],3),reduce_pair(a[1:3],b[1:3],1))
+a[0]=99
+print(a,b)
+"""
+        expected=b"79 7 25\n[99, 2, 3, 4] [5, 6, 7, 8]\n"
+        for text in (source,source+"""
+match reduce_pair([1,2,3],[1],1) {panic(e)=>print(e)}
+print(reduce_pair([1,2],[3,4],1))
+""",source):
+            self.source(text)
+            failed=text!=source
+            output=expected+(b"OutOfBounds\n17\n" if failed else b"")
+            self.assertEqual(self.command("run","--no-cache").stdout,output)
+            self.assertEqual(self.command("run").stdout,output)
+            report=self.command("lower").stdout
+            self.assertIn(b"native scalar span packet",report)
+            self.assertIn(b"typed argument frame ABI, packed list arguments",report)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if not failed:
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_thread_parallel_words>",listing)
+                for generic in (b"<rt_thread_parallel>",b"<rt_view_words>",b"<rt_clone>"):
+                    self.assertNotIn(generic,listing)
+
     def test_invalid_headers_and_dependencies(self):
         examples = [
             ("par for i in [1,2,3] { assert i>0 }",
