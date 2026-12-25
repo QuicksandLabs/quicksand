@@ -1871,6 +1871,33 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17-(2+i%2))], [j%7 for j in range(i%8+2,i%8+18-(2+i%2))])])}\n".encode()),
+        "native-pinned-scalar-snapshot-growth": Case(f"""
+scan(int n) {{
+    values=[i for i in 1..64]
+    past=values[:]
+    temp0 int tally=0
+    for i in 1..n {{
+        values.append(i)
+        if i%2==0 {{ tally+=1 }}
+    }}
+    print(values.len(),values[-1],past.sum(),tally)
+}}
+scan({loops})
+""", f"{64+loops} {loops} 2080 {loops//2}\n".encode()),
+        "native-pinned-scalar-snapshot-borrow": Case(f"""
+scan(int n) {{
+    values=[i for i in 1..64]
+    ebx int keep=17
+    int64 total=0
+    for i in 1..n {{
+        start=i%8
+        window=values[start:start+16]
+        total+=(int64)window.sum()
+    }}
+    print(total,keep)
+}}
+scan({loops})
+""", f"{sum(136+16*(i%8) for i in range(1,loops+1))} 17\n".encode()),
         "native-inline-scalar-snapshot": Case(f"""
 inline build(int n) {{ return [i for i in 1..n] }}
 noinline scan(int n) {{

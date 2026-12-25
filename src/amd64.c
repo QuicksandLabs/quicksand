@@ -4763,7 +4763,13 @@ static bool last_copy(Encoder *e, Instruction *op) {
              e->function->storage[op->a].text_home != TEXT_HOME_SLICE)) &&
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !op->target && !drop->target && !op->reasons && !drop->reasons &&
-           !op->inactive && !drop->inactive && !op->pins && !drop->pins;
+           !op->inactive && !drop->inactive &&
+           ((!op->pins && !drop->pins) || (op->pins==drop->pins &&
+            (op->imm & LIST) && list_depth((Type)op->imm)==1 &&
+            (integer(element((Type)op->imm)) || floating(element((Type)op->imm)) ||
+             unqualified(element((Type)op->imm))==BOOL) &&
+            e->function->storage[op->dst].list_home && e->function->storage[op->dst].unique_owner &&
+            e->function->storage[op->a].list_home && e->function->storage[op->a].unique_owner));
 }
 
 static bool last_slice(Encoder *e, Instruction *op) {

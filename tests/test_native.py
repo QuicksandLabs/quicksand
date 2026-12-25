@@ -4276,8 +4276,33 @@ scan(8, 1, 6)
 """)
         self.assertEqual(self.command("run").stdout, b"2 6 5 20 7\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_view_borrowed_words>",listing)
+        self.assertNotIn(b"<rt_snapshot_unique_span>",listing)
+        self.assertNotIn(b"<rt_view_packed>",listing)
         self.assertIn(b"<rt_sum_packed_i32>", listing)
+
+    def test_scalar_snapshot_borrows_under_multiple_register_pins(self):
+        self.source("""
+noinline scan(int n,int lo) heap(48KiB) {
+    temp0 int a = lo + 1
+    temp1 int b = lo + 2
+    r9d int c = lo + 3
+    ebx int d = lo + 4
+    xs=[i for i in 1..n]
+    v=xs[lo:]
+    print(v.len(),v[0],v[-1],a,b,c,d)
+}
+scan(8192,2)
+""")
+        expected=b"8190 3 8192 3 4 5 6\n"
+        for level in (1,2,3,4):
+            target=f"--target=v{level}"
+            listing=self.command("build",target,"--asm","--no-cache").stdout
+            self.assertIn(b"<rt_view_borrowed_words>",listing)
+            self.assertNotIn(b"<rt_snapshot_unique_span>",listing)
+            self.assertNotIn(b"<rt_view_packed>",listing)
+            if level < 4:
+                self.assertEqual(self.command("run",target).stdout,expected)
 
     def test_slice_reductions_keep_typed_contiguous_span(self):
         self.source("""
