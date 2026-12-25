@@ -1881,6 +1881,16 @@ int64 total=0
 for i in 1..{loops} {{ total+=measure(values,i) }}
 print(total)
 """, f"{loops*(loops+1)+12*loops}\n".encode()),
+        "native-fixed-scalar-sort": Case(f"""
+noinline scan(int n) {{
+    int values[9]=[n+4,n-1,n,n+3,n-2,n,n+10,n+2,n-3]
+    values.sort()
+    return (int64)values[0]+values[4]+values[-1]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=scan(i) }}
+print(total)
+""", f"{3*loops*(loops+1)//2+7*loops}\n".encode()),
         "native-fixed-scalar-reverse": Case(f"""
 noinline scan(int n) {{
     int values[17]=[n,n+1,n+2,n+3,n+4,n+5,n+6,n+7,n+8,n+9,n+10,n+11,n+12,n+13,n+14,n+15,n+16]

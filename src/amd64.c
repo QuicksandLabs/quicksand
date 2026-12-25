@@ -3086,6 +3086,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         fixed_scalar_reverse(e,op);
         return;
     }
+    if (op->op==SORT && e->function->storage[op->dst].fixed_array) {
+        if ((e->function->storage[op->dst].fixed_origin->imm>>32)<2) return;
+        static const size_t sorts[]={rt_sort_scalar_span8,rt_sort_scalar_span16,
+                                     rt_sort_scalar_span32,rt_sort_scalar_span64};
+        Type item=element(instruction_type(op->imm));
+        unsigned lane=__builtin_ctz(element_bytes(item));
+        runtime_context(e,op);
+        packed_span(e,op->dst);
+        load_constant(e,CX,item);
+        invoke_helper(e,op,sorts[lane]);
+        return;
+    }
     int mutated = packed_mutation_list(op);
     if (mutated && (e->function->storage[mutated].list_home || e->function->storage[mutated].slice_home)) {
         Storage home = e->function->storage[mutated];

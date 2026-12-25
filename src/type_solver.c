@@ -1378,7 +1378,7 @@ static Type list_mutation_representation(TypeSolver *s, const TypeOperation *op,
     unsigned expected = insert ? 2 : append || extend || remove || (pop && op->count) ? 1 : 0;
     if (op->count != expected) error(op->site, "%s expects %u arguments", op->method->text, expected);
     Type item = element(receiver);
-    if (sort && (list_depth(receiver) != 1 || (!integer(item) && !floating(item) && !string(item))))
+    if (sort && (list_depth(receiver) != 1 || (!integer(item) && !floating(item) && !string(item) && unqualified(item)!=BOOL)))
         return UNKNOWN;
     bool indexed = insert || remove || (pop && op->count);
     if (indexed) {
@@ -1651,7 +1651,7 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
     if (!op->requirement && type_plain_list(receiver) && list_depth(receiver) == 1 &&
         !op->count && is(op->method, "sorted")) {
         Type item = element(receiver);
-        if (integer(item) || floating(item) || string(item)) {
+        if (integer(item) || floating(item) || string(item) || unqualified(item)==BOOL) {
             if (constrain && op->has_evaluation) {
                 type_reason_add(s, op->evaluation, 1u << E_MEMORY);
                 type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);

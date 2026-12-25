@@ -646,6 +646,8 @@ void native_report(Program *p, Instance *i) {
                 name = "direct fixed-array store, no copy on write";
             else if (op->op == REVERSE && i->storage[op->dst].fixed_array)
                 name = "direct fixed-array reverse, no owner header or allocation";
+            else if (op->op == SORT && i->storage[op->dst].fixed_array)
+                name = "direct fixed-array sort, native scalar cells and optional scratch";
             else if (op->op == SET && i->storage[op->dst].list_home && i->storage[op->dst].unique_owner &&
                      !native_nested_list_home(i->storage[op->dst]))
                 name = "native indexed store, statically unique owner";

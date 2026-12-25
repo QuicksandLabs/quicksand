@@ -3965,6 +3965,22 @@ match dynamic("excess") { panic(_)=>print("too long") ok(_)=>assert false }
         self.source(source.replace('char bytes[4]', 'int bytes[4]'))
         self.command("check", "--require-algebraic-result", status=1)
 
+    def test_principal_boolean_list_sorting_and_sorted_copy(self):
+        source="""
+work(bool flag) {
+    bool values[3]=[flag,true,false]
+    ordered=values.sorted()
+    values.sort()
+    return values,ordered
+}
+print(work(true))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"work: algebraic result",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"([false, true, true], [false, true, true])\n")
+
     def test_principal_fixed_source_slices_have_dynamic_extent(self):
         source="""
 noinline cut(int start) {

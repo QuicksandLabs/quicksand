@@ -82,6 +82,33 @@ main() {{
                 result = subprocess.check_output([self.image], timeout=5).decode()
                 self.assertEqual(result, f"{expected} {expected.split()[0]} 99\n")
 
+    def test_borrowed_return_abi_changes_in_callee_invalidate_forwarders(self):
+        source="""
+noinline list(int) err panic escape(list(int) values) { return RANGE }
+noinline list(int) err panic relay(list(int) values) { return escape(values) }
+run(int n) {
+    values=[i for i in 1..n]
+    saved=relay(values)
+    values[1]=20
+    print(saved,values)
+}
+run(5)
+"""
+        for expression,native in (("values[1:]",True),("copy(values[1:])",False),("values[1:]",True)):
+            with self.subTest(expression=expression):
+                # Only the leaf body changes. Both signatures, forwarding
+                # call and consuming caller remain byte-for-byte identical.
+                self.source(source.replace("RANGE",expression))
+                self.command("build","-j4")
+                self.command("build","-j1","--no-cache","-o","fresh")
+                self.assertEqual(self.image.read_bytes(),(self.work/"fresh").read_bytes())
+                self.assertEqual(subprocess.check_output([self.image],timeout=5),
+                                 b"[2, 3, 4, 5] [1, 20, 3, 4, 5]\n")
+                report=self.command("lower").stdout
+                for name in (b"escape",b"relay"):
+                    signature=b"noinline "+name+b", typed argument frame ABI, packed list arguments, packed list result"
+                    self.assertEqual(signature in report,native)
+
     def test_all_return_paths_must_supply_the_same_layout(self):
         self.output("""
 choose(bool reverse) {

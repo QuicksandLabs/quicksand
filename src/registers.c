@@ -6606,7 +6606,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool origin_definition = fixed_array_origin(fn, op);
         bool drop = op->op == DROP && !op->target && !op->reasons && !op->pins;
-        bool write = ((op->op == SET && op->native) || op->op==REVERSE) && !op->contract &&
+        bool write = ((op->op == SET && op->native) || op->op==REVERSE || op->op==SORT) && !op->contract &&
                      !path_indices(op) && !op->c && scalar_list_type(instruction_type(op->imm));
         if (write && shared_payload && shared_payload[text_origin_root(groups, op->dst)]) write = false;
         int searched = packed_search_list(op);
@@ -6677,9 +6677,10 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == ARRAY_STORAGE && fn->storage[op->dst].fixed_array &&
             fn->storage[op->dst].fixed_origin != op) op->native = true;
-        if (op->op==REVERSE && fn->storage[op->dst].fixed_array) {
-            // The selected payload is statically unique, and reversing
-            // its cells neither allocates nor consults an owner header.
+        if ((op->op==REVERSE || op->op==SORT) && fn->storage[op->dst].fixed_array) {
+            // Native unique fixed payloads need no ownership copy. The
+            // scalar sort may try scratch but falls back on reservation
+            // failure, so neither operation propagates an allocation error.
             removed |= (op->reasons & (1u<<E_MEMORY))!=0;
             op->discharged |= op->reasons & (1u<<E_MEMORY);
             op->reasons &= ~(1u<<E_MEMORY);
@@ -6755,7 +6756,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native_cell) return false;
             break;
         case POP: case REMOVE: case INSERT: case REVERSE: case SORT:
-            if (op->op==REVERSE && fn->storage[op->dst].fixed_array) break;
+            if ((op->op==REVERSE || op->op==SORT) && fn->storage[op->dst].fixed_array) break;
             if (((op->op == POP || op->op == REMOVE) && native_nested_list_home(fn->storage[op->a])) ||
                 ((op->op == INSERT || op->op == REVERSE) && native_nested_list_home(fn->storage[op->dst]))) break;
             if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;

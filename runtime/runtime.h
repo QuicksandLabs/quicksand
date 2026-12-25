@@ -735,18 +735,22 @@ int rt_extend_unique_packed_list(State *, PackedList *, const PackedList *, Type
 int rt_extend_unique_packed_span(State *, PackedList *, const unsigned char *, size_t, Type);
 #undef DECLARE_PACKED_EXTRA
 void sort_cells8(State *, unsigned char *, size_t, Type);
+void rt_sort_scalar_span8(State *, unsigned char *, size_t, Type);
 int rt_sort_packed8(State *, PackedList *, Type);
 int rt_sort_slice8(State *, PackedSlice *, Type);
 int rt_sort_unique_packed8(State *, PackedList *, Type);
 void sort_cells16(State *, unsigned char *, size_t, Type);
+void rt_sort_scalar_span16(State *, unsigned char *, size_t, Type);
 int rt_sort_packed16(State *, PackedList *, Type);
 int rt_sort_slice16(State *, PackedSlice *, Type);
 int rt_sort_unique_packed16(State *, PackedList *, Type);
 void sort_cells32(State *, unsigned char *, size_t, Type);
+void rt_sort_scalar_span32(State *, unsigned char *, size_t, Type);
 int rt_sort_packed32(State *, PackedList *, Type);
 int rt_sort_slice32(State *, PackedSlice *, Type);
 int rt_sort_unique_packed32(State *, PackedList *, Type);
 void sort_cells64(State *, unsigned char *, size_t, Type);
+void rt_sort_scalar_span64(State *, unsigned char *, size_t, Type);
 int rt_sort_packed64(State *, PackedList *, Type);
 int rt_sort_slice64(State *, PackedSlice *, Type);
 int rt_sort_unique_packed64(State *, PackedList *, Type);

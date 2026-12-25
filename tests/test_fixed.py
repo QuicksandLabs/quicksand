@@ -1,3 +1,4 @@
+import random
 import subprocess
 
 from support import CompilerCase
@@ -92,6 +93,56 @@ work(3)
         report=self.command("lower").stdout
         self.assertIn(b"statically selected independent scalar snapshot",report)
         self.assertIn(b"direct fixed-array reverse, no owner header or allocation",report)
+
+    def test_fixed_scalar_sort_uses_raw_span_and_scratch_fallback(self):
+        self.source("""
+noinline work(int n) heap(0,static) {
+    int a[7]=[n+4,n-1,n,n+3,n-2,n,n+10]
+    int8 b[5]=[-1,2,-3,1,0]
+    uint16 c[6]=[7,2,3,2,1,0]
+    double d[4]=[2.5,-1.0,3.75,0.25]
+    a.sort()
+    b.sort()
+    c.sort()
+    d.sort()
+    print(a,b,c,d)
+}
+work(3)
+""")
+        self.assertEqual(self.command("run").stdout,b"[1, 2, 3, 3, 6, 7, 13] [-3, -1, 0, 1, 2] [0, 1, 2, 2, 3, 7] [-1.0, 0.25, 2.5, 3.75]\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"direct fixed-array sort, native scalar cells and optional scratch"),4)
+        listing=self.command("build","--asm","--no-cache").stdout
+        for width in (8,16,32,64):
+            self.assertIn(f"<rt_sort_scalar_span{width}>".encode(),listing)
+            self.assertNotIn(f"<rt_sort{width}>".encode(),listing)
+        self.assertNotIn(b"<rt_array>",listing)
+        self.source("""
+noinline work() heap(0) {
+    uint16 values[4097]=0
+    for i in 0..4096 { values[i]=(uint16)(4096-i) }
+    values.sort()
+    print(values[0],values[2048],values[-1],values.len())
+}
+work()
+""")
+        self.assertEqual(self.command("run").stdout,b"0 2048 4096 4097\n")
+        self.assertIn(b"direct fixed-array sort, native scalar cells and optional scratch",self.command("lower").stdout)
+
+    def test_fixed_scalar_ordering_generated_widths_and_lengths(self):
+        rng=random.Random(20261225)
+        types=("bool","int8","uint8","int16","uint16","int","uint32","int64","uint64","float","double")
+        def literal(v): return str(v).lower()
+        for ty in types:
+            for count in (1,2,3,8,9,17,65):
+                with self.subTest(type=ty,count=count):
+                    values=[bool(rng.randrange(2)) if ty=="bool" else rng.randrange(-30,31)/4
+                            if ty in ("float","double") else rng.randrange(0,100) if ty.startswith("uint")
+                            else rng.randrange(-50,51) for _ in range(count)]
+                    elements=",".join(map(literal,values))
+                    self.source(f"work() {{ {ty} values[{count}]=[{elements}]; values.sort(); values.reverse(); print(values) }}\nwork()\n")
+                    expected=("["+", ".join(map(literal,sorted(values,reverse=True)))+"]\n").encode()
+                    self.assertEqual(self.command("run","--no-cache").stdout,expected)
 
     def test_direct_fixed_arrays_preserve_aliasing_and_reuse_loop_payload(self):
         self.source("""

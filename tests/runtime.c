@@ -4375,6 +4375,51 @@ static void sort_case(State *s, Type t, size_t n, bool tight, unsigned pattern) 
     assert(!s->heap);
 }
 
+/* These are the same raw scalar span entries called directly by native
+ * fixed-array code; verify every width without constructing a Value or
+ * allocation owner around the caller's storage. */
+static void raw_span_sorting(State *s) {
+    enum { LIMIT=4097, GUARD=8 };
+    _Alignas(uint64_t) unsigned char storage[GUARD+LIMIT*8+GUARD];
+    uint64_t expected[LIMIT];
+    void (*const kernels[])(State *,unsigned char *,size_t,Type) = {
+        [1]=rt_sort_scalar_span8,[2]=rt_sort_scalar_span16,
+        [4]=rt_sort_scalar_span32,[8]=rt_sort_scalar_span64
+    };
+    const size_t lengths[]={0,1,2,25,257,LIMIT};
+    size_t initial=s->heap,limit=s->limit;
+    for (Type t=BOOL;t<=F64;++t) {
+        size_t width=element_bytes(t);
+        for (size_t k=0;k<sizeof(lengths)/sizeof(*lengths);++k) {
+            size_t n=lengths[k];
+            for (unsigned tight=0;tight<2;++tight) {
+                memset(storage,0xa7,sizeof(storage));
+                unsigned char *data=storage+GUARD;
+                for (size_t j=0;j<n;++j) {
+                    uint64_t raw=random_bits(),bits;
+                    if (t==BOOL) bits=raw&1;
+                    else if (integer(t)) bits=normalize(t,raw);
+                    else {
+                        double x=(double)signed_bits(raw);
+                        if (j%31==0) x=j%2?-0.0:0.0;
+                        if (j%37==0) x=j%2?-INFINITY:INFINITY;
+                        bits=bits_real(t==F32?(double)(float)x:x);
+                    }
+                    expected[j]=bits;
+                    store_scalar_cell(data+j*width,bits,t);
+                }
+                qsort(expected,n,sizeof(*expected),floating(t)?order_real:unsigned_type(t)?order_unsigned:order_signed);
+                s->limit=tight?initial:MAX_HEAP;
+                kernels[width](s,data,n,t);
+                assert(s->heap==initial && s->tag==OK);
+                for (size_t j=0;j<n;++j) assert(scalar_cell_bits(data+j*width,t)==expected[j]);
+                for (size_t j=0;j<GUARD;++j) assert(storage[j]==0xa7 && data[n*width+j]==0xa7);
+            }
+        }
+    }
+    s->limit=limit;
+}
+
 static void sorting(State *s) {
     size_t lengths[] = {0, 1, 2, 23, 24, 25, 65, 1023, 1024, 1025, 8193};
     for (Type type = BOOL; type <= F64; ++type) {
@@ -5179,6 +5224,7 @@ int main(void) {
     split_sums();
     search_views(&s);
     whole_search(&s);
+    raw_span_sorting(&s);
     sorting(&s);
     stress(&s);
     refusal(&s);

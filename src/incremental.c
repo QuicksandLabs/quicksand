@@ -1032,10 +1032,14 @@ void save_checks(Program *p, Instance *i) {
         put_number(&b, op->c);
         if (op->op == LABEL) {
             Label *l = op->target;
-            uint64_t value = l->alignment | l->detached | (l->resume << 1);
+            // Counted loops affect native machine alignment even without
+            // an explicit expansion directive. Preserve the flag when a
+            // cached caller must be re-encoded after a callee ABI change.
+            uint64_t value = l->alignment | l->detached | (l->resume << 1) |
+                             ((uint64_t)l->counted << 56);
             if (l->unroll || l->peel)
                 value |= ((uint64_t)l->unroll << 8) | ((uint64_t)l->first_slot << 24) |
-                         ((uint64_t)l->past_slot << 40) | ((uint64_t)l->counted << 56);
+                         ((uint64_t)l->past_slot << 40);
             if (l->peel) value |= UINT64_C(1) << 57;
             if (l->interleave) value |= UINT64_C(1) << 58;
             if (l->bounded_loop) value |= UINT64_C(1) << 59;

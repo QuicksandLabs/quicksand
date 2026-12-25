@@ -131,6 +131,18 @@ void sort_cells64(State *s, unsigned char *base, size_t n, Type type) {
     SORT_NUMBERS(qword, Qword);
 }
 
+/* Existing owned paths already validate the extent. A raw entry also
+ * accepts an empty span, without imposing duplicate checks on those paths. */
+#define RAW_SORT(lane) \
+void rt_sort_scalar_span##lane(State *s, unsigned char *base, size_t n, Type type) { \
+    if (n>=2) sort_cells##lane(s,base,n,type); \
+}
+RAW_SORT(8)
+RAW_SORT(16)
+RAW_SORT(32)
+RAW_SORT(64)
+#undef RAW_SORT
+
 #define SORT(name, action) \
 int rt_sort##name(State *s, Value *target, Value *a, Value *b, Type list) { \
     (void)a; \
