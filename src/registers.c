@@ -318,6 +318,10 @@ static bool direct_argument_edge(Instruction *op) {
     return op->op == INVOKE && !op->dispatch && !op->tail && !op->writes_receiver;
 }
 
+static bool thread_borrow_relay_edge(Instruction *op) {
+    return direct_argument_edge(op) && op->callee->thread_borrow_relay;
+}
+
 /* PAR_FOR synchronously joins every chunk. A read-only typed list
  * capture has the same caller-lifetime obligation as a direct borrow,
  * provided the kernel does not have a writable list output. */
@@ -1711,7 +1715,8 @@ static bool thread_only_resource_frame(Instance *fn) {
     bool thread = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         thread |= (op->op == THREAD_START && (native_thread_span_packet(op->callee) || native_thread_list_result(op->callee))) ||
-                  (op->op == THREAD_JOIN && native_thread_list_result(op->callee));
+                  (op->op == THREAD_JOIN && native_thread_list_result(op->callee)) ||
+                  thread_borrow_relay_edge(op);
         if ((op->resource && !op->resource->record->worker) || op->tail || op->pins ||
             inline_call(op) || op->op == PIN || op->op == UNPIN ||
             (op->op == LABEL && expand_loop(op->target)) ||
@@ -1794,10 +1799,15 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
                     !(op->spreads & (UINT64_C(1)<<j))) return false;
             continue;
         }
-        if ((borrowed_argument_edge(op) || parallel_output_owner(op)) && a && !b && op->callee->typed_list_arguments) {
-            // The dependency must be tracked by the argument graph; a
-            // standalone proof cannot assume another tentative ABI.
-            if (!graph && !parallel_output_owner(op)) return false;
+        bool synchronous_thread = (op->op == THREAD_START && native_thread_span_packet(op->callee)) ||
+                                  thread_borrow_relay_edge(op);
+        if ((borrowed_argument_edge(op) || parallel_output_owner(op) || synchronous_thread) &&
+            a && !b && op->callee->typed_list_arguments) {
+            // The ordinary dependency is tracked by the argument graph.
+            // Native launch and relay inputs are instead closed by the
+            // late real-thread transaction: every such call synchronously
+            // copies its borrowed input before the handle can escape.
+            if (!graph && !parallel_output_owner(op) && !synchronous_thread) return false;
             int count = instruction_input_slots(op);
             if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
             for (int j = 0; j < count; ++j)
@@ -3478,14 +3488,16 @@ bool frame_register_candidates(Program *p) {
 void select_frame_register_results(Program *p) {
     if (!frame_register_candidates(p)) return;
     for (Instance *i = p->instances; i; i = i->next) {
-        i->native_frame_register_result = frame_register_candidate(p, i);
+        i->native_frame_register_result = i->thread_borrow_relay || frame_register_candidate(p, i);
         bool returns = false;
         for (Instruction *op = i->first; op && i->native_frame_register_result; op = op->next) {
             if (op->pins || op->op == PIN || op->op == UNPIN || op->tail)
                 i->native_frame_register_result = false;
             if (op->op == FINISH) {
                 returns = true;
-                if (!op->a || op->split_result || !abi_scalar(unit_storage((Type)op->imm)))
+                if (!op->a || op->split_result ||
+                    !(abi_scalar(unit_storage((Type)op->imm)) ||
+                      (i->thread_borrow_relay && thread_word_type((Type)op->imm))))
                     i->native_frame_register_result = false;
             }
         }
@@ -5541,7 +5553,8 @@ static bool thread_span_source_frame(Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next)
         if ((op->op == STACK_ARGS && op->spreads && !op->contract && !(op->imm & PACK_OWNED)) ||
             (op->op == THREAD_START && native_thread_span_packet(op->callee) && !op->callee->function->rest) ||
-            (op->op == THREAD_JOIN && native_thread_list_result(op->callee))) return true;
+            (op->op == THREAD_JOIN && native_thread_list_result(op->callee)) ||
+            thread_borrow_relay_edge(op)) return true;
     return false;
 }
 
@@ -7735,7 +7748,7 @@ static bool native_thread_parameter(Instance *fn, int slot) {
 }
 
 static bool native_thread_return(Instance *fn) {
-    return fn->typed_plain_packet && thread_word_type(fn->result);
+    return (fn->typed_plain_packet || fn->thread_borrow_relay) && thread_word_type(fn->result);
 }
 
 static bool native_thread_function(Instance *fn) {
@@ -14297,6 +14310,7 @@ static Storage *thread_span_caller_layout(Instance *i, Program *p) {
         select_fixed_arrays(i, ranges, p, true);
         unique_scalar_list_homes(i, ranges, true);
     }
+    select_raw_thread_handles(i, ranges);
     i->storage = old;
     return layout;
 }
@@ -14496,6 +14510,80 @@ static bool thread_inline_origin(Instance *i, Instruction *origin) {
     return true;
 }
 
+/* A relay may return a linear thread handle but not the input list.
+ * Its list parameter is borrowed only until the eventual synchronous
+ * launch copy. The direct caller component is closed below, before any
+ * of these provisional native argument or result ABIs is committed. */
+static uint64_t thread_relay_signature(Instance *i) {
+    Function *f = i->function;
+    if (i->typed_arguments || !thread_word_type(i->result) || i->results != 1 ||
+        i->arguments != f->count || i->arguments > MAX_ARGS || i->pointers || i->has_handlers ||
+        i->directives || i->pin_slots || i->tail_slots || i->tail_loop || i->recursive ||
+        i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
+        i->thread_entry || i->receiver_result || i->profile || f->receiver || f->captures || f->test ||
+        f->inlining == INLINE_CALL || typed_outcome_body(i)) return 0;
+    if ((i->resources || i->needs_cleanup) && !thread_only_resource_frame(i)) return 0;
+    bool launches = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if ((op->op == THREAD_START && native_thread_span_packet(op->callee)) ||
+            thread_borrow_relay_edge(op)) launches = true;
+        if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN) return 0;
+    }
+    if (!launches) return 0;
+    uint64_t list = 0;
+    for (int j = 0; j < i->arguments; ++j) {
+        if (abi_scalar(i->args[j])) continue;
+        if (list || !scalar_list_type(i->args[j]) || f->params[j].copy ||
+            f->params[j].reference || parameter_shape(i, j) ||
+            (f->rest && (j != f->rest - 1 || f->params[j].rest != TYPED_REST))) return 0;
+        list = UINT64_C(1) << j;
+    }
+    return list;
+}
+
+static void clear_thread_relay(Instance *i) {
+    i->thread_borrow_relay = i->typed_arguments = i->native_frame_register_result = i->typed_register_result = false;
+    i->typed_list_arguments = 0;
+    reset_argument_storage(i);
+}
+
+static void select_thread_relays(Program *p) {
+    for (unsigned pass = 0; pass < MAX_DEPTH; ++pass) {
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            uint64_t list = thread_relay_signature(i);
+            if (!list) continue;
+            i->thread_borrow_relay = i->typed_arguments = i->native_frame_register_result = i->typed_register_result = true;
+            i->typed_list_arguments = list;
+            bool valid = read_packed_arguments(i, NULL);
+            Storage *layout = valid ? thread_span_caller_layout(i, p) : NULL;
+            bool returned = false;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (op->op != FINISH) continue;
+                returned = true;
+                if (!op->a || op->split_result || !layout || !layout[op->a].raw_handle) valid = false;
+            }
+            reset_argument_storage(i);
+            if (!valid || !returned) clear_thread_relay(i);
+            else changed = true;
+        }
+        if (!changed) return;
+    }
+}
+
+static bool relay_argument_origin(Instance *i, int slot) {
+    if (!i->thread_borrow_relay || slot <= 0 || slot >= i->slots) return false;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (borrowed_list_copy(i, op) || borrowed_list_view(i, op))
+            text_origin_link(groups, op->a, op->dst);
+    int root = text_origin_root(groups, slot);
+    for (uint64_t bits = i->typed_list_arguments; bits; bits &= bits - 1)
+        if (text_origin_root(groups, (int)__builtin_ctzll(bits) + 1) == root) return true;
+    return false;
+}
+
 typedef struct ThreadReturnView {
     struct ThreadReturnView *next;
     Instance *worker;
@@ -14541,7 +14629,7 @@ static void restore_thread_return_view(ThreadReturnView *plan) {
  * local span until start_worker has copied it before starting the thread. */
 void select_native_thread_spans(Program *p) {
     if (!native_thread_span_candidates(p)) return;
-    enum { THREAD_REST_SEEN = 1, THREAD_REST_BLOCKED = 2 };
+    enum { THREAD_REST_SEEN = 1, THREAD_REST_BLOCKED = 2, THREAD_RELAY_SEEN = 4 };
     typedef struct ThreadRestPlan {
         struct ThreadRestPlan *next;
         Instruction *pack, *clone, original_pack, original_clone;
@@ -14566,6 +14654,11 @@ void select_native_thread_spans(Program *p) {
         Instruction *launch, *origin;
         bool inline_origin;
     } ThreadWholeSource;
+    typedef struct ThreadRelayCall {
+        struct ThreadRelayCall *next;
+        Instance *caller;
+        Instruction *call;
+    } ThreadRelayCall;
     // Only actual launch targets can acquire this private worker ABI.
     // Merely having a read-only list signature does not make an
     // ordinary function a worker or invalidate its existing call graph.
@@ -14628,13 +14721,20 @@ void select_native_thread_spans(Program *p) {
         ThreadSpanView *views = NULL;
         ThreadCallerBorrow *borrows = NULL;
         ThreadWholeSource *whole = NULL;
+        ThreadRelayCall *relay_calls = NULL;
+        bool relay_bad = false;
         for (Instance *i = p->instances; i; i = i->next)
             if (native_thread_span_packet(i)) i->compact_visit = 0;
+        select_thread_relays(p);
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->thread_borrow_relay) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
             bool inspect = false, caller_borrow = false;
             for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && native_thread_span_packet(r->cleanup))
-                    r->cleanup->compact_visit |= THREAD_REST_BLOCKED;
+                if (r->cleanup) {
+                    if (native_thread_span_packet(r->cleanup)) r->cleanup->compact_visit |= THREAD_REST_BLOCKED;
+                    if (r->cleanup->thread_borrow_relay) relay_bad = true;
+                }
             for (Instruction *op = i->first; op; op = op->next) {
                 // A group exit awaits its already-started workers;
                 // it is not another entry into their argument ABI.
@@ -14662,6 +14762,10 @@ void select_native_thread_spans(Program *p) {
                         // copy. An intervening source change needs a separate
                         // owner and is not part of this borrowed launch proof.
                         if (!view || mode != SLICE_BORROW) {
+                            if (relay_argument_origin(i, rest_borrow_argument(op))) {
+                                inspect = true;
+                                continue;
+                            }
                             Instruction *origin = !op->pins && !op->dispatch && !sim_threads(i) &&
                                 !i->pointers && !i->directives && !i->pin_slots ?
                                 thread_whole_source(i, op) : NULL;
@@ -14742,9 +14846,45 @@ void select_native_thread_spans(Program *p) {
                         plan->clone->reasons = 0;
                         plan->clone->target = NULL;
                     }
+                } else if (thread_borrow_relay_edge(op)) {
+                    Instance *relay = op->callee;
+                    relay->compact_visit |= THREAD_RELAY_SEEN;
+                    if (op->pins || op->resource || inline_call(op) || sim_threads(i) || i->pointers ||
+                        i->directives || i->pin_slots) {
+                        relay_bad = true;
+                        continue;
+                    }
+                    ThreadRelayCall *edge = allocate(sizeof(*edge));
+                    *edge = (ThreadRelayCall){relay_calls, i, op};
+                    relay_calls = edge;
+                    inspect = true;
+                    if (relay->function->rest) {
+                        Instruction *pack = local_rest_packet(i, op, false);
+                        if (!pack) { relay_bad = true; continue; }
+                        if ((pack->imm & PACK_OWNED) || native_empty_rest(pack)) {
+                            ThreadRestPlan *plan = allocate(sizeof(*plan));
+                            *plan = (ThreadRestPlan){.next = plans, .pack = pack, .original_pack = *pack, .caller = i};
+                            plans = plan;
+                            if (native_empty_rest(pack)) {
+                                pack->op = STACK_ARGS;
+                                pack->imm = instruction_type(pack->imm);
+                                pack->scratch = 0;
+                            } else {
+                                plan->clone = generated_rest_clone(i, pack, op);
+                                if (!plan->clone) { relay_bad = true; continue; }
+                                plan->original_clone = *plan->clone;
+                                pack->imm &= ~((uint64_t)PACK_OWNED);
+                                plan->clone->op = COPY;
+                                plan->clone->native = false;
+                                plan->clone->reasons = 0;
+                                plan->clone->target = NULL;
+                            }
+                        }
+                    }
                 } else for (size_t j = 0; j < target_count(op); ++j) {
                     Instance *target = target_at(op, j);
                     if (native_thread_span_packet(target)) target->compact_visit |= THREAD_REST_BLOCKED;
+                    if (target->thread_borrow_relay) relay_bad = true;
                 }
             }
             if (!inspect) continue;
@@ -14817,6 +14957,15 @@ void select_native_thread_spans(Program *p) {
                        (layout && (layout[plan->view->a].fixed_array ||
                         (plan->view->slice_plan == SLICE_BORROW && rest_borrow_home(layout, plan->view->a)))))))
                     plan->worker->compact_visit |= THREAD_REST_BLOCKED;
+            for (ThreadRelayCall *edge = relay_calls; edge; edge = edge->next) {
+                if (edge->caller != i) continue;
+                Instruction *call = edge->call;
+                int slot = rest_borrow_argument(call);
+                if (!layout || !(rest_borrow_home(layout, slot) || unique_list_result_home(layout, slot) ||
+                    layout[slot].fixed_array) || (call->dst && !layout[call->dst].raw_handle))
+                    relay_bad = true;
+                if (call->callee->function->rest && !rest_borrow_home(layout, slot)) relay_bad = true;
+            }
             for (Instruction *op = i->first; op; op = op->next) {
                 if (op->op == THREAD_JOIN && native_thread_span_packet(op->callee) &&
                     native_thread_list_result(op->callee) && op->dst &&
@@ -14824,8 +14973,8 @@ void select_native_thread_spans(Program *p) {
                     op->callee->compact_visit |= THREAD_REST_BLOCKED;
                 if (op->op != THREAD_START || !native_thread_span_packet(op->callee)) continue;
                 if (!op->callee->function->rest) {
-                    bool valid = false;
                     int slot = rest_borrow_argument(op);
+                    bool valid = relay_argument_origin(i, slot) && rest_borrow_home(layout, slot);
                     for (ThreadSpanView *plan = views; plan; plan = plan->next)
                         if (plan->direct_launch == op && rest_borrow_home(layout, slot)) valid = true;
                     for (ThreadWholeSource *plan = whole; plan; plan = plan->next)
@@ -14855,6 +15004,14 @@ void select_native_thread_spans(Program *p) {
                 for (Instruction *op = plan->caller->first; op; op = op->next)
                     if (op->op == THREAD_START && native_thread_span_packet(op->callee))
                         op->callee->compact_visit |= THREAD_REST_BLOCKED;
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->thread_borrow_relay && i->compact_visit != THREAD_RELAY_SEEN) relay_bad = true;
+        if (relay_bad)
+            for (Instance *i = p->instances; i; i = i->next)
+                if (i->thread_borrow_relay)
+                    for (Instruction *op = i->first; op; op = op->next)
+                        if (op->op == THREAD_START && native_thread_span_packet(op->callee))
+                            op->callee->compact_visit |= THREAD_REST_BLOCKED;
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
             if (!native_thread_span_packet(i) || (i->compact_visit == THREAD_REST_SEEN && pass < 7)) continue;
@@ -14865,6 +15022,9 @@ void select_native_thread_spans(Program *p) {
                 if (plan->worker == i) restore_thread_return_view(plan);
             changed = true;
         }
+        if (changed)
+            for (Instance *i = p->instances; i; i = i->next)
+                if (i->thread_borrow_relay) clear_thread_relay(i);
         if (changed)
             for (ThreadCallerBorrow *plan = borrows; plan; plan = plan->next) {
                 plan->caller->typed_arguments = false;

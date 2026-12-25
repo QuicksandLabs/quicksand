@@ -1950,7 +1950,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     bool view_span = op->op == GET && !op->pins && e->function->storage[op->a].view_list_home &&
                      e->function->storage[op->dst].text_home == TEXT_HOME_SPAN;
     if (op->op == FINISH && (e->function->typed_plain_packet || e->function->native_frame_register_result) && e->function->typed_register_result) {
-        if (!op->a || e->function->results != 1)
+        if (!op->a || e->function->results != 1 ||
+            (e->function->thread_borrow_relay && !e->function->storage[op->a].raw_handle))
             fatal("invalid native register result");
         // A full frame keeps the result in a callee-saved register
         // across cleanup. A lowered pure self-tail loop may instead

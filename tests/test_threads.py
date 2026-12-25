@@ -527,6 +527,83 @@ print(run_one([5,6,7,8],3))
         for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>"):
             self.assertNotIn(generic,listing)
 
+    def test_native_thread_borrow_relays_close_rest_and_handle_edges(self):
+        source="""
+noinline worker(list(int) items) {return items}
+noinline start(list(int) rows) {return thread.start(worker, rows[:])}
+noinline helper(list(int) rows) {return start(rows[1:])}
+noinline fork_worker(int ...inputs) {return helper(inputs)}
+noinline run_one(int i) {return fork_worker(i,i+1,i+2,i+3,i+4)}
+for i in 1..25 {
+    a=run_one(i)
+    b=run_one(i+10)
+    y=join(b)
+    x=join(a)
+    assert y==[i+11,i+12,i+13,i+14]
+    assert x==[i+1,i+2,i+3,i+4]
+}
+print("ok")
+"""
+        for text,expected,native in (
+            (source,b"ok\n",True),
+            (source+"\nprint(worker([7,8]))",b"ok\n[7, 8]\n",False),
+            (source,b"ok\n",True)):
+            self.source(text)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+            self.assertEqual(self.command("run").stdout,expected)
+            report=self.command("lower").stdout
+            self.assertEqual(b"scalar slice span copied into worker-owned list" in report,native)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if native:
+                self.assertEqual(report.count(b"typed argument frame ABI, packed list arguments, register scalar result"),3)
+                self.assertEqual(report.count(b"16-byte borrowed subview"),2)
+                self.assertIn(b"native pointer/count pack int arguments on stack",report)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>",b"<rt_drop>",b"<rt_result>"):
+                    self.assertNotIn(generic,listing)
+                self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        self.source("""
+noinline worker(list(int) items) {return items}
+noinline start(list(int) rows){return thread.start(worker,rows[:])}
+noinline helper(list(int) rows){return start(rows[1:])}
+a=[1,2,3,4,5]
+t=helper(a)
+a[1]=99
+print(join(t),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[2, 3, 4, 5] [1, 99, 3, 4, 5]\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"16-byte borrowed subview"),2)
+        self.assertIn(b"native unique scalar list result",report)
+        self.source("""
+noinline worker(list(int) items) {return items}
+noinline relay(bool first,list(int) rows) {
+    if first {return thread.start(worker,rows[:2])}
+    return thread.start(worker,rows[1:])
+}
+a=[1,2,3,4]
+x=relay(true,a)
+y=relay(false,a)
+a[0]=99
+print(join(x),join(y),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[1, 2] [2, 3, 4] [99, 2, 3, 4]\n")
+        self.assertIn(b"scalar slice span copied into worker-owned list",self.command("lower").stdout)
+        # A relay also called from an unproved mutating frame cannot
+        # silently select a different argument ABI at just one entry.
+        self.source("""
+noinline worker(list(int) items){return items}
+noinline start(list(int) rows){return thread.start(worker,rows[:])}
+noinline helper(list(int) rows){return start(rows[1:])}
+noinline opaque(list(int) xs) {xs[1]=77; return helper(xs)}
+a=[1,2,3,4,5]
+t=helper(a)
+u=opaque(copy(a))
+print(join(t),join(u),a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"[2, 3, 4, 5] [77, 3, 4, 5] [1, 2, 3, 4, 5]\n")
+        self.assertNotIn(b"native unique scalar list result",self.command("lower").stdout)
+
     def test_native_thread_whole_list_inputs_and_fixed_stack_origin(self):
         self.source("""
 noinline worker(list(int) xs){xs[0]+=10; return xs}

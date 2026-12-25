@@ -818,7 +818,7 @@ struct Instance {
     uint64_t typed_list_take_arguments; /* static transfer of a private native list home */
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     uint64_t immortal_text_arguments; /* compile-time immortal whole-text argument origins */
-    bool thread_word_packet;
+    bool thread_word_packet, thread_borrow_relay;
     bool typed_plain_packet; /* direct plain-call arguments and native result words */
     bool native_frame_register_result; /* scalar result saved across full resource frames */
     Dispatch *entry_dispatch;

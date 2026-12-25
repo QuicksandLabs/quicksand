@@ -1166,6 +1166,7 @@ static void instance_shape(Program *p, Instance *i) {
         }
     if (i->task_word_packet) hash_string(&h, "scalar-task-word-packet");
     if (i->thread_word_packet) hash_string(&h, "native-thread-word-packet");
+    if (i->thread_borrow_relay) hash_string(&h, "native-thread-borrow-relay");
     if (i->parallel_word_packet) hash_string(&h, "native-parallel-word-packet");
     if (i->parallel_output_packet) hash_string(&h, "native-parallel-disjoint-output");
     if (native_thread_span_packet(i)) hash_string(&h, "native-thread-rest-span-launch");
