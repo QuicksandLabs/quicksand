@@ -1340,6 +1340,125 @@ static void collapse_scalar_print_aliases(Program *p, Instance *i) {
     }
 }
 
+typedef struct {
+    Instruction *op;
+    size_t target;
+    bool seen[2], transfer, discard;
+} DeferredAliasNode;
+
+static void deferred_alias_enqueue(DeferredAliasNode *nodes, size_t count, size_t at, unsigned pending,
+                                   size_t *work, size_t *tail) {
+    if (!at || at > count || nodes[at].seen[pending]) return;
+    nodes[at].seen[pending] = true;
+    work[(*tail)++] = 2 * at + pending;
+}
+
+/* An owning scalar-list alias may be selected by control flow only
+ * after one of its two names is dead. Keep a single physical owner
+ * before the choice. A source death commits the move into the alias;
+ * an alias death needs no native operation. Prove that every rewritten
+ * death is reached exclusively with the deferred alias pending, and
+ * that neither name is observed or changed before that choice.
+ * A failed path can leave the single owner in its original frame home.
+ * This proof is deliberately acyclic; loop-carried generations require
+ * a separate backedge ownership proof. */
+static bool defer_scalar_alias(Instance *i, Instruction *copy, size_t *budget) {
+    int source = copy->a, alias = copy->dst;
+    size_t count = 0, formation = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!*budget || ++count > 2048) return false;
+        --*budget;
+        if (op == copy) formation = count;
+        if (op->op == LABEL) op->target->position = count;
+        if (op->tail || op->pins || op->resource || op->inactive || op->dispatch ||
+            op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == ACQUIRE || op->op == PAR_FOR ||
+            op->op == THREAD_START || op->op == TASK_SPAWN || op->op == TASK_AWAIT || op->op == SCHED_OPEN ||
+            (op->op == LABEL && (loop_directive(op->target) || op->target->resume))) return false;
+        if (!formation && (state_reads(op,alias) || state_defines(op,alias) ||
+                           (op->op == DROP && op->dst == alias))) return false;
+    }
+    if (!formation) return false;
+    DeferredAliasNode *nodes = allocate((count + 1) * sizeof(*nodes));
+    size_t *work = allocate((2 * count + 2) * sizeof(*work));
+    size_t pc = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        DeferredAliasNode *node = &nodes[++pc];
+        node->op = op;
+        if (op->target && op->op != LABEL) {
+            node->target = op->target->position;
+            if (node->target <= pc || node->target > count) return false;
+        }
+    }
+    size_t head = 0, tail = 0;
+    deferred_alias_enqueue(nodes, count, 1, 0, work, &tail);
+    unsigned changes = 0;
+    while (head < tail) {
+        if (!*budget) return false;
+        --*budget;
+        size_t step = work[head++];
+        unsigned pending = (unsigned)(step & 1), next = pending;
+        pc = step / 2;
+        DeferredAliasNode *node = &nodes[pc];
+        Instruction *op = node->op;
+        if (op == copy) {
+            if (pending) return false;
+            next = 1;
+        } else if (pending) {
+            if (op->op == DROP && (op->dst == source || op->dst == alias)) {
+                if (op->target || op->reasons || op->profile != copy->profile) return false;
+                node->transfer = op->dst == source;
+                node->discard = op->dst == alias;
+                ++changes;
+                next = 0;
+            } else if (state_reads(op, source) || state_defines(op, source) ||
+                       state_reads(op, alias) || state_defines(op, alias)) return false;
+        }
+        if (state_fallthrough(op)) deferred_alias_enqueue(nodes, count, pc + 1, next, work, &tail);
+        // A failing producer has not committed its normal definition.
+        // The transformed COPY and deaths cannot fail; other states do
+        // not change on their exceptional edges.
+        if (node->target) deferred_alias_enqueue(nodes, count, node->target, pending, work, &tail);
+    }
+    if (!nodes[formation].seen[0] || !changes) return false;
+    for (pc = 1; pc <= count; ++pc)
+        if ((nodes[pc].transfer || nodes[pc].discard) && nodes[pc].seen[0]) return false;
+    Instruction **link = &i->first;
+    Instruction *last = NULL;
+    for (pc = 1; pc <= count; ++pc) {
+        DeferredAliasNode *node = &nodes[pc];
+        Instruction *op = node->op;
+        if (*link != op) fatal("deferred scalar alias instruction inventory changed");
+        if (op == copy || node->discard) { *link = op->next; continue; }
+        if (node->transfer) {
+            Instruction *move = allocate(sizeof(*move));
+            *move = *copy;
+            move->token = op->token;
+            move->next = op;
+            *link = move;
+        }
+        last = op;
+        link = &op->next;
+    }
+    i->last = last;
+    return true;
+}
+
+static void defer_scalar_list_aliases(Program *p, Instance *i) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || i->pointers || i->pin_slots ||
+        i->resources || i->needs_cleanup || i->external_variant || i->recursive) return;
+    // Bound repeated CFG scans and temporary analysis storage per body.
+    size_t budget = 250000;
+    for (Instruction **link = &i->first; *link && budget;) {
+        Instruction *copy = *link;
+        if (copy->op == COPY && native_outcome_scalar_list((Type)copy->imm) && !copy->native &&
+            !copy->target && !copy->reasons && !copy->pins && !copy->resource && !copy->inactive &&
+            !copy->b && !copy->c && copy->a > i->arguments && copy->dst > i->arguments && copy->a != copy->dst &&
+            !(copy->next && copy->next->op == DROP && copy->next->dst == copy->a) &&
+            defer_scalar_alias(i, copy, &budget)) continue;
+        link = &copy->next;
+    }
+}
+
 static void state_enqueue(TextStateNode *nodes, size_t count, size_t pc, unsigned state,
                           size_t *queue, size_t *tail) {
     if (!pc || pc > count || nodes[pc].reachable[state]) return;
@@ -1870,6 +1989,7 @@ static void prepare_instance(Program *program, Instance *i) {
         for (unsigned lane = 0; lane < 3 && specialize_text_owner_states(program, i); ++lane) {}
         check_flow(i);
         collapse_scalar_print_aliases(program, i);
+        defer_scalar_list_aliases(program, i);
     }
     if (i->arrays) prepare_first_touch(i);
     if (i->compact_call && !i->restored) verify_compact_call(i);

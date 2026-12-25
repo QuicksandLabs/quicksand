@@ -177,6 +177,10 @@ run(bool use) {
 run(true)
 run(false)
 """, "[1, 2, 3]\n[1, 2]\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_move_unique_packed:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        (self.work / "main").unlink(missing_ok=True)
         for body in [
             "for item in b { item++ }",
             "if true { b[1] = 8 }",
@@ -187,6 +191,31 @@ run(false)
         self.reject("a = [1]\nb = [2]\nif true { b = a } else { b = [3] }\nb[0] = 3\nprint(a)", "moved")
         self.output("a = [1]\nb = a\nb.append(2)\na = [3]\nprint(a, b)", "[3] [1, 2]\n")
         self.reject("a = [1]\na[a.pop()] = 0", "borrowed")
+
+    def test_branch_owner_selection_after_fallible_condition(self):
+        self.output("""noinline pick(int n) heap(96) {
+    a=[10,20]
+    b=a
+    if 10/n>0 {
+        b[0]+=n
+        return b
+    } else {
+        a[1]-=n
+        return a
+    }
+}
+for n in [0,1,-1,0,2,-2] {
+    match pick(n) {
+        ok(v)=>print(v)
+        panic(e)=>print(e)
+        err(e)=>print(e)
+    }
+}
+""", "DivisionByZero\n[11, 20]\n[10, 21]\nDivisionByZero\n[12, 20]\n[10, 22]\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"\nrt_move_unique_packed:", listing)
+        self.assertNotIn(b"\nrt_copy_packed:", listing)
+        self.assertNotIn(b"\nrt_retain_reference:", listing)
 
     def test_lifetimes_across_edges(self):
         self.output("""

@@ -195,6 +195,8 @@ def commands(tool, large):
         yield [*checked, "tests/verification/unique_packed_ownership.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--multi-property", "--unwind", "6", "--quiet", "tests/verification/native_print_owner.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--multi-property", "--unwind", "6", "--quiet", "tests/verification/native_deferred_alias.c"]
         for failure in (0, 1):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--multi-property", "--unwind", "10", "--quiet",
