@@ -1117,6 +1117,7 @@ PackedPrint rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_pri
 int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type);
 int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type);
 int rt_stack_args(State *s, Value *dst, Value *inputs, unsigned char *data, uint64_t info, uint64_t spreads);
+void rt_zero_native_array(State *s, unsigned char *data, size_t bytes);
 int rt_array(State *s, Value *dst, Value *source, unsigned char *storage, uint64_t info, const RowLayout *layout);
 int rt_stack_rows(State *s, Value *dst, Value *inputs, unsigned char *storage, uint64_t info, uint64_t spreads);
 int rt_rows_new(State *s, Value *dst, const RowLayout *layout, Value *unused, unsigned capacity);

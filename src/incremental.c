@@ -1221,6 +1221,10 @@ static void instance_key(Program *p, Instance *i) {
             hash_string(&h, "forward-caller-product-packet");
             hash_bytes(&h, &index, sizeof(index));
         }
+        if (op->native_lazy_fixed) {
+            hash_string(&h, "native-lazy-fixed-array");
+            hash_bytes(&h, &index, sizeof(index));
+        }
         if (op->native_fixed_owner) {
             hash_string(&h, "native-unique-fixed-array");
             hash_bytes(&h, &index, sizeof(index));

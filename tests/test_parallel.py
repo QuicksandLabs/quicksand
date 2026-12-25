@@ -229,8 +229,9 @@ print(work(-20,20,2),work(3,2,7),work(1,32,3),average(200))
 """
         expected=b"10 10 1594 10050.5\n"
         for text in (source,source+"""
-int x[9000]
-par for first_touch i in 0..8999 {x[i]=i}
+x=[0 for i in 0..8999]
+y=x[:]
+par for i in 0..8999 {x[i]=y[i]+i}
 print(x[8999],work(1,10,3))
 """,source):
             self.source(text)
@@ -650,7 +651,33 @@ print(xs[1],xs[3],xs[4096],xs[12343],xs[12344],ys[1],ys[3],ys[4097])
         report = self.command("lower").stdout
         self.assertEqual(report.count(b"lazy zero"), 2)
         self.assertEqual(report.count(b"first touch"), 2)
+        self.assertEqual(report.count(b"native disjoint output span"),2)
         self.assertEqual(self.command("run").stdout, b"0 3 0 0 0 0 3 4097\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_zero_native_array>",listing)
+        self.assertNotIn(b"<rt_array>",listing)
+        self.assertNotIn(b"<rt_thread_parallel>",listing)
+
+    def test_native_lazy_fixed_array_zeroes_reused_frame(self):
+        self.source("""
+noinline work(int parity) {
+    int xs[12345]
+    par for first_touch i in 1..12343 {
+        if i%2==parity {xs[i]=i}
+    }
+    print(xs[1],xs[2],xs[4096],xs[12344])
+}
+work(0)
+work(1)
+work(0)
+""")
+        expected=b"0 2 4096 0\n1 0 0 0\n0 2 4096 0\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+        report=self.command("lower").stdout
+        self.assertIn(b"lazy zero, descriptor-free frame",report)
+        self.assertIn(b"first touch, native disjoint output span",report)
 
     def test_lazy_first_touch_skips_small_and_initialized_storage(self):
         self.source("""

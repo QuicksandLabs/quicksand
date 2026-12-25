@@ -1950,7 +1950,7 @@ static TextOrigin *packed_argument_origins(Instance *i) {
         } else if (list && !op->contract &&
                    (op->op == NEW_LIST || op->op == CLONE ||
                     (op->op == STACK_ARGS && !(op->imm & PACK_OWNED)) ||
-                    (op->op == ARRAY_STORAGE && !(op->imm & PACK_LAZY)))) {
+                    (op->op == ARRAY_STORAGE && (!(op->imm & PACK_LAZY) || op->native_lazy_fixed)))) {
             dst->defined = dst->whole = true;
         } else if (list_preserving_mutation(op)) {
             continue;
@@ -6928,8 +6928,9 @@ static bool whole_storage(Instance *fn, int slot) {
 }
 
 static bool fixed_array_origin(Instance *fn, Instruction *op) {
-    return op->op == ARRAY_STORAGE && op->native && !op->contract &&
-           !(op->imm & (PACK_OWNED | PACK_LAZY)) && scalar_list_type(instruction_type(op->imm)) &&
+    return op->op == ARRAY_STORAGE && (op->native || op->native_lazy_fixed) && !op->contract &&
+           !(op->imm & PACK_OWNED) && (!(op->imm & PACK_LAZY) || op->native_lazy_fixed) &&
+           scalar_list_type(instruction_type(op->imm)) &&
            (array_mode(op->imm) == ARRAY_ZERO || array_mode(op->imm) == ARRAY_VALUES) &&
            op->dst > fn->arguments && op->dst < fn->slots && !op->inactive && !op->pins;
 }
@@ -13109,6 +13110,32 @@ static Storage *native_list_result_layout(Instance *i, Program *fixed_program) {
     return layout;
 }
 
+typedef struct ParallelLazyArray {
+    struct ParallelLazyArray *next;
+    Instance *caller;
+    Instruction *origin;
+} ParallelLazyArray;
+
+static void propose_parallel_lazy_arrays(Instance *i, ParallelLazyArray **plans) {
+    if (!i->arrays) return;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = i->first; op; op = op->next)
+        if (parallel_output_edge(op) && (parallel_flags(op->imm) & PAR_FIRST_TOUCH))
+            text_origin_mark(groups, op->dst);
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op != ARRAY_STORAGE || op->native_lazy_fixed || !(op->imm & PACK_LAZY) ||
+            (op->imm & PACK_OWNED) || op->contract || array_mode(op->imm) != ARRAY_ZERO ||
+            !scalar_list_type(instruction_type(op->imm)) || !text_origin_marked(groups, op->dst)) continue;
+        ParallelLazyArray *plan = allocate(sizeof(*plan));
+        *plan = (ParallelLazyArray){*plans, i, op};
+        *plans = plan;
+        op->native_lazy_fixed = true;
+    }
+}
+
 typedef struct ParallelOutputView {
     struct ParallelOutputView *next;
     Instance *caller;
@@ -13209,8 +13236,8 @@ static void propose_parallel_output_views(Instance *i, Program *p, ParallelOutpu
             bool ambiguous = false;
             for (Instruction *op = i->first; op; previous = op, op = op->next) {
                 if (!op->dst || text_origin_root(groups, op->dst) != source) continue;
-                if (op->op == ARRAY_STORAGE && !op->contract && !(op->imm & (PACK_OWNED | PACK_LAZY)) &&
-                    scalar_list_type(instruction_type(op->imm)) &&
+                if (op->op == ARRAY_STORAGE && !op->contract && !(op->imm & PACK_OWNED) &&
+                    (!(op->imm & PACK_LAZY) || op->native_lazy_fixed) && scalar_list_type(instruction_type(op->imm)) &&
                     (array_mode(op->imm) == ARRAY_ZERO || array_mode(op->imm) == ARRAY_VALUES)) {
                     if (origin) ambiguous = true;
                     origin = op;
@@ -13458,6 +13485,7 @@ void select_native_parallel_outputs(Program *p) {
         }
     for (unsigned pass = 0; pass < 8; ++pass) {
         ParallelOutputView *views = NULL;
+        ParallelLazyArray *lazy = NULL;
         ParallelCallerBorrow *borrows = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (i->parallel_output_packet)
@@ -13491,6 +13519,7 @@ void select_native_parallel_outputs(Program *p) {
                                     if (parallel_output_owner(edge)) edge->callee->compact_visit |= OUTPUT_BLOCKED;
                             }
                         }
+                        propose_parallel_lazy_arrays(i, &lazy);
                         propose_parallel_output_views(i, p, &views);
                         layout = native_list_result_layout(i, p);
                         inspected = true;
@@ -13506,6 +13535,10 @@ void select_native_parallel_outputs(Program *p) {
                 }
             }
             if (inspected) {
+                for (ParallelLazyArray *plan = lazy; plan; plan = plan->next)
+                    if (plan->caller == i && (!layout || !layout[plan->origin->dst].fixed_array))
+                        for (Instruction *edge = i->first; edge; edge = edge->next)
+                            if (parallel_output_owner(edge)) edge->callee->compact_visit |= OUTPUT_BLOCKED;
                 if (i->typed_list_unique_result) {
                     bool returned = false, valid = true;
                     for (Instruction *ret = i->first; ret; ret = ret->next)
@@ -13555,6 +13588,9 @@ void select_native_parallel_outputs(Program *p) {
                 plan->call->parallel_owner_slot = 0;
                 *plan->preflight = plan->original;
             }
+        if (changed)
+            for (ParallelLazyArray *plan = lazy; plan; plan = plan->next)
+                plan->origin->native_lazy_fixed = false;
         for (ParallelOutputView *plan = views; plan; plan = plan->next) {
             if (changed) plan->view->slice_plan = SLICE_LEGACY;
             else if (plan->mode == SLICE_COPY) {

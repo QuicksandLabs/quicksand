@@ -453,7 +453,7 @@ struct Instruction {
     uint8_t form, cell_type, slice_plan, row_slice_plan;
     uint8_t proven_sum_count; // exact small scalar span count plus one; zero means unknown
     uint16_t parallel_owner_slot; // source owner of a proved single-chunk writable borrow
-    bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner;
+    bool native_owner_move, native_product_forward, native_slice_result, native_slice_call_source, native_slice_argument_copy, native_fixed_owner, native_lazy_fixed;
     union {
         int region_boundary;
         unsigned scratch;

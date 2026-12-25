@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "lazy_array_layout.h"
 
 static int inline_storage(State *s, Value *v, unsigned char *storage, size_t count, Type type,
                           const RowLayout *layout) {
@@ -23,20 +24,23 @@ static int inline_storage(State *s, Value *v, unsigned char *storage, size_t cou
 
 static void clear_units(unsigned char *dst, size_t bytes, bool lazy) {
 #ifdef QS_THREADS
-    if (lazy && bytes >= 2 * STACK_GRANULE) {
-        size_t mask = STACK_GRANULE - 1;
-        size_t prefix = (-(uintptr_t)dst) & mask;
-        size_t full = (bytes - prefix) & ~mask;
-        if (!linux_call(28, (long)(uintptr_t)(dst + prefix), (long)full, 4, 0, 0, 0)) {
-            __builtin_memset(dst, 0, prefix);
-            dst += prefix + full;
-            bytes -= prefix + full;
+    LazyArrayLayout layout;
+    if (lazy && lazy_array_layout((uintptr_t)dst, bytes, &layout)) {
+        if (!linux_call(28, (long)(uintptr_t)(dst + layout.prefix), (long)layout.full, 4, 0, 0, 0)) {
+            __builtin_memset(dst, 0, layout.prefix);
+            dst += layout.prefix + layout.full;
+            bytes = layout.tail;
         }
     }
 #else
     (void)lazy;
 #endif
     __builtin_memset(dst, 0, bytes);
+}
+
+void rt_zero_native_array(State *s, unsigned char *data, size_t bytes) {
+    (void)s;
+    clear_units(data, bytes, true);
 }
 
 int rt_array(State *s, Value *dst, Value *source, unsigned char *storage, uint64_t info, const RowLayout *layout) {

@@ -1973,6 +1973,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (e->reporting) return;
+    if (op->native_lazy_fixed) {
+        Storage home = e->function->storage[op->dst];
+        if (!home.fixed_array || home.fixed_origin != op)
+            fatal("native lazy array lost its fixed stack payload");
+        size_t bytes = (size_t)(op->imm >> 32) * element_bytes(element(instruction_type(op->imm)));
+        runtime_context(e, op);
+        frame_access(e, 0x8d, SI, op->scratch);
+        load_constant(e, DX, bytes);
+        invoke_helper(e, op, rt_zero_native_array);
+        return;
+    }
     if (op->native_fixed_owner) {
         Storage home = e->function->storage[op->dst];
         if (!home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home)
