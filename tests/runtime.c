@@ -2861,6 +2861,13 @@ static void unique_scalar_lists(State *s) {
     assert(list.length == 6 && scalar_cell_bits(list.allocation->data + 12, I32) == 2);
     assert(!rt_clone_unique_packed(s, &clone, &list, type));
     assert(clone.allocation != list.allocation && clone.length == list.length);
+    const uint32_t external[] = {17, 19};
+    size_t before = clone.length;
+    assert(!rt_extend_unique_packed_span(s, &clone, (const unsigned char *)external, 2, type));
+    assert(clone.length == before + 2 && list.length == before);
+    assert(scalar_cell_bits(clone.allocation->data + before*4, I32) == 17 &&
+           scalar_cell_bits(clone.allocation->data + (before+1)*4, I32) == 19);
+    assert(!rt_extend_unique_packed_span(s, &clone, NULL, 0, type));
     PackedList slice = {0};
     const int64_t bounds[] = {1, 4}, invalid[] = {-1, 3};
     Allocation *source = list.allocation;
@@ -2894,6 +2901,9 @@ static void unique_scalar_lists(State *s) {
     *heap_limit(s) = used;
     assert(rt_push_unique_packed(s, &list, 8, type) == ERROR && s->problem == E_MEMORY);
     assert(list.allocation == owner && list.length == length && s->heap == used);
+    rt_catch(s, NULL);
+    assert(rt_extend_unique_packed_span(s, &list, (const unsigned char *)external, 2, type) == ERROR);
+    assert(s->problem == E_MEMORY && list.allocation == owner && list.length == length && s->heap == used);
     rt_catch(s, NULL);
     assert(!rt_reverse_unique_packed(s, &list, type));
     assert(rt_pop_packed(s, &list, type).reason == R_OK);

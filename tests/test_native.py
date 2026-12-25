@@ -4976,11 +4976,39 @@ scan(3)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for helper in (b"rt_extend_packed_view", b"rt_extend_slice_list", b"rt_extend_slice_list",
-                           b"rt_sort_packed32", b"rt_sort_slice32", b"rt_sort_slice32"):
+            for helper in (b"rt_extend_unique_packed_span", b"rt_extend_unique_packed_list",
+                           b"rt_sort_unique_packed32", b"rt_snapshot_unique_span"):
                 self.assertIn(b"<" + helper + b">", asm)
+            for helper in (b"rt_extend_packed_view", b"rt_extend_slice_list",
+                           b"rt_extend_packed_list", b"rt_view_packed", b"rt_sort_slice32"):
+                self.assertNotIn(b"<" + helper + b">", asm)
             if level < 4:
                 self.assertEqual(self.command("run", target).stdout, output)
+
+    def test_scalar_list_extension_borrows_only_disjoint_storage(self):
+        self.source("""
+noinline scan(int n) {
+    xs=[i for i in 1..n]
+    ys=[90,91]
+    ys.extend(xs[1:])
+    print(ys,xs)
+    xs.extend(xs[1:])
+    print(xs)
+}
+scan(5)
+""")
+        expected=b"[90, 91, 2, 3, 4, 5] [1, 2, 3, 4, 5]\n[1, 2, 3, 4, 5, 2, 3, 4, 5]\n"
+        for level in (1,2,3,4):
+            target=f"--target=v{level}"
+            report=self.command("lower",target).stdout
+            self.assertEqual(report.count(b"statically selected borrowed scalar snapshot"),1)
+            self.assertEqual(report.count(b"statically selected independent scalar snapshot"),1)
+            listing=self.command("build",target,"--asm","--no-cache").stdout
+            self.assertIn(b"<rt_extend_unique_packed_span>",listing)
+            self.assertIn(b"<rt_extend_unique_packed_list>",listing)
+            self.assertNotIn(b"<rt_extend_packed_list>",listing)
+            if level < 4:
+                self.assertEqual(self.command("run",target).stdout,expected)
 
     def test_scalar_list_mutation_errors_preserve_source(self):
         self.output("""

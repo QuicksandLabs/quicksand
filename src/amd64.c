@@ -3092,7 +3092,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (packed_extension(op)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
+        if (destination.unique_owner && (source.borrowed_list || source.fixed_array)) {
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            borrowed_span_words(e, op->a, element_bytes(element(instruction_type(op->imm))));
+            move_scalar(e, CX, DX, false);
+            move_scalar(e, DX, AX, false);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, rt_extend_unique_packed_span);
+            check(e, op->target);
+            return;
+        }
         if ((destination.list_home || destination.slice_home) && (source.list_home || source.slice_home)) {
+            if (source.borrowed_list || destination.borrowed_list)
+                fatal("packed extension escaped its statically selected span or owner layout");
             unsigned layout = destination.slice_home ? 1 : destination.unique_owner ? 2 : 0;
             if (destination.slice_home && !destination.packed)
                 fatal("invalid static slice extension");

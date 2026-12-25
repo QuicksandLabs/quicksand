@@ -7814,6 +7814,25 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
     bool valid = true;
     CellSlice *slices = plan_cell_slices(fn, groups, &valid, budget, slices_only);
     if (!valid) return false;
+    if (slices_only && slices) {
+        // Couple only representation choices, never physical ownership.
+        // A dependency component validates all connected extension
+        // operands in a single traversal even for long extension chains.
+        int *parents=NULL;
+        for (Instruction *op=fn->first;op;op=op->next) {
+            if (!packed_extension(op) || !scalar_list_type(instruction_type(op->imm))) continue;
+            if (!parents) parents=allocate((size_t)fn->slots*sizeof(*parents));
+            link_dependency(parents,text_origin_root(groups,op->a),text_origin_root(groups,op->dst));
+        }
+        if (parents) {
+            bool *needed=allocate((size_t)fn->slots);
+            for (int j=1;j<fn->slots;++j)
+                if (groups[j].parent==j && text_origin_marked(groups,j))
+                    needed[dependency_root(parents,j)]=true;
+            for (int j=1;j<fn->slots;++j)
+                if (groups[j].parent==j && needed[dependency_root(parents,j)]) text_origin_mark(groups,j);
+        }
+    }
     int operations=0;
     for (Instruction *op=fn->first;op;op=op->next) {
         ++operations;
@@ -7879,6 +7898,8 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
         }
         if (op->op == DROP && dst && !a && !b && !c) continue;
         if (slices_only && !dst && !c && packed_comparison(op) &&
+            scalar_list_type(instruction_type(op->imm))) continue;
+        if (slices_only && dst && a && !b && !c && packed_extension(op) &&
             scalar_list_type(instruction_type(op->imm))) continue;
         if (slices_only && direct_argument_edge(op) && op->callee->typed_arguments && !b && !c) {
             // The native packet borrows a pointer/count from each scalar
@@ -8266,7 +8287,8 @@ static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
             local_packed_owner(fn->storage[nested_store])) continue;
         bool mutation = plain && !op->c && ((op->native && (op->op == APPEND || op->op == SET)) ||
                         packed_mutation_list(op));
-        bool extension = packed_extension(op) && dst && a;
+        bool extension = packed_extension(op) && dst &&
+            (a || fn->storage[op->a].borrowed_list || fn->storage[op->a].fixed_array);
         if ((read && !dst) || mutation || extension) continue;
         if (direct_argument_edge(op) && op->callee->typed_arguments) {
             if (product_result_call(op)) {

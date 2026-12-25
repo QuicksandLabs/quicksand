@@ -436,6 +436,17 @@ int rt_extend_unique_packed_list(State *s, PackedList *home, const PackedList *s
     return OK;
 }
 
+/* The compiler proves the source span does not borrow the destination
+ * allocation through its growth. The callee never retains a source owner. */
+int rt_extend_unique_packed_span(State *s, PackedList *home, const unsigned char *data, size_t count, Type type) {
+    if (!count) return OK;
+    size_t width = element_bytes(element(type));
+    if (reserve_unique_packed(s, home, count, width)) return ERROR;
+    move_bytes(home->allocation->data + home->length * width, data, count * width);
+    home->length += count;
+    return OK;
+}
+
 #define PACKED_SORT(name, Home, room, lane, width) \
 int rt_sort_##name##lane(State *s, Home *home, Type type) { \
     if (home->length < 2) return OK; \

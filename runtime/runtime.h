@@ -732,6 +732,7 @@ int rt_extend_##name##_view(State *, Home *, const void *, Type);
 DECLARE_PACKED_EXTRA(packed, PackedList)
 DECLARE_PACKED_EXTRA(slice, PackedSlice)
 int rt_extend_unique_packed_list(State *, PackedList *, const PackedList *, Type);
+int rt_extend_unique_packed_span(State *, PackedList *, const unsigned char *, size_t, Type);
 #undef DECLARE_PACKED_EXTRA
 void sort_cells8(State *, unsigned char *, size_t, Type);
 int rt_sort_packed8(State *, PackedList *, Type);
