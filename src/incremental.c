@@ -1237,12 +1237,14 @@ static void instance_shape(Program *p, Instance *i) {
             if (r && r->module) hash_bytes(&h, &r->module->fingerprint, sizeof(r->module->fingerprint));
         }
     }
+    if (i->cpu_outcome_packet) hash_string(&h, "native-cpu-outcome-arguments");
     if (i->dispatch_outcomes) {
-        hash_string(&h, "native-dynamic-outcome-packet");
+        hash_string(&h, "native-dispatch-outcome-packet");
         for (size_t j = 0; j < i->dispatch_outcomes->count; ++j) {
             OutcomeAlternative item = i->dispatch_outcomes->items[j];
             hash_bytes(&h, &item.family, sizeof(item.family));
-            hash_string(&h, type_string(item.payload));
+            if (item.payload) hash_string(&h, type_string(item.payload));
+            else hash_bytes(&h, &item.builtin, sizeof(item.builtin));
             Record *r = record(item.payload);
             if (r && r->module) hash_bytes(&h, &r->module->fingerprint, sizeof(r->module->fingerprint));
         }

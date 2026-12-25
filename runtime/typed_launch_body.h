@@ -30,10 +30,10 @@ static void report_native_reason(unsigned status, unsigned line, unsigned proble
     report_bytes("\n", 1);
 }
 
-int QS_TYPED_LAUNCH(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned return_code, Launch layout,
-                    uintptr_t *targets, const char *test) {
+static inline __attribute__((always_inline)) int native_typed_launch(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned return_code, Launch layout,
+                               uintptr_t *targets, const char *test, Machine *machine, CpuResolver resolve) {
     State state;
-    launch_state(&state, layout, NULL, targets, NULL);
+    launch_state(&state, layout, machine, targets, resolve);
     // Startup reserved this exact extra interval for the root destination;
     // it is not additional stack credit available to generated functions.
     if (plan->stack_extra > state.stack_limit) return 125;
@@ -81,4 +81,26 @@ int QS_TYPED_LAUNCH(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned 
         return 125;
     }
     return code;
+}
+
+int QS_TYPED_LAUNCH(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned return_code, Launch layout,
+                    uintptr_t *targets, const char *test) {
+    return native_typed_launch(entry, plan, return_code, layout, targets, test, NULL, NULL);
+}
+
+int QS_TYPED_LAUNCH_DETECTED(uintptr_t entry, const NativeDiagnosticPlan *plan, unsigned mode, Launch layout,
+                             uintptr_t *targets, const char *test, CpuResolver resolve, unsigned detect) {
+    Machine machine;
+    if (detect & DETECT_TOPOLOGY) snapshot_machine(&machine);
+    else if (detect & DETECT_PROCESSOR) snapshot_processor(&machine);
+    else machine.facilities = cpu_facilities();
+    if (test && mode && !(machine.facilities & mode)) {
+        rt_output_zf(1, (const unsigned char *)"SKIP ", 5);
+        size_t length = 0;
+        while (test[length]) ++length;
+        rt_output_zf(1, (const unsigned char *)test, length);
+        rt_output_zf(1, (const unsigned char *)"\n", 1);
+        return 0;
+    }
+    return native_typed_launch(entry, plan, test ? 0 : mode, layout, targets, test, &machine, resolve);
 }

@@ -811,6 +811,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->outcome_result = instance->outcome_result;
     body->tail_outcomes = instance->tail_outcomes;
     body->dispatch_outcomes = instance->dispatch_outcomes;
+    body->cpu_outcome_packet = instance->cpu_outcome_packet;
     body->outcome_register = instance->outcome_register;
     body->outcome_leaf = instance->outcome_leaf;
     body->typed_return_mask = instance->typed_return_mask;

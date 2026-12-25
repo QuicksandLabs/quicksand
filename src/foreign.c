@@ -202,8 +202,9 @@ static void direct_result(Signature *s, Type t) {
 
 static void prepare_typed_export(Instance *i, ForeignExport *code) {
     Function *f = i->function;
-    if (i->entry_dispatch || i->reads_cpu || f->single_thread || f->rest || f->keywords ||
-        !i->typed_arguments)
+    if ((i->entry_dispatch && !i->cpu_outcome_packet) || i->diagnostic_result_stride ||
+        f->single_thread || f->rest || f->keywords || !i->typed_arguments ||
+        (i->dispatch_outcomes && !outcome_row_same(*i->dispatch_outcomes, f->outcome_row)))
         unsupported(f->name, "typed outcome with this C export calling convention");
     Type result = unit_storage(i->result);
     if (result != VOID && !integer(result) && !floating(result) && unqualified(result) != BOOL)

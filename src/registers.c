@@ -3245,7 +3245,7 @@ void select_typed_arguments(Program *p) {
             if (i->outcome_text_slots[j] && j <= 64) i->typed_text_spans &= ~(UINT64_C(1) << (j - 1));
     }
     for (Instance *i = p->instances; i; i = i->next)
-        if (i->tail_outcomes) {
+        if (i->tail_outcomes || i->cpu_outcome_packet) {
             i->typed_arguments = i->typed_plain_packet = true;
             i->typed_register_arguments = 0;
             i->typed_register_result = i->native_frame_register_result = false;
@@ -3253,7 +3253,8 @@ void select_typed_arguments(Program *p) {
         }
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == INVOKE && op->callee->tail_outcomes) { reset_argument_storage(i); break; }
+            if (op->op == INVOKE && (op->callee->tail_outcomes || op->callee->cpu_outcome_packet ||
+                (op->dispatch && op->dispatch->cpu_outcome_packet))) { reset_argument_storage(i); break; }
 }
 
 /* Select a closed direct-call component. A whole-text field is a static

@@ -360,3 +360,113 @@ print(match twice(n) { ok(v) => v err(Small s) => s.code * 100 })
 print(match check(n) { ok(v) => v err(Small s) => s.code * 1000 })
 """)
         self.outputs({1: "1\n1\n1\n", 7: "70\n700\n7000\n"})
+
+    def test_processor_dispatch_keeps_typed_failures(self):
+        self.source("""struct Bad { int code; str why }
+leaf(int n) target(v4, v3, v2, default) {
+    if n > 5 { err(Bad(popcount(n), "leaf" + str(n))) }
+    return popcount(n)
+}
+check(int n) {
+    if n == 4 { err(Bad(leaf(n), "check")) }
+    return leaf(n)
+}
+n = read_int(stdin)
+match check(n) { ok(v) => print("ok", v) err(Bad b) => print(b.code, b.why) err(e) => print(e) }
+print(check(n))
+""")
+        for arguments in ((), ("--target=x86-64-v1",), ("--target=x86-64-v3",)):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.command("run", *arguments, stdin=b"3\n").stdout, b"ok 2\n2\n")
+                result = self.command("run", *arguments, stdin=b"7\n", status=1)
+                self.assertEqual((result.stdout, result.stderr),
+                                 (b"3 leaf7\n", b"err at line 3: Bad {code=3, why=leaf7}\n"))
+                result = self.command("run", *arguments, stdin=b"4\n", status=1)
+                self.assertEqual((result.stdout, result.stderr),
+                                 (b"1 check\n", b"err at line 7: Bad {code=1, why=check}\n"))
+
+    def test_processor_specific_entry_reports_typed_failures(self):
+        source = """struct Bad { int code; long at }
+struct Named { int code; str why }
+struct Halt { int at }
+noinline work(int n) {
+    if n == 1 { err(Bad(n, n * 2)) }
+    if n == 2 { err(Named(n, "named " + str(n))) }
+    if n == 3 { panic(Halt(n)) }
+    if n == 4 { err("text") }
+    return n
+}
+main() target(LEVELS) {
+    n = read_int(stdin)
+    match work(n) { ok(v) => print("ok", v) err(Named e) => print(e.why) err(_) => print("err") panic(p) => print(p) }
+    print("done", work(n))
+}
+"""
+        expected = [("ok 0\ndone 0\n", ""), ("err\n", "err at line 5: Bad {code=1, at=2}\n"),
+                    ("named 2\n", "err at line 6: Named {code=2, why=named 2}\n"),
+                    ("Halt(at=3)\n", "panic at line 7: Halt {at=3}\n"), ("err\n", "err at line 8: text\n")]
+        # Every processor that runs the suite has v1, so one of these picks its default and one the variant.
+        for levels in ("v4, v3, default", "v4, default", "v2, default"):
+            self.source(source.replace("LEVELS", levels))
+            for n, (output, error) in enumerate(expected):
+                with self.subTest(levels=levels, n=n):
+                    result = self.command("run", stdin=f"{n}\n".encode(), status=int(n > 0))
+                    self.assertEqual((result.stdout.decode(), result.stderr.decode()), (output, error))
+            self.identical_builds()
+
+    def test_processor_specific_export_handles_typed_failures(self):
+        source = """struct Bad { int code }
+noinline _inner(int n) {
+    if n > 3 { err(Bad(n)) }
+    return n
+}
+int caught(int n) target(LEVELS) {
+    match _inner(n) { ok(v) => return v err(Bad b) => return 1000 + b.code % 1000 }
+}
+"""
+        (self.work / "host.c").write_text("""#include "libtyped.h"
+#include <stdio.h>
+int main(void) { for (int n = 3; n < 6; ++n) printf("%d\\n", caught(n)); }
+""")
+        for levels in ("v4, v3, default", "v2, default"):
+            with self.subTest(levels=levels):
+                self.source(source.replace("LEVELS", levels))
+                self.command("build", "--lib", "shared", "main.q", "-o", "libtyped.so")
+                subprocess.run(["cc", "-std=c17", "-I.", "host.c", "./libtyped.so", "-o", "host"], cwd=self.work, check=True)
+                self.assertEqual(subprocess.run(["./host"], cwd=self.work, stdout=subprocess.PIPE, check=True).stdout,
+                                 b"3\n1004\n1005\n")
+        # The scalar typed C entry now shares the selected variants'
+        # native outcome row, including builtin tag positions.
+        self.source("""struct Bad { int code }
+struct Wide { long a; long b; long c }
+int err(OutOfMemory | Bad | Wide) panic(OutOfBounds) raised(int n) target(v4, v3, v2, default) {
+    if n == 4 { err(OutOfMemory()) }
+    if n == 5 { err(Bad(n)) }
+    if n == 6 { err(Wide(n, n + 1, n - 1)) }
+    if n == 7 { panic(OutOfBounds()) }
+    return n
+}
+""")
+        (self.work / "host.c").write_text("""#include "libtyped.h"
+#include <stdio.h>
+int main(void) {
+    for (int n=3; n<=7; ++n) {
+        raised_result r=raised(n);
+        switch (r.tag) {
+        case RAISED_OK: printf("ok %d\\n", r.value.ok); break;
+        case RAISED_ERR_OUT_OF_MEMORY: printf("memory %u\\n", r.value.out_of_memory.line); break;
+        case RAISED_ERR_BAD: printf("bad %d\\n", r.value.bad.code); break;
+        case RAISED_ERR_WIDE: printf("wide %ld %ld %ld\\n", (long)r.value.wide.a, (long)r.value.wide.b, (long)r.value.wide.c); break;
+        case RAISED_PANIC_OUT_OF_BOUNDS: printf("bounds %u\\n", r.value.out_of_bounds.line); break;
+        default: return 2;
+        }
+    }
+}
+""")
+        for arguments in ((), ("--target=x86-64-v1",), ("--target=x86-64-v3",)):
+            with self.subTest(arguments=arguments):
+                self.command("build", "--lib", "shared", *arguments, "main.q", "-o", "libtyped.so")
+                subprocess.run(["cc","-std=c17","-Wall","-Wextra","-Werror","-I.","host.c","./libtyped.so","-o","host"],
+                               cwd=self.work, check=True)
+                self.assertEqual(subprocess.run(["./host"], cwd=self.work, stdout=subprocess.PIPE, check=True).stdout,
+                                 b"ok 3\nmemory 4\nbad 5\nwide 6 7 5\nbounds 7\n")

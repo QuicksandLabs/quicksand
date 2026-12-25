@@ -228,7 +228,8 @@ void rt_machine_word_foreign(WordEntry entry, ForeignFrame *frame, const uint64_
 /* Native typed outcome exports receive ordinary scalar words. The payload
  * pointer refers to the host's declared union when indirect; small results
  * carry the actual word in RDX. This adapter never constructs a Value. */
-void rt_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack, const NativeOutcomePlan *plan) {
+static inline __attribute__((always_inline)) void typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack,
+                            const NativeOutcomePlan *plan, Machine *machine, uintptr_t *targets) {
     frame->result[0] = frame->result[1] = 0;
     unsigned char *out = plan->memory ? (unsigned char *)(uintptr_t)frame->words[0] : (unsigned char *)frame->result;
     unsigned char *payload = out + plan->payload_offset;
@@ -248,7 +249,8 @@ void rt_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stac
         }
         arguments[j] = bits;
     }
-    State state = {.limit = MAX_HEAP};
+    State state = {.limit = MAX_HEAP, .machine = machine,
+                   .facilities = machine ? machine->facilities : 0, .targets = targets};
     uint64_t success = 0;
     NativeOutcomePair result;
     if (plan->register_result)
@@ -282,4 +284,31 @@ void rt_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stac
         __builtin_memcpy(payload, &state.line, 4);
     }
     __builtin_memcpy(out, &tag, 2);
+}
+
+void rt_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack, const NativeOutcomePlan *plan) {
+    typed_foreign(entry, frame, stack, plan, NULL, NULL);
+}
+
+static inline __attribute__((always_inline)) void detected_typed_foreign(uintptr_t entry, ForeignFrame *frame,
+                                   const uint64_t *stack, const NativeOutcomePlan *plan, CpuResolver resolve,
+                                   MachineSnapshot *snapshot, void (*probe)(Machine *)) {
+    Machine machine;
+    library_machine(&machine, snapshot, probe, resolve);
+    typed_foreign(entry, frame, stack, plan, &machine, snapshot->targets);
+}
+
+void rt_dispatch_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack,
+                               const NativeOutcomePlan *plan, CpuResolver resolve, MachineSnapshot *snapshot) {
+    detected_typed_foreign(entry, frame, stack, plan, resolve, snapshot, NULL);
+}
+
+void rt_processor_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack,
+                                const NativeOutcomePlan *plan, CpuResolver resolve, MachineSnapshot *snapshot) {
+    detected_typed_foreign(entry, frame, stack, plan, resolve, snapshot, snapshot_processor);
+}
+
+void rt_machine_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack,
+                              const NativeOutcomePlan *plan, CpuResolver resolve, MachineSnapshot *snapshot) {
+    detected_typed_foreign(entry, frame, stack, plan, resolve, snapshot, snapshot_machine);
 }

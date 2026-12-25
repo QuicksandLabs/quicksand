@@ -198,12 +198,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
         } else legacy = i->reasons & ((1u << E_CUSTOM) | (1u << P_CUSTOM));
     }
     if ((i->op == INVOKE || i->op == TASK_AWAIT || i->op == THREAD_JOIN) && i->callee) {
-        if (i->dispatch && !i->dispatch->base) {
-            for (size_t edge = 0; edge < target_count(i); ++edge)
-                if (typed_outcome_return(target_at(i, edge)))
-                    unsupported(i->token, "typed outcome in a CPU-selected call");
-        }
-        if (i->dispatch && i->dispatch->base) {
+        if (i->dispatch) {
             Function *contract = i->dispatch->contract;
             for (size_t j = 0; j < contract->outcome_row.count; ++j) {
                 OutcomeAlternative item = contract->outcome_row.items[j];
@@ -238,7 +233,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
     if (s->typed_handled.count && deferred_outcome_use(s, i)) outcome_use(s, i);
     i->reasons |= typed_bits;
     s->instance->legacy_custom_mask |= legacy & ~s->handled;
-    if (s->program->contexts && (i->reasons & (1u << E_MEMORY)))
+    if (s->program->contexts && i->op != FAIL && i->op != INVOKE && (i->reasons & (1u << E_MEMORY)))
         context_binding(s, ALLOC_SLOT);
     i->target = s->handler;
     i->handled = (s->handled | (typed_bits & ~legacy & ~unhandled_typed)) & ~unhandled_typed;
@@ -1221,7 +1216,7 @@ static OutcomeRow match_reaching(Instruction *first, Label *dispatch, unsigned f
         if (op->op == FAIL && typed_outcome_payload(op) && typed_outcome_family(op) == family)
             add_outcome_alternative(&reached, (OutcomeAlternative){.payload = typed_outcome_payload(op), .family = family});
         if (!deferred_outcome_edge(op) || (joins_workers(op) && family == PANIC)) continue;
-        if (op->dispatch && op->dispatch->base) {
+        if (op->dispatch) {
             OutcomeRow row = op->dispatch->contract->outcome_row;
             for (size_t j = 0; j < row.count; ++j)
                 if (row.items[j].payload && row.items[j].family == family)

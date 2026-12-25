@@ -127,6 +127,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
     instance->tail_outcomes = instance->dispatch_outcomes = NULL;
+    instance->cpu_outcome_packet = false;
     instance->outcome_uses = NULL;
     instance->outcome_text_slots = instance->outcome_list_slots = instance->outcome_header_slots = NULL;
     instance->native_reason_span_slots = instance->native_unique_text_slots = NULL;
@@ -479,7 +480,7 @@ static void check_outcomes(Program *program) {
             if (r->cleanup && (r->cleanup->effects & (1u << EFFECT_ALLOC))) i->allocation = r->name;
         for (Instruction *op = i->first; op; op = op->next) {
             unsigned reasons = op->reasons;
-            if (!i->allocation && (reasons & (1u << E_MEMORY))) i->allocation = op->token;
+            if (!i->allocation && op->op != FAIL && op->op != INVOKE && (reasons & (1u << E_MEMORY))) i->allocation = op->token;
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *callee = target_at(op, j);
                 if (!i->allocation && (callee->effects & (1u << EFFECT_ALLOC))) i->allocation = op->token;
@@ -602,23 +603,47 @@ static void prepare_typed_tail_rows(Program *p) {
 /* Dynamic targets can be shared by more than one interface table.
  * Every connected table component must agree on row-local tags and the
  * indirect payload ABI. Each target retains its own logical effect row. */
-static void prepare_dynamic_outcome_rows(Program *p) {
-    if (p->arch != ARCH_AMD64 || !p->has_typed_failures || !p->dispatches) return;
+static void prepare_dispatch_outcome_rows(Program *p) {
+    if (p->arch != ARCH_AMD64 || !p->has_typed_failures || (!p->dispatches && !p->cpu_dispatches)) return;
     unsigned count = p->instance_count, n = 0;
     unsigned *parents = allocate(count * sizeof(*parents));
     unsigned *ordinals = allocate(count * sizeof(*ordinals));
     OutcomeRow *rows = allocate(count * sizeof(*rows));
     bool *member = allocate(count * sizeof(*member));
+    bool *cpu_member = allocate(count * sizeof(*cpu_member));
     for (Instance *i = p->instances; i; i = i->next) {
         if (n >= count) fatal("invalid dynamic outcome component inventory");
         ordinals[n] = i->ordinal;
         parents[n] = n;
         i->ordinal = n++;
         i->dispatch_outcomes = NULL;
+        i->cpu_outcome_packet = false;
     }
-    for (Dispatch *d = p->dispatches; d; d = d->next) {
+    for (unsigned cpu = 0; cpu < 2; ++cpu)
+    for (Dispatch *d = cpu ? p->cpu_dispatches : p->dispatches; d; d = d->next) {
         d->physical_outcomes = NULL;
-        if (!d->count || !d->base) continue;
+        d->cpu_outcome_packet = false;
+        if (!d->count) continue;
+        bool typed = false;
+        for (size_t j = 0; j < d->count; ++j) typed |= typed_outcome_body(d->targets[j]);
+        if (cpu && typed) {
+            d->cpu_outcome_packet = true;
+            for (size_t j = 0; j < d->count; ++j) {
+                Instance *target = d->targets[j];
+                Type result = unit_storage(target->result);
+                bool scalar = !target->function->receiver && !target->receiver_result && !target->pointers &&
+                    target->arguments == target->function->count && target->results == 1 &&
+                    (result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL);
+                for (int k = 0; k < target->function->count; ++k) {
+                    Type type = unit_storage(target->args[k]);
+                    scalar &= !target->function->params[k].shape &&
+                              (integer(type) || floating(type) || unqualified(type) == BOOL);
+                }
+                if (!scalar) unsupported(target->function->name, "CPU-selected typed outcomes require a native scalar packet");
+                cpu_member[target->ordinal] = true;
+                target->cpu_outcome_packet = true;
+            }
+        }
         unsigned root = d->targets[0]->ordinal;
         for (size_t j = 0; j < d->count; ++j) {
             unsigned target = d->targets[j]->ordinal;
@@ -633,7 +658,7 @@ static void prepare_dynamic_outcome_rows(Program *p) {
         for (size_t j = 0; j < local.count; ++j) {
             OutcomeAlternative item = local.items[j];
             uint16_t tag;
-            if (!item.payload || outcome_row_tag(*row, item, &tag)) continue;
+            if ((!item.payload && !cpu_member[i->ordinal]) || outcome_row_tag(*row, item, &tag)) continue;
             if (outcome_row_family_count(*row, item.family) >= OUTCOME_LIMIT)
                 error(i->function->name, "too many alternatives in dynamic outcome component");
             OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
@@ -642,14 +667,15 @@ static void prepare_dynamic_outcome_rows(Program *p) {
             *row = (OutcomeRow){items, row->count + 1};
         }
     }
-    for (Dispatch *d = p->dispatches; d; d = d->next) {
-        if (!d->count || !d->base) continue;
+    for (unsigned cpu = 0; cpu < 2; ++cpu)
+    for (Dispatch *d = cpu ? p->cpu_dispatches : p->dispatches; d; d = d->next) {
+        if (!d->count) continue;
         OutcomeRow *row = rows + tail_root(parents, d->targets[0]->ordinal);
         OutcomeRow contract = d->contract->outcome_row;
         for (size_t j = 0; j < contract.count; ++j) {
             OutcomeAlternative item = contract.items[j];
             uint16_t tag;
-            if (!item.payload || outcome_row_tag(*row, item, &tag)) continue;
+            if ((!item.payload && !cpu) || outcome_row_tag(*row, item, &tag)) continue;
             if (outcome_row_family_count(*row, item.family) >= OUTCOME_LIMIT)
                 error(d->contract->name, "too many alternatives in dynamic outcome component");
             OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
@@ -658,15 +684,17 @@ static void prepare_dynamic_outcome_rows(Program *p) {
             *row = (OutcomeRow){items, row->count + 1};
         }
     }
-    for (Dispatch *d = p->dispatches; d; d = d->next) {
-        if (!d->count || !d->base) continue;
+    for (unsigned cpu = 0; cpu < 2; ++cpu)
+    for (Dispatch *d = cpu ? p->cpu_dispatches : p->dispatches; d; d = d->next) {
+        if (!d->count) continue;
         OutcomeRow *row = rows + tail_root(parents, d->targets[0]->ordinal);
-        if (row->count) d->physical_outcomes = row;
+        if (typed_outcome_row(*row)) d->physical_outcomes = row;
     }
     for (Instance *i = p->instances; i; i = i->next) {
         OutcomeRow *row = rows + tail_root(parents, i->ordinal);
-        if (member[i->ordinal] && row->count) {
-            if (i->tail_outcomes || i->entry_dispatch || i->external_variant || i->thread_entry || i->exported)
+        if (member[i->ordinal] && typed_outcome_row(*row)) {
+            if (i->tail_outcomes || i->thread_entry ||
+                (!i->cpu_outcome_packet && (i->entry_dispatch || i->external_variant || i->exported)))
                 unsupported(i->function->name, "dynamic native outcome row in a constrained entry");
             i->dispatch_outcomes = row;
         }
@@ -763,7 +791,8 @@ static void select_native_diagnostics(Program *program) {
     bool changed;
     do {
         changed = false;
-        for (Dispatch *d = program->dispatches; d; d = d->next) {
+        for (unsigned cpu = 0; cpu < 2; ++cpu)
+        for (Dispatch *d = cpu ? program->cpu_dispatches : program->dispatches; d; d = d->next) {
             if (!d->physical_outcomes) continue;
             unsigned size = d->diagnostic_stride;
             for (size_t j = 0; j < d->count; ++j)
@@ -863,8 +892,8 @@ static void select_native_diagnostics(Program *program) {
     if (ordinals)
         for (Instance *i = program->instances; i; i = i->next) i->ordinal = ordinals[i->ordinal];
     for (Instance *i = program->instances; i; i = i->next) {
-        if (i->diagnostic_stride && ((i->tail_slots && !i->tail_outcomes) || i->exported || i->external_variant ||
-                                     i->entry_dispatch))
+        if (i->diagnostic_stride && ((i->tail_slots && !i->tail_outcomes) ||
+                                     (!i->cpu_outcome_packet && (i->exported || i->external_variant || i->entry_dispatch))))
             unsupported(i->function->name, "native diagnostic output in this constrained entry");
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == PAR_FOR && op->callee->diagnostic_result_stride)
@@ -874,7 +903,7 @@ static void select_native_diagnostics(Program *program) {
 }
 
 static void prepare_outcome_layout(Program *program, Instance *i) {
-    if (typed_outcome_body(i) && (i->thread_entry || i->external_variant))
+    if (typed_outcome_body(i) && (i->thread_entry || (i->external_variant && !i->cpu_outcome_packet)))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (program->arch != ARCH_AMD64) return;
     if (i->tail_outcomes || i->dispatch_outcomes) { i->outcome_register = false; return; }
@@ -1092,7 +1121,7 @@ void analyze(Program *program) {
             }
     if (program->has_tasks) resolve_tasks(program);
     prepare_typed_tail_rows(program);
-    prepare_dynamic_outcome_rows(program);
+    prepare_dispatch_outcome_rows(program);
     if (program->has_native_task_outcomes && program->has_failure_destroyers)
         program->has_native_cleanup_outcomes = true;
     for (Instance *i = program->instances; program->arch == ARCH_AMD64 && i && !program->has_native_managed_outcomes; i = i->next) {
@@ -1153,7 +1182,7 @@ void analyze(Program *program) {
             // Worker/cleanup rows can grow after the initial type pass.
             // Recompute the private ABI union before sizing diagnostics.
             prepare_typed_tail_rows(program);
-            prepare_dynamic_outcome_rows(program);
+            prepare_dispatch_outcome_rows(program);
             select_native_outcome_text_modes(program);
             select_native_outcome_list_homes(program);
             select_native_thread_groups(program);

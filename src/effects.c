@@ -51,7 +51,7 @@ unsigned direct_effect(Instruction *op) {
         if (action == SIM_SLEEP) effect |= 1u << EFFECT_SLEEP;
         if (action == SIM_OUTPUT) effect |= 1u << EFFECT_WRITE;
     }
-    if (op->reasons & (1u << E_MEMORY)) effect |= 1u << EFFECT_ALLOC;
+    if (op->op != FAIL && (op->reasons & (1u << E_MEMORY))) effect |= 1u << EFFECT_ALLOC;
     if (op->reasons & PANIC_MASK & ~op->handled) effect |= 1u << EFFECT_PANIC;
     return effect;
 }

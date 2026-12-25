@@ -338,6 +338,7 @@ struct Dispatch {
     Record **receivers;
     OutcomeRow *physical_outcomes; /* shared native wire row, not a logical effect row */
     unsigned diagnostic_stride;
+    bool cpu_outcome_packet;
     Dispatch *next;
 };
 
@@ -817,7 +818,8 @@ struct Instance {
     unsigned outcomes, reason_mask;
     OutcomeRow outcome_result, outcome_active;
     OutcomeRow *tail_outcomes; /* shared physical ABI row, not a source effect row */
-    OutcomeRow *dispatch_outcomes; /* shared dynamic-call wire row */
+    OutcomeRow *dispatch_outcomes; /* shared dispatch-call wire row */
+    bool cpu_outcome_packet; /* native scalar arguments and success across CPU variants */
     OutcomeUse *outcome_uses;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;

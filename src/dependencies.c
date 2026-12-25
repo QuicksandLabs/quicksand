@@ -135,7 +135,7 @@ void solve_graph(Program *p) {
                     p->spawns = true;
                 if (op->op == INPUT || op->op == INPUT_INT) p->reads_input = true;
                 if (op->op == ENTER_SCOPE && placed_scope((unsigned)op->imm)) p->placement = true;
-                if (op->reasons & (1u << E_MEMORY)) uses_heap = true;
+                if (op->op != FAIL && op->op != INVOKE && (op->reasons & (1u << E_MEMORY))) uses_heap = true;
             }
         }
         // Native expansion can select an owning scalar window at its

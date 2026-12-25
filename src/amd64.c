@@ -214,11 +214,14 @@ static unsigned native_outcome_release_helper(Program *p, bool native_only) {
     return native_only ? rt_release_reason_native_only : rt_release_reason_owned_native;
 }
 
-static unsigned native_outcome_launch_helper(Program *p) {
+static unsigned native_outcome_launch_helper(Program *p, bool detected) {
     if (p->has_native_header_outcomes)
-        return p->has_native_nested_outcomes ? rt_typed_collection_launch : rt_typed_header_launch;
-    return p->has_native_nested_outcomes ? rt_typed_nested_launch :
-           p->has_native_list_outcomes ? rt_typed_list_launch : rt_typed_launch;
+        return p->has_native_nested_outcomes ?
+            (detected ? rt_typed_collection_launch_detected : rt_typed_collection_launch) :
+            (detected ? rt_typed_header_launch_detected : rt_typed_header_launch);
+    return p->has_native_nested_outcomes ? (detected ? rt_typed_nested_launch_detected : rt_typed_nested_launch) :
+           p->has_native_list_outcomes ? (detected ? rt_typed_list_launch_detected : rt_typed_list_launch) :
+           (detected ? rt_typed_launch_detected : rt_typed_launch);
 }
 
 static unsigned *reason_redirects(Program *program, const RuntimeImage *image, const bool *live, ImageKind kind) {
@@ -6261,9 +6264,20 @@ static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset
     }
 }
 
+static bool entry_typed_outcome(Instance *i) {
+    return typed_outcome_return(i) || (i->entry_dispatch && i->entry_dispatch->physical_outcomes);
+}
+
+static unsigned root_diagnostic_stride(Instance *i) {
+    unsigned stride = i->diagnostic_result_stride;
+    if (i->entry_dispatch && i->entry_dispatch->diagnostic_stride > stride)
+        stride = i->entry_dispatch->diagnostic_stride;
+    return stride;
+}
+
 static unsigned root_payload_bytes(Instance *i) {
     unsigned bytes = 0;
-    if (!typed_outcome_return(i)) return 0;
+    if (!entry_typed_outcome(i)) return 0;
     OutcomeRow row = native_outcome_result(i);
     for (size_t j = 0; j < row.count; ++j) {
         if (!row.items[j].payload) continue;
@@ -6274,8 +6288,10 @@ static unsigned root_payload_bytes(Instance *i) {
 }
 
 static unsigned root_stack_extra(Instance *i) {
-    size_t bytes = i->diagnostic_result_stride ? 2 * (size_t)i->diagnostic_result_stride :
-                   typed_outcome_indirect(i) ? native_diagnostic_bytes(root_payload_bytes(i)) : 0;
+    unsigned stride = root_diagnostic_stride(i);
+    size_t bytes = stride ? 2 * (size_t)stride :
+                   (typed_outcome_indirect(i) || (i->entry_dispatch && i->entry_dispatch->physical_outcomes)) ?
+                   native_diagnostic_bytes(root_payload_bytes(i)) : 0;
     if (bytes > MAX_STACK) error(i->function->name, "root native diagnostics exceed the stack ceiling");
     return (unsigned)((bytes + STACK_GRANULE - 1u) & ~(size_t)(STACK_GRANULE - 1u));
 }
@@ -6295,7 +6311,7 @@ static Buffer native_outcome_plan_for(Instance *i, bool active, Type physical_ty
     const uint8_t *modes = native_outcome_variant_modes(physical_type, physical_variant);
     if (physical_variant && (!active || count != 1 || !modes)) fatal("invalid physical outcome plan");
     NativeDiagnosticPlan plan = {.payload_bytes = payload, .stack_extra = active ? physical_variant : root_stack_extra(i),
-                           .secondary_bytes = i->diagnostic_result_stride, .scope_bytes = i->diagnostic_scope_stride,
+                           .secondary_bytes = active ? i->diagnostic_result_stride : root_diagnostic_stride(i), .scope_bytes = i->diagnostic_scope_stride,
                            .success_type = unit_storage(i->result),
                            .count = (uint16_t)count, .register_result = i->outcome_register,
                            .success_drop_kind = active ? NATIVE_DIAGNOSTIC_DROP_NONE :
@@ -6363,7 +6379,7 @@ static unsigned launch_profile(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->reachable || (i != p->main && !i->function->test) ||
             (p->trials && i->function->test) ||
-            (!typed_outcome_return(i) && !i->diagnostic_result_stride)) continue;
+            (!entry_typed_outcome(i) && !root_diagnostic_stride(i))) continue;
         unsigned need = root_stack_extra(i);
         if (need > extra) extra = need;
     }
@@ -6419,12 +6435,12 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         entry_address(e, i);
     }
     bool controlled = p->trials && f->test;
-    bool typed_root = typed_outcome_return(i) || i->diagnostic_result_stride;
+    bool typed_root = entry_typed_outcome(i) || root_diagnostic_stride(i);
     if (controlled) {
         TrialHeader header = trial_header(p, i);
         if (typed_root) {
             size_t stride = (native_diagnostic_bytes(root_payload_bytes(i)) + 15u) & ~(size_t)15u;
-            if (i->diagnostic_result_stride > stride) stride = i->diagnostic_result_stride;
+            if (root_diagnostic_stride(i) > stride) stride = root_diagnostic_stride(i);
             if (stride > MAX_STACK) error(f->name, "native trial diagnostic exceeds the stack ceiling");
             header.diagnostic_stride = (unsigned)stride;
             Buffer metadata = {0};
@@ -6434,8 +6450,8 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
             literal_address(e, SI, (const char *)metadata.data, metadata.size);
         } else literal_address(e, SI, (const char *)&header, sizeof(header));
     } else if (typed_root) {
-        if ((i != p->main && !f->test) || e->reads_cpu)
-            unsupported(f->name, "typed outcome in this CPU-dispatched launcher");
+        if (i != p->main && !f->test)
+            unsupported(f->name, "typed outcome in this constrained launcher");
         native_plan_address(e, SI, i, false);
     } else if (f->all_variants) {
         char *name = format("%s [%s]", f->name->text, profile_text(i->profile));
@@ -6461,8 +6477,24 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         encode(e, 0x4c, 0x8d, 0x0d);
         patch(e)->label = e->resolve_cpu;
     } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);
-    helper(e, controlled ? trial_helper(e) : typed_root ? native_outcome_launch_helper(p) :
+    bool detected_typed = typed_root && !controlled && e->reads_cpu;
+    if (detected_typed) {
+        // The first six arguments retain their normal launch registers;
+        // the detected-only resolver and mode occupy two aligned words.
+        adjust_frame(e, 16, true);
+        if (e->resolve_cpu) {
+            encode(e, 0x48, 0x8d, 0x05);
+            patch(e)->label = e->resolve_cpu;
+        } else encode(e, 0x31, 0xc0);
+        encode(e, 0x48, 0x89);
+        address_bytes(e, SP, AX, 0);
+        load_constant(e, AX, e->reads_cpu);
+        encode(e, 0x48, 0x89);
+        address_bytes(e, SP, AX, 8);
+    }
+    helper(e, controlled ? trial_helper(e) : typed_root ? native_outcome_launch_helper(p, detected_typed) :
               launch_helper(e, i == p->main && i->typed_plain_packet));
+    if (detected_typed) adjust_frame(e, 16, false);
     encode(e, 0x09, 0xc3);
     if (!controlled && cover_detailed(p)) {
         cover_record(e, p, i);
@@ -6717,8 +6749,8 @@ Buffer executable(Program *p) {
     }
     const RuntimeImage *image = runtime_image(&e);
     if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
-    unsigned entry_helper = p->main && (typed_outcome_return(p->main) || p->main->diagnostic_result_stride) ?
-                            native_outcome_launch_helper(p) :
+    unsigned entry_helper = p->main && (entry_typed_outcome(p->main) || root_diagnostic_stride(p->main)) ?
+                            native_outcome_launch_helper(p, e.reads_cpu != 0) :
                             p->trials ? trial_helper(&e) : launch_helper(&e, p->main && p->main->typed_plain_packet);
     unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
     unsigned start_helper = slots ? rt_target_startup : rt_startup;
@@ -6849,7 +6881,9 @@ static void foreign_wrapper(Encoder *e, Instance *i, ForeignExport *code, Buffer
          e->reads_cpu & DETECT_PROCESSOR ? rt_processor_word_foreign : rt_dispatch_word_foreign) :
         (e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_foreign :
          e->reads_cpu & DETECT_PROCESSOR ? rt_processor_foreign : rt_dispatch_foreign);
-    helper(e, code->typed_plan ? rt_typed_foreign : i->reads_cpu ? detect :
+    unsigned typed_detect = e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_typed_foreign :
+        e->reads_cpu & DETECT_PROCESSOR ? rt_processor_typed_foreign : rt_dispatch_typed_foreign;
+    helper(e, code->typed_plan ? (i->reads_cpu ? typed_detect : rt_typed_foreign) : i->reads_cpu ? detect :
               code->word_packet ? rt_word_foreign : rt_foreign);
     if (code->floating) floating_mode(e, true, 0);
     if (code->typed_plan ? code->typed_plan->memory : code->plan->memory) {

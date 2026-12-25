@@ -480,3 +480,16 @@ print(run(read_int(stdin)))
         self.assertNotIn(b"\nrt_copy:", listing)
         self.assertNotIn(b"\nrt_move_whole_text:", listing)
         self.identical_builds()
+
+    def test_explicit_memory_failure_is_not_an_allocation_effect(self):
+        self.source("""pure int err(OutOfMemory) failed(int n) heap(0, static) {
+    if n > 0 { err(OutOfMemory()) }
+    return n
+}
+noinline pure int err(OutOfMemory) forward(int n) heap(0, static) { return failed(n) }
+n = read_int(stdin)
+match forward(n) { ok(v) => print(v) err(OutOfMemory _) => print("reason only") }
+""")
+        self.outputs({0: "0\n", 1: "reason only\n"})
+        layout = self.command("layout").stdout
+        self.assertNotIn(b"possible allocation", layout)

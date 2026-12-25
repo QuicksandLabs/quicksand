@@ -159,7 +159,7 @@ static void memory_hints(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->reachable) continue;
         for (Instruction *op = i->first; op; op = op->next) {
-            if (op->op == INVOKE || !(op->reasons & (1u << E_MEMORY))) continue;
+            if (op->op == INVOKE || op->op == FAIL || !(op->reasons & (1u << E_MEMORY))) continue;
             printf("%s:%u   ", op->token->source->path, op->token->line);
             signature(i);
             printf("   possible allocation");

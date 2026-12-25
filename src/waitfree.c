@@ -6,7 +6,7 @@ static bool fixed_value(Type type) {
 }
 
 static const char *unbounded(Instruction *op) {
-    if (op->reasons & (1u << E_MEMORY)) return "allocation";
+    if (op->op != FAIL && op->op != INVOKE && (op->reasons & (1u << E_MEMORY))) return "allocation";
     switch (op->op) {
     case TRIAL:
         return op->trial->action == SIM_STEP ? NULL : "operation without a finite step bound";
