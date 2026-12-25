@@ -3242,10 +3242,17 @@ static bool typed_text_leaf(Instance *i) {
 static bool accounted_native_call(Instruction *op) {
     Instance *callee = op->callee;
     if (!direct_argument_edge(op) || op->target || op->resource || op->pins ||
-        !callee || typed_outcome_body(callee) || callee->directives || callee->receiver_result || !compact_result(callee) ||
+        !callee || typed_outcome_body(callee) || callee->directives || callee->receiver_result ||
         (!callee->typed_arguments && !callee->compact_call)) return false;
+    // Closed caller-borrowed spans have no allocation or generic result
+    // ownership to unwind. Their independently placed leaf callee needs
+    // no default Frame link in its caller.
+    bool borrowed = callee->typed_list_borrowed_result && callee->typed_arguments &&
+                    native_body(callee) == callee && native_frame(callee) == LEAF_SPILLS;
+    if (!compact_result(callee) && !borrowed) return false;
     for (Instruction *it = callee->first; it; it = it->next)
-        if (it->op == FINISH && it->a && !it->native && !callee->compact_call) return false;
+        if (it->op == FINISH && it->a && !it->native && !callee->compact_call &&
+            !(borrowed && callee->storage[it->a].borrowed_list && callee->storage[it->a].packed)) return false;
     return true;
 }
 

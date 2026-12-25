@@ -865,3 +865,30 @@ match sample(127) { ok(v)=>print(v) panic(e)=>print(e) }
         self.source(source)
         self.assertEqual(self.command("run").stdout,b"21 0\nIntegerOverflow\n")
         self.assertIn(b"inline proven extent (2 elements)",self.command("lower").stdout)
+
+    def test_accounted_borrowed_span_call_restores_dynamic_stack_and_failure_state(self):
+        import re
+        source="""
+noinline trim(int ...xs) { return xs[1:] }
+noinline sample(int n) { return trim(0,n,1).sum() }
+noinline relay(int n) { return sample(n)+1 }
+outer(int n) stack(LIMIT) { return relay(n) }
+match outer(2) { ok(v)=>print(v) panic(e)=>print(e) }
+match relay(2147483647) { ok(v)=>print(v) panic(e)=>print(e) }
+print(relay(3))
+"""
+        self.source(source.replace("LIMIT","4096"))
+        report=self.command("stack").stdout.decode()
+        sizes={name:int(n) for name,n in re.findall(r"(?m)^(\w+): frame (\d+) bytes",report)}
+        self.assertEqual(report.count("directly accounted native frame"),2)
+        boundary=sum(sizes[name] for name in ("trim","sample","relay","outer"))
+        for delta in (0,-1,1):
+            self.source(source.replace("LIMIT",str(boundary+delta)))
+            expected=(b"4\n" if delta>=0 else b"StackOverflow\n")+b"IntegerOverflow\n5\n"
+            self.assertEqual(self.command("run").stdout,expected)
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        listing=self.command("build","--asm","--no-cache").stdout
+        body=re.split(rb"(?m)^\w+:\n",listing.split(b"sample:\n",1)[1],maxsplit=1)[0]
+        self.assertNotIn(b"<rt_reserve_default>",body)
+        self.assertNotIn(b"<rt_leave_plain>",body)
+        self.assertIn(b"<rt_stack_probe>",body)
