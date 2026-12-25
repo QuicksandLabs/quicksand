@@ -5380,6 +5380,27 @@ static void native_words(Range *range, unsigned words) {
  * even when the caller has a linear thread handle and therefore cannot
  * select the general local owning-list layout. Preserve only the proven
  * closed packet's non-owning pointer/count homes in that resource frame. */
+static bool thread_span_source_frame(Instance *fn) {
+    // The only duties in this frame are linear worker handles. Neither
+    // their normal join nor their cleanup can alias the source list;
+    // the native rest packet copies its cells before starting a worker.
+    if ((fn->needs_cleanup && !fn->resources) || fn->pointers || fn->has_handlers || fn->external_imports ||
+        fn->directives || fn->pin_slots || fn->tail_slots || fn->tail_loop) return false;
+    for (Resource *r = fn->resources; r; r = r->next)
+        if (!r->record->worker || r->cleanup || r->destroyer_input) return false;
+    bool thread = false, spread = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        thread |= op->op == THREAD_START && native_thread_span_packet(op->callee);
+        spread |= op->op == STACK_ARGS && op->spreads && !op->contract && !(op->imm & PACK_OWNED);
+        if ((op->resource && !op->resource->record->worker) || op->tail || op->pins ||
+            inline_call(op) || op->op == PIN || op->op == UNPIN ||
+            (op->op == LABEL && expand_loop(op->target)) ||
+            op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == SCHED_OPEN ||
+            op->op == GROUP_ENTER || op->op == OPEN_NODES) return false;
+    }
+    return thread && spread;
+}
+
 static void thread_rest_span_homes(Instance *fn, Range *ranges) {
     bool any = false;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -5435,7 +5456,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (((op->op == NEW_LIST || (op->op == TABLE_COLLECT && native_table_operation(fn->storage, op))) &&
              scalar_list(instruction_type(op->imm))) ||
             (op->op == VIEW && op->slice_plan) ||
-            (op->op == INVOKE && (op->callee->typed_list_arguments || op->callee->typed_list_result || op->callee->typed_product_lists))) packed_lists = true;
+            (op->op == INVOKE && (op->callee->typed_list_arguments || op->callee->typed_list_result || op->callee->typed_product_lists)) ||
+            (op->op == THREAD_START && native_thread_span_packet(op->callee))) packed_lists = true;
         if (op->op == LABEL) {
             op->target->position = (size_t)n;
             if (op->target->detached) fn->has_cold = true;
@@ -6294,7 +6316,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 fn->call_stack_bytes = 16;
         }
     }
-    if (whole_owner && packed_lists) {
+    if ((whole_owner || thread_span_source_frame(fn)) && packed_lists) {
         packed_list_homes(fn, ranges);
         for (Instruction *op = fn->first; op; op = op->next) {
             if (op->op == STACK_ARGS && fn->storage[op->dst].borrowed_list)
@@ -7063,7 +7085,7 @@ static bool fixed_read_interval(Instance *fn, TextOrigin *groups, Instruction *c
 }
 
 static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program, bool dry) {
-    if (!fn->arrays || fn->resources || fn->needs_cleanup ||
+    if (!fn->arrays || ((fn->resources || fn->needs_cleanup) && !thread_span_source_frame(fn)) ||
         (fn->pointers && !fn->native_cell_pointers) || fn->directives || fn->tail_slots || fn->tail_loop ||
         program->arch != ARCH_AMD64 || program->coverage || program->testing || program->has_tasks ||
         program->contexts || program->cpu_regions) return;
@@ -9415,12 +9437,15 @@ static void close_clone_alias_layouts(Instance *fn, TextOrigin *groups, PackedLo
 }
 
 static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
-    if (fn->needs_cleanup || fn->resources || (fn->pointers && !fn->native_cell_pointers) || fn->has_handlers) return;
+    bool thread_sources = thread_span_source_frame(fn);
+    if (((fn->needs_cleanup || fn->resources) && !thread_sources) ||
+        (fn->pointers && !fn->native_cell_pointers) || fn->has_handlers) return;
     bool any = fn->typed_list_take_arguments != 0;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) any |= local_packed_owner(fn->storage[j]);
     if (!any || (!dry && native_frame(fn) != FULL_FRAME)) return;
     for (Instruction *op = fn->first; op; op = op->next)
-        if ((op->pins && !(fn->has_scalar_slices && fn->pin_slots)) || op->resource || op->op == ACQUIRE ||
+        if ((op->pins && !(fn->has_scalar_slices && fn->pin_slots)) ||
+            ((op->resource || op->op == ACQUIRE) && !(thread_sources && op->resource && op->resource->record->worker)) ||
             op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == SCHED_OPEN ||
             op->op == GROUP_ENTER || op->op == OPEN_NODES) return;
     TextOrigin local[32], *groups = local;
@@ -13487,7 +13512,7 @@ bool native_thread_rest_candidates(Program *p) {
     return false;
 }
 
-static Storage *thread_rest_caller_layout(Instance *i) {
+static Storage *thread_rest_caller_layout(Instance *i, Program *p) {
     if (i->pointers || i->directives || i->pin_slots || i->tail_slots || i->tail_loop ||
         i->typed_list_take_arguments) return NULL;
     Storage *old = i->storage;
@@ -13501,6 +13526,10 @@ static Storage *thread_rest_caller_layout(Instance *i) {
     packed_list_homes(i, ranges);
     for (int j = i->arguments + 1; j < i->slots; ++j)
         if (layout[j].list_home) layout[j].packed = true;
+    if (thread_span_source_frame(i)) {
+        select_fixed_arrays(i, ranges, p, true);
+        unique_scalar_list_homes(i, ranges, true);
+    }
     i->storage = old;
     return layout;
 }
@@ -13516,6 +13545,11 @@ void select_native_thread_rest_spans(Program *p) {
         Instruction *pack, *clone, original_pack, original_clone;
         Instance *caller;
     } ThreadRestPlan;
+    typedef struct ThreadRestView {
+        struct ThreadRestView *next;
+        Instruction *view;
+        Instance *caller, *worker;
+    } ThreadRestView;
     for (Instance *i = p->instances; i; i = i->next) {
         uint64_t rest = thread_rest_signature(i);
         if (!rest) continue;
@@ -13528,22 +13562,38 @@ void select_native_thread_rest_spans(Program *p) {
     }
     for (unsigned pass = 0; pass < 8; ++pass) {
         ThreadRestPlan *plans = NULL;
+        ThreadRestView *views = NULL;
         for (Instance *i = p->instances; i; i = i->next)
             if (native_thread_span_packet(i)) i->compact_visit = 0;
         for (Instance *i = p->instances; i; i = i->next) {
             bool inspect = false;
             for (Instruction *op = i->first; op; op = op->next) {
-                if (op->op == THREAD_JOIN) continue;
+                // A group exit awaits its already-started workers;
+                // it is not another entry into their argument ABI.
+                if (op->op == THREAD_JOIN || op->op == GROUP_EXIT) continue;
                 if (op->op == THREAD_START && native_thread_span_packet(op->callee)) {
                     Instance *worker = op->callee;
                     worker->compact_visit |= THREAD_REST_SEEN;
                     Instruction *pack = !op->pins && !op->dispatch && !sim_threads(i) ?
                                         local_rest_packet(i, op, false) : NULL;
-                    if (!pack || pack->spreads || i->pointers || i->directives || i->pin_slots) {
+                    if (!pack || i->pointers || i->directives || i->pin_slots) {
                         worker->compact_visit |= THREAD_REST_BLOCKED;
                         continue;
                     }
                     inspect = true;
+                    if (pack->spreads) {
+                        size_t budget = (size_t)p->proof_budget * 16;
+                        for (unsigned j = 0; j < stack_count(pack->imm) && j < 64; ++j) {
+                            if (!(pack->spreads & (UINT64_C(1) << j))) continue;
+                            unsigned mode = SLICE_LEGACY;
+                            Instruction *view = local_rest_spread_view(i, pack, pack->a + (int)j, &budget, &mode);
+                            if (!view) continue;
+                            ThreadRestView *plan = allocate(sizeof(*plan));
+                            *plan = (ThreadRestView){.next = views, .view = view, .caller = i, .worker = worker};
+                            views = plan;
+                            view->slice_plan = mode;
+                        }
+                    }
                     if (!(pack->imm & PACK_OWNED) && !native_empty_rest(pack)) continue;
                     ThreadRestPlan *plan = allocate(sizeof(*plan));
                     *plan = (ThreadRestPlan){.next = plans, .pack = pack, .original_pack = *pack, .caller = i};
@@ -13568,11 +13618,29 @@ void select_native_thread_rest_spans(Program *p) {
                 }
             }
             if (!inspect) continue;
-            Storage *layout = thread_rest_caller_layout(i);
-            for (Instruction *op = i->first; op; op = op->next)
-                if (op->op == THREAD_START && native_thread_span_packet(op->callee) &&
-                    !rest_borrow_home(layout, rest_borrow_argument(op)))
-                    op->callee->compact_visit |= THREAD_REST_BLOCKED;
+            Storage *layout = thread_rest_caller_layout(i, p);
+            for (ThreadRestView *plan = views; plan; plan = plan->next)
+                if (plan->caller == i &&
+                    (!(plan->view->slice_plan == SLICE_COPY ? unique_list_result_home(layout, plan->view->dst) :
+                       rest_borrow_home(layout, plan->view->dst)) ||
+                     !(unique_list_result_home(layout, plan->view->a) ||
+                       (layout && plan->view->slice_plan == SLICE_BORROW && layout[plan->view->a].fixed_array))))
+                    plan->worker->compact_visit |= THREAD_REST_BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (op->op != THREAD_START || !native_thread_span_packet(op->callee)) continue;
+                Instruction *pack = local_rest_packet(i, op, false);
+                bool valid = pack && rest_borrow_home(layout, rest_borrow_argument(op));
+                if (valid && pack->spreads) {
+                    valid = thread_span_source_frame(i);
+                    for (unsigned j = 0; j < stack_count(pack->imm) && j < 64 && valid; ++j) {
+                        if (!(pack->spreads & (UINT64_C(1) << j))) continue;
+                        int slot = pack->a + (int)j;
+                        valid = layout[slot].fixed_array || rest_borrow_home(layout, slot) ||
+                                unique_list_result_home(layout, slot);
+                    }
+                }
+                if (!valid) op->callee->compact_visit |= THREAD_REST_BLOCKED;
+            }
             reset_argument_storage(i);
         }
         bool changed = false;
@@ -13581,6 +13649,13 @@ void select_native_thread_rest_spans(Program *p) {
             i->typed_arguments = i->thread_word_packet = false;
             i->typed_list_arguments = 0;
             changed = true;
+        }
+        for (ThreadRestView *plan = views; plan; plan = plan->next) {
+            if (changed) plan->view->slice_plan = SLICE_LEGACY;
+            else if (plan->view->slice_plan == SLICE_COPY) {
+                plan->view->reasons |= 1u << E_MEMORY;
+                plan->caller->reason_mask |= plan->view->reasons & ~plan->view->handled;
+            }
         }
         for (ThreadRestPlan *plan = plans; plan; plan = plan->next) {
             if (changed) {

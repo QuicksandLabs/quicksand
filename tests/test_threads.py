@@ -152,6 +152,54 @@ print(join(t))
 ""","TooLong\n9\n")
         self.assertEqual(self.command("lower").stdout.count(b"scalar rest span copied into worker workspace"),2)
 
+    def test_native_mixed_thread_rest_spans_preserve_source_and_evaluation_order(self):
+        source="""
+noinline worker(int ...xs) { return xs.sum() }
+int a[3]=[1,2,3]
+t=thread.start(worker,10,...a,20)
+a[0]=99
+print(join(t),a)
+b=[1,2,3,4]
+u=thread.start(worker,0,...b[1:3],10)
+b[1]=99
+print(join(u),b)
+c=[1,2,3,4]
+v=thread.start(worker,0,...c[:],c.pop())
+print(join(v),c)
+"""
+        expected=b"36 [99, 2, 3]\n15 [1, 99, 3, 4]\n14 [1, 2, 3]\n"
+        for text in (source,source+"\nprint(worker(7,8))",source):
+            self.source(text)
+            rejected=text!=source
+            self.assertEqual(self.command("run").stdout,expected+(b"15\n" if rejected else b""))
+            report=self.command("lower").stdout
+            self.assertEqual(report.count(b"scalar rest span copied into worker workspace"),0 if rejected else 3)
+            self.assertEqual(report,self.command("lower","--no-cache").stdout)
+            if not rejected:
+                self.assertIn(b"16-byte statically selected borrowed scalar snapshot",report)
+                self.assertIn(b"16-byte statically selected independent scalar snapshot",report)
+                self.assertIn(b"direct fixed-array store, no copy on write",report)
+                listing=self.command("build","--asm","--no-cache").stdout
+                for generic in (b"<rt_view_words>",b"<rt_stack_args>",b"<rt_clone>",b"<rt_drop>"):
+                    self.assertNotIn(generic,listing)
+
+    def test_native_thread_scope_rest_packets_survive_reuse_of_same_launch_site(self):
+        self.source("""
+noinline worker(int ...xs) { print(xs.sum()) }
+thread.scope {
+    for i in 1..32 { thread.start(worker,i,i+1,i+2) }
+}
+""")
+        expected=[3*i+3 for i in range(1,33)]
+        for flags in (("--no-cache",),("--numa","--no-cache"),()):
+            lines=self.command("run",*flags).stdout.splitlines()
+            self.assertEqual(sorted(map(int,lines)),expected)
+        report=self.command("lower").stdout
+        self.assertIn(b"scalar rest span copied into worker workspace",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        for generic in (b"<rt_stack_args>",b"<rt_clone>",b"<rt_drop>"):
+            self.assertNotIn(generic,listing)
+
     def test_native_unique_thread_owned_results(self):
         source = """
 noinline worker(int n) {if n<0 {panic("bad")}; return "value"+str(n)}
