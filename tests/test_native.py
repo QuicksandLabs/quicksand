@@ -4281,6 +4281,32 @@ scan(8, 1, 6)
         self.assertNotIn(b"<rt_view_packed>",listing)
         self.assertIn(b"<rt_sum_packed_i32>", listing)
 
+    def test_local_scalar_snapshot_inside_unrelated_task_and_allocator_contexts(self):
+        local="""
+noinline local(int n) {
+    xs=[i for i in 1..n]
+    v=xs[1:]
+    xs[1]=99
+    return xs[1],v.sum()
+}
+"""
+        for source,expected in (
+            (local+"""worker(int n) { assert n==5 }
+apply (sched = Scheduler()) {
+    spawn worker(5)
+    print(local(5))
+}
+""","(99, 14)\n"),
+            (local+"""apply (alloc = pool(4KiB)) { print(local(5)) }
+apply (alloc = arena) { print(local(6)) }
+""","(99, 14)\n(99, 20)\n")):
+            self.output(source,expected)
+            listing=self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_snapshot_unique_span>",listing)
+            self.assertIn(b"<rt_new_unique_packed>",listing)
+            self.assertNotIn(b"<rt_view_packed>",listing)
+            self.assertNotIn(b"<rt_view_words>",listing)
+
     def test_scalar_snapshot_borrows_under_multiple_register_pins(self):
         self.source("""
 noinline scan(int n,int lo) heap(48KiB) {

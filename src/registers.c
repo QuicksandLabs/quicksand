@@ -7277,17 +7277,24 @@ static bool packed_owner_transfer(Instruction *op) {
  * and the borrow checker has already proved no structural invalidation.
  * Prove that no shared snapshot/escaping alias can cause an implicit
  * allocation move while a raw address is live. */
+static bool scalar_snapshot_platform(Program *p) {
+    // Local scalar owners do not acquire a different representation merely
+    // because another function uses a thread or a task. The instance and
+    // operand proof below still rejects any escape into a worker packet.
+    return p->arch==ARCH_AMD64 && !p->coverage && !p->testing && !p->library &&
+           !p->cpu_regions;
+}
+
 static bool snapshot_platform(Program *p) {
-    return p->arch == ARCH_AMD64 && !p->coverage && !p->testing && !p->library &&
-           !p->has_tasks && !p->threaded && !p->contexts && !p->cpu_regions;
+    return scalar_snapshot_platform(p) && !p->has_tasks && !p->threaded && !p->contexts;
 }
 
 bool projected_cell_candidates(Program *p) {
-    bool native = snapshot_platform(p);
+    bool native = snapshot_platform(p), scalar_native=scalar_snapshot_platform(p);
     for (Instance *i = p->instances; i; i = i->next) {
         // A restored IR may contain a native local snapshot decision.
         // Re-prove or clear it for the current build configuration.
-        if (i->has_scalar_slices && (native || i->restored)) return true;
+        if (i->has_scalar_slices && (scalar_native || i->restored)) return true;
         if (native && i->has_row_slices) return true;
         if (native && i->pointers)
             for (Instruction *op = i->first; op; op = op->next)
@@ -8193,7 +8200,7 @@ static void clear_snapshot_plan(Instance *i);
  * slice analysis on that final instruction graph before frame layout.
  * Leave pointer and resource bodies to their dedicated analyses; scalar pins retain their exact masks. */
 bool select_expanded_scalar_slices(Program *p, Instance *body) {
-    if (!snapshot_platform(p) || body->pointers || body->resources || body->needs_cleanup) return false;
+    if (!scalar_snapshot_platform(p) || body->pointers || body->resources || body->needs_cleanup) return false;
     bool scalar_pins=body->pin_slots!=NULL;
     bool any=false;
     for (Instruction *op=body->first;op;op=op->next) {
@@ -8373,9 +8380,9 @@ static void select_native_row_slices(Program *p);
 void select_native_cells(Program *p) {
     for (Instance *i = p->instances; i; i = i->next)
         if (i->restored && i->has_scalar_slices) clear_snapshot_plan(i);
-    if (!snapshot_platform(p)) return;
-    bool pointers = false;
-    for (Instance *i = p->instances; i && !pointers; i = i->next)
+    if (!scalar_snapshot_platform(p)) return;
+    bool aggregate_pointers=snapshot_platform(p),pointers = false;
+    for (Instance *i = p->instances; i && !pointers && aggregate_pointers; i = i->next)
         if (i->pointers)
             for (Instruction *op = i->first; op; op = op->next)
                 if (op->op == POINTER_VIEW) { pointers = true; break; }
@@ -8387,6 +8394,11 @@ void select_native_cells(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->pointers || !i->has_scalar_slices || i->resources || i->needs_cleanup ||
             i->external_imports || i->external_variant || i->exported) continue;
+        bool scoped=false;
+        for (Instruction *op=i->first;op;op=op->next)
+            if (op->op==ACQUIRE || op->op==ENTER_SCOPE || op->op==EXIT_SCOPE ||
+                op->op==SCHED_OPEN || op->op==GROUP_ENTER || op->op==OPEN_NODES) {scoped=true;break;}
+        if (scoped) continue;
         if (!cell_sources_stable(i, true, p->proof_budget, false)) { clear_snapshot_plan(i); continue; }
         for (Instruction *op = i->first; op; op = op->next)
             if (op->slice_plan == SLICE_COPY) {
@@ -8394,7 +8406,7 @@ void select_native_cells(Program *p) {
                 i->reason_mask |= op->reasons & ~op->handled;
             }
     }
-    select_native_row_slices(p);
+    if (aggregate_pointers) select_native_row_slices(p);
 }
 
 /* A read-only scalar list assignment may borrow an existing owner instead
