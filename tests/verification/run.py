@@ -269,7 +269,7 @@ def commands(tool, large):
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", "4", "--unwindsetname", "__memcpy_impl:0:12", "--quiet", "--multi-property",
                "-D", "HEADER_SNAPSHOT_FAILURE=0", "tests/verification/header_list_snapshot.c"]
-        for mode in (1, 2):
+        for mode in (1, 2, 3):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "4", "--unwindsetname", "__memcpy_impl:0:12", "--quiet",
                    "-D", f"HEADER_SNAPSHOT_FAILURE={mode}", "tests/verification/header_list_snapshot.c"]
