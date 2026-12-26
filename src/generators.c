@@ -2518,25 +2518,31 @@ bool continuation_dispatch_call(Check *s, Node *n) {
     Node step_name = {.kind = IDENT, .token = d->params[1].name};
     Ref frame = value(s, &frame_name, UNKNOWN), step = value(s, &step_name, I64);
     Label *done = label();
-    for (unsigned at = 0; at < p->start_context_count; ++at)
-        for (unsigned j = 0; j < p->started_count; ++j) {
-            Function *f = p->started[j];
-            Context *started_in = p->start_contexts[at];
-            if (!resolved_task(f) || !step_fits(s, f, started_in)) continue;
-            Label *other = label();
-            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
-            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
-            Function *stepper = generator_step(f);
-            Context *context = s->context;
-            s->context = started_in;
-            Node callee = {.kind = IDENT, .token = stepper->name};
-            Node call = {.kind = CALL, .token = site, .a = &callee};
-            Ref args[1] = {frame};
-            invoke_values(s, &call, stepper, (Ref){0}, args);
-            s->context = context;
-            jump(s, site, JUMP, 0, done);
-            bind_label(s, other);
-        }
+    bool emitted[16][16] = {{false}};
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (unsigned at = 0; at < p->start_context_count; ++at)
+            for (unsigned j = 0; j < p->started_count; ++j) {
+                Function *f = p->started[j];
+                Context *started_in = p->start_contexts[at];
+                if (emitted[at][j] || !resolved_task(f) || !step_fits(s, f, started_in)) continue;
+                emitted[at][j] = progress = true;
+                Label *other = label();
+                Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
+                emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+                Function *stepper = generator_step(f);
+                Context *context = s->context;
+                s->context = started_in;
+                Node callee = {.kind = IDENT, .token = stepper->name};
+                Node call = {.kind = CALL, .token = site, .a = &callee};
+                Ref args[1] = {frame};
+                invoke_values(s, &call, stepper, (Ref){0}, args);
+                s->context = context;
+                jump(s, site, JUMP, 0, done);
+                bind_label(s, other);
+            }
+    }
     bind_label(s, done);
     return true;
 }
