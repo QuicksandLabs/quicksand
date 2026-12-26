@@ -2282,24 +2282,27 @@ Type continuation_list_item(Check *s, int field) {
     return binding_function(s)->handler_owner->state_lists[field];
 }
 
+static Ref list_cell(Check *s, Token *site, int field, Ref index, unsigned width, unsigned c) {
+    Ref base = reference(slots(s, site, 1), ATOMIC_REF);
+    Instruction *address = emit(s, site, ATOMIC_ADDRESS, base.slot, 0, 0, I64);
+    address->cell = queue_cell(s, field, QUEUE_ITEMS + c);
+    Ref bytes = queue_math(s, site, MUL, index, (uint64_t)width * 8);
+    Ref at = reference(slots(s, site, 1), ATOMIC_REF);
+    emit(s, site, MATH, at.slot, base.slot, bytes.slot, I64 | ((uint64_t)ADD << 8));
+    return at;
+}
+
 static Ref list_item_load(Check *s, Token *site, int field, Ref index, Type item) {
     Record *cont = s->program->continuation;
     bool continuation = item == cont->type;
     unsigned width = continuation ? (unsigned)cont->count : 1;
     Ref result = reference(slots(s, site, continuation ? value_slots(cont->type) : 1), continuation ? cont->type : I64);
-    Label *done = label();
-    for (unsigned e = 0; e < QUEUE_CAPACITY; ++e) {
-        Label *other = label();
-        Ref at = constant(s, site, I64, e);
-        emit(s, site, IF_COMPARE, 0, index.slot, at.slot, I64 | (NE << 8))->target = other;
-        for (unsigned c = 0; c < width; ++c) {
-            Instruction *ins = emit(s, site, ATOMIC_OP, result.slot + (int)c, 0, 0, I64 | (ATOM_LOAD << 8) | (RELAXED << 16));
-            ins->cell = queue_cell(s, field, QUEUE_ITEMS + (size_t)e * width + c);
-        }
-        jump(s, site, JUMP, 0, done);
-        bind_label(s, other);
+    for (unsigned c = 0; c < width; ++c) {
+        Ref at = list_cell(s, site, field, index, width, c);
+        Instruction *ins = emit(s, site, ATOMIC_OP, result.slot + (int)c, 0, 0,
+                                I64 | (ATOM_LOAD << 8) | (RELAXED << 16) | ATOMIC_INDIRECT);
+        ins->c = at.slot;
     }
-    bind_label(s, done);
     if (continuation) return result;
     if (unqualified(item) == BOOL) {
         Ref zero = constant(s, site, I64, 0);
@@ -2326,18 +2329,12 @@ static void list_item_store(Check *s, Token *site, int field, Ref index, Type it
     bool continuation = item == cont->type;
     unsigned width = continuation ? (unsigned)cont->count : 1;
     if (!continuation) v = list_word(s, site, v);
-    Label *done = label();
-    for (unsigned e = 0; e < QUEUE_CAPACITY; ++e) {
-        Label *other = label();
-        Ref at = constant(s, site, I64, e);
-        emit(s, site, IF_COMPARE, 0, index.slot, at.slot, I64 | (NE << 8))->target = other;
-        for (unsigned c = 0; c < width; ++c)
-            cell_store(s, site, queue_cell(s, field, QUEUE_ITEMS + (size_t)e * width + c),
-                       continuation ? field_ref(v, cont->fields[c]) : v);
-        jump(s, site, JUMP, 0, done);
-        bind_label(s, other);
+    for (unsigned c = 0; c < width; ++c) {
+        Ref at = list_cell(s, site, field, index, width, c);
+        Ref word = continuation ? field_ref(v, cont->fields[c]) : v;
+        Instruction *ins = emit(s, site, ATOMIC_OP, 0, word.slot, 0, I64 | (ATOM_STORE << 8) | (RELAXED << 16) | ATOMIC_INDIRECT);
+        ins->c = at.slot;
     }
-    bind_label(s, done);
 }
 
 static Ref list_position(Check *s, Token *site, int field, Node *index, Ref *count) {
