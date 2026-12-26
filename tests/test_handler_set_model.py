@@ -33,7 +33,7 @@ def gen(seed):
         if c < 0.6: return ("print", rnd.randint(0, 9))
         if c < 0.75 and job + 1 < njobs and budget[0] > 0:
             budget[0] -= 1
-            return ("spawn", rnd.randint(job + 1, njobs - 1), rnd.randint(0, 9))
+            return ("spawn", rnd.randint(job + 1, njobs - 1), rnd.randint(0, 9), rnd.randrange(3))
         if c < 0.9 and depth < 2:
             return ("apply", rnd.randrange(handlers), [statement(depth + 1, job, budget) for _ in range(rnd.randint(1, 3))])
         return ("pause",)
@@ -49,6 +49,8 @@ def gen(seed):
 def render(handlers, jobs, batches):
     lines = [f"class H{i} {{ handle {{ Log(int v), k => {{ print(\"h{i}\", v); k() }} }} }}" for i in range(handlers)]
 
+    aliases = [0]
+
     def body(statements, job, indent):
         out = []
         for s in statements:
@@ -56,7 +58,12 @@ def render(handlers, jobs, batches):
             if s[0] == "pause": out.append(pad + "perform Pause()")
             elif s[0] == "log": out.append(pad + f"perform Log(x * 10 + {s[1]})")
             elif s[0] == "print": out.append(pad + f"print(\"j{job}\", x, {s[1]})")
-            elif s[0] == "spawn": out.append(pad + f"spawn job{s[1]}(x + {s[2]})")
+            elif s[0] == "spawn" and s[3] == 0: out.append(pad + f"spawn job{s[1]}(x + {s[2]})")
+            elif s[0] == "spawn" and s[3] == 1: out.append(pad + f"launch(job{s[1]}, x + {s[2]})")
+            elif s[0] == "spawn":
+                aliases[0] += 1
+                out.append(pad + f"g{aliases[0]} = job{s[1]}")
+                out.append(pad + f"spawn g{aliases[0]}(x + {s[2]})")
             else:
                 out.append(pad + f"apply (a{indent} = H{s[1]}()) {{")
                 out += body(s[2], job, indent + 1)
@@ -67,6 +74,7 @@ def render(handlers, jobs, batches):
         lines.append(f"job{job}(int x) {{")
         lines += body(statements, job, 1)
         lines.append("}")
+    lines += ["launch(f, int x) {", "    spawn f(x)", "}"]
     lines += ["batch(int x) {", "    apply (s = Sched()) {"]
     lines += [f"        if x == {b} {{ spawn job{job}({x}) }}" for b, (_, job, x) in enumerate(batches)]
     lines += ["        perform Run()", "    }", "}"]
