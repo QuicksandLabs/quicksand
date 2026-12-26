@@ -1031,6 +1031,8 @@ apply (s = Sched()) {
                     "    print(\"job\", x)\n}\n"
                     "apply (s = Sched()) {\n    spawn job(10)\n    spawn job(20)\n    perform Run()\n}\n",
                     "job 10\njob 20\nlambda 11\nlambda 21\nother 12\nother 22\n")
+    def test_uncalled_functions_with_spawned_lambdas(self):
+        self.output('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\nclass H { handle { Log(int v), k => { print("log", v); k() } } }\nother(int z) {\n    print("other", z)\n}\njob(int x) {\n    apply (a = H()) {\n        perform Pause()\n    }\n    h = (int y) { spawn other(y + x) }\n    spawn h(8)\n}\napply (s = Sched()) {\n    spawn other(1)\n    perform Run()\n}\n', "other 1\n")
 
     def test_lambda_tasks_spawn_other_tasks(self):
         self.output("class Sched {\n    ready = []\n    handle {\n"

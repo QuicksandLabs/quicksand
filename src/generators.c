@@ -2754,6 +2754,7 @@ static void continuation_step(Check *s, Token *site, Function *f, Token *hidden,
 }
 
 static bool resolved_task(Function *f) {
+    if (f->owner && !f->captures_resolved) return false;
     for (int i = 0; i < f->count; ++i)
         if (!f->params[i].type) return false;
     return true;
