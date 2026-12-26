@@ -676,6 +676,10 @@ apply (s = Stop()) {
                     "    for x in a {\n        perform Yield(x * 10 + (b.next() ?? 0))\n    }\n}\n"
                     "let p = pairs(3)\nfor v in p { print(v) }\nprint(sum(pairs(4)))\n", "12\n23\n30\n109\n")
 
+    def test_stored_generators_keep_text_literals(self):
+        self.output("labels(int n) {\n    prefix = \"item\"\n    for i in 0..n {\n        perform Yield(i)\n        print(prefix, i)\n    }\n}\n"
+                    "g = labels(1)\nfor v in g { print(\"got\", v) }\n", "got 0\nitem 0\ngot 1\nitem 1\n")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
@@ -683,7 +687,7 @@ apply (s = Stop()) {
         self.reject("gen(int n) {\n    let xs = [n, 2]\n    for x in xs { perform Yield(x) }\n}\nlet g = gen(1)\n"
                     "for x in g { print(x) }\n", "keeping a value other than")
         self.reject("gen(int n) {\n    let s = str(n)\n    perform Yield(n)\n    print(s)\n}\nlet g = gen(1)\n"
-                    "for x in g { print(x) }\n", "keeping a value other than a number, bool or record of them across a yield")
+                    "for x in g { print(x) }\n", "keeping a value other than a number, bool, record of them or text from a literal")
         self.reject("gen(int n) { perform Yield(str(n)) }\nlet g = gen(1)\nfor x in g { print(x) }\n",
                     "a stored generator yielding something other than a number, bool or record of them")
 

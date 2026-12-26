@@ -1636,14 +1636,73 @@ Ref resumable_yield(Check *s, Node *n) {
     return reference(0, VOID);
 }
 
-static void save_live(Check *s, Check *c, Token *site, int *saved, int *fields, unsigned *count, unsigned depth) {
+static bool names(Node *n, Token *name) {
+    if (!n) return false;
+    if (n->kind == IDENT && n->token && is(n->token, name->text)) return true;
+    return names(n->a, name) || names(n->b, name) || (n->kind == TUPLE && names(n->next, name));
+}
+
+static void writes_of(Node *n, Token *name, unsigned *count) {
+    for (; n; n = n->next) {
+        if ((n->kind == ASSIGN || n->kind == UPDATE) && names(n->a, name)) ++*count;
+        else if (n->kind == ADDRESS_OF && names(n->a, name)) *count += 2;
+        else if (n->kind != ASSIGN && n->kind != UPDATE && n->kind != IDENT && n->kind != CALL && n->kind != METHOD &&
+                 n->kind != FIELD && n->a && n->a->kind == IDENT && is(n->a->token, name->text) &&
+                 (n->kind == EACH || n->kind == FOR))
+            *count += 2;
+        writes_of(n->a, name, count);
+        writes_of(n->b, name, count);
+        writes_of(n->c, name, count);
+        writes_of(n->d, name, count);
+    }
+}
+
+static Instruction *literal_text(Check *s, int slot) {
+    Instruction *found = NULL;
+    for (Instruction *i = s->instance->first; i; i = i->next) {
+        if (i->dst != slot || i->op == WRITE_BINDING) continue;
+        if (found && i->op == TEXT && i->text == found->text && i->imm == found->imm) continue;
+        if (found) return NULL;
+        if (i->op == TEXT) found = i;
+        else if (i->op == COPY && i->a) {
+            for (Instruction *j = s->instance->first; j && j != i; j = j->next)
+                if (j->dst == i->a) found = j->op == TEXT ? j : NULL;
+            if (!found) return NULL;
+        } else return NULL;
+    }
+    return found;
+}
+
+static Instruction *kept_literal(Check *s, Check *c, Variable *v) {
+    if (!string(v->ref.type) || v->parameter) return NULL;
+    Function *f = c->paused_function ? c->paused_function : s->instance->function;
+    if (f->resumable && !c->paused_function) f = f->resumable;
+    unsigned count = 0;
+    writes_of(f->body, v->name, &count);
+    return count == 1 ? literal_text(s, v->ref.slot) : NULL;
+}
+
+typedef struct {
+    Instruction *texts[FRAME_FIELDS];
+    int slots[FRAME_FIELDS];
+    unsigned count;
+} Remade;
+
+static void save_live(Check *s, Check *c, Token *site, int *saved, int *fields, unsigned *count, Remade *remade, unsigned depth) {
     Resumable *r = s->resumable;
     if (depth > 16) unsupported(site, "generators nested this deeply around a pause");
     for (Variable *v = c->vars; v; v = v->next) {
         if (v == r->frame || v->owner || !v->ref.slot || v->ref.slot <= s->instance->arguments) continue;
         int cells = saved_cells(v->ref.type);
+        Instruction *text = cells ? NULL : kept_literal(s, c, v);
+        if (text) {
+            if (remade->count == FRAME_FIELDS) unsupported(v->name, "more live locals in a stored generator than its frame holds");
+            remade->texts[remade->count] = text;
+            remade->slots[remade->count++] = v->ref.slot;
+            continue;
+        }
         if (!cells)
-            unsupported(v->name, "a stored generator keeping a value other than a number, bool or record of them across a yield");
+            unsupported(v->name, "a stored generator keeping a value other than a number, bool, record of them or text from a literal that is not reassigned, across a yield");
         for (int k = 0; k < cells; ++k) {
             unsigned j = 0;
             while (j < *count && saved[j] != v->ref.slot + k) ++j;
@@ -1672,7 +1731,7 @@ static void save_live(Check *s, Check *c, Token *site, int *saved, int *fields, 
         }
     }
     for (YieldLoop *y = c->driving; y; y = y->driven_outer)
-        if (y->generator) save_live(s, y->generator, site, saved, fields, count, depth + 1);
+        if (y->generator) save_live(s, y->generator, site, saved, fields, count, remade, depth + 1);
 }
 
 static void resumable_pause(Check *s, Token *site) {
@@ -1680,8 +1739,9 @@ static void resumable_pause(Check *s, Token *site) {
     if (r->count == MAX_RESUMES) unsupported(site, "more pauses in a stored generator than its frame holds");
     int saved[FRAME_FIELDS], fields[FRAME_FIELDS];
     unsigned count = 0;
+    Remade remade = {.count = 0};
     for (Check *c = s; c; c = c->paused_caller) {
-        save_live(s, c, site, saved, fields, &count, 0);
+        save_live(s, c, site, saved, fields, &count, &remade, 0);
     }
     for (unsigned j = 0; j < count; ++j) emit(s, site, POINTER_STORE, 0, r->frame->ref.slot, saved[j], (uint64_t)fields[j]);
     frame_store(s, site, FRAME_STATE, constant(s, site, I64, r->count + 1));
@@ -1689,6 +1749,8 @@ static void resumable_pause(Check *s, Token *site) {
     Label *resume = r->resume[r->count++] = label();
     bind_label(s, resume);
     for (unsigned j = 0; j < count; ++j) emit(s, site, POINTER_LOAD, saved[j], r->frame->ref.slot, 0, (uint64_t)fields[j]);
+    for (unsigned j = 0; j < remade.count; ++j)
+        emit(s, site, TEXT, remade.slots[j], 0, 0, remade.texts[j]->imm)->text = remade.texts[j]->text;
 }
 
 static void store_cells(Check *s, Token *site, Ref frame, Record *record_of, int at, Ref v, Type type) {
