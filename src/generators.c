@@ -1489,6 +1489,10 @@ static bool started_step(Check *s) {
     return s->resumable && s->instance->function->resumable && s->instance->function->resumable->started;
 }
 
+static const char *step_kind(Check *s) {
+    return started_step(s) ? "a task" : "a stored generator";
+}
+
 static void finish_frame(Check *s, Token *site) {
     if (started_step(s) && !s->paused_end)
         frame_store(s, site, continuation_slot(s->program, CONT_VALUE), constant(s, site, I64, 0));
@@ -1599,7 +1603,7 @@ static int frame_field(Check *s, Token *site, int slot) {
             r->fields[j] = slot;
             return (int)j;
         }
-    if (r->used >= frame_limit(s, s->instance->function->resumable)) unsupported(site, "more live locals in a stored generator than its frame holds");
+    if (r->used >= frame_limit(s, s->instance->function->resumable)) unsupported(site, format("more live locals in %s than its frame holds", step_kind(s)));
     r->fields[r->used] = slot;
     return (int)r->used++;
 }
@@ -1625,7 +1629,7 @@ Ref resumable_yield(Check *s, Node *n) {
     else {
         if (!f->item_cells) {
             if (r->used + (unsigned)width > frame_limit(s, f))
-                unsupported(site, "more live locals in a stored generator than its frame holds");
+                unsupported(site, format("more live locals in %s than its frame holds", step_kind(s)));
             f->item_at = (short)r->used;
             f->item_cells = (short)width;
             for (int k = 0; k < width; ++k) r->fields[r->used++] = -1;
@@ -1697,18 +1701,18 @@ static void save_live(Check *s, Check *c, Token *site, int *saved, int *fields, 
         int cells = saved_cells(v->ref.type);
         Instruction *text = cells ? NULL : kept_literal(s, c, v);
         if (text) {
-            if (remade->count == FRAME_FIELDS) unsupported(v->name, "more live locals in a stored generator than its frame holds");
+            if (remade->count == FRAME_FIELDS) unsupported(v->name, format("more live locals in %s than its frame holds", step_kind(s)));
             remade->texts[remade->count] = text;
             remade->slots[remade->count++] = v->ref.slot;
             continue;
         }
         if (!cells)
-            unsupported(v->name, "a stored generator keeping a value other than a number, bool, record of them or text from a literal that is not reassigned, across a yield");
+            unsupported(v->name, format("%s keeping a value other than a number, bool, record of them or text from a literal that is not reassigned, across %s", step_kind(s), started_step(s) ? "a pause" : "a yield"));
         for (int k = 0; k < cells; ++k) {
             unsigned j = 0;
             while (j < *count && saved[j] != v->ref.slot + k) ++j;
             if (j < *count) continue;
-            if (*count == FRAME_FIELDS) unsupported(v->name, "more live locals in a stored generator than its frame holds");
+            if (*count == FRAME_FIELDS) unsupported(v->name, format("more live locals in %s than its frame holds", step_kind(s)));
             saved[*count] = v->ref.slot + k;
             fields[*count] = frame_field(s, v->name, v->ref.slot + k);
             ++*count;
@@ -1725,7 +1729,7 @@ static void save_live(Check *s, Check *c, Token *site, int *saved, int *fields, 
             unsigned k = 0;
             while (k < *count && saved[k] != slot) ++k;
             if (k < *count) continue;
-            if (*count == FRAME_FIELDS) unsupported(site, "more live locals in a stored generator than its frame holds");
+            if (*count == FRAME_FIELDS) unsupported(site, format("more live locals in %s than its frame holds", step_kind(s)));
             saved[*count] = slot;
             fields[*count] = frame_field(s, site, slot);
             ++*count;
@@ -1737,7 +1741,7 @@ static void save_live(Check *s, Check *c, Token *site, int *saved, int *fields, 
 
 static void resumable_pause(Check *s, Token *site) {
     Resumable *r = s->resumable;
-    if (r->count == MAX_RESUMES) unsupported(site, "more pauses in a stored generator than its frame holds");
+    if (r->count == MAX_RESUMES) unsupported(site, format("more pauses in %s than its frame holds", step_kind(s)));
     int saved[FRAME_FIELDS], fields[FRAME_FIELDS];
     unsigned count = 0;
     Remade remade = {.count = 0};
