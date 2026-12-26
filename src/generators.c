@@ -954,6 +954,8 @@ bool pausable_call(Check *s, Node *call) {
     return true;
 }
 
+static Ref paused_value(Check *s, Token *site, Ref v);
+
 Ref pausing_value(Check *s, Node *call, Function *f) {
     Token *site = call->token;
     limited_generator(f);
@@ -978,7 +980,7 @@ Ref pausing_value(Check *s, Node *call, Function *f) {
     if (!exits || !result.type) error(f->name, "every path of '%s' must return a value, since it pauses and is used as one", f->name->text);
     s->write_clock = g.write_clock;
     bind_label(s, g.paused_end);
-    return result;
+    return paused_value(s, site, result);
 }
 
 Ref yield_to_loop(Check *g, Node *n) {
@@ -1313,7 +1315,17 @@ bool resumable_abort(Check *s, Token *site, Binding *b, Token *operation) {
     return true;
 }
 
+enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3 };
+
+static int continuation_slot(Program *p, unsigned which);
+
+static bool started_step(Check *s) {
+    return s->resumable && s->instance->function->resumable && s->instance->function->resumable->started;
+}
+
 static void finish_frame(Check *s, Token *site) {
+    if (started_step(s) && !s->paused_end)
+        frame_store(s, site, continuation_slot(s->program, CONT_VALUE), constant(s, site, I64, 0));
     frame_store(s, site, FRAME_STATE, constant(s, site, I64, UINT64_MAX));
     emit(s, site, FINISH, 0, 0, 0, VOID);
 }
@@ -1336,6 +1348,8 @@ void resumable_finish(Check *s, Function *step) {
     emit(s, site, FINISH, 0, 0, 0, VOID);
 }
 
+static Ref list_word(Check *s, Token *site, Ref v);
+
 bool resumable_return(Check *s, Node *n) {
     if (n->kind != BECOME && n->a && s->paused_result) {
         Ref *result = s->paused_result;
@@ -1351,6 +1365,19 @@ bool resumable_return(Check *s, Node *n) {
             if (linear(at->ref.type)) emit(s, n->token, END_BINDING, at->ref.slot, 0, 0, 0);
         if (s->guards) leave_context(s, n->token, true);
         jump(s, n->token, JUMP, 0, s->paused_end);
+        return true;
+    }
+    if (n->kind != BECOME && n->a && started_step(s) && !s->paused_end) {
+        Ref v = value(s, n->a, UNKNOWN);
+        if (!integer(v.type) && unqualified(v.type) != BOOL)
+            unsupported(n->a->token, "a started function that returns a value other than an integer or bool");
+        Ref word = list_word(s, n->a->token, v);
+        for (Variable *at = s->vars; at; at = at->next)
+            if (linear(at->ref.type)) emit(s, n->token, END_BINDING, at->ref.slot, 0, 0, 0);
+        frame_store(s, n->token, FRAME_STATE, constant(s, n->token, I64, UINT64_MAX));
+        frame_store(s, n->token, continuation_slot(s->program, CONT_VALUE), word);
+        emit(s, n->token, FINISH, 0, 0, 0, VOID);
+        s->bare_return = true;
         return true;
     }
     if (n->kind == BECOME || n->a) error(n->token, "a stored generator returns no value");
@@ -1673,6 +1700,13 @@ static void paused_loop(Check *s, Node *n, Variable *variable) {
 }
 
 static void mark_pauses(Program *p);
+static void kept_operands(Program *p, Function *at, Node *n, unsigned depth);
+
+static bool handler_scalar_list(const Field *field) {
+    Type type = unqualified(field->type), leaf = list_leaf(type);
+    return list_depth(type) == 1 && (integer(leaf) || leaf == BOOL) && field->initial && field->initial->kind == ARRAY &&
+           !field->shape;
+}
 
 enum { QUEUE_CAPACITY = 16, QUEUE_COUNT = 0, QUEUE_HEAD = 1, QUEUE_ITEMS = 2 };
 
@@ -1685,6 +1719,54 @@ bool builtin_start(Module *m, Token *name) {
     for (Import *i = m->imports; i; i = i->next)
         if (!i->qualified && i->alias && is(name, i->alias->text)) return false;
     return true;
+}
+
+static Node *new_node(int kind, Token *token) {
+    Node *n = allocate(sizeof(Node));
+    n->kind = kind;
+    n->token = token;
+    return n;
+}
+
+static bool library_operation(Program *p, const char *name) {
+    for (Module *m = p->modules; m; m = m->next)
+        for (Record *r = m->records; r; r = r->next)
+            for (HandlerArm *arm = r->arms; arm; arm = arm->next)
+                if (is(arm->function->start, name)) return true;
+    return false;
+}
+
+static void library_tasks(Program *p, Node *n, bool spawn, bool await, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == SPAWN && spawn) {
+            Node *call = n->a;
+            if (call->kind != CALL || call->a->kind != IDENT)
+                unsupported(n->token, "spawning anything but a named function call with a library scheduler");
+            Node *target = new_node(ARGUMENT, call->a->token);
+            target->a = new_node(IDENT, call->a->token);
+            target->next = call->b;
+            Node *started = new_node(CALL, n->token);
+            started->a = new_node(IDENT, named_token(n->token, "start"));
+            started->b = target;
+            Node *argument = new_node(ARGUMENT, n->token);
+            argument->a = started;
+            n->kind = PERFORM;
+            n->name = named_token(n->token, "Spawn");
+            n->a = NULL;
+            n->b = argument;
+        } else if (n->kind == AWAIT && await) {
+            Node *argument = new_node(ARGUMENT, n->token);
+            argument->a = n->a;
+            n->kind = PERFORM;
+            n->name = named_token(n->token, "Join");
+            n->a = NULL;
+            n->b = argument;
+        }
+        library_tasks(p, n->a, spawn, await, depth + 1);
+        library_tasks(p, n->b, spawn, await, depth + 1);
+        library_tasks(p, n->c, spawn, await, depth + 1);
+        library_tasks(p, n->d, spawn, await, depth + 1);
+    }
 }
 
 static void collect_started(Program *p, Module *m, Node *n, unsigned depth) {
@@ -1708,6 +1790,10 @@ static void collect_started(Program *p, Module *m, Node *n, unsigned depth) {
 void prepare_continuations(Program *p) {
     Token *site = NULL;
     bool fields = false;
+    bool spawn = library_operation(p, "Spawn"), await = library_operation(p, "Join");
+    if (spawn || await)
+        for (Module *m = p->modules; m; m = m->next)
+            for (Function *f = m->functions; f; f = f->next) library_tasks(p, f->body, spawn, await, 0);
     for (Module *m = p->modules; m; m = m->next) {
         for (Function *f = m->functions; f; f = f->next) collect_started(p, m, f->body, 0);
         for (Record *r = m->records; r; r = r->next) {
@@ -1724,11 +1810,15 @@ void prepare_continuations(Program *p) {
                 if ((unsigned)f->count > p->continuation_args) p->continuation_args = (unsigned)f->count;
                 site = f->continuation;
             }
-            for (int j = 0; r->arms && j < r->count; ++j) fields |= !r->fields[j].type && r->fields[j].initial;
+            for (int j = 0; r->arms && j < r->count; ++j)
+                fields |= (!r->fields[j].type || handler_scalar_list(&r->fields[j])) && r->fields[j].initial;
         }
     }
     if (!p->started_count && !p->keeping_count && !fields) return;
     mark_pauses(p);
+    for (Module *m = p->modules; m; m = m->next)
+        for (Function *f = m->functions; f; f = f->next)
+            if (f->started || f->pauses) kept_operands(p, f, f->body, 0);
     if (!site) site = p->started_count ? p->started[0]->name : p->modules->functions->name;
     unsigned body = FRAME_PARAMS + 2;
     for (unsigned j = 0; j < p->started_count; ++j) {
@@ -1771,15 +1861,18 @@ void prepare_continuations(Program *p) {
             if (!r->arms) continue;
             for (int j = 0; j < r->count; ++j) {
                 Field *field = &r->fields[j];
-                if (field->type || !field->initial) continue;
+                bool scalars = handler_scalar_list(field);
+                if ((field->type && !scalars) || !field->initial) continue;
                 bool queue = field->initial->kind == ARRAY;
+                if (!r->state_lists) r->state_lists = allocate((size_t)r->count * sizeof(Type));
+                if (queue) r->state_lists[j] = scalars ? list_leaf(unqualified(field->type)) : cont->type;
                 if (queue && !p->continuation_queue) {
                     p->continuation_queue = new_record(NULL, named_token(site, "continuation list"));
                     p->continuation_queue->defined = true;
                 }
                 field->type = queue ? p->continuation_queue->type : cont->type;
                 if (!r->continuation_cells) r->continuation_cells = allocate((size_t)r->count * stride * sizeof(AtomicCell *));
-                size_t used = queue ? stride : cells;
+                size_t used = scalars ? QUEUE_ITEMS + QUEUE_CAPACITY : queue ? stride : cells;
                 for (size_t c = used; c-- > 0;) {
                     AtomicCell *cell = allocate(sizeof(AtomicCell));
                     *cell = (AtomicCell){.name = named_token(field->name, format("%s.%s.%zu", r->name->text, field->name->text, c)),
@@ -1808,6 +1901,62 @@ static bool performs_kept(Program *p, Function *at, Node *n, unsigned depth) {
     return false;
 }
 
+static bool pause_node(Program *p, Function *at, Node *n) {
+    if (n->kind == PERFORM) {
+        for (unsigned j = 0; j < p->keeping_count; ++j)
+            if (is(n->name, p->keeping[j]->start->text)) return true;
+        return false;
+    }
+    if (n->kind != CALL) return false;
+    Function *f = called_generator(at->module, at, n);
+    return f && f->pauses;
+}
+
+static bool subtree_pauses(Program *p, Function *at, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (pause_node(p, at, n)) return true;
+        if (subtree_pauses(p, at, n->a, depth + 1) || subtree_pauses(p, at, n->b, depth + 1) ||
+            subtree_pauses(p, at, n->c, depth + 1) || subtree_pauses(p, at, n->d, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static void kept_operands(Program *p, Function *at, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        Node *ordered[MAX_ARGS + 2];
+        unsigned count = 0;
+        if (n->kind == BINARY || n->kind == INDEX) {
+            ordered[count++] = n->a;
+            if (n->kind == INDEX || (!is(n->token, "&&") && !is(n->token, "||"))) ordered[count++] = n->b;
+        } else if (n->kind == CHAIN) {
+            ordered[count++] = n->a;
+            for (Node *part = n->b; part && count < MAX_ARGS + 2; part = part->next) ordered[count++] = part->a;
+        } else if (n->kind == CALL || n->kind == METHOD) {
+            if (n->kind == METHOD) ordered[count++] = n->a;
+            for (Node *arg = n->b; arg && count < MAX_ARGS + 2; arg = arg->next) ordered[count++] = arg->a;
+        } else if (n->kind == ASSIGN && n->a && n->a->kind == INDEX) {
+            ordered[count++] = n->a->b;
+            ordered[count++] = n->b;
+        }
+        for (unsigned j = 1; j < count; ++j) {
+            if (!ordered[j] || !subtree_pauses(p, at, ordered[j], 0)) continue;
+            for (unsigned i = 0; i < j; ++i) {
+                Node *before = ordered[i];
+                if (!before || before->kind == IDENT || before->kind == LITERAL || pause_node(p, at, before)) continue;
+                unsupported(before->token, "a value computed before an operation that may pause in the same expression; "
+                                           "store it in a variable first");
+            }
+        }
+        kept_operands(p, at, n->a, depth + 1);
+        kept_operands(p, at, n->b, depth + 1);
+        kept_operands(p, at, n->c, depth + 1);
+        kept_operands(p, at, n->d, depth + 1);
+    }
+}
+
 static void mark_pauses(Program *p) {
     bool changed = p->keeping_count > 0;
     while (changed) {
@@ -1825,7 +1974,6 @@ static int continuation_slot(Program *p, unsigned which) {
     return (int)(which < 3 ? cells - 1 - which : cells - 3 - p->continuation_args + (which - 3));
 }
 
-enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3 };
 
 int continuation_field(Check *s, Token *name) {
     Record *r = binding_function(s)->handler_owner;
@@ -1930,6 +2078,16 @@ Ref continuation_start(Check *s, Node *n) {
     return result;
 }
 
+static unsigned paused_values;
+
+static Ref paused_value(Check *s, Token *site, Ref v) {
+    Ref kept = reference(slots(s, site, 1), v.type);
+    emit(s, site, COPY, kept.slot, v.slot, 0, v.type);
+    Variable *var = declare(s, named_token(site, format("paused value %u", ++paused_values)), kept, true);
+    var->used = true;
+    return kept;
+}
+
 Ref continuation_pause(Check *s, Node *n, Function *arm) {
     Program *p = s->program;
     Token *site = n->name;
@@ -1956,7 +2114,8 @@ Ref continuation_pause(Check *s, Node *n, Function *arm) {
     if (count + 1 != arm->count) error(site, "'%s' takes %d argument%s here", n->name->text, arm->count - 1, arm->count == 2 ? "" : "s");
     frame_store(s, site, continuation_slot(p, CONT_OP), constant(s, site, I64, arm->keeping));
     resumable_pause(s, site);
-    return convert(s, site, frame_load(s, site, continuation_slot(p, CONT_VALUE), I64), I32, true);
+    Ref given = convert(s, site, frame_load(s, site, continuation_slot(p, CONT_VALUE), I64), I32, true);
+    return paused_value(s, site, given);
 }
 
 static unsigned resumes;
@@ -1979,6 +2138,8 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     emit(s, site, COPY, given.slot, convert(s, site, resumed, I64, false).slot, 0, I64);
     Label *stepped = label(), *done = label();
     Context *inner = continuation_context(s, site);
+    Ref returned = reference(slots(s, site, 1), I64);
+    emit(s, site, CONSTANT, returned.slot, 0, 0, 0);
     Ref none = constant(s, site, I64, 0);
     emit(s, site, IF_COMPARE, 0, step.slot, none.slot, I64 | (EQ << 8))->target = done;
     for (unsigned j = 0; j < p->started_count; ++j) {
@@ -1999,7 +2160,12 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
         bind_label(s, other);
     }
     bind_label(s, stepped);
+    Label *running = label();
+    Ref state = field_ref(frame->ref, cont->fields[FRAME_STATE]);
     Ref zero = constant(s, site, I64, 0);
+    emit(s, site, IF_COMPARE, 0, state.slot, zero.slot, I64 | (GE << 8))->target = running;
+    emit(s, site, COPY, returned.slot, given.slot, 0, I64);
+    bind_label(s, running);
     emit(s, site, IF_COMPARE, 0, op.slot, zero.slot, I64 | (EQ << 8))->target = done;
     for (unsigned j = 0; j < p->keeping_count; ++j) {
         Function *arm = p->keeping[j];
@@ -2032,7 +2198,7 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
         bind_label(s, other);
     }
     bind_label(s, done);
-    return reference(0, VOID);
+    return convert(s, site, returned, I32, true);
 }
 
 int continuation_queue_field(Check *s, Token *name) {
@@ -2085,11 +2251,112 @@ void continuation_queue_reset(Check *s, Token *site, Record *r, int field) {
     cell_store(s, site, r->continuation_cells[base + QUEUE_HEAD], zero);
 }
 
+Type continuation_list_item(Check *s, int field) {
+    return binding_function(s)->handler_owner->state_lists[field];
+}
+
+static Ref list_item_load(Check *s, Token *site, int field, Ref index, Type item) {
+    Record *cont = s->program->continuation;
+    bool continuation = item == cont->type;
+    unsigned width = continuation ? (unsigned)cont->count : 1;
+    Ref result = reference(slots(s, site, continuation ? value_slots(cont->type) : 1), continuation ? cont->type : I64);
+    Label *done = label();
+    for (unsigned e = 0; e < QUEUE_CAPACITY; ++e) {
+        Label *other = label();
+        Ref at = constant(s, site, I64, e);
+        emit(s, site, IF_COMPARE, 0, index.slot, at.slot, I64 | (NE << 8))->target = other;
+        for (unsigned c = 0; c < width; ++c) {
+            Instruction *ins = emit(s, site, ATOMIC_OP, result.slot + (int)c, 0, 0, I64 | (ATOM_LOAD << 8) | (RELAXED << 16));
+            ins->cell = queue_cell(s, field, QUEUE_ITEMS + (size_t)e * width + c);
+        }
+        jump(s, site, JUMP, 0, done);
+        bind_label(s, other);
+    }
+    bind_label(s, done);
+    if (continuation) return result;
+    if (unqualified(item) == BOOL) {
+        Ref zero = constant(s, site, I64, 0);
+        int flag = slots(s, site, 1);
+        emit(s, site, COMPARE, flag, result.slot, zero.slot, I64 | (NE << 8));
+        return reference(flag, BOOL);
+    }
+    return convert(s, site, result, item, true);
+}
+
+static Ref list_word(Check *s, Token *site, Ref v) {
+    if (unqualified(v.type) != BOOL) return convert(s, site, v, I64, true);
+    Ref word = reference(slots(s, site, 1), I64);
+    Label *clear = label();
+    emit(s, site, CONSTANT, word.slot, 0, 0, 0);
+    jump(s, site, IF_FALSE, v.slot, clear);
+    emit(s, site, CONSTANT, word.slot, 0, 0, 1);
+    bind_label(s, clear);
+    return word;
+}
+
+static void list_item_store(Check *s, Token *site, int field, Ref index, Type item, Ref v) {
+    Record *cont = s->program->continuation;
+    bool continuation = item == cont->type;
+    unsigned width = continuation ? (unsigned)cont->count : 1;
+    if (!continuation) v = list_word(s, site, v);
+    Label *done = label();
+    for (unsigned e = 0; e < QUEUE_CAPACITY; ++e) {
+        Label *other = label();
+        Ref at = constant(s, site, I64, e);
+        emit(s, site, IF_COMPARE, 0, index.slot, at.slot, I64 | (NE << 8))->target = other;
+        for (unsigned c = 0; c < width; ++c)
+            cell_store(s, site, queue_cell(s, field, QUEUE_ITEMS + (size_t)e * width + c),
+                       continuation ? field_ref(v, cont->fields[c]) : v);
+        jump(s, site, JUMP, 0, done);
+        bind_label(s, other);
+    }
+    bind_label(s, done);
+}
+
+static Ref list_position(Check *s, Token *site, int field, Node *index, Ref *count) {
+    *count = cell_load(s, site, queue_cell(s, field, QUEUE_COUNT));
+    Ref at = convert(s, index->token, value(s, index, I64), I64, false);
+    Label *fits = label(), *fails = label();
+    Ref zero = constant(s, site, I64, 0);
+    emit(s, site, IF_COMPARE, 0, at.slot, zero.slot, I64 | (LT << 8))->target = fails;
+    emit(s, site, IF_COMPARE, 0, at.slot, count->slot, I64 | (LT << 8))->target = fits;
+    bind_label(s, fails);
+    Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+    fail->reasons = 1u << P_INDEX;
+    fallible(s, fail, PANIC);
+    bind_label(s, fits);
+    Ref head = cell_load(s, site, queue_cell(s, field, QUEUE_HEAD));
+    Ref sum = reference(slots(s, site, 1), I64);
+    emit(s, site, MATH, sum.slot, head.slot, at.slot, I64 | ((uint64_t)ADD << 8));
+    return queue_math(s, site, BIT_AND, sum, QUEUE_CAPACITY - 1);
+}
+
+Ref handler_list_index(Check *s, Node *n, int field) {
+    Type item = continuation_list_item(s, field);
+    if (item == s->program->continuation->type) unsupported(n->token, "indexing a list of continuations");
+    if (n->kind != INDEX || !n->b || n->b->next) unsupported(n->token, "this use of a handler list");
+    Ref count;
+    Ref position = list_position(s, n->token, field, n->b, &count);
+    return list_item_load(s, n->token, field, position, item);
+}
+
+void handler_list_assign(Check *s, Node *n, int field) {
+    Node *place = n->a;
+    Type item = continuation_list_item(s, field);
+    if (item == s->program->continuation->type) unsupported(place->token, "indexing a list of continuations");
+    if (n->kind == ASSIGN && (n->type || n->mode || n->name)) error(place->token, "declaration requires a name or tuple");
+    Ref count;
+    Ref position = list_position(s, place->token, field, place->b, &count);
+    Ref old = n->kind == UPDATE ? list_item_load(s, place->token, field, position, item) : reference(0, item);
+    Ref v = convert(s, n->token, assign_operand(s, n, old), item, false);
+    list_item_store(s, n->token, field, position, item, v);
+}
+
 Ref continuation_queue_method(Check *s, Node *n, int field) {
-    Program *p = s->program;
-    Record *cont = p->continuation;
     Token *site = n->name;
-    if (s->contract || s->comptime_budget || s->unevaluated) unsupported(site, "a list of continuations here");
+    Type item = continuation_list_item(s, field);
+    bool continuation = item == s->program->continuation->type;
+    if (s->contract || s->comptime_budget || s->unevaluated) unsupported(site, "a handler list here");
     unsigned args = 0;
     for (Node *arg = n->b; arg; arg = arg->next) {
         if (arg->name || arg->mode || arg->a->kind == SPREAD) error(arg->token, "expected a positional argument");
@@ -2101,15 +2368,15 @@ Ref continuation_queue_method(Check *s, Node *n, int field) {
         return convert(s, site, count, I32, true);
     }
     bool append = is(site, "append"), pop = is(site, "pop");
-    if (!append && !pop) unsupported(site, "this method on a list of continuations");
-    if (append ? args != 1 : args > 1) error(site, append ? "append takes one continuation" : "pop takes at most one index");
+    if (!append && !pop) unsupported(site, "this method on a handler list");
+    if (append ? args != 1 : args > 1) error(site, append ? "append takes one value" : "pop takes at most one index");
     bool front = pop && args;
     if (front && (n->b->a->kind != LITERAL || n->b->a->token->kind != NUMBER || strcmp(n->b->a->token->text, "0")))
-        unsupported(n->b->token, "popping a continuation other than the first or the last");
+        unsupported(n->b->token, "popping an item other than the first or the last of a handler list");
     Ref head = cell_load(s, site, queue_cell(s, field, QUEUE_HEAD));
-    Ref item = {0};
+    Ref value_in = {0};
     if (append) {
-        item = continuation_value(s, n->b->a);
+        value_in = continuation ? continuation_value(s, n->b->a) : convert(s, n->b->token, value(s, n->b->a, item), item, false);
         queue_check(s, site, count, LT, QUEUE_CAPACITY);
     } else queue_check(s, site, count, GT, 0);
     Ref index = head;
@@ -2118,25 +2385,10 @@ Ref continuation_queue_method(Check *s, Node *n, int field) {
         emit(s, site, MATH, sum.slot, head.slot, count.slot, I64 | ((uint64_t)ADD << 8));
         index = queue_math(s, site, BIT_AND, append ? sum : queue_math(s, site, SUB, sum, 1), QUEUE_CAPACITY - 1);
     }
-    if (!append) item = reference(slots(s, site, value_slots(cont->type)), cont->type);
-    Label *done = label();
-    for (unsigned e = 0; e < QUEUE_CAPACITY; ++e) {
-        Label *other = label();
-        Ref at = constant(s, site, I64, e);
-        emit(s, site, IF_COMPARE, 0, index.slot, at.slot, I64 | (NE << 8))->target = other;
-        for (int c = 0; c < cont->count; ++c) {
-            AtomicCell *cell = queue_cell(s, field, QUEUE_ITEMS + (size_t)e * (size_t)cont->count + (size_t)c);
-            if (append) cell_store(s, site, cell, field_ref(item, cont->fields[c]));
-            else {
-                Instruction *ins = emit(s, site, ATOMIC_OP, item.slot + c, 0, 0, I64 | (ATOM_LOAD << 8) | (RELAXED << 16));
-                ins->cell = cell;
-            }
-        }
-        jump(s, site, JUMP, 0, done);
-        bind_label(s, other);
-    }
-    bind_label(s, done);
+    Ref result = reference(0, VOID);
+    if (append) list_item_store(s, site, field, index, item, value_in);
+    else result = list_item_load(s, site, field, index, item);
     cell_store(s, site, queue_cell(s, field, QUEUE_COUNT), queue_math(s, site, append ? ADD : SUB, count, 1));
     if (front) cell_store(s, site, queue_cell(s, field, QUEUE_HEAD), queue_math(s, site, BIT_AND, queue_math(s, site, ADD, head, 1), QUEUE_CAPACITY - 1));
-    return append ? reference(0, VOID) : item;
+    return result;
 }

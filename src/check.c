@@ -1049,7 +1049,12 @@ static Ref lower(Check *s, Node *n, Type expected) {
     case CONDITIONAL: case COALESCE: return choice(s, n, expected);
     case CAST: return convert(s, t, value(s, n->a, UNKNOWN), concrete_type(s, t, n->type), true);
     case TABLE_LITERAL: return table_literal(s, n, expected);
-    case INDEX: case SLICE: case ARRAY: return collection(s, n, expected);
+    case INDEX: case SLICE: case ARRAY:
+        if (n->kind == INDEX && s->program->continuation_queue && n->a->kind == IDENT && !lookup(s, n->a->token, false)) {
+            int list = continuation_queue_field(s, n->a->token);
+            if (list >= 0) return handler_list_index(s, n, list);
+        }
+        return collection(s, n, expected);
     case COMPREHENSION: case QUANTIFIER: return each(s, n, expected);
     case GENERATOR: unsupported(t, "a generator outside immediate consumption by sum, list or for");
     case INTERPOLATE: return interpolate(s, n);

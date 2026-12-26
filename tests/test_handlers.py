@@ -751,6 +751,26 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source('class Gate {\n    waiting = none\n    int seen = 0\n    handle {\n        Wait(bool loud, int n), k => {\n            if loud { seen += n }\n            waiting = k\n        }\n        Go(), k => {\n            r = waiting\n            r()\n            k(seen)\n        }\n    }\n}\nworker() {\n    perform Wait(true, 5)\n    perform Wait(false, 7)\n    perform Wait(true, 9)\n}\napply (g = Gate()) {\n    c = start(worker)\n    c()\n    print(perform Go())\n    print(perform Go())\n}\n')
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"5\n14\n")
 
+    def test_handler_lists_of_numbers(self):
+        source = 'class Book {\n    list(int) ids = []\n    list(bool) flags = []\n    int total = 0\n    handle {\n        Add(int x), k => {\n            ids.append(x)\n            flags.append(x % 2 == 0)\n            k()\n        }\n        Sum(), k => {\n            total = 0\n            i = 0\n            while i < ids.len() {\n                if flags[i] { total += ids[i] }\n                i += 1\n            }\n            ids[0] += 100\n            k(total)\n        }\n        First(), k => k(ids.pop(0))\n    }\n}\n\napply (b = Book()) {\n    perform Add(3)\n    perform Add(4)\n    perform Add(10)\n    print(perform Sum())\n    print(perform First())\n    print(perform First())\n}\n'
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"14\n103\n4\n")
+        self.source(source.replace("print(perform First())\n    print(perform First())", "print(perform First())\n" * 4))
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
+        self.source(source.replace("ids[0] += 100", "ids[5] += 100"))
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
+
+    def test_started_functions_return_values(self):
+        self.source('class Turns {\n    ready = []\n    int sum = 0\n    bool paused = false\n    handle {\n        Pause(), k => {\n            paused = true\n            ready.append(k)\n        }\n        Run(), k => {\n            while ready.len() > 0 {\n                paused = false\n                v = ready.pop(0)()\n                if !paused { sum += v }\n            }\n            k(sum)\n        }\n    }\n}\n\njob(int id) {\n    perform Pause()\n    return id * 2\n}\n\napply (t = Turns()) {\n    a = start(job, 5)\n    b = start(job, 7)\n    print(a())\n    print(b())\n    print(perform Run())\n}\n')
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"0\n0\n24\n")
+
+    def test_values_held_across_a_pause_in_one_expression(self):
+        source = 'class Gate {\n    waiting = none\n    handle {\n        Wait(), k => { waiting = k }\n        Go(int v), k => {\n            r = waiting\n            r(v)\n            k()\n        }\n    }\n}\ncalc(int n) { return n * 3 }\nworker(int n) {\n    print(7 + perform Wait())\n    print(calc(n) + perform Wait())\n    print(n * 2 + perform Wait() * 10)\n}\napply (g = Gate()) {\n    c = start(worker, 5)\n    c()\n    perform Go(1)\n    perform Go(2)\n    perform Go(3)\n}\n'
+        self.reject(source, "store it in a variable first")
+        self.source(source.replace("    print(calc(n) + perform Wait())\n", "    m = calc(n)\n    print(m + perform Wait())\n")
+                    .replace("print(n * 2 + perform Wait() * 10)", "d = n * 2\n    print(d + perform Wait() * 10)"))
+        self.assertEqual(self.command("run").stdout, b"8\n17\n40\n")
+
     def test_lists_of_kept_continuations(self):
         queue = """class Q {
     ready = []
@@ -781,7 +801,7 @@ job(int i) {
         self.source(run(1, "    perform Drop()\n    perform Drop()\n"))
         self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
         self.reject(queue.replace("ready.pop(0)()", "ready.pop(1)()") + "apply (q = Q()) { perform Go() }\n",
-                    "popping a continuation other than the first or the last")
+                    "popping an item other than the first or the last")
         self.reject("class Box { items = [] }\nprint(1)\n", "an empty list field default needs a declared type")
 
     def test_named_and_scoped_handler_overrides(self):

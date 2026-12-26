@@ -2126,17 +2126,21 @@ static TypeTermId principal_task(Inference *s, const PrincipalScope *scope, Node
     return type_task_shape(s->solver, result, task, spawn->token);
 }
 
-static bool principal_queue(Inference *s, const PrincipalScope *scope, Node *n) {
+static Type principal_list_item(Inference *s, const PrincipalScope *scope, Node *n) {
     Record *queue = s->program->continuation_queue, *r = scope->function->handler_owner;
-    if (!queue || !r || n->kind != IDENT || local_binding(scope->locals, n->token)) return false;
+    if (!queue || !r || n->kind != IDENT || local_binding(scope->locals, n->token)) return UNKNOWN;
     for (int j = 0; j < r->count; ++j)
-        if (r->fields[j].type == queue->type && is(n->token, r->fields[j].name->text)) return true;
-    return false;
+        if (r->fields[j].type == queue->type && is(n->token, r->fields[j].name->text)) return r->state_lists[j];
+    return UNKNOWN;
+}
+
+static bool principal_queue(Inference *s, const PrincipalScope *scope, Node *n) {
+    return principal_list_item(s, scope, n) != UNKNOWN;
 }
 
 static bool principal_continuation(Inference *s, const PrincipalScope *scope, Node *n) {
     Record *cont = s->program->continuation;
-    if (cont && n->kind == METHOD && is(n->name, "pop") && principal_queue(s, scope, n->a)) return true;
+    if (cont && n->kind == METHOD && is(n->name, "pop") && principal_list_item(s, scope, n->a) == cont->type) return true;
     if (!cont || n->kind != IDENT) return false;
     const FlowBinding *local = local_binding(scope->locals, n->token);
     if (local) return type_single_atom(s->solver, local->type) == cont->type;
@@ -2491,6 +2495,11 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case INDEX: {
+        if (principal_queue(s, scope, n->a) && n->b && !n->b->next) {
+            TypeTermId at = expression_type(s, scope, n->b, depth + 1);
+            type_require_storage(s->solver, at, type_atom(s->solver, I64, n->token), n->token, STORE_CONVERTIBLE);
+            return type_atom(s->solver, principal_list_item(s, scope, n->a), n->token);
+        }
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         TypeTermId indices[MAX_ARGS];
         unsigned count = 0;
@@ -2608,7 +2617,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (s->program->continuation_queue && !spawn && n->kind == METHOD && principal_queue(s, scope, n->a)) {
             for (Node *arg = n->b; arg; arg = arg->next) (void)expression_type(s, scope, arg->a, depth + 1);
             if (is(n->name, "len")) return type_atom(s->solver, I32, n->name);
-            if (is(n->name, "pop")) return type_atom(s->solver, s->program->continuation->type, n->name);
+            if (is(n->name, "pop")) return type_atom(s->solver, principal_list_item(s, scope, n->a), n->name);
             return type_atom(s->solver, VOID, n->name);
         }
         if (s->program->continuation && !spawn && n->kind == CALL && (n->a->kind == IDENT || n->a->kind == METHOD)) {
@@ -2620,7 +2629,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     type_require_storage(s->solver, given, type_atom(s->solver, I32, n->b->token), n->b->token, STORE_CONVERTIBLE);
                 }
                 type_effect_open(s->solver, scope->effects, ~0u);
-                return type_atom(s->solver, VOID, n->token);
+                return type_atom(s->solver, I32, n->token);
             }
             Function *started = n->b && n->b->a->kind == IDENT ? resolve(scope->function->module, n->b->a->token) : NULL;
             if (n->a->kind == IDENT && builtin_start(scope->function->module, n->a->token) && !local_binding(scope->locals, n->a->token) &&
@@ -4551,6 +4560,18 @@ static bool symbolic_write_place_mode(void *state, const FlowBinding *locals, No
     PrincipalScope scope = s->scope;
     scope.locals = locals;
     Node *root = n->a;
+    if (n->a->kind == INDEX && !streaming && principal_queue(s->inference, &scope, n->a->a) && n->a->b && !n->a->b->next) {
+        TypeSolver *solver = s->inference->solver;
+        Token *site = n->a->token;
+        TypeTermId at = expression_type(s->inference, &scope, n->a->b, depth + 1);
+        type_require_storage(solver, at, type_atom(solver, I64, site), site, STORE_CONVERTIBLE);
+        TypeTermId item = type_atom(solver, principal_list_item(s->inference, &scope, n->a->a), site);
+        TypeTermId value = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : item;
+        if (n->kind == UPDATE) value = symbolic_operation(s->inference, &scope, n->mode, item, value, true, n->token);
+        type_require_storage(solver, value, item, n->token, STORE_CONVERTIBLE);
+        type_effect_add(solver, scope.effects, 0, true);
+        return true;
+    }
     while (root->kind == INDEX || root->kind == FIELD) root = root->a;
     if (root->kind == IDENT) {
         const FlowBinding *local = local_binding(locals, root->token);
