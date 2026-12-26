@@ -2650,6 +2650,8 @@ Taking a function's address, or creating a lambda, instantiates it in the contex
 
 **Function values.** `fn(int, int) -> int` describes a callable with two `int` arguments and a plain `int` result. The result position supports the same alternatives as a declaration, for example `fn(int) -> int panic`. A callable retains its inferred effects, authority requirements and capture lifetimes. Conversion to a declared callable bound must fit every one of those limits. A C function pointer requires a compatible entry without captures or an explicit context adapter.
 
+**Current native RISC subset.** AArch64 and RV64 call a function value whose possible targets capture nothing, whether it is held in a local, returned from a function or stored in a record field. The value is a pair of words, and the call compares its second word against the known targets and calls the matching entry directly. A function value that captures variables, or a list of function values, is still refused on these targets.
+
 Capture free locals by shared borrow for reading, exclusive borrow for writing and move for consumption. A consuming closure is callable at most once. Copyable immutable data may travel by value if its identity is unobservable. A captured borrow must cover every use, including storage, task execution and suspension. Escaping closures must own their captures or show that the borrows outlive the destination. No capture extends an allocator's lifetime or widens a grant.
 
 ```

@@ -38,8 +38,55 @@ static bool plain_group(Type type) {
     return true;
 }
 
+Instance *r_view_target(Program *p, Record *receiver, Record *contract) {
+    for (Dispatch *d = p->dispatches; d; d = d->next) {
+        if (!d->base || !derives(contract, d->base)) continue;
+        for (size_t j = 0; j < d->count; ++j)
+            if (d->receivers[j] == receiver && d->targets[j]->retained) return d->targets[j];
+    }
+    return NULL;
+}
+
+unsigned r_receiver_tag(Program *p, Record *receiver) {
+    unsigned tag = 0;
+    for (Dispatch *d = p->dispatches; d; d = d->next)
+        for (size_t j = 0; j < d->count; ++j) {
+            Record *seen = d->receivers[j];
+            if (seen == receiver) return tag + 1u;
+            bool earlier = false;
+            for (Dispatch *e = p->dispatches; e && !earlier; e = e->next)
+                for (size_t k = 0; k < e->count && !(e == d && k == j); ++k)
+                    if (e->receivers[k] == seen) { earlier = true; break; }
+            if (!earlier) ++tag;
+        }
+    fatal("native function value has no receiver tag");
+}
+
+static Instance *r_invoke_target(Instruction *op) {
+    if (!op->dispatch) return op->callee;
+    for (size_t j = 0; j < op->dispatch->count; ++j)
+        if (op->dispatch->targets[j]->retained) return op->dispatch->targets[j];
+    return op->callee;
+}
+
+bool r_function_view(Type type) {
+    type = unit_storage(type);
+    return !(type & LIST) && callable_view_rule(type) != NULL;
+}
+
+bool r_pair_type(Type type) {
+    return string(type) || r_function_view(type);
+}
+
+static bool plain_receivers(Dispatch *d) {
+    for (size_t j = 0; j < d->count; ++j)
+        if (d->receivers[j]->count) return false;
+    return true;
+}
+
 static bool basic(Type type) {
     type = unit_storage(type);
+    if (r_function_view(type)) return true;
     if (unqualified(type) == ATOMIC_REF) return true;
     if (record(type) && record(type)->callable) return !record(type)->count;
     if (pointer_type(type))
@@ -53,7 +100,7 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
 
 static bool native_packet_leaf(Type type) {
     type = unit_storage(type);
-    return scalar_word(type) || string(type) || (pointer_type(type) && basic(type));
+    return scalar_word(type) || string(type) || r_function_view(type) || (pointer_type(type) && basic(type));
 }
 
 static Record *frame_packet_record(Type type) {
@@ -75,7 +122,7 @@ static Record *frame_packet_record(Type type) {
 static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
                            Type type, uint32_t count, bool array, size_t payload_words) {
     bool by_value = array && payload_words <= 2;
-    bool pair = string(type) || (by_value && payload_words == 2);
+    bool pair = string(type) || r_function_view(type) || (by_value && payload_words == 2);
     // There is no external text entry into the RISC executable subset.
     // Each internal call and each string return below checks this fact.
     f->slots[index + 1] = (RSlot){.written = true, .pair = pair, .static_text = string(type),
@@ -99,7 +146,7 @@ static bool local_stack_limit(const Function *fn) {
 
 static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
-    if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
+    if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]) && fn->receiver->count)
         indirect_call(e, fn->name, i->args[0]);
     if (local_stack_limit(fn)) e->guard = true;
     Record *result = frame_packet_record(unit_storage(i->result));
@@ -122,7 +169,7 @@ static void signature(Risc *e, Instance *i) {
     unsigned index = 0;
     f->result_words = 0;
     for (int k = 0; result && k < result->slots; ++k)
-        f->result_words += 1 + string(unit_storage(result->flat[k]));
+        f->result_words += 1 + r_pair_type(unit_storage(result->flat[k]));
     for (int j = 0; j < fn->count; ++j) {
         Type type = unit_storage(i->args[j]);
         uint32_t count = parameter_shape(i, j);
@@ -242,9 +289,10 @@ static void packet_reads(RFunction *f, Instruction *op) {
 
 static void observe(Risc *e, RFunction *f, Instruction *op) {
     if (omitted_check(op) || op->op == DROP) return;
-    if (op->dispatch && op->callee && op->callee->function->count && callable_view_rule(op->callee->args[0]))
-        indirect_call(e, op->token, op->callee->args[0]);
-    if (op->resource || op->dispatch) r_unsupported(e, op->token, "this call or resource");
+    bool view_call = op->dispatch && op->op == INVOKE && op->dispatch->base && op->callee && op->callee->function->count &&
+                     callable_view_rule(op->callee->args[0]);
+    if (view_call && !plain_receivers(op->dispatch)) indirect_call(e, op->token, op->callee->args[0]);
+    if (op->resource || (op->dispatch && !view_call)) r_unsupported(e, op->token, "this call or resource");
     if (op->handled) e->recover = f->calls = f->handlers = true;
     if (typed_outcome_payload(op)) { r_observe_outcome(e, f, op); return; }
     bool pair = false, static_text = false;
@@ -407,10 +455,19 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             return;
         }
         if (!basic(op->imm)) r_unsupported(e, op->token, "copying this value");
+        if (r_function_view(op->imm)) {
+            pair = true;
+            break;
+        }
         pair = string(op->imm);
         if (pair && !f->slots[op->a].static_text)
             r_unsupported(e, op->token, "copying nonstatic text in this native subset");
         static_text = pair;
+        break;
+    case BORROW_VIEW:
+        if (!op->receiver || op->receiver->count || !r_view_target(e->program, op->receiver, op->contract))
+            r_unsupported(e, op->token, "a function value that captures variables");
+        pair = true;
         break;
     case CLONE:
         // The supported RISC text operations cannot modify bytes or
@@ -478,7 +535,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (wide_string(op->imm)) e->prints_wide = f->shows_wide = true;
         break;
     case INVOKE: {
-        RFunction *callee = r_callee(e, op->callee);
+        RFunction *callee = r_callee(e, r_invoke_target(op));
         if (!op->tail && callee->incoming > f->outgoing) f->outgoing = callee->incoming;
         if (op->tail && (op->tail != TAIL_CALL || f->incoming < callee->incoming))
             fatal("unplanned native tail argument area");
@@ -495,11 +552,13 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             if (j) note(f, op->a + j);
         }
         f->calls = true;
-        pair = static_text = string(op->callee->result);
+        static_text = string(op->callee->result);
+        pair = r_pair_type(op->callee->result);
         Record *returned = callee->result_words ? record(unit_storage(op->callee->result)) : NULL;
         for (int k = 1; op->dst && returned && k < returned->slots; ++k) {
             RSlot *part = f->slots + op->dst + k;
             bool text = string(unit_storage(returned->flat[k]));
+            part->pair |= r_function_view(unit_storage(returned->flat[k]));
             part->static_text = part->written ? part->static_text && text : text;
             part->written = true;
             part->constant = false;
@@ -1202,7 +1261,7 @@ static RRegister fixed_argument_word(Risc *e, RFunction *f, int slot, unsigned p
 }
 
 void r_invoke(Risc *e, RFunction *f, Instruction *op) {
-    RFunction *callee = r_callee(e, op->callee);
+    RFunction *callee = r_callee(e, r_invoke_target(op));
     unsigned area = op->tail ? f->frame : 0;
     for (int j = 0; j < op->callee->arguments; ++j) {
         bool single = callee->args[j].single;
@@ -1228,6 +1287,7 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
         }
     }
     if (op->tail) {
+        if (op->dispatch) fatal("native tail through a function value");
         if (callee->outcome_return_bytes) {
             if (f->outcome_return_bytes < callee->outcome_return_bytes) fatal("native tail lacks original wide outcome buffer");
             r_memory(e, true, 8, RR_T5, RR_SP, f->outcome_return_at);
@@ -1238,14 +1298,33 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
         return;
     }
     if (callee->outcome_return_bytes) r_outcome_address(e, f, RR_T5);
-    r_call(e, &callee->entry);
+    if (op->dispatch) {
+        RRegister tag = r_read(e, f, op->a, 1, RR_T4);
+        Label *called = r_label();
+        size_t last = op->dispatch->count;
+        for (size_t j = 0; j < op->dispatch->count; ++j)
+            if (op->dispatch->targets[j]->retained) last = j;
+        if (last == op->dispatch->count) fatal("native function value has no target");
+        for (size_t j = 0; j < last; ++j) {
+            Instance *target = op->dispatch->targets[j];
+            if (!target->retained) continue;
+            Label *other = r_label();
+            r_load(e, RR_T3, r_receiver_tag(e->program, op->dispatch->receivers[j]));
+            r_branch(e, RC_NE, tag, RR_T3, other);
+            r_call(e, &r_callee(e, target)->entry);
+            r_jump(e, called);
+            r_bind(e, other);
+        }
+        r_call(e, &r_callee(e, op->dispatch->targets[last])->entry);
+        r_bind(e, called);
+    } else r_call(e, &callee->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);
     if (!op->dst || op->discarded || op->callee->result == VOID) return;
     if (callee->result_words) {
         Record *r = record(unit_storage(op->callee->result));
         unsigned word = 0;
         for (int k = 0; k < r->slots; ++k)
-            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word) {
+            for (unsigned part = 0; part <= (unsigned)r_pair_type(unit_storage(r->flat[k])); ++part, ++word) {
                 r_memory(e, true, 8, RR_T0, RR_SP, 8 * word);
                 r_write(e, f, op->dst + k, part, RR_T0);
             }
@@ -1256,7 +1335,7 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
         r_from_float(e, RR_T0, r_argument_float(e, 0), result == F32);
         r_write(e, f, op->dst, 0, RR_T0);
     } else r_write(e, f, op->dst, 0, RR_A0);
-    if (string(op->callee->result)) r_write(e, f, op->dst, 1, RR_A1);
+    if (r_pair_type(op->callee->result)) r_write(e, f, op->dst, 1, RR_A1);
 }
 
 void r_result(Risc *e, RFunction *f, Instruction *op) {
@@ -1264,13 +1343,13 @@ void r_result(Risc *e, RFunction *f, Instruction *op) {
         Record *r = record(unit_storage(f->instance->result));
         unsigned word = 0;
         for (int k = 0; k < r->slots; ++k)
-            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word)
+            for (unsigned part = 0; part <= (unsigned)r_pair_type(unit_storage(r->flat[k])); ++part, ++word)
                 r_memory(e, false, 8, r_read(e, f, op->a + k, part, RR_T0), RR_SP, f->frame + 8 * word);
     } else if (op->a) {
         Type type = unqualified(unit_storage(f->instance->result));
         if (floating(type)) r_copy_real(e, f, op->a, r_argument_float(e, 0), type == F32);
         else r_move(e, RR_A0, r_read(e, f, op->a, 0, RR_T0));
-        if (string(op->imm)) r_move(e, RR_A1, r_read(e, f, op->a, 1, RR_T1));
+        if (r_pair_type(op->imm)) r_move(e, RR_A1, r_read(e, f, op->a, 1, RR_T1));
     }
     if (op->next) r_jump(e, &f->success);
 }

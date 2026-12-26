@@ -641,7 +641,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
             fixed_array_copy(e, f, op->dst, op->a);
             break;
         }
-        for (unsigned k = 0; k <= (unsigned)(string(op->imm) || f->slots[op->dst].span_type); ++k) {
+        for (unsigned k = 0; k <= (unsigned)(string(op->imm) || r_function_view(op->imm) || f->slots[op->dst].span_type); ++k) {
             RRegister value = r_read(e, f, op->a, k, RR_T0);
             r_write(e, f, op->dst, k, value);
         }
@@ -704,6 +704,11 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case PROPAGATE: r_jump(e, e->landing); break;
     case DROP: break;
     case ATOMIC_OP: global_atomic(e, f, op); break;
+    case BORROW_VIEW:
+        r_write(e, f, op->dst, 0, RR_ZERO);
+        r_load(e, RR_T1, r_receiver_tag(e->program, op->receiver));
+        r_write(e, f, op->dst, 1, RR_T1);
+        break;
     case ATOMIC_ADDRESS: {
         RRegister dst = r_destination(f, op->dst, RR_T2);
         if (op->cell) r_global(e, dst, op->cell->offset);

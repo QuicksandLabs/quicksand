@@ -138,6 +138,21 @@ match small.add(120) { panic(reason) => print(reason) }
 print(small.load())
 """, "8 8 9 9 5\ntrue false 9 15\n3 false 300 -8 4\ntrue false 299 9 -8 7 true\nIntegerOverflow\n9\n")
 
+    def test_function_values_in_records(self):
+        self.output('twice(int x) { return x * 2 }\ndataclass Rule { str name; fn(int) -> int panic act }\nchoose(bool doubling) {\n    if doubling { return Rule("double", twice) }\n    return Rule("next", (x) { return x + 100 })\n}\nr = choose(false)\ns = choose(true)\nprint(r.name, r.act(1), s.name, s.act(1))\n', "next 101 double 2\n")
+        self.source("""dataclass Rule { str name; fn(int) -> int panic act }
+noinline use(Rule r) { return r.act(1) }
+let n = 7
+print(use(Rule("add", (x) { return x + n })))
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn(b"captures variables", result.stderr)
+
+    def test_function_values_chosen_per_record(self):
+        self.output('dataclass Rule { str name; fn(int) -> int panic act; fn(int) -> bool panic keep }\na(int x) { return x + 1 }\nb(int x) { return x * 3 }\nc(int x) { return x - 4 }\neven(int x) { return x % 2 == 0 }\nbig(int x) { return x > 10 }\napply_rule(Rule r, int v) {\n    w = r.act(v)\n    if r.keep(w) { return w }\n    return 0\n}\nprint(apply_rule(Rule("a", a, even), 5), apply_rule(Rule("b", b, big), 5), apply_rule(Rule("c", c, even), 9), apply_rule(Rule("d", (x) { return x * x }, big), 4))\n', "6 15 0 16\n")
+
     def test_plain_records_pass_and_return_by_value(self):
         self.output("""
 struct Point {
