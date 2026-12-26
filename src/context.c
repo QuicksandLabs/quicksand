@@ -1400,9 +1400,9 @@ bool apply_context(Check *s, Node *n) {
         unsigned j = 0;
         while (j < b->inner_count && b->inners[j] != s->context) ++j;
         if (j == b->inner_count) {
-            if (j == 8 && b->handler->continuation_cells)
-                unsupported(b->slot, "a handler whose arms keep their continuation, installed under more than 8 contexts");
-            if (j < 8) b->inners[b->inner_count++] = s->context;
+            if (j == 64 && b->handler->continuation_cells)
+                unsupported(b->slot, "a handler whose arms keep their continuation, installed under more than 64 contexts");
+            if (j < 64) b->inners[b->inner_count++] = s->context;
         }
     }
     uint8_t profile = s->profile, ceiling = s->ceiling;
