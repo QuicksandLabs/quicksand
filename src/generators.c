@@ -940,6 +940,16 @@ static bool paused_recursion(Check *s, Token *site, Function *f) {
     return false;
 }
 
+static uint8_t paused_region(Check *s, Function *f) {
+    Instance *i = s->instance;
+    if (!explicit_result(f)) return s->paused_region;
+    if (i->paused_region_count == 255) unsupported(f->name, "more than 255 calls of functions that pause and declare their result in one started function");
+    if (!i->paused_regions) i->paused_regions = allocate(255 * sizeof(PausedRegion));
+    i->paused_regions[i->paused_region_count++] =
+        (PausedRegion){.function = f, .entry_handled = s->handled, .parent = s->paused_region};
+    return (uint8_t)i->paused_region_count;
+}
+
 static void limited_pausing(Function *f) {
     if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack)
         unsupported(f->name, "a generic, constrained or limited function that pauses");
@@ -993,6 +1003,7 @@ bool pausable_call(Check *s, Node *call) {
     g.resumable = s->resumable;
     g.paused_caller = s;
     g.paused_function = f;
+    g.paused_region = started && f->pauses ? paused_region(s, f) : s->paused_region;
     g.paused_end = label();
     Ref discarded = {0};
     if (f->pauses) g.paused_result = &discarded;
@@ -1033,6 +1044,7 @@ Ref pausing_value(Check *s, Node *call, Function *f) {
     g.resumable = s->resumable;
     g.paused_caller = s;
     g.paused_function = f;
+    g.paused_region = paused_region(s, f);
     g.paused_end = label();
     g.paused_result = &result;
     bool exits = statement(&g, f->body);
@@ -1425,12 +1437,19 @@ static Ref cell_word(Check *s, Token *site, Ref v) {
     return word;
 }
 
+static Ref stored_word(Check *s, Token *site, Ref cell, Type type) {
+    if (!integer(type) || !integer(cell.type) || type_concrete_subtype(cell.type, type)) return convert(s, site, cell, type, true);
+    int dst = slots(s, site, 1);
+    emit(s, site, CONVERT, dst, cell.slot, 0, cell.type | ((type | WRAP) << 8));
+    return reference(dst, type);
+}
+
 static void cell_value(Check *s, Token *site, Ref cell, Type type, int dst) {
     if (unqualified(type) == BOOL) {
         emit(s, site, COMPARE, dst, cell.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
         return;
     }
-    emit(s, site, COPY, dst, convert(s, site, cell, type, true).slot, 0, type);
+    emit(s, site, COPY, dst, stored_word(s, site, cell, type).slot, 0, type);
 }
 
 static bool started_step(Check *s) {
@@ -1876,14 +1895,44 @@ static bool library_operation(Program *p, const char *name) {
     return false;
 }
 
+Function *named_task(Module *m, Node *target) {
+    if (target->kind == IDENT) {
+        Function *f = resolve(m, target->token);
+        for (Import *i = m->imports; !f && i; i = i->next)
+            if (!i->qualified && i->module && is(target->token, i->alias->text)) {
+                f = resolve_public(i->module, target->token);
+                if (f) i->used = true;
+            }
+        return f;
+    }
+    if (target->kind == FIELD && target->a->kind == IDENT)
+        for (Import *i = m->imports; i; i = i->next)
+            if (i->qualified && i->module && is(target->a->token, i->alias->text)) {
+                Function *f = resolve_public(i->module, target->name);
+                if (f) i->used = true;
+                return f;
+            }
+    return NULL;
+}
+
+static bool task_target(Node *call) {
+    if (call->kind == CALL) return call->a->kind == IDENT;
+    return call->kind == METHOD && call->a->kind == IDENT;
+}
+
 static void library_tasks(Program *p, Node *n, bool spawn, bool await, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
         if (n->kind == SPAWN && spawn) {
             Node *call = n->a;
-            if (call->kind != CALL || call->a->kind != IDENT)
+            if (!task_target(call))
                 unsupported(n->token, "spawning anything but a named function call with a library scheduler");
             Node *target = new_node(ARGUMENT, call->a->token);
-            target->a = new_node(IDENT, call->a->token);
+            if (call->kind == CALL) target->a = new_node(IDENT, call->a->token);
+            else {
+                target->a = new_node(FIELD, call->token);
+                target->a->a = call->a;
+                target->a->name = call->name;
+            }
             target->next = call->b;
             Node *started = new_node(CALL, n->token);
             started->a = new_node(IDENT, named_token(n->token, "start"));
@@ -1912,8 +1961,8 @@ static void library_tasks(Program *p, Node *n, bool spawn, bool await, unsigned 
 static void collect_started(Program *p, Module *m, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
         if (n->kind == CALL && n->a && n->a->kind == IDENT && builtin_start(m, n->a->token) &&
-            n->b && n->b->a && n->b->a->kind == IDENT) {
-            Function *f = resolve(m, n->b->a->token);
+            n->b && n->b->a && (n->b->a->kind == IDENT || n->b->a->kind == FIELD)) {
+            Function *f = named_task(m, n->b->a);
             if (f && !f->started && !f->receiver && !f->member && !f->test) {
                 if (p->started_count == 16) unsupported(n->token, "more than 16 functions started as continuations");
                 p->started[p->started_count++] = f;
@@ -2116,6 +2165,33 @@ static void kept_operands(Program *p, Function *at, Node *n, unsigned depth) {
     }
 }
 
+static bool body_performs(Module *m, Function *at, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == PERFORM) return true;
+        if (n->kind == CALL || n->kind == METHOD) {
+            Function *f = called_generator(m, at, n);
+            if (f && f->performs) return true;
+        }
+        if (body_performs(m, at, n->a, depth + 1) || body_performs(m, at, n->b, depth + 1) ||
+            body_performs(m, at, n->c, depth + 1) || body_performs(m, at, n->d, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+void mark_performs(Program *p) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (Module *m = p->modules; m; m = m->next)
+            for (Function *f = m->functions; f; f = f->next) {
+                if (f->performs || f->test || f->implicit || !f->body) continue;
+                if (body_performs(m, f, f->body, 0)) f->performs = changed = true;
+            }
+    }
+}
+
 static void mark_pauses(Program *p) {
     bool changed = p->keeping_count > 0;
     while (changed) {
@@ -2218,17 +2294,18 @@ Ref continuation_empty(Check *s, Token *site, Ref c, bool empty) {
 Ref continuation_start(Check *s, Node *n) {
     Program *p = s->program;
     Token *site = n->a->token;
-    if (!n->b || n->b->name || n->b->a->kind != IDENT) error(site, "start expects the function to run");
-    Function *f = resolve(s->module, n->b->a->token);
-    if (!f || !f->started) error(n->b->token, "start expects a function declared in this module");
+    if (!n->b || n->b->name || (n->b->a->kind != IDENT && n->b->a->kind != FIELD)) error(site, "start expects the function to run");
+    Function *f = named_task(s->module, n->b->a);
+    if (!f || !f->started) error(n->b->token, "start expects a named function");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
     uint64_t code = f->started;
     Context *at = continuation_context(s, site);
+    depend_on_handlers(s);
     if (at && step_fits(s, f, at)) {
         unsigned c = 0;
         while (c < p->start_context_count && p->start_contexts[c] != at) ++c;
-        if (c == p->start_context_count && c < 16 && !p->resume_count) p->start_contexts[p->start_context_count++] = at;
+        if (c == p->start_context_count && c < 16) p->start_contexts[p->start_context_count++] = at;
         if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
     }
     emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
@@ -2306,7 +2383,7 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
     if (unqualified(expected) == BOOL) {
         given = reference(slots(s, site, 1), BOOL);
         emit(s, site, COMPARE, given.slot, word.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
-    } else given = convert(s, site, word, I32, true);
+    } else given = stored_word(s, site, word, I32);
     return paused_value(s, site, given);
 }
 
@@ -2334,6 +2411,59 @@ static void continuation_step(Check *s, Token *site, Function *f, Token *hidden,
     Node call = {.kind = CALL, .token = site, .a = &callee};
     invoke_values(s, &call, stepper, (Ref){0}, args);
     s->context = context;
+}
+
+static Function *continuation_dispatcher(Check *s, Token *site) {
+    Program *p = s->program;
+    if (p->dispatch) return p->dispatch->function;
+    Function *f = allocate(sizeof(Function));
+    f->name = named_token(site, "continuation dispatch");
+    f->module = s->module;
+    f->start = f->end = site;
+    f->implicit = true;
+    f->count = 2;
+    f->params = allocate(2 * sizeof(Param));
+    f->params[0] = (Param){.name = named_token(site, "continuation frame"), .type = POINTER_TYPE | p->continuation->type};
+    f->params[1] = (Param){.name = named_token(site, "continuation step"), .type = I64};
+    Node *call = new_node(CALL, site);
+    call->a = new_node(IDENT, f->name);
+    f->body = new_node(EVAL, site);
+    f->body->a = call;
+    Type args[2] = {f->params[0].type, I64};
+    p->dispatch = deferred_instance(p, f, args);
+    return f;
+}
+
+bool continuation_dispatch_call(Check *s, Node *n) {
+    Program *p = s->program;
+    if (!p->dispatch || s->instance != p->dispatch || n->a->kind != IDENT || n->a->token != p->dispatch->function->name) return false;
+    Function *d = p->dispatch->function;
+    Token *site = n->token;
+    Node frame_name = {.kind = IDENT, .token = d->params[0].name};
+    Node step_name = {.kind = IDENT, .token = d->params[1].name};
+    Ref frame = value(s, &frame_name, UNKNOWN), step = value(s, &step_name, I64);
+    Label *done = label();
+    for (unsigned at = 0; at < p->start_context_count; ++at)
+        for (unsigned j = 0; j < p->started_count; ++j) {
+            Function *f = p->started[j];
+            Context *started_in = p->start_contexts[at];
+            if (!step_fits(s, f, started_in)) continue;
+            Label *other = label();
+            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
+            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+            Function *stepper = generator_step(f);
+            Context *context = s->context;
+            s->context = started_in;
+            Node callee = {.kind = IDENT, .token = stepper->name};
+            Node call = {.kind = CALL, .token = site, .a = &callee};
+            Ref args[1] = {frame};
+            invoke_values(s, &call, stepper, (Ref){0}, args);
+            s->context = context;
+            jump(s, site, JUMP, 0, done);
+            bind_label(s, other);
+        }
+    bind_label(s, done);
+    return true;
 }
 
 Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
@@ -2383,18 +2513,21 @@ Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
     emit(s, site, CONSTANT, returned.slot, 0, 0, 0);
     Ref none = constant(s, site, I64, 0);
     emit(s, site, IF_COMPARE, 0, step.slot, none.slot, I64 | (EQ << 8))->target = done;
-    for (unsigned j = 0; j < p->started_count; ++j) {
-        Function *f = p->started[j];
-        for (unsigned at = 0; at < known; ++at) {
-            Context *started_in = p->start_contexts[at];
-            if (!step_fits(s, f, started_in)) continue;
-            Label *other = label();
-            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
-            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
-            continuation_step(s, site, f, hidden, started_in);
-            jump(s, site, JUMP, 0, stepped);
-            bind_label(s, other);
-        }
+    if (p->started_count && p->contexts) {
+        Function *d = continuation_dispatcher(s, site);
+        Label *local = label();
+        emit(s, site, IF_COMPARE, 0, step.slot, constant(s, site, I64, STARTED_CONTEXT).slot, I64 | (LT << 8))->target = local;
+        Node target = {.kind = IDENT, .token = hidden};
+        Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
+        Ref args[2] = {value(s, &address, UNKNOWN), step};
+        Context *context = s->context;
+        s->context = p->dispatch->context;
+        Node callee = {.kind = IDENT, .token = d->name};
+        Node call = {.kind = CALL, .token = site, .a = &callee};
+        invoke_values(s, &call, d, (Ref){0}, args);
+        s->context = context;
+        jump(s, site, JUMP, 0, stepped);
+        bind_label(s, local);
     }
     Ref low = math_op(s, site, BIT_AND, step, constant(s, site, I64, STARTED_CONTEXT - 1));
     for (unsigned j = 0; j < p->started_count; ++j) {
@@ -2481,7 +2614,7 @@ Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
         bind_label(s, skip);
         return result;
     }
-    return convert(s, site, returned, I32, true);
+    return stored_word(s, site, returned, I32);
 }
 
 int continuation_queue_field(Check *s, Token *name) {
@@ -2566,7 +2699,7 @@ static Ref list_item_load(Check *s, Token *site, int field, Ref index, Type item
         emit(s, site, COMPARE, flag, result.slot, zero.slot, I64 | (NE << 8));
         return reference(flag, BOOL);
     }
-    return convert(s, site, result, item, true);
+    return stored_word(s, site, result, item);
 }
 
 static Ref list_word(Check *s, Token *site, Ref v) {
@@ -2682,7 +2815,7 @@ Ref continuation_queue_method(Check *s, Node *n, int field) {
     Ref count = cell_load(s, site, queue_cell(s, field, QUEUE_COUNT));
     if (is(site, "len")) {
         if (args) error(site, "len takes no arguments");
-        return convert(s, site, count, I32, true);
+        return stored_word(s, site, count, I32);
     }
     bool append = is(site, "append"), pop = is(site, "pop");
     if (!append && !pop) unsupported(site, "this method on a handler list");

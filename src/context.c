@@ -772,6 +772,18 @@ Function *perform_arm(Check *s, Node *n, HandlerExit *saved) {
     return arm->function;
 }
 
+void depend_on_handlers(Check *s) {
+    if (!s->program->contexts) return;
+    for (Module *m = s->program->modules; m; m = m->next)
+        for (Record *r = m->records; r; r = r->next)
+            for (HandlerArm *arm = r->arms; arm; arm = arm->next) {
+                ContextUse *u = use(s);
+                u->slot = HANDLER_SLOT;
+                u->operation = arm->operation;
+                u->binding = handler_choice(s->context, arm->operation);
+            }
+}
+
 void enter_handler_binding(Check *s, Binding *b, Token *operation, HandlerExit *saved) {
     if (s->program->contexts) {
         ContextUse *u = use(s);

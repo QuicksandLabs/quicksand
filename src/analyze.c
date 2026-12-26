@@ -417,6 +417,16 @@ static Instance *new_instance(Program *program, Function *f, const Type *args) {
     return i;
 }
 
+Instance *deferred_instance(Program *program, Function *f, const Type *args) {
+    Instance *i = new_instance(program, f, args);
+    if (program->contexts) i->context = function_context(program, f, NULL);
+    i->result = VOID;
+    i->active = i->recursive = true;
+    i->pointers = allocate(sizeof(PointerSummary));
+    i->pointers->writes = 1;
+    return i;
+}
+
 Instance *specialize_sizes(Program *program, Function *f, Type *args, int depth, Context *context,
                            unsigned profile, const Type *bindings) {
     return specialize_layout(program, f, args, depth, context, profile, bindings, NULL);
@@ -517,6 +527,11 @@ static void check_outcomes(Program *program) {
                 }
             }
             op->reasons = reasons;
+            if (target_count(op))
+                for (unsigned r = op->paused_region; r && r <= i->paused_region_count; r = i->paused_regions[r - 1].parent) {
+                    PausedRegion *region = &i->paused_regions[r - 1];
+                    region->escaping |= reasons & ~(op->handled & ~region->entry_handled);
+                }
             if (op->op == IF_TAG || op->op == IF_REASON) i->has_handlers = true;
             if (op->op == CHECK_SCOPE) i->has_precheck = true;
             if (op->required & reasons)
@@ -531,6 +546,14 @@ static void check_outcomes(Program *program) {
         i->outcomes = families(i->reason_mask);
         if (i->mock_contract && (i->reason_mask & ~i->mock_contract->reason_mask))
             error(f->name, "mock of '%s' can propagate an undeclared outcome", f->name->text);
+        for (unsigned r = 0; r < i->paused_region_count; ++r) {
+            PausedRegion *region = &i->paused_regions[r];
+            unsigned missing = families(region->escaping) & ~region->function->outcomes;
+            if (missing)
+                error(region->function->name, "'%s' can propagate an undeclared outcome, add '%s' to its result or handle it",
+                      region->function->name->text, missing & PANIC ? "panic" : missing & ERROR ? "err" : "?");
+        }
+        if (f->resumable && f->resumable->started) f = f->resumable;
         if (!explicit_result(f) || (trial_generator(f) && !f->outcomes)) continue;
         unsigned builtin = i->reason_mask & ~(i->typed_return_mask & ~i->legacy_custom_mask);
         for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code) {
@@ -2708,10 +2731,11 @@ void analyze(Program *program) {
     }
     if (program->contexts || program->cpu_regions) {
         Instance *checked = program->instances;
+        mark_performs(program);
         for (Module *m = program->modules; m; m = m->next) {
             for (Function *f = m->functions; f; f = f->next) {
                 if (f->test || (f->yields && !f->implicit) || f->inlined || f->specializations || generic_record(f->receiver) ||
-                    (f->scheme && f->scheme->dimensions) || f->started || f->pauses) continue;
+                    (f->scheme && f->scheme->dimensions) || f->started || f->pauses || f->performs) continue;
                 Type types[MAX_ARGS];
                 int j = 0;
                 while (j < f->count && f->params[j].type) {
@@ -2735,6 +2759,7 @@ void analyze(Program *program) {
             if (!f->specializations && j == f->count) cpu_entry(program, f, types, false);
         }
     }
+    if (program->dispatch) lower_body(program, program->dispatch, 0);
     stabilize_results(program);
     specialize_physical_outcomes(program);
     if (program->has_invariants) validate_invariants(program);

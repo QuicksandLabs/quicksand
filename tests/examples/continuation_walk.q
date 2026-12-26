@@ -25,7 +25,7 @@ walk(int lo, int hi) recursion(5) {
     walk(mid + 1, hi)
 }
 
-int depth_sum(int n) recursion(6) {
+int panic depth_sum(int n) recursion(6) {
     if n == 0 { return 0 }
     perform Visit(n)
     below = depth_sum(n - 1)

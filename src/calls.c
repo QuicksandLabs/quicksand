@@ -1275,6 +1275,7 @@ Ref call(Check *s, Node *n, Type expected) {
             return continuation_resume(s, n, value(s, n->a, UNKNOWN), expected);
         if (!local && continuation_field(s, name) >= 0) return continuation_resume(s, n, value(s, n->a, UNKNOWN), expected);
         if (!local && builtin_start(s->module, name)) return continuation_start(s, n);
+        if (s->program->dispatch && continuation_dispatch_call(s, n)) return reference(0, VOID);
     }
     if (local && callable_view_rule(local->ref.type)) return invoke_view(s, n, local, NULL);
     if (local && callable_record(local->ref.type)) {

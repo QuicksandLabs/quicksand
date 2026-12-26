@@ -62,6 +62,8 @@ Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t
     i->a = a;
     i->b = b;
     i->imm = physical_operation_type(op, imm);
+    if (s->paused_region && s->resumable && s->paused_region <= s->instance->paused_region_count)
+        i->paused_region = s->paused_region;
     if (op == GET) {
         Type collection_type = instruction_type(imm), item = element(collection_type);
         i->owned_element_read = (collection_type & LIST) && owned_type(item) && !text_view_type(item);
@@ -238,6 +240,10 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
     i->target = s->handler;
     i->handled = (s->handled | (typed_bits & ~legacy & ~unhandled_typed)) & ~unhandled_typed;
     s->instance->reason_mask |= i->reasons & ~i->handled;
+    for (unsigned r = i->paused_region; r && r <= s->instance->paused_region_count; r = s->instance->paused_regions[r - 1].parent) {
+        PausedRegion *region = &s->instance->paused_regions[r - 1];
+        region->escaping |= i->reasons & ~(i->handled & ~region->entry_handled);
+    }
 }
 
 void propagate_native_outcomes(Program *program, const unsigned *cleanup_reasons) {

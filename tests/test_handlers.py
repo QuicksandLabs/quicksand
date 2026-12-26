@@ -1,3 +1,6 @@
+import subprocess
+
+from example_runner import emulator
 from support import CompilerCase
 
 
@@ -800,7 +803,7 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.assertEqual(self.command("run").stdout, b"visit 1\nvisit 2\nvisit 3\nvisit 4\nvisit 5\nvisit 6\nvisit 7\ndone\n")
         self.source('class Visitor {\n    saved = none\n    handle {\n        Visit(int n), k => {\n            print("visit", n)\n            saved = k\n        }\n        Next(), k => {\n            saved()\n            k()\n        }\n    }\n}\nwalk(int lo, int hi) recursion(4) {\n    if lo > hi { return }\n    mid = floordiv(lo + hi, 2)\n    walk(lo, mid - 1)\n    perform Visit(mid)\n    walk(mid + 1, hi)\n}\njob() {\n    walk(1, 15)\n    print("done")\n}\napply (v = Visitor()) {\n    t = start(job)\n    t()\n    for i in 1..15 { perform Next() }\n}\n')
         self.assertIn(b"RecursionLimitExceeded", self.command("run", status=1).stderr)
-        self.source('class Ask {\n    saved = none\n    handle {\n        Get(int n), k => { saved = k }\n        Give(int v), k => {\n            saved(v)\n            k()\n        }\n    }\n}\nint sum_to(int n) recursion(5) {\n    if n == 0 { return 0 }\n    x = perform Get(n)\n    rest = sum_to(n - 1)\n    return x + rest\n}\njob() { print("total", sum_to(3)) }\napply (a = Ask()) {\n    t = start(job)\n    t()\n    perform Give(10)\n    perform Give(20)\n    perform Give(30)\n}\n')
+        self.source('class Ask {\n    saved = none\n    handle {\n        Get(int n), k => { saved = k }\n        Give(int v), k => {\n            saved(v)\n            k()\n        }\n    }\n}\nint panic sum_to(int n) recursion(5) {\n    if n == 0 { return 0 }\n    x = perform Get(n)\n    rest = sum_to(n - 1)\n    return x + rest\n}\njob() { print("total", sum_to(3)) }\napply (a = Ask()) {\n    t = start(job)\n    t()\n    perform Give(10)\n    perform Give(20)\n    perform Give(30)\n}\n')
         self.assertEqual(self.command("run").stdout, b"total 60\n")
         self.reject('class Ask {\n    saved = none\n    handle {\n        Get(int n), k => { saved = k }\n        Give(int v), k => {\n            saved(v)\n            k()\n        }\n    }\n}\nsum_to(int n) recursion(5) {\n    if n == 0 { return 0 }\n    x = perform Get(n)\n    rest = sum_to(n - 1)\n    return x + rest\n}\njob() { print("total", sum_to(3)) }\napply (a = Ask()) {\n    t = start(job)\n    t()\n    perform Give(10)\n    perform Give(20)\n    perform Give(30)\n}\n', "calls itself and returns a value without a declared result type")
         self.reject('class Visitor {\n    saved = none\n    handle {\n        Visit(int n), k => {\n            print("visit", n)\n            saved = k\n        }\n        Next(), k => {\n            saved()\n            k()\n        }\n    }\n}\nwalk(int lo, int hi) {\n    if lo > hi { return }\n    mid = floordiv(lo + hi, 2)\n    walk(lo, mid - 1)\n    perform Visit(mid)\n    walk(mid + 1, hi)\n}\njob() {\n    walk(1, 7)\n    print("done")\n}\napply (v = Visitor()) {\n    t = start(job)\n    t()\n    for i in 1..7 { perform Next() }\n}\n', "calls itself without a recursion(n) limit")
@@ -827,6 +830,97 @@ apply (q = Queue(1, 10)) { print(work()) }
     def test_started_functions_return_bools_and_records(self):
         self.source('dataclass Score {\n    int points\n    bool win\n}\nclass Turns {\n    waiting = none\n    handle {\n        Pause(), k => { waiting = k }\n        Finish(), k => {\n            Score s = waiting()\n            print("score", s.points, s.win)\n            k()\n        }\n        Check(), k => {\n            bool ok = waiting()\n            print("check", ok)\n            k()\n        }\n    }\n}\nplay(int seed) {\n    perform Pause()\n    return Score(seed * 3, seed > 2)\n}\neven(int n) {\n    perform Pause()\n    return n % 2 == 0\n}\napply (t = Turns()) {\n    a = start(play, 4)\n    Score early = a()\n    print("early", early.points, early.win)\n    perform Finish()\n    b = start(even, 6)\n    b()\n    perform Check()\n    c = start(even, 7)\n    c()\n    perform Check()\n}\n')
         self.assertEqual(self.command("run").stdout, b"early 0 false\nscore 12 true\ncheck true\ncheck false\n")
+
+    def test_tasks_from_another_module(self):
+        (self.work / "jobs.q").write_text(
+            "class Sched {\n    ready = []\n    handle {\n"
+            "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+            "        Pause(), k => { ready.append(k) }\n"
+            "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+            "    }\n}\n"
+            "worker(int n) {\n    print(\"worker\", n)\n    perform Pause()\n    print(\"done\", n)\n}\n")
+        self.output('#from "jobs.q" import Sched, worker\n'
+                    "local(int n) {\n    perform Pause()\n    print(\"local\", n)\n}\n"
+                    "apply (s = Sched()) {\n    spawn worker(1)\n    spawn local(2)\n    perform Run()\n}\n",
+                    "worker 1\ndone 1\nlocal 2\n")
+        self.output('#import "jobs.q" as jobs\n'
+                    "apply (s = jobs.Sched()) {\n    spawn jobs.worker(5)\n    k = start(jobs.worker, 6)\n"
+                    "    perform Spawn(k)\n    perform Run()\n}\n",
+                    "worker 5\nworker 6\ndone 5\ndone 6\n")
+        for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator(arch)
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, b"worker 5\nworker 6\ndone 5\ndone 6\n")
+
+    def test_started_functions_declare_their_outcomes(self):
+        sched = ("class Sched {\n    ready = []\n    handle {\n"
+                 "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                 "        Pause(), k => { ready.append(k) }\n"
+                 "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                 "    }\n}\n"
+                 "int err risky(int x) {\n    if x > 5 { return err(\"too big\") }\n    return x\n}\n")
+        run = "apply (s = Sched()) {\n    spawn job(1)\n    perform Run()\n}\n"
+        self.reject(sched + "int job(int x) {\n    perform Pause()\n    return risky(x)\n}\n" + run,
+                    "'job' can propagate an undeclared outcome, add 'err'")
+        self.reject(sched + "int helper(int x) {\n    perform Pause()\n    return risky(x)\n}\n"
+                    "job(int x) {\n    v = helper(x)\n    print(\"got\", v)\n}\n" + run,
+                    "'helper' can propagate an undeclared outcome, add 'err'")
+        self.output(sched + "int err helper(int x) {\n    perform Pause()\n    return risky(x)\n}\n"
+                    "int job(int x) {\n    v = perform Pause()\n    if v > x { return v }\n    return x\n}\n"
+                    "other(int x) {\n    v = helper(x)\n    print(\"got\", v)\n}\n"
+                    "apply (s = Sched()) {\n    spawn job(1)\n    spawn other(2)\n    perform Run()\n}\n",
+                    "got 2\n")
+
+    def test_tasks_spawned_after_the_scheduler_ran(self):
+        self.output("class Scheduler {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Pause(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "class Console { handle { Log(int n), k => { print(\"console\", n); k() } } }\n"
+                    "class Audit { handle { Log(int n), k => { print(\"audit\", n); k() } } }\n"
+                    "step(int id) {\n    perform Log(id)\n    perform Pause()\n    perform Log(id * 10)\n}\n"
+                    "apply (s = Scheduler()) {\n    apply (c = Console()) {\n        spawn step(1)\n        perform Run()\n"
+                    "        apply (a = Audit()) { spawn step(2) }\n        spawn step(3)\n        perform Run()\n    }\n}\n",
+                    "console 1\nconsole 10\naudit 2\nconsole 3\naudit 20\nconsole 30\n")
+        self.output("class Scheduler {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Pause(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "class Console { handle { Log(int n), k => { print(\"console\", n); k() } } }\n"
+                    "leaf(int n) {\n    perform Pause()\n    perform Log(n)\n}\n"
+                    "middle(int n) {\n    spawn leaf(n + 1)\n}\n"
+                    "top(int n) {\n    spawn middle(n + 1)\n}\n"
+                    "apply (s = Scheduler()) {\n    apply (c = Console()) {\n        spawn middle(1)\n        perform Run()\n"
+                    "        spawn top(10)\n        perform Run()\n    }\n}\n",
+                    "console 2\nconsole 12\n")
+
+    def test_yield_without_a_value_is_an_operation(self):
+        self.output('class Tick { handle { Yield(), k => { print("tick"); k() } } }\n'
+                    "work(int n) {\n    perform Yield()\n    return n + 1\n}\n"
+                    "apply (t = Tick()) { print(work(1)) }\n", "tick\n2\n")
+        self.output("class Sched {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Yield(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "int panic helper(int n) {\n    perform Yield()\n    return n * 2\n}\n"
+                    "job(int n) {\n    print(\"start\", n)\n    v = helper(n)\n    print(\"got\", v)\n}\n"
+                    "apply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n",
+                    "start 1\nstart 2\ngot 2\ngot 4\n")
+
+    def test_uncalled_functions_that_perform(self):
+        self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
+                    "unused(int n) { perform Note(n) }\nalso_unused() { unused(2) }\n"
+                    "apply (l = Log()) { perform Note(1) }\n")
+        result = self.command("run")
+        self.assertEqual(result.stdout, b"1\n")
+        self.assertIn(b"unused function 'unused'", result.stderr)
+        self.reject("used(int n) { perform Note(n) }\nused(1)\n", "no enclosing handler accepts 'Note'")
 
     def test_methods_that_pause(self):
         self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')

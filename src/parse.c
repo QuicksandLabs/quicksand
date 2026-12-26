@@ -1085,7 +1085,7 @@ static Node *primary(Parser *p) {
         Node *n = node(PERFORM, p->at);
         n->name = name(p, false);
         n->b = arguments(p, false);
-        if (p->function && is(n->name, "Yield")) p->function->yields = true;
+        if (p->function && is(n->name, "Yield") && n->b) p->function->yields = true;
         return n;
     }
     if (take(p, "spawn") || take(p, "await")) {

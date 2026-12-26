@@ -31,5 +31,8 @@ apply (s = Scheduler()) {
         apply (a = Audit()) { spawn step(2) }
         spawn step(3)
         perform Run()
+        apply (a = Audit()) { spawn step(4) }
+        spawn step(5)
+        perform Run()
     }
 }

@@ -251,7 +251,7 @@ struct Function {
     OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined, keeps, pauses;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined, keeps, pauses, performs;
     Function *resumable, *step, *helper_next, *helper_of;
     Token *continuation;
     struct Record *handler_owner;
@@ -424,6 +424,12 @@ struct OutcomeUse {
     OutcomeUse *next;
 };
 
+typedef struct PausedRegion {
+    Function *function;
+    unsigned entry_handled, escaping;
+    uint8_t parent;
+} PausedRegion;
+
 struct Instruction {
     Opcode op;
     uint16_t pins;
@@ -470,6 +476,7 @@ struct Instruction {
     uint8_t nested_extension_plan; // compile-time short-lived child-cell loan
     uint16_t parallel_owner_slot; // source owner of a proved single-chunk writable borrow
     uint16_t outcome_variant; // physical alternative within the same nominal outcome (zero for uniform layout)
+    uint8_t paused_region;
     uint64_t outcome_local_loans; // compile-time borrowed fields of a locally caught FAIL
     bool native_static_reason; /* closed immortal diagnostic header */
     bool native_text_last_use; /* nonadjacent native ownership move after sole-use proof */
@@ -904,6 +911,8 @@ struct Instance {
     struct RangeAnalysis *ranges;
     Token *allocation, *allocator_mode;
     Instruction *first, *last;
+    struct PausedRegion *paused_regions;
+    unsigned paused_region_count;
     LayoutDischarge *layout_discharges;
     size_t address, wrapper, stack_bound, fold_work;
     Instance *next;
@@ -1188,6 +1197,7 @@ typedef struct {
     unsigned started_count, keeping_count, continuation_args, start_context_count, resume_count, kept_count;
     struct Node **kept_nodes;
     struct Context *start_contexts[16];
+    struct Instance *dispatch;
 } Program;
 
 static inline bool thread_edge(Instruction *op) {

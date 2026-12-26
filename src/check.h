@@ -215,6 +215,7 @@ struct Check {
     struct Resumable *resumable;
     struct Check *paused_caller;
     Function *paused_function;
+    uint8_t paused_region;
     Label *paused_end, *inline_end;
     Ref *paused_result;
     struct InlinedCall *inlined;
@@ -583,6 +584,10 @@ bool resumable_abort(Check *s, Token *site, struct Binding *b, Token *operation)
 bool inline_return(Check *s, Node *n);
 void propagate_yields(Program *program);
 void prepare_continuations(Program *p);
+void mark_performs(Program *p);
+Function *named_task(Module *m, Node *target);
+Instance *deferred_instance(Program *program, Function *f, const Type *args);
+bool continuation_dispatch_call(Check *s, Node *n);
 bool builtin_start(Module *m, Token *name);
 bool continuation_type(Program *p, Type type);
 int continuation_field(Check *s, Token *name);
