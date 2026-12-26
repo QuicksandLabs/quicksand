@@ -1440,7 +1440,10 @@ bool resumable_return(Check *s, Node *n) {
 
 static unsigned frame_limit(Check *s, Function *f) {
     unsigned count = (unsigned)frame_record(f)->count;
-    return f->started ? count - 3 - s->program->continuation_args : count;
+    if (!f->started) return count;
+    unsigned cells = (unsigned)s->program->continuation->count, reserved = 3 + s->program->continuation_args;
+    if (cells < count) count = cells;
+    return count > reserved ? count - reserved : 0;
 }
 
 static int frame_field(Check *s, Token *site, int slot) {
@@ -1879,7 +1882,9 @@ void prepare_continuations(Program *p) {
         if (need > body) body = need;
     }
     unsigned cells = body + p->continuation_args + 3;
-    if (cells > FRAME_FIELDS) unsupported(site, "a continuation that needs more than 64 cells for its locals and operation arguments");
+    if (p->continuation_args + 3 + FRAME_PARAMS + 2 > FRAME_FIELDS)
+        unsupported(site, "operation arguments that need more than 57 words when their arm keeps the continuation");
+    if (cells > FRAME_FIELDS) cells = FRAME_FIELDS;
     Record *cont = p->continuation = new_record(NULL, named_token(site, "continuation"));
     cont->fields = allocate(cells * sizeof(Field));
     for (unsigned j = 0; j < cells; ++j)
