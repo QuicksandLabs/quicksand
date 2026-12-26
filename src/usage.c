@@ -31,6 +31,14 @@ void use_import(Check *s, Import *item) {
     i->import_uses[item->index / 8] |= 1u << (item->index % 8);
 }
 
+static Token *method_token(Token *name) {
+    Token *t = allocate(sizeof(Token));
+    *t = *name;
+    t->text = strchr(name->text, '.') + 1;
+    t->length = (uint32_t)strlen(t->text);
+    return t;
+}
+
 static int order(const void *x, const void *y) {
     const Diagnostic *a = x, *b = y;
     int path = strcmp(a->site->source->path, b->site->source->path);
@@ -118,7 +126,8 @@ void report_usage(Program *p) {
                 for (size_t k = 0; k < bytes; ++k) imports[k] |= i->import_uses[k];
             }
             if (!f->test && !trial_generator(f) && !f->implicit && !used && !f->driven)
-                add(&list, f->name, f->receiver ? UNUSED_METHOD : UNUSED_FUNCTION);
+                add(&list, f->helper_of ? method_token(f->name) : f->name,
+                    f->receiver || f->helper_of ? UNUSED_METHOD : UNUSED_FUNCTION);
             if (f->specializations && explicit_result(f) && (f->outcomes & ~outcomes))
                 add(&list, f->name, EXCESS_OUTCOME);
         }

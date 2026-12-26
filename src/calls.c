@@ -143,6 +143,9 @@ static Ref owned_capture(Check *s, Node *n, Token *field) {
 }
 
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread) {
+    if (f->receiver && f->receiver->helpers && instance_method(f))
+        error(n->token, "a method of the handler '%s' is called only from its arms and its other methods",
+              f->receiver->name->text);
     Record *value = s->callee_value;
     Ref callee = s->callee_ref;
     Function *bound = s->callee_bound;

@@ -171,7 +171,7 @@ struct Record {
     Token *name;
     Module *module;
     HandlerArm *arms;
-    struct Function *generator;
+    struct Function *generator, *helpers;
     struct AtomicCell **handler_state;
     struct Quantity *quantity;
     struct RecordApplication *application;
@@ -250,7 +250,7 @@ struct Function {
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined;
-    Function *resumable, *step;
+    Function *resumable, *step, *helper_next, *helper_of;
     struct Record *frame, *frame_value;
     Type yield_type;
     short item_at, item_cells;
