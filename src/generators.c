@@ -1172,9 +1172,22 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
         }
         if (n->kind == CALL || n->kind == METHOD) {
             Function *helper = called_generator(f->module, f, n);
+            if (!helper && n->kind == METHOD && depth < 16) {
+                unsigned most = 0;
+                for (Record *r = f->module->records; r; r = r->next) {
+                    Function *method = declared_method(r, n->name);
+                    if (!method || method == f || !(method->yields || method->pauses) || !method->body) continue;
+                    unsigned size = (unsigned)(param_cell(method, method->count) - FRAME_PARAMS) + (unsigned)method->count +
+                                    frame_need(method, method->body, depth + 1) + method->kept_cells +
+                                    (method->pauses ? 2 * PAUSED_RESULT_CELLS : 0) + (method->yields ? FRAME_PARAMS + 2 : 0);
+                    if (size > most) most = size;
+                }
+                need += most;
+            }
             if (helper && (helper->yields || helper->pauses) && helper != f && depth < 16)
                 need += (unsigned)(param_cell(helper, helper->count) - FRAME_PARAMS) + (unsigned)helper->count +
-                        frame_need(helper, helper->body, depth + 1) + helper->kept_cells + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0);
+                        frame_need(helper, helper->body, depth + 1) + helper->kept_cells + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0) +
+                        (helper->yields ? FRAME_PARAMS + 2 : 0);
             else if (helper && helper == f && f->pauses && f->recursion && depth < 16)
                 need += f->depth_limit * ((unsigned)(param_cell(f, f->count) - FRAME_PARAMS) + (unsigned)f->count +
                                           frame_need(f, f->body, 16) + 2 * PAUSED_RESULT_CELLS);
@@ -1345,7 +1358,7 @@ static void paused_body(Node *n, unsigned depth) {
         case GOTO: case GOTO_LABEL: case BECOME: case ATOMIC_DECL: case HOIST:
             unsupported(n->token, "this statement inside a stored generator");
         case EACH:
-            if ((n->b->kind != RANGE && n->b->kind != IDENT && n->b->kind != CALL) || n->a)
+            if ((n->b->kind != RANGE && n->b->kind != IDENT && n->b->kind != CALL && n->b->kind != METHOD) || n->a)
                 unsupported(n->token, "a loop other than a counted range, a named list or a generator call inside a stored generator");
             break;
         case WHILE: case FOR: break;
