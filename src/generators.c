@@ -2150,18 +2150,30 @@ static bool assigns_name(Node *n, const char *name, unsigned depth) {
     return false;
 }
 
-static bool capture_free(Function *lambda) {
+static unsigned capture_candidates(Function *lambda) {
     Function *owner = lambda->owner;
+    unsigned count = 0;
     for (Token *t = lambda->start; t < lambda->end; ++t) {
         if (t->kind != NAME || (t > lambda->start && is(t - 1, "."))) continue;
         bool own = false;
         for (int j = 0; j < lambda->count && !own; ++j) own = is(t, lambda->params[j].name->text);
         if (own || !owner) continue;
-        for (int j = 0; j < owner->count; ++j)
-            if (is(t, owner->params[j].name->text)) return false;
-        if (assigns_name(owner->body, t->text, 0)) return false;
+        bool seen = false;
+        for (Token *u = lambda->start; u < t && !seen; ++u) seen = u->kind == NAME && is(u, t->text);
+        if (seen) continue;
+        bool outer = false;
+        for (int j = 0; j < owner->count && !outer; ++j) outer = is(t, owner->params[j].name->text);
+        if (outer || assigns_name(owner->body, t->text, 0)) ++count;
     }
-    return true;
+    return count;
+}
+
+static void start_lambda(Program *p, Function *f, Token *site) {
+    if (f->started || f->moves_captures) return;
+    if (p->started_count == 64) unsupported(site, "more than 64 functions started as continuations");
+    p->started[p->started_count++] = f;
+    f->started = p->started_count;
+    f->capture_reserve = capture_candidates(f);
 }
 
 static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
@@ -2174,8 +2186,11 @@ static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
                 if (arg->name || k >= callee->count || !(callee->task_params >> k & 1) || !arg->a ||
                     (arg->a->kind != IDENT && arg->a->kind != FIELD && arg->a->kind != LAMBDA))
                     continue;
-                Function *f = arg->a->kind == LAMBDA ? lambda_function(m, arg->a->token) : named_task(m, arg->a);
-                if (arg->a->kind == LAMBDA && (f->moves_captures || !capture_free(f))) continue;
+                if (arg->a->kind == LAMBDA) {
+                    start_lambda(p, lambda_function(m, arg->a->token), arg->token);
+                    continue;
+                }
+                Function *f = named_task(m, arg->a);
                 if (f && !f->started && !f->receiver && !f->member && !f->test) {
                     if (p->started_count == 64) unsupported(arg->token, "more than 64 functions started as continuations");
                     p->started[p->started_count++] = f;
@@ -2194,12 +2209,7 @@ static void start_assigned(Program *p, Module *m, Node *body, Node *n, unsigned 
     for (; n && depth < MAX_DEPTH; n = n->next) {
         if (n->kind == ASSIGN && n->a && n->a->kind == IDENT && n->b && n->b->kind == LAMBDA &&
             starts_parameter(m, body, n->a->token, 0)) {
-            Function *f = lambda_function(m, n->b->token);
-            if (!f->started && !f->moves_captures && capture_free(f)) {
-                if (p->started_count == 64) unsupported(n->token, "more than 64 functions started as continuations");
-                p->started[p->started_count++] = f;
-                f->started = p->started_count;
-            }
+            start_lambda(p, lambda_function(m, n->b->token), n->token);
         }
         if (n->kind == ASSIGN && n->a && n->a->kind == IDENT && n->b && (n->b->kind == IDENT || n->b->kind == FIELD) &&
             starts_parameter(m, body, n->a->token, 0)) {
@@ -2291,7 +2301,9 @@ void prepare_continuations(Program *p) {
             } else if (!param->type || !frame_param(f, i))
                 unsupported(param->name, "a started function's parameter other than a number, bool or record of them");
         }
-        unsigned need = (unsigned)param_cell(f, f->count) + untyped + frame_need(f, f->body, 0) + f->kept_cells + 2;
+        if (f->capture_reserve) f->inferred_params = true;
+        unsigned need = (unsigned)param_cell(f, f->count) + untyped + 6 * f->capture_reserve + frame_need(f, f->body, 0) +
+                        f->kept_cells + 2;
         if (need > body) body = need;
     }
     if (p->keeping_count && p->continuation_args < RESUME_CELLS) p->continuation_args = RESUME_CELLS;
@@ -2580,8 +2592,8 @@ Ref continuation_start(Check *s, Node *n) {
     if (held) held->used = true;
     Function *f = held ? NULL : named_task(s->module, n->b->a);
     Record *held_type = held ? record(held->ref.type) : NULL;
-    if (held_type && held_type->callable && !held_type->count) f = held_type->callable;
-    if (!f || !f->started) error(n->b->token, "start expects a named function or a lambda without captures, or a parameter or local that holds one");
+    if (held_type && held_type->callable && held_type->count == held_type->callable->captures) f = held_type->callable;
+    if (!f || !f->started) error(n->b->token, "start expects a named function or a lambda, or a parameter or local that holds one");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
     uint64_t code = f->started;
@@ -2601,13 +2613,28 @@ Ref continuation_start(Check *s, Node *n) {
         p->pending_sites[p->pending_count++] = site;
     }
     emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
-    int count = 0;
-    for (Node *arg = n->b->next; arg; arg = arg->next) {
-        if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to start");
+    int count = 0, explicit = f->count - f->captures;
+    for (int j = 0; j < f->captures; ++j)
+        if (f->params[explicit + j].reference)
+            unsupported(site, format("starting a lambda that changes '%s', which it captures", f->params[explicit + j].name->text));
+    Node *arg = n->b->next;
+    for (; arg || (count >= explicit && count < f->count); arg = arg ? arg->next : NULL) {
+        bool captured = count >= explicit;
+        if (arg && captured) error(arg->token, "'%s' takes %d argument%s", f->name->text, explicit, explicit == 1 ? "" : "s");
+        if (arg && (arg->name || arg->a->kind == SPREAD)) unsupported(arg->token, "named or spread arguments to start");
         if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
         Param *param = &f->params[count];
+        Token *where = arg ? arg->token : site;
         Ref v;
-        if (!param->type) {
+        if (captured) {
+            Ref given = field_ref(held->ref, held_type->fields[count - explicit]);
+            Type type = unqualified(given.type) == BOOL || integer(given.type) || floating(given.type) ? unqualified(given.type) : given.type;
+            if (!saved_cells(type)) unsupported(param->name, "starting a lambda that captures a value other than a number, bool or record of them");
+            if (param->type && param->type != type) error(param->name, "a lambda started with captures of different types");
+            if (!param->type && f->step) error(param->name, "the type of '%s' is needed before its first start; declare it", param->name->text);
+            param->type = type;
+            v = convert(s, where, given, type, false);
+        } else if (!param->type) {
             if (f->step) error(param->name, "the type of '%s' is needed before its first start; declare it", param->name->text);
             Ref given = value(s, arg->a, UNKNOWN);
             Type type = unqualified(given.type) == BOOL || integer(given.type) || floating(given.type) ? unqualified(given.type) : given.type;
@@ -2615,8 +2642,10 @@ Ref continuation_start(Check *s, Node *n) {
                 unsupported(arg->token, "starting a function with an argument other than a number, bool, record of them or function without captures");
             param->type = type;
             v = convert(s, arg->token, given, type, false);
-        } else v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
-        store_cells(s, arg->token, result, cont, param_cell(f, count), v, param->type);
+        } else v = convert(s, where, value(s, arg->a, param->type), param->type, false);
+        if (param_cell(f, count) + saved_cells(param->type) > cont->count)
+            unsupported(where, "starting a function whose arguments do not fit in its continuation");
+        store_cells(s, where, result, cont, param_cell(f, count), v, param->type);
         ++count;
     }
     if (count != f->count) error(n->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
