@@ -1284,7 +1284,7 @@ static bool saved_type(Type type) {
 static int saved_cells(Type type) {
     if (saved_type(type)) return 1;
     Record *r = pointer_type(type) ? NULL : record(type);
-    if (!r || r->tag_type || r->callable || r->view_of || r->generator || linear(type) || !r->flat) return 0;
+    if (!r || r->tag_type || r->callable || r->view_of || linear(type) || !r->flat) return 0;
     int count = value_slots(type);
     for (int k = 0; k < r->slots; ++k)
         if (!saved_type(r->flat[k])) return 0;
@@ -1849,7 +1849,7 @@ void drive_paused(Check *s, Variable *variable, YieldLoop *y) {
         y->typed = true;
     }
     Loop loop = {.step = label(), .end = y->exit, .node = y->loop, .outer = s->loop,
-                 .scope = s->vars, .entry_clock = s->write_clock};
+                 .scope = s->vars, .entry_clock = s->write_clock, .driven = true};
     s->loop = &loop;
     y->each(s, y, item);
     leave(s, loop.scope);
@@ -1878,7 +1878,7 @@ static void paused_loop(Check *s, Node *n, Variable *variable) {
         (s->switching && s->switching->b == n))
         unsupported(site, "loop directives or bounds on a loop over a stored generator");
     Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop,
-                 .scope = s->vars, .entry_clock = s->write_clock};
+                 .scope = s->vars, .entry_clock = s->write_clock, .driven = true};
     Label *start = label();
     s->loop = &loop;
     loop_header(s, &loop, start);

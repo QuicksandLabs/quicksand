@@ -670,6 +670,12 @@ apply (s = Stop()) {
                     "let g = outer(3)\nprint(g.next() ?? -1)\nfor y in g { print(y) }\nprint(sum(outer(4)))\n",
                     "11\n22\n33\n-3\n106\n")
 
+    def test_stored_generators_kept_across_yields(self):
+        self.output("count(int n) {\n    for i in 1..n { perform Yield(i) }\n}\n"
+                    "pairs(int n) {\n    let a = count(n)\n    let b = count(n)\n    _ = b.next()\n"
+                    "    for x in a {\n        perform Yield(x * 10 + (b.next() ?? 0))\n    }\n}\n"
+                    "let p = pairs(3)\nfor v in p { print(v) }\nprint(sum(pairs(4)))\n", "12\n23\n30\n109\n")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"

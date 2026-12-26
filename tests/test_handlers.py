@@ -934,6 +934,18 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source(program(helper.replace("n > 0", "n > 1"), job, 1, 2))
         self.assertIn(b"PreconditionFailed", self.command("run", status=1).stderr)
 
+    def test_tasks_keep_stored_generators_across_pauses(self):
+        self.output("class Sched {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Pause(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "count(int n) {\n    for i in 1..n { perform Yield(i * 10) }\n}\n"
+                    "job(int id) {\n    let g = count(3)\n    for x in g {\n        print(id, x)\n        perform Pause()\n    }\n"
+                    "    print(id, \"rest\", g.next() ?? -1)\n}\n"
+                    "apply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n",
+                    "1 10\n2 10\n1 20\n2 20\n1 30\n2 30\n1 rest -1\n2 rest -1\n")
+
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
                     "unused(int n) { perform Note(n) }\nalso_unused() { unused(2) }\n"
