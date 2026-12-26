@@ -27,7 +27,7 @@ struct Binding {
     struct Guard *abort_guards;
     struct Variable *abort_vars;
     struct Context *inner;
-    struct Context *inners[8];
+    struct Context *inners[64];
     unsigned inner_count;
     Binding *next;
 };
