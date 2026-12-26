@@ -1624,6 +1624,8 @@ static Ref integer_parser(Check *s, Node *n, Type type) {
 
 Ref method(Check *s, Node *n, Type expected) {
     Token *t = n->name;
+    Function *pausing = s->program->continuation ? pausing_method(s, n) : NULL;
+    if (pausing) return pausing_value(s, n, pausing);
     if (!s->yielding && !s->resumable && !is(t, "next") && !operation_handled(s, hidden_token(t, "Yield"))) {
         Function *paused = yielding_function(s, n);
         if (paused) return generator_value(s, n, paused);

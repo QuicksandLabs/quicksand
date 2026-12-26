@@ -69,6 +69,7 @@ Function *keeping_arm(Check *s, Token *operation);
 Binding *continuation_binding(Check *s, Record *handler);
 bool binding_active(Check *s, Binding *b);
 Context *continuation_context(Check *s, Token *site);
+bool step_fits(Check *s, Function *f, Context *context);
 void prepare_contexts(Program *p);
 void check_mocks(Program *p, Instance *test);
 Instance *mock_contract(Program *p, Function *f, Type *args, int depth, Context *context, unsigned profile);

@@ -771,6 +771,19 @@ apply (q = Queue(1, 10)) { print(work()) }
                     .replace("print(n * 2 + perform Wait() * 10)", "d = n * 2\n    print(d + perform Wait() * 10)"))
         self.assertEqual(self.command("run").stdout, b"8\n17\n40\n")
 
+    def test_continuation_resumed_without_its_handler(self):
+        source = 'class Scheduler {\n    ready = []\n    handle {\n        Spawn(task), k => {\n            ready.append(task)\n            k()\n        }\n        Yield(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\nclass Pull {\n    source = none\n    handle { Emit(int x), k => { source = k } }\n}\nsquares(int n) {\n    for i in 1..n { perform Emit(i * i) }\n}\njob() {\n    print(1)\n    perform Yield()\n    print(2)\n}\napply (s = Scheduler()) {\n    perform Spawn(start(job))\n    apply (p = Pull()) { perform Spawn(start(squares, 3)) }\n    perform Run()\n}\n'
+        self.source(source)
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"1\n")
+        self.assertIn(b"InvariantFailed", result.stderr)
+        self.reject(source.replace("    perform Spawn(start(job))\n", "").replace("apply (p = Pull()) { perform Spawn(start(squares, 3)) }",
+                                   "perform Spawn(start(squares, 3))"), "outside the apply block of its handler")
+
+    def test_methods_that_pause(self):
+        self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"30\n40\n-3\n-4\n")
+
     def test_lists_of_kept_continuations(self):
         queue = """class Q {
     ready = []

@@ -912,6 +912,14 @@ void propagate_yields(Program *program) {
     }
 }
 
+Function *pausing_method(Check *s, Node *call) {
+    if (call->kind != METHOD || !s->resumable || !s->instance->function->resumable->started) return NULL;
+    Record *r = record(stored_type(s, call->a));
+    if (r && r->view_of) r = r->view_of;
+    Function *f = r && !generic_record(r) ? find_method(r, call->name) : NULL;
+    return f && f->pauses && instance_method(f) && !f->member && !updates_receiver(f) ? f : NULL;
+}
+
 bool pausable_call(Check *s, Node *call) {
     if (call->kind != CALL && call->kind != METHOD) return false;
     if (!s->yielding && !s->resumable) {
@@ -923,6 +931,7 @@ bool pausable_call(Check *s, Node *call) {
     if (!f && s->resumable && s->instance->function->resumable->started) {
         Function *helper = called_generator(s->module, s->instance->function->resumable, call);
         if (helper && helper->pauses && call->kind == CALL && !lookup(s, call->a->token, false)) f = helper;
+        if (!f) f = pausing_method(s, call);
     }
     if (!f) return false;
     if (s->yielding) {
@@ -1912,10 +1921,17 @@ static bool pause_node(Program *p, Function *at, Node *n) {
     return f && f->pauses;
 }
 
+static bool pausing_method_name(Program *p, Token *name) {
+    for (Module *m = p->modules; m; m = m->next)
+        for (Function *f = m->functions; f; f = f->next)
+            if (f->pauses && f->receiver && is(f->name, name->text)) return true;
+    return false;
+}
+
 static bool subtree_pauses(Program *p, Function *at, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
         if (n->kind == LAMBDA) continue;
-        if (pause_node(p, at, n)) return true;
+        if (pause_node(p, at, n) || (n->kind == METHOD && pausing_method_name(p, n->name))) return true;
         if (subtree_pauses(p, at, n->a, depth + 1) || subtree_pauses(p, at, n->b, depth + 1) ||
             subtree_pauses(p, at, n->c, depth + 1) || subtree_pauses(p, at, n->d, depth + 1))
             return true;
@@ -2138,15 +2154,26 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     emit(s, site, COPY, given.slot, convert(s, site, resumed, I64, false).slot, 0, I64);
     Label *stepped = label(), *done = label();
     Context *inner = continuation_context(s, site);
+    bool fits = false;
+    for (unsigned j = 0; j < p->started_count; ++j) fits |= step_fits(s, p->started[j], inner);
+    if (p->started_count && !fits) error(site, "resuming a continuation outside the apply block of its handler");
     Ref returned = reference(slots(s, site, 1), I64);
     emit(s, site, CONSTANT, returned.slot, 0, 0, 0);
     Ref none = constant(s, site, I64, 0);
     emit(s, site, IF_COMPARE, 0, step.slot, none.slot, I64 | (EQ << 8))->target = done;
     for (unsigned j = 0; j < p->started_count; ++j) {
-        Function *f = p->started[j], *stepper = generator_step(f);
+        Function *f = p->started[j];
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
         emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+        if (!step_fits(s, f, inner)) {
+            Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+            fail->reasons = 1u << P_INVARIANT;
+            fallible(s, fail, PANIC);
+            bind_label(s, other);
+            continue;
+        }
+        Function *stepper = generator_step(f);
         Node target = {.kind = IDENT, .token = hidden};
         Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
         Ref args[1] = {value(s, &address, UNKNOWN)};
