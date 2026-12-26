@@ -2144,6 +2144,24 @@ static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
     }
 }
 
+static void start_assigned(Program *p, Module *m, Node *body, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == ASSIGN && n->a && n->a->kind == IDENT && n->b && (n->b->kind == IDENT || n->b->kind == FIELD) &&
+            starts_parameter(m, body, n->a->token, 0)) {
+            Function *f = named_task(m, n->b);
+            if (f && !f->started && !f->receiver && !f->member && !f->test) {
+                if (p->started_count == 64) unsupported(n->token, "more than 64 functions started as continuations");
+                p->started[p->started_count++] = f;
+                f->started = p->started_count;
+            }
+        }
+        start_assigned(p, m, body, n->a, depth + 1);
+        start_assigned(p, m, body, n->b, depth + 1);
+        start_assigned(p, m, body, n->c, depth + 1);
+        start_assigned(p, m, body, n->d, depth + 1);
+    }
+}
+
 static void collect_passed(Program *p) {
     bool changed = true;
     while (changed) {
@@ -2160,7 +2178,10 @@ static void collect_passed(Program *p) {
                 }
     }
     for (Module *m = p->modules; m; m = m->next)
-        for (Function *f = m->functions; f; f = f->next) start_passed(p, m, f->body, 0);
+        for (Function *f = m->functions; f; f = f->next) {
+            start_passed(p, m, f->body, 0);
+            start_assigned(p, m, f->body, f->body, 0);
+        }
 }
 
 void prepare_continuations(Program *p) {
@@ -2504,7 +2525,7 @@ Ref continuation_start(Check *s, Node *n) {
     Function *f = held ? NULL : named_task(s->module, n->b->a);
     Record *held_type = held ? record(held->ref.type) : NULL;
     if (held_type && held_type->callable && !held_type->count) f = held_type->callable;
-    if (!f || !f->started) error(n->b->token, "start expects a named function or a parameter that holds one");
+    if (!f || !f->started) error(n->b->token, "start expects a named function, or a parameter or local that holds one");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
     uint64_t code = f->started;

@@ -1013,8 +1013,11 @@ apply (s = Sched()) {
                     "other 5\nother 6\njob 9\njob 1\nother done 5\nother done 6\n")
         self.output(sched + jobs + "launch(job, int x) {\n    spawn job(x)\n}\n"
                     "apply (s = Sched()) {\n    launch(other, 3)\n    perform Run()\n}\n", "other 3\nother done 3\n")
-        self.reject(sched + jobs + "apply (s = Sched()) {\n    g = job\n    spawn g(1)\n    perform Run()\n}\n",
-                    "start expects a named function or a parameter that holds one")
+        self.output(sched + jobs + "run(int x) {\n    h = other\n    spawn h(x)\n}\n"
+                    "apply (s = Sched()) {\n    g = job\n    spawn g(1)\n    run(2)\n    perform Run()\n}\n",
+                    "other 2\njob 1\nother done 2\n")
+        self.reject(sched + jobs + "apply (s = Sched()) {\n    g = (int x) { print(x) }\n    spawn g(1)\n    perform Run()\n}\n",
+                    "start expects a named function, or a parameter or local that holds one")
 
     def test_tasks_with_declared_record_parameters(self):
         self.output("dataclass Pt {\n    int a\n    int b\n}\n"
