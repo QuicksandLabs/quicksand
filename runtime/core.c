@@ -273,6 +273,15 @@ int rt_reserve(State *s, size_t size, Frame *frame, const Limits *limits) {
     if (size > ceiling - s->stack) return failure(s, P_STACK);
 #ifdef QS_THREADS
     if (limits->heap != UINT32_MAX && !s->region) drain_heap(s);
+    if (s->share && !s->region) {
+        push_frame(s, size, frame, limits, ceiling, remaining);
+        if (limits->heap != UINT32_MAX && !share_child(s, limits->heap)) {
+            s->frame = frame->parent;
+            s->stack -= size;
+            return failure(s, E_MEMORY);
+        }
+        return OK;
+    }
 #endif
     push_frame(s, size, frame, limits, ceiling, remaining);
     size_t available = available_heap(s);
@@ -346,7 +355,16 @@ void rt_unwind(State *s, Duty *checkpoint) {
 }
 
 static inline __attribute__((always_inline)) int leave_frame(State *s) {
+#ifdef QS_THREADS
+    if (__builtin_expect(s->share != NULL, 0)) {
+        if (s->share->frame == s->frame) share_leave(s);
+        if (s->share) goto kept;
+    }
+#endif
     *heap_limit(s) = s->frame->previous_heap;
+#ifdef QS_THREADS
+kept:
+#endif
     s->stack = s->frame->entry_stack;
     s->frame = s->frame->parent;
     return (int)s->tag;

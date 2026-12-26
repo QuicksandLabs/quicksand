@@ -1885,6 +1885,108 @@ work() heap(4096) {
 apply (sched = Scheduler(threads = 4)) { print(work()) }
 """, "OutOfMemory", "err")
 
+    def test_limited_tasks_run_on_other_workers(self):
+        self.source("""
+atomic int flag
+ping() {
+    flag.store(1)
+    while flag.load() != 2 { }
+    return 1
+}
+pong() {
+    while flag.load() != 1 { }
+    flag.store(2)
+    return 2
+}
+work() LIMITS {
+    a = spawn ping()
+    b = spawn pong()
+    return await a + await b
+}
+apply (sched = Scheduler(threads = 4)) { print(work()) }
+""")
+        program = self.path.read_text()
+        for limits in ("stack(64KiB)", "recursion(8)", "heap(1MiB)", "stack(64KiB) recursion(8) heap(1MiB)"):
+            self.source(program.replace("LIMITS", limits))
+            self.command("build")
+            result = subprocess.run(["./main"], cwd=self.work, capture_output=True, timeout=20)
+            self.assertEqual((result.returncode, result.stdout), (0, b"3\n"), result.stderr)
+
+    def test_limited_tasks_share_one_heap_budget(self):
+        program = """
+make(int n) {
+    xs = [0]
+    for i in 0..n { xs.append(i) }
+    return xs
+}
+work(int n) heap(1MiB) {
+    a = spawn make(n)
+    b = spawn make(n)
+    x = await a
+    y = await b
+    return x.len() + y.len()
+}
+apply (sched = Scheduler(threads = 4)) {
+    n = read_int(stdin) ?? 1
+    print(work(n))
+    print(work(n))
+}
+"""
+        self.source(program)
+        self.command("build")
+        for n, status, output in ((100000, 0, b"200004\n200004\n"), (200000, 1, b"")):
+            result = subprocess.run(["./main"], cwd=self.work, input=f"{n}\n".encode(), capture_output=True, timeout=20)
+            self.assertEqual((result.returncode, result.stdout), (status, output), result.stderr)
+            if status:
+                self.assertIn(b"OutOfMemory", result.stderr)
+
+    def test_nested_heap_limits_inside_limited_tasks(self):
+        self.output("""
+make(int n) {
+    xs = [0]
+    for i in 0..n { xs.append(i) }
+    return xs
+}
+int err(OutOfMemory) small(int n) heap(64KiB) {
+    return make(n).len()
+}
+inner(int n) {
+    match small(n) {
+        ok(v) => return v
+        err(_) => return -1
+    }
+}
+work(int n) heap(1MiB) {
+    a = spawn inner(n)
+    b = spawn inner(n * 100)
+    mine = make(n).len()
+    return [await a, await b, mine, inner(n * 100)]
+}
+apply (sched = Scheduler(threads = 4)) {
+    for i in 0..2 { print(work(1000)) }
+}
+""", "[1002, -1, 1002, -1]\n" * 3)
+
+    def test_threads_inside_a_heap_limit_shared_with_tasks(self):
+        self.output("""#import <thread>
+make(int n) {
+    xs = [0]
+    for i in 0..n { xs.append(i) }
+    return xs
+}
+size(int n) { return make(n).len() }
+work(int n) heap(1MiB) {
+    a = spawn make(n)
+    t = thread.start(make, n)
+    x = await a
+    y = thread.join(t)
+    return [x.len(), y.len(), size(n)]
+}
+apply (sched = Scheduler(threads = 4)) {
+    for i in 0..2 { print(work(1000)) }
+}
+""", "[1002, 1002, 1002]\n" * 3)
+
     def test_unhandled_child_failure_after_helper_failure(self):
         self.reject("""
 bad() { panic("child" + " failure") }

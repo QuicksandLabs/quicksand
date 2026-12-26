@@ -162,7 +162,9 @@ bool adopt_heap(State *dst, State *src) {
     if (src == dst || !src->root || src->root != heap_root(dst) || src->region) return false;
     drain_heap(src);
     drain_heap(dst);
-    if (src->heap && (dst->region || src->heap > available_heap(dst))) return false;
+    if (src->heap && (dst->region || src->heap > available_heap(dst)) &&
+        (dst->region || !dst->share || !share_refill(dst, src->heap)))
+        return false;
     transfer_pages(dst, src);
     while (src->direct) {
         Direct *block = src->direct;
@@ -176,6 +178,132 @@ bool adopt_heap(State *dst, State *src) {
     __atomic_fetch_add(&dst->mapped, src->mapped, __ATOMIC_RELAXED);
     src->heap = src->mapped = 0;
     return true;
+}
+
+
+enum { SHARE_CHUNK = 4096 };
+
+static bool share_take(LimitShare *share, size_t need) {
+    stream_lock(&share->lock);
+    bool ok = share->left >= need;
+    if (ok) share->left -= need;
+    else if (share->outer) {
+        size_t extra = need - share->left;
+        ok = share->drawn <= share->cap && extra <= share->cap - share->drawn && share_take(share->outer, extra);
+        if (ok) {
+            share->drawn += extra;
+            share->left = 0;
+        }
+    }
+    stream_unlock(&share->lock);
+    return ok;
+}
+
+static void share_give(LimitShare *share, size_t bytes) {
+    if (!bytes) return;
+    stream_lock(&share->lock);
+    share->left += bytes;
+    stream_unlock(&share->lock);
+}
+
+static LimitShare *share_new(State *s, Frame *frame) {
+    LimitShare *share = (LimitShare *)(void *)map_memory(PAGE_SIZE);
+    if (share) *share = (LimitShare){.owner = s, .frame = frame};
+    return share;
+}
+
+static size_t share_left(LimitShare *share) {
+    stream_lock(&share->lock);
+    size_t left = share->left;
+    if (share->outer && share->drawn < share->cap) {
+        size_t more = share_left(share->outer);
+        left += more < share->cap - share->drawn ? more : share->cap - share->drawn;
+    }
+    stream_unlock(&share->lock);
+    return left;
+}
+
+size_t shared_heap(State *s) {
+    size_t room = available_heap(s);
+    return s->share && !s->region ? room + share_left(s->share) : room;
+}
+
+LimitShare *share_open(State *s, Frame *frame) {
+    LimitShare *share = share_new(s, frame);
+    if (!share) return NULL;
+    share->left = available_heap(s);
+    if (s->limit > s->heap) s->limit = s->heap;
+    s->share = share;
+    return share;
+}
+
+bool share_child(State *s, size_t cap) {
+    LimitShare *share = share_new(s, s->frame);
+    if (!share) return false;
+    share_return(s);
+    share->cap = cap;
+    share->outer = s->share;
+    s->share = share;
+    return true;
+}
+
+bool share_refill(State *s, size_t size) {
+    size_t room = s->limit > s->heap ? s->limit - s->heap : 0, owed = s->heap > s->limit ? s->heap - s->limit : 0;
+    if (size > MAX_HEAP) return false;
+    size_t need = size - room + owed, chunk = (need + SHARE_CHUNK - 1) & ~(size_t)(SHARE_CHUNK - 1);
+    if (share_take(s->share, chunk)) need = chunk;
+    else if (!share_take(s->share, need)) return false;
+    s->limit += need;
+    return true;
+}
+
+void share_return(State *s) {
+    if (s->limit <= s->heap) return;
+    share_give(s->share, s->limit - s->heap);
+    s->limit = s->heap;
+}
+
+void share_excess(State *s) {
+    if (s->limit <= s->heap || s->limit - s->heap <= 2 * SHARE_CHUNK) return;
+    share_give(s->share, s->limit - s->heap - SHARE_CHUNK);
+    s->limit = s->heap + SHARE_CHUNK;
+}
+
+bool share_adopt(State *dst, State *src) {
+    drain_heap(src);
+    size_t held = src->heap;
+    dst->limit += held;
+    if (adopt_heap(dst, src)) return true;
+    dst->limit -= held;
+    return false;
+}
+
+void share_link(LimitShare *share, ShareLink *link, void (*finish)(State *, ShareLink *)) {
+    link->finish = finish;
+    link->prev = NULL;
+    link->next = share->tasks;
+    if (share->tasks) share->tasks->prev = link;
+    share->tasks = link;
+}
+
+void share_unlink(LimitShare *share, ShareLink *link) {
+    if (link->prev) link->prev->next = link->next;
+    else share->tasks = link->next;
+    if (link->next) link->next->prev = link->prev;
+    link->prev = link->next = NULL;
+    link->finish = NULL;
+}
+
+void share_leave(State *s) {
+    LimitShare *share = s->share;
+    while (share->tasks) share->tasks->finish(s, share->tasks);
+    share_return(s);
+    if (share->outer) {
+        share_give(share->outer, share->left);
+        s->frame->previous_heap = s->heap;
+    }
+    s->share = share->outer;
+    unmap_memory(share, PAGE_SIZE);
 }
 
 #endif

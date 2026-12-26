@@ -186,7 +186,13 @@ Allocation *acquire_unique(State *s, size_t bytes) {
 #ifdef QS_THREADS
     if (size > DIRECT_THRESHOLD || s->heap > s->limit || size > s->limit - s->heap) drain_heap(s);
 #endif
-    if (s->heap > s->limit || size > s->limit - s->heap || size > MAX_HEAP) return NULL;
+    if (s->heap > s->limit || size > s->limit - s->heap || size > MAX_HEAP) {
+#ifdef QS_THREADS
+        if (!s->share || !share_refill(s, size)) return NULL;
+#else
+        return NULL;
+#endif
+    }
     Allocation *p;
     if (size > DIRECT_THRESHOLD) {
         if (!reserve_mapping(s, size)) return NULL;
@@ -240,8 +246,13 @@ Allocation *grow_unique_direct(State *s, Allocation *p, size_t bytes) {
 #ifdef QS_THREADS
     if (s->heap > s->limit || extra > s->limit - s->heap) drain_heap(s);
 #endif
-    if (size > MAX_HEAP || s->heap > s->limit || extra > s->limit - s->heap || !reserve_mapping(s, extra))
-        return NULL;
+    if (size > MAX_HEAP) return NULL;
+#ifdef QS_THREADS
+    if ((s->heap > s->limit || extra > s->limit - s->heap) && (!s->share || !share_refill(s, extra))) return NULL;
+#else
+    if (s->heap > s->limit || extra > s->limit - s->heap) return NULL;
+#endif
+    if (!reserve_mapping(s, extra)) return NULL;
     uint32_t managed = p->extent & MANAGED_LIST;
     uintptr_t original = (uintptr_t)direct_header(p);
     long result = linux_call(25, (long)original, (long)old, (long)size, 1, 0, 0);
@@ -293,6 +304,9 @@ void reclaim_local(Allocation *p) {
         detach_direct(s, block);
 #endif
         s->heap -= bytes;
+#ifdef QS_THREADS
+        if (s->share) share_excess(s);
+#endif
         return_mapping(s, bytes);
         unmap_memory(block, bytes);
         return;
@@ -305,6 +319,9 @@ void reclaim_local(Allocation *p) {
     State *s = seg->state;
 #endif
     s->heap -= page->block;
+#ifdef QS_THREADS
+    if (s->share) share_excess(s);
+#endif
 #ifdef QS_NUMA
     PageCache *zone = page->cache;
 #if defined(QS_THREADS)

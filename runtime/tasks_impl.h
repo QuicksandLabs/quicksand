@@ -87,9 +87,25 @@ struct Task {
     Task *left, *right;
     TaskLane *queue;
     State *transfer;
+    struct TaskBounds *bounds;
+    LimitShare *share;
+    ShareLink link;
     unsigned phase, budgeted;
 #endif
 };
+
+#ifdef QS_THREADS
+enum { TASK_LIMITS = 8 };
+
+typedef struct TaskBounds {
+    size_t room;
+    unsigned count;
+    struct {
+        const Limits *limits;
+        uint32_t depth_left;
+    } frames[TASK_LIMITS];
+} TaskBounds;
+#endif
 
 _Static_assert(sizeof(Task) % _Alignof(uint64_t) == 0, "native task packet alignment");
 
@@ -327,6 +343,18 @@ static void task_call(State *s, Task *task, unsigned lane) {
         }
     }
 #endif
+#ifdef QS_THREADS
+    Frame *outer_frame = s->frame, bounded[TASK_LIMITS];
+    if (task->bounds) {
+        TaskBounds *bounds = task->bounds;
+        size_t ceiling = s->stack + bounds->room;
+        for (unsigned i = 0; i < bounds->count; ++i) {
+            bounded[i] = (Frame){s->frame, bounds->frames[i].limits, ceiling, *heap_limit(s), NULL,
+                                 (uint32_t)s->stack, bounds->frames[i].depth_left};
+            s->frame = bounded + i;
+        }
+    }
+#endif
     if (!s->tag && !rt_stack_probe(s, TASK_RESERVE)) {
         s->stack += TASK_RESERVE;
 #ifdef QS_TASK_NATIVE_OUTCOMES
@@ -349,6 +377,9 @@ static void task_call(State *s, Task *task, unsigned lane) {
         task_drain(s, &scope);
         s->stack -= TASK_RESERVE;
     }
+#ifdef QS_THREADS
+    s->frame = outer_frame;
+#endif
 #ifdef QS_NUMA
     s->placement = placement;
 #endif
@@ -465,6 +496,24 @@ static bool task_claim(Task *task) {
 /* The task retains its result and can be awaited later, but it must no
  * longer borrow the lexical budget record when that scope ends. Waiting
  * here does not consume the task handle or silently serialize its spawn. */
+static void task_share_finish(State *s, ShareLink *link) {
+    Task *task = (Task *)(void *)((unsigned char *)link - offsetof(Task, link));
+    if (task_claim(task)) {
+        task_call(s, task, task->scope->lane);
+        task_clear_entry(task);
+        __atomic_store_n(&task->phase, TASK_DONE, __ATOMIC_RELEASE);
+    }
+    if (task->transfer && share_adopt(s, task->transfer)) task->transfer = NULL;
+    share_unlink(task->share, link);
+    task->share = NULL;
+}
+
+static bool task_shared(const Task *task, const State *s) {
+    for (LimitShare *share = s->share; share; share = share->outer)
+        if (share == task->share) return true;
+    return false;
+}
+
 static void finish_budget_tasks(State *s, WorkBudget *budget) {
     TaskScope *scope = s->tasks;
     if (!scope) return;
@@ -497,14 +546,19 @@ static Task *task_take(TaskLane *lane) {
 static void task_remote(State *s, TaskLane *lane, Task *task) {
     if (task->transfer) {
         State *local = task->transfer;
-        *local = (State){.root = heap_root(s), .limit = s->limit, .stack_limit = s->stack_limit,
+        *local = (State){.root = heap_root(s), .limit = task->share ? 0 : s->limit, .stack_limit = s->stack_limit,
                          .cpu = s->cpu, .machine = s->machine, .targets = s->targets, .facilities = s->facilities,
-                         .spawn = s->spawn, .join = s->join};
+                         .spawn = s->spawn, .join = s->join, .share = task->share};
 #ifdef QS_NUMA
         local->pages.policy = task->policy;
 #endif
         task_call(local, task, lane->id);
         if (local->parallel) local->stop_parallel(local);
+        if (local->share) {
+            drain_heap(local);
+            share_return(local);
+            local->share = NULL;
+        }
     } else {
         task_call(s, task, lane->id);
 #ifdef QS_TASK_WORD_PACKETS
@@ -721,8 +775,39 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
         ))) return failure(s, E_DENIED);
 #endif
     bool frame_bounded = false;
+#ifdef QS_THREADS
+    TaskBounds limits = {0};
+    Frame *heap_frame = NULL;
+    bool spilled = false;
+    for (Frame *frame = s->frame; frame; frame = frame->parent) {
+        if (!frame->limits) continue;
+        frame_bounded = true;
+        if (frame->limits->heap != UINT32_MAX && !heap_frame) heap_frame = frame;
+        bool seen = false;
+        for (unsigned i = 0; i < limits.count; ++i) seen |= limits.frames[i].limits == frame->limits;
+        if (seen) continue;
+        if (limits.count == TASK_LIMITS) {
+            spilled = true;
+            continue;
+        }
+        limits.frames[limits.count].limits = frame->limits;
+        limits.frames[limits.count++].depth_left = frame->depth_left;
+    }
+    if (frame_bounded) {
+        size_t ceiling = s->frame->stack_limit;
+        limits.room = ceiling > s->stack ? ceiling - s->stack : 0;
+        for (unsigned i = 0, j = limits.count - 1; i < j; ++i, --j) {
+            const Limits *outer_limits = limits.frames[i].limits;
+            uint32_t outer_depth = limits.frames[i].depth_left;
+            limits.frames[i] = limits.frames[j];
+            limits.frames[j].limits = outer_limits;
+            limits.frames[j].depth_left = outer_depth;
+        }
+    }
+#else
     for (Frame *frame = s->frame; frame && !frame_bounded; frame = frame->parent)
         frame_bounded = frame->limits != NULL;
+#endif
     bool bounded = frame_bounded || s->budget;
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_CODES_ONLY
@@ -750,10 +835,17 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
     size_t bytes = sizeof(Task) + (count + results) * sizeof(Value);
 #endif
 #ifdef QS_THREADS
-    bool threaded = !frame_bounded && group->pool->workers > 1;
-    bool transfer = threaded && (layout & TASK_STATE);
+    bool threaded = !spilled && group->pool->workers > 1;
+    LimitShare *share = NULL;
+    if (threaded && (heap_frame || s->share)) {
+        share = s->share ? s->share : share_open(s, heap_frame);
+        threaded = share != NULL;
+    }
+    bool transfer = threaded && ((layout & TASK_STATE) || frame_bounded);
     if (transfer) bytes += sizeof(State);
     if (s->budget) bytes += sizeof(WorkBudget *);
+    size_t bounds_at = (bytes + 7) & ~(size_t)7;
+    if (threaded && frame_bounded) bytes = bounds_at + sizeof(TaskBounds);
 #ifdef QS_TASK_WORD_PACKETS
     if (threaded && !words) {
         for (unsigned i = 0; i < count; ++i)
@@ -767,6 +859,9 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
     Allocation *storage = acquire_unique(s, bytes);
     if (!storage) return failure(s, E_MEMORY);
     Task *task = (Task *)(void *)storage->data;
+#ifdef QS_THREADS
+    TaskBounds *bounds = threaded && frame_bounded ? (TaskBounds *)(void *)((unsigned char *)task + bounds_at) : NULL;
+#endif
     *task = (Task){.scope = group, .entry = entry, .previous = group->last,
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_CODES_ONLY
@@ -796,6 +891,16 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #endif
 #ifdef QS_NUMA
     task->policy = current_cache(s)->policy;
+#endif
+#ifdef QS_THREADS
+    if (bounds) {
+        *bounds = limits;
+        task->bounds = bounds;
+    }
+    if (share) {
+        task->share = share;
+        if (share->owner == s) share_link(share, &task->link, task_share_finish);
+    }
 #endif
 #ifdef QS_TASK_WORD_PACKETS
     if (words) {
@@ -932,6 +1037,12 @@ int rt_task_spawn_managed_raw(State *s, uint64_t *handle, Value *args, Entry ent
 static int task_result(State *s, Task *task, Value *out) {
 #endif
 #ifdef QS_THREADS
+    if (task->share) {
+        bool shared = task_shared(task, s);
+        if (task->link.finish) share_unlink(task->share, &task->link);
+        task->share = NULL;
+        if (task->transfer && shared && share_adopt(s, task->transfer)) task->transfer = NULL;
+    }
     if (task->transfer && !adopt_heap(s, task->transfer)) {
         task_discard(task);
         adopt_heap(s, task->transfer);

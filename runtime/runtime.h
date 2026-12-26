@@ -243,6 +243,7 @@ struct State {
     unsigned pool_lock, input_lock, output_lock, parallelism;
     bool writing;
     unsigned work_lock;
+    struct LimitShare *share;
 #endif
     void (*finish_budget_tasks)(State *, WorkBudget *);
 };
@@ -264,6 +265,17 @@ static inline size_t available_heap(State *s) {
     size_t used = s->region ? s->region->used : s->heap;
     size_t limit = *heap_limit(s);
     return used < limit ? limit - used : 0;
+}
+
+#ifdef QS_THREADS
+size_t shared_heap(State *s);
+#endif
+
+static inline size_t growth_room(State *s) {
+#ifdef QS_THREADS
+    if (s->share && !s->region) return shared_heap(s);
+#endif
+    return available_heap(s);
 }
 
 struct Allocation {
@@ -622,6 +634,29 @@ void start_output(State *s);
 int print_result(State *s, bool ok);
 void drain_heap(State *s);
 bool adopt_heap(State *dst, State *src);
+typedef struct ShareLink ShareLink;
+struct ShareLink {
+    ShareLink *prev, *next;
+    void (*finish)(State *, ShareLink *);
+};
+typedef struct LimitShare {
+    unsigned lock;
+    size_t left, drawn, cap;
+    struct LimitShare *outer;
+    State *owner;
+    Frame *frame;
+    ShareLink *tasks;
+} LimitShare;
+LimitShare *share_open(State *s, Frame *frame);
+bool share_child(State *s, size_t cap);
+bool share_refill(State *s, size_t size);
+size_t shared_heap(State *s);
+void share_return(State *s);
+void share_excess(State *s);
+void share_leave(State *s);
+bool share_adopt(State *dst, State *src);
+void share_link(LimitShare *share, ShareLink *link, void (*finish)(State *, ShareLink *));
+void share_unlink(LimitShare *share, ShareLink *link);
 static inline State *heap_root(State *s) {
     return s->root ? s->root : s;
 }
