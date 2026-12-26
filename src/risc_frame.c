@@ -108,6 +108,12 @@ static Record *frame_packet_record(Type type) {
     if (r) return r;
     if (vector_type(type) || pointer_type(type)) return NULL;
     r = record(type);
+    if (r && r->callable && r->count > 0 && r->flat && r->slots > 0 && r->slots <= MAX_ARGS && !r->view_of && !r->borrows &&
+        !r->links && !r->destroyers) {
+        for (int k = 0; k < r->slots; ++k)
+            if (!native_packet_leaf(r->flat[k])) return NULL;
+        return r;
+    }
     if (!r || !r->flat || r->slots <= 0 || r->slots > MAX_ARGS ||
         r->base || r->has_subclass || r->dynamic || r->view_of || r->view || r->capability ||
         r->destroyers || r->worker || r->task || r->callable || r->inline_sizes || r->borrows ||

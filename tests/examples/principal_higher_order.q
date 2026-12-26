@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: use: no alloc
 use(f) {
     return f(2)+1, 0 if f(true) else 1

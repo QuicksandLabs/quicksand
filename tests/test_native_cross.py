@@ -160,6 +160,16 @@ print(use(Rule("add", (x) { return x + n })))
     def test_quantity_parsing(self):
         self.output('noinline parse(str text) {\n    match int(ms).parse(text) {\n        ok(n) => return (int) n\n        err(_) => return -1\n    }\n}\nprint(parse("25ms"), parse("25s"), parse("ms"), parse("-3ms"), parse("4mss"), parse(""), parse("7xms"))\n', "25 -1 -1 -3 -1 -1 -1\n")
 
+    def test_capturing_lambdas_passed_by_value(self):
+        self.output('noinline apply_twice(fn(int) -> int panic f, int v) { return f(f(v)) }\nrun(int n) {\n    add = (x) { return x + n }\n    return apply_twice(add, 1)\n}\nprint(run(5), run(10))\n', "11 21\n")
+        self.output("""make(int offset) { return (int x) { return x + offset } }
+noinline use(int v) {
+    let f = make(v)
+    return f(1) + f(2)
+}
+print(use(3), use(10))
+""", "9 23\n")
+
     def test_plain_records_pass_and_return_by_value(self):
         self.output("""
 struct Point {
