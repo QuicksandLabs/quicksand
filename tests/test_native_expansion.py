@@ -325,6 +325,40 @@ inline joined(str a, str b) { return a + "-" + b + "!" }
 unroll(3) for n in 1..7 { show(identity(n)) }
 print(identity(joined("abc", "xyz")), identity([7, 8, 9]), identity(3.0))
 """, "".join(f"<{n}> [{n*n}]\n" for n in range(1, 8)) + "abc-xyz! [7, 8, 9] 3.0\n")
+        for profile in ("v1","v3"):
+            flags=("--target="+profile,)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_move_unique_whole_text>",listing)
+            self.assertIn(b"<rt_move_unique_packed>",listing)
+            for helper in (b"<rt_copy_whole_text>",b"<rt_drop_whole_text>",b"<rt_move_whole_text>",
+                           b"<rt_copy_packed>",b"<rt_drop_packed>",b"<rt_move_packed>"):
+                self.assertNotIn(helper,listing)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+
+    def test_inline_owned_packets_keep_live_arguments_and_failure_cleanup(self):
+        self.source("""
+generic T
+inline T choose(T a,T b,bool left) { if left {return a}; return b }
+inline check(str text,int index) {return (int)text[index]}
+inline lists(list(int) x) {return x}
+run(int n) {
+    first=str(n)+"abc"
+    second=str(n)+"xyz"
+    a=choose(first,second,true)
+    b=choose(first,second,false)
+    values=lists([n,2,3])
+    values.append(4)
+    print(first,second,a,b,values)
+    return check(choose(first,second,true),n)
+}
+match run(99) {ok(v)=>print(v);panic(p)=>print(p)}
+print(run(1))
+""")
+        expected=b"99abc 99xyz 99abc 99xyz [99, 2, 3, 4]\nOutOfBounds\n1abc 1xyz 1abc 1xyz [1, 2, 3, 4]\n97\n"
+        for profile in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+profile).stdout,expected)
 
     def test_hints_preserve_code_and_respect_noinline(self):
         self.source("""

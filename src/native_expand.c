@@ -32,7 +32,7 @@ typedef struct {
     ExpandedResource *resources;
     ExpandedGroup *groups;
     unsigned work, depth;
-    bool pins, scalar_owner_transfers;
+    bool pins, owner_transfers;
     int checkpoints[MAX_DEPTH + 1];
 } Expansion;
 
@@ -270,7 +270,24 @@ static void inline_outcome_row(Instance *body, const Instance *source) {
     }
 }
 
-static void expand_call(Invocation *outer, Instruction *op) {
+static bool inline_owned_packet_type(Type type) {
+    Type item = element(type);
+    return (string(type) && !text_view_type(type)) ||
+           ((type & LIST) && list_depth(type) == 1 &&
+            (integer(item) || floating(item) || unqualified(item) == BOOL));
+}
+
+static uint64_t inline_dead_argument(Instruction *call, Instruction *drop) {
+    int index = drop->dst - call->a;
+    if (index < 0 || index >= 64 || index >= call->callee->arguments ||
+        drop->profile != call->profile || drop->target || drop->reasons ||
+        drop->resource || drop->pins || drop->inactive ||
+        (drop->dst >= call->dst && drop->dst - call->dst < instruction_output_slots(call)))
+        return 0;
+    return UINT64_C(1) << index;
+}
+
+static uint64_t expand_call(Invocation *outer, Instruction *op, uint64_t dead_arguments) {
     Expansion *e = outer->expansion;
     Instance *callee = op->callee;
     if (op->dispatch) error(op->token, "cannot inline a dynamically dispatched call");
@@ -289,11 +306,17 @@ static void expand_call(Invocation *outer, Instruction *op) {
     int start = 1 + (call.arguments ? callee->arguments : 0);
     call.offset = reserve(e, op->token, callee->slots - start) - start;
     remember_slot_modes(e, callee, start, callee->slots - start, call.offset);
+    uint64_t moved_arguments = 0;
     if (call.managed && !call.arguments) {
         int slot = 1;
         for (int j = 0; j < callee->function->count; ++j) {
             Type type = callee->args[j];
             transfer(&call, op, type, call.offset + slot, op->a + slot - 1);
+            if (slot <= 64 && call.managed[slot] && inline_owned_packet_type(type) &&
+                (dead_arguments & (UINT64_C(1) << (slot - 1)))) {
+                insert(&call, op, DROP, NULL)->dst = op->a + slot - 1;
+                moved_arguments |= UINT64_C(1) << (slot - 1);
+            }
             slot += value_slots(type);
         }
     }
@@ -307,6 +330,7 @@ static void expand_call(Invocation *outer, Instruction *op) {
     if (call.success) insert(&call, op, LABEL, call.success);
     release_slots(&call, op, true);
     --e->depth;
+    return moved_arguments;
 }
 
 static Instruction remap(Invocation *call, Region *region, Instruction *op) {
@@ -661,20 +685,33 @@ static void expand_region(Invocation *call, Region *region) {
             while (pc + 1 < region->past && call->code[pc + 1]->op == DROP) ++pc;
             if (op.imm != NEVER && (++pc == region->past || call->code[pc]->tail != TAIL_RESULT))
                 fatal("missing tail result");
-        } else if (inline_call(&op)) expand_call(call, &op);
-        else if (op.op == FINISH && call->parent) {
+        } else if (inline_call(&op)) {
+            uint64_t dead = 0;
+            Instance *callee = op.callee;
+            if (call->expansion->owner_transfers && inline_owned_packet_type(callee->result) &&
+                !original->target && !original->reasons &&
+                !original->pins && !original->resource && !original->inactive && !op.inactive && !call->inactive &&
+                !callee->resources && !callee->needs_cleanup && !callee->pointers && !callee->receiver_result) {
+                for (size_t at = pc + 1; at < region->past; ++at) {
+                    Instruction *drop = call->code[at];
+                    if (drop->op != DROP) break;
+                    dead |= inline_dead_argument(original, drop);
+                }
+            }
+            uint64_t moved = expand_call(call, &op, dead);
+            if (moved) while (pc + 1 < region->past && call->code[pc + 1]->op == DROP) {
+                Instruction *drop = call->code[++pc];
+                uint64_t bit = inline_dead_argument(original, drop);
+                if (moved & bit) moved &= ~bit;
+                else append_op(call, remap(call, region, drop));
+            }
+        } else if (op.op == FINISH && call->parent) {
             if (op.a) transfer(call, &op, op.imm, call->destination, op.a);
-            // A scalar-list local returned from an inline frame dies on
-            // this edge. Express the transfer with an adjacent destruction
-            // so the normal native owner-move proof can remove the
-            // redundant retain/release pair. Failure edges still drop all
-            // locals; multiple distinct return slots retain common cleanup.
-            Type result=instruction_type(op.imm), item=element(result);
-            bool flat=(result&LIST) && list_depth(result)==1 &&
-                (integer(item)||floating(item)||unqualified(item)==BOOL);
+            Type result=instruction_type(op.imm);
             Instance *source=call->source;
-            bool move=call->expansion->scalar_owner_transfers && flat &&
-                call->destination && call->managed && original->a>source->arguments &&
+            bool move=call->expansion->owner_transfers && inline_owned_packet_type(result) &&
+                call->destination && call->managed && original->a &&
+                (original->a>source->arguments || !call->arguments) &&
                 call->managed[original->a] && !source->resources && !source->needs_cleanup &&
                 !source->pointers && !source->receiver_result && !call->checkpoint;
             // The closed worker-return graph proves the inline FINISH
@@ -854,7 +891,7 @@ static void expand_instance(Program *program, Instance *instance) {
         body->reason_mask = instance->reason_mask;
     }
     Expansion e = {.output = output,
-        .scalar_owner_transfers = program->arch==ARCH_AMD64 && !program->coverage && !program->testing};
+        .owner_transfers = program->arch==ARCH_AMD64 && !program->coverage && !program->testing};
     if (program->coverage) e.coverage = cover_plan(program->coverage, instance);
     remember_slot_modes(&e, instance, 0, instance->slots, 0);
     Invocation call = {.source = instance, .expansion = &e, .managed = managed_slots(instance)};

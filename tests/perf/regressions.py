@@ -147,6 +147,20 @@ int64 total=0
 for i in 1..n {total+=work(i)}
 print(total)
 """, f"{sum(len(str(j))+1 for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-inline-owned-packet-transfer": Case("""
+generic T
+inline T identity(T x) {return x}
+inline joined(str a,str b) {return a+b}
+noinline work(int i) {
+    a=identity(joined(str(i),"abc"))
+    b=identity([i,2,3])
+    return a.len()+b.sum()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(len(str(j))+j+8 for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-shared-source-piece-results": Case("""
 noinline parts(utf16 text) {return text.split(utf16(","))}
 noinline measure(utf16 text) {return text.len()}
