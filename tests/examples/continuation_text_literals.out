@@ -1,0 +1,16 @@
+job 1 step 0
+job 2 step 0
+job 1 step 1
+job 2 step 1
+job 1 step 2
+job 2 step 2
+hello from 1
+job 1 done 2
+hello from 2
+job 2 done 3
+got 0
+item 0
+got 1
+item 1
+got 2
+item 2
