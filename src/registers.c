@@ -21371,7 +21371,7 @@ void assign_storage(Instance *fn, Program *program) {
             if (bytes > MAX_STACK || offset > MAX_STACK - bytes)
                 error(op->token, "typed scheduler diagnostics exceed the native frame limit");
             op->group->diagnostic_offset = (unsigned)offset;
-            fn->frame_bytes = (unsigned)(offset + bytes);
+            fn->frame_bytes = (unsigned)((offset + bytes + 15u) & ~(size_t)15u);
         }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TEXT_FORMAT || !(op->imm >> 16)) continue;
@@ -21386,5 +21386,6 @@ void assign_storage(Instance *fn, Program *program) {
             error(fn->function->name, "register bindings exceed the stack limit");
         fn->frame_bytes += 16;
     }
+    if (fn->frame_bytes & 15u) fatal("native frame of %s is not a multiple of 16 bytes", fn->function->name->text);
     outgoing_frames(fn);
 }
