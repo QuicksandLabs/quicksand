@@ -1842,7 +1842,7 @@ static bool handler_scalar_list(const Field *field) {
            !field->shape;
 }
 
-enum { QUEUE_CAPACITY = 16, QUEUE_COUNT = 0, QUEUE_HEAD = 1, QUEUE_ITEMS = 2 };
+enum { QUEUE_CAPACITY = 64, QUEUE_COUNT = 0, QUEUE_HEAD = 1, QUEUE_ITEMS = 2 };
 
 static size_t continuation_stride(Program *p) {
     return QUEUE_ITEMS + (size_t)QUEUE_CAPACITY * (size_t)p->continuation->count;

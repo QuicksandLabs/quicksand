@@ -872,7 +872,7 @@ job(int i) {
             return queue + "apply (q = Q()) {\n    for i in 1..%d {\n        c = start(job, i)\n        c()\n    }\n%s}\n" % (count, tail)
         self.source(run(3, "    perform Drop()\n    perform Go()\n"))
         self.assertEqual(self.command("run").stdout, b"1\n2\n3\n101\n102\n")
-        self.source(run(17, "    perform Go()\n"))
+        self.source(run(65, "    perform Go()\n"))
         self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
         self.source(run(1, "    perform Drop()\n    perform Drop()\n"))
         self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
