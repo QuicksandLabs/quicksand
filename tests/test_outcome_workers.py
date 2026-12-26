@@ -1312,10 +1312,14 @@ apply (sched=Scheduler()) { print(await spawn work(3)) }
 """
         self.source(source)
         listing = self.command("build", "--asm").stdout
-        self.assertNotIn(b"outcome", b"\n".join(line for line in listing.splitlines() if line.endswith(b":")))
+        labels = b"\n".join(line for line in listing.splitlines() if line.endswith(b":"))
+        self.assertNotIn(b"outcome", labels)
+        self.assertNotIn(b"rt_typed_launch:", labels)
         self.source(source.replace("noinline", "struct Bad { int n }\nnoinline").replace('err("large")', "err(Bad(n))"))
-        self.assertIn(b"outcome", b"\n".join(line for line in self.command("build", "--asm").stdout.splitlines()
-                                             if line.endswith(b":")))
+        # Static runtime helpers may be inlined by the host C compiler, so
+        # look for the exported typed launch entry rather than their names.
+        self.assertIn(b"rt_typed_launch:", b"\n".join(line for line in self.command("build", "--asm").stdout.splitlines()
+                                                      if line.endswith(b":")))
 
     def test_cached_callers_follow_a_task_whose_payload_changes(self):
         source = """#from <sched> import Scheduler
