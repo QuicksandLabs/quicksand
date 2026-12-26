@@ -1019,6 +1019,19 @@ apply (s = Sched()) {
         self.reject('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Pt {\n    int a\n    int b\n}\nsquare(int x) {\n    perform Pause()\n    print("square", x * x)\n}\nshift(Pt p) {\n    perform Pause()\n    print("shift", p.a + p.b)\n}\ntwice(f, int n) {\n    spawn f(n)\n    perform Pause()\n    spawn f(n + 1)\n}\nonce(g, Pt p) {\n    spawn g(p)\n}\napply (s = Sched()) {\n    spawn twice(square, 3)\n    spawn twice(square, 10)\n    k = \"seven\"\n    spawn once((Pt q) { print(q.a, k) }, Pt(1, 2))\n    perform Run()\n}\n',
                     "starting a function with an argument other than a number, bool, record of them or function that captures only those")
 
+    def test_tasks_make_and_spawn_lambdas(self):
+        self.output("class Sched {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Pause(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "other(int z) {\n    perform Pause()\n    print(\"other\", z)\n}\n"
+                    "job(int x) {\n    h = (int y) {\n        perform Pause()\n        print(\"lambda\", y + x)\n    }\n"
+                    "    hop = (int y) { spawn other(y + x) }\n    perform Pause()\n    spawn h(1)\n    spawn hop(2)\n"
+                    "    print(\"job\", x)\n}\n"
+                    "apply (s = Sched()) {\n    spawn job(10)\n    spawn job(20)\n    perform Run()\n}\n",
+                    "job 10\njob 20\nlambda 11\nlambda 21\nother 12\nother 22\n")
+
     def test_lambda_tasks_spawn_other_tasks(self):
         self.output("class Sched {\n    ready = []\n    handle {\n"
                     "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
