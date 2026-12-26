@@ -703,3 +703,33 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source(state + "class G {\n    int m\n    unused() { return m }\n    handle { Ask(), k => k(m) }\n}\n"
                     "apply (h = H(5)) { print(perform Ask()) }")
         self.assertIn(b"unused method 'unused'", self.command("check").stderr)
+
+    def test_named_and_scoped_handler_overrides(self):
+        source = """class Real { handle { Get(), k => k(1) } }
+class Fake { handle { Get(), k => k(99) } }
+class Other { handle { Get(), k => k(7) } }
+read() { return perform Get() }
+lib() {
+    apply parser (src = Real()) { return read() }
+}
+both() {
+    apply nested (src = Real()) {
+        apply (alt = Other()) { return read() }
+    }
+}
+print(lib())
+apply (parser.src = Fake()) { print(lib()) }
+apply (src = Fake()) { print(lib()) }
+apply (*.src = Fake()) { print(lib(), both()) }
+apply (*.alt = Fake()) { print(lib(), both()) }
+test "fake" (src = Fake()) { assert lib() == 99 }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"1\n99\n1\n99 7\n1 99\n")
+        self.assertIn(b"PASS fake", self.command("test").stdout)
+        self.reject(source.replace("apply (parser.src", "apply (ghost.src"), "unknown override scope 'ghost'")
+        self.reject(source.replace("apply (parser.src", "apply (parser.dst"), "scope 'parser' does not bind 'dst'")
+        stateful = "class Count {\n    int n\n    handle { Get(), k => { n += 1; k(n) } }\n}\n" \
+                   "lib() { apply parser (c = Count(0)) { return perform Get() } }\n"
+        self.reject(stateful + "apply (parser.c = Count(5)) { print(lib()) }", "overriding a handler that has state")
+        self.reject(stateful + "apply (*.c = Count(5)) { print(lib()) }", "overriding a handler that has state")

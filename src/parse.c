@@ -1779,7 +1779,6 @@ static Scope *settings(Parser *p, Token *t, bool test) {
             continue;
         }
         b->kind = builtin_slot(b->slot) ? slot_index(b->slot) : HANDLER_SLOT;
-        if (b->kind == HANDLER_SLOT && b->scope) unsupported(first, "a named or scoped handler override");
         if ((b->kind == BUDGET_SLOT || b->kind == AUTHORITY_SLOT) && (b->scope || test))
             error(first, "a restriction cannot be overridden");
         expect(p, "=");

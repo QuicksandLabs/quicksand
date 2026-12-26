@@ -47,6 +47,7 @@ struct ContextUse {
 typedef struct Rule {
     Binding *binding;
     struct Rule *next;
+    bool pinned;
 } Rule;
 
 struct Context {
@@ -140,7 +141,8 @@ static Scope *qualified_scope(Contexts *all, Scope *site, Binding *key) {
     }
     if (!found) error(key->scope, "unknown override scope '%s'", key->scope->text);
     for (Binding *b = found->bindings; b; b = b->next)
-        if (!b->scope && b->kind == key->kind) return found;
+        if (!b->scope && b->kind == key->kind && (b->kind != HANDLER_SLOT || is(b->slot, key->slot->text)))
+            return found;
     error(key->slot, "scope '%s' does not bind '%s'", key->scope->text, key->slot->text);
 }
 
@@ -332,9 +334,22 @@ static Binding *qualified(Context *c, Scope *scope, unsigned slot) {
     return NULL;
 }
 
+static Binding *qualified_handler(Context *c, Scope *scope, Token *name) {
+    for (Rule *r = c->qualified; r; r = r->next)
+        if (r->binding->kind == HANDLER_SLOT && r->binding->target == scope && is(r->binding->slot, name->text))
+            return r->binding;
+    return NULL;
+}
+
+static Binding *pinned_handler(Context *c, Token *name) {
+    for (Rule *r = c->handlers; r; r = r->next)
+        if (r->pinned && is(r->binding->slot, name->text)) return r->binding;
+    return NULL;
+}
+
 static bool same_rules(Rule *x, Rule *y) {
     while (x && y) {
-        if (x->binding != y->binding) return false;
+        if (x->binding != y->binding || x->pinned != y->pinned) return false;
         x = x->next;
         y = y->next;
     }
@@ -376,7 +391,15 @@ Context *bind_scope(Program *p, Context *base, Scope *scope) {
         unsigned slot = b->kind;
         if (slot == HANDLER_SLOT) {
             Rule *r = allocate(sizeof(Rule));
-            *r = (Rule){b, c.handlers};
+            if (b->target) {
+                if (qualified_handler(&c, b->target, b->slot)) continue;
+                *r = (Rule){b, c.qualified, false};
+                c.qualified = r;
+                continue;
+            }
+            Binding *pinned = pinned_handler(&c, b->slot);
+            Binding *outer = pinned ? pinned : b->scope ? NULL : qualified_handler(&c, scope, b->slot);
+            *r = (Rule){outer ? outer : b, c.handlers, pinned || scope->test || b->scope};
             c.handlers = r;
             continue;
         }
@@ -390,7 +413,7 @@ Context *bind_scope(Program *p, Context *base, Scope *scope) {
         } else if (b->target) {
             if (qualified(&c, b->target, slot)) continue;
             Rule *r = allocate(sizeof(Rule));
-            *r = (Rule){b, c.qualified};
+            *r = (Rule){b, c.qualified, false};
             c.qualified = r;
         } else {
             Binding *outer = qualified(&c, scope, slot);
@@ -1175,6 +1198,13 @@ static void install_handler_state(Check *s, Scope *scope) {
             if (b->expression->b) error(b->expression->token, "a handler without fields takes no arguments");
             continue;
         }
+        if (b->scope || scope->test) unsupported(b->slot, "overriding a handler that has state");
+        for (Rule *q = s->context ? s->context->qualified : NULL; q; q = q->next)
+            if (q->binding->kind == HANDLER_SLOT && is(q->binding->slot, b->slot->text))
+                unsupported(b->slot, "overriding a handler that has state");
+        for (Rule *pin = s->context ? s->context->handlers : NULL; pin; pin = pin->next)
+            if (pin->pinned && is(pin->binding->slot, b->slot->text))
+                unsupported(b->slot, "overriding a handler that has state");
         for (Rule *active = s->context ? s->context->handlers : NULL; active; active = active->next)
             if (active->binding->handler == r)
                 unsupported(b->slot, "a stateful handler installed inside another instance of itself");
