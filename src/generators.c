@@ -2605,6 +2605,43 @@ void handler_list_assign(Check *s, Node *n, int field) {
     list_item_store(s, n->token, field, position, item, v);
 }
 
+static Ref list_pop_at(Check *s, Token *site, int field, Node *index, Type item) {
+    Ref count;
+    Ref at = convert(s, index->token, value(s, index, I64), I64, false);
+    count = cell_load(s, site, queue_cell(s, field, QUEUE_COUNT));
+    Label *fits = label(), *fails = label();
+    Ref zero = constant(s, site, I64, 0);
+    emit(s, site, IF_COMPARE, 0, at.slot, zero.slot, I64 | (LT << 8))->target = fails;
+    emit(s, site, IF_COMPARE, 0, at.slot, count.slot, I64 | (LT << 8))->target = fits;
+    bind_label(s, fails);
+    Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+    fail->reasons = 1u << P_INDEX;
+    fallible(s, fail, PANIC);
+    bind_label(s, fits);
+    Ref head = cell_load(s, site, queue_cell(s, field, QUEUE_HEAD));
+    Ref first = reference(slots(s, site, 1), I64);
+    emit(s, site, MATH, first.slot, head.slot, at.slot, I64 | ((uint64_t)ADD << 8));
+    Ref result = list_item_load(s, site, field, queue_math(s, site, BIT_AND, first, QUEUE_CAPACITY - 1), item);
+    Ref kept = reference(slots(s, site, value_slots(item)), item);
+    for (int k = 0; k < value_slots(item); ++k) emit(s, site, COPY, kept.slot + k, result.slot + k, 0, value_slots(item) > 1 ? I64 : item);
+    Ref cur = reference(slots(s, site, 1), I64);
+    emit(s, site, COPY, cur.slot, at.slot, 0, I64);
+    Ref last = queue_math(s, site, SUB, count, 1);
+    Label *loop = label(), *done = label();
+    bind_label(s, loop);
+    emit(s, site, IF_COMPARE, 0, cur.slot, last.slot, I64 | (GE << 8))->target = done;
+    Ref here = reference(slots(s, site, 1), I64);
+    emit(s, site, MATH, here.slot, head.slot, cur.slot, I64 | ((uint64_t)ADD << 8));
+    Ref next = queue_math(s, site, ADD, here, 1);
+    Ref moved = list_item_load(s, site, field, queue_math(s, site, BIT_AND, next, QUEUE_CAPACITY - 1), item);
+    list_item_store(s, site, field, queue_math(s, site, BIT_AND, here, QUEUE_CAPACITY - 1), item, moved);
+    emit(s, site, COPY, cur.slot, queue_math(s, site, ADD, cur, 1).slot, 0, I64);
+    jump(s, site, JUMP, 0, loop);
+    bind_label(s, done);
+    cell_store(s, site, queue_cell(s, field, QUEUE_COUNT), last);
+    return kept;
+}
+
 Ref continuation_queue_method(Check *s, Node *n, int field) {
     Token *site = n->name;
     Type item = continuation_list_item(s, field);
@@ -2625,7 +2662,7 @@ Ref continuation_queue_method(Check *s, Node *n, int field) {
     if (append ? args != 1 : args > 1) error(site, append ? "append takes one value" : "pop takes at most one index");
     bool front = pop && args;
     if (front && (n->b->a->kind != LITERAL || n->b->a->token->kind != NUMBER || strcmp(n->b->a->token->text, "0")))
-        unsupported(n->b->token, "popping an item other than the first or the last of a handler list");
+        return list_pop_at(s, site, field, n->b->a, item);
     Ref head = cell_load(s, site, queue_cell(s, field, QUEUE_HEAD));
     Ref value_in = {0};
     if (append) {

@@ -820,6 +820,10 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.assertIn(b"InvariantFailed", result.stderr)
         self.reject('dataclass Big { int a; int b; int c; int d; int e; int f; int g }\nclass H {\n    w = none\n    handle {\n        Get(), k => { w = k }\n        Put(), k => {\n            w(Big(1, 2, 3, 4, 5, 6, 7))\n            k()\n        }\n    }\n}\njob() {\n    Big b = perform Get()\n    print(b.g)\n}\napply (h = H()) {\n    t = start(job)\n    t()\n    perform Put()\n}\n', "a record resume value larger than 6 words")
 
+    def test_handler_lists_pop_any_item(self):
+        self.source('class Poll {\n    parked = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            parked.append(k)\n            fds.append(fd)\n        }\n        Ready(int fd), k => {\n            mut i = 0\n            mut found = -1\n            while i < fds.len() {\n                if fds[i] == fd { found = i }\n                i += 1\n            }\n            if found >= 0 {\n                fds.pop(found)\n                parked.pop(found)()\n            }\n            k()\n        }\n        Count(), k => k(fds.len())\n    }\n}\nconn(int fd) {\n    perform Await(fd)\n    print("ready", fd)\n    perform Await(fd + 100)\n    print("again", fd)\n}\napply (p = Poll()) {\n    for fd in 1..4 {\n        let c = start(conn, fd)\n        c()\n    }\n    perform Ready(3)\n    perform Ready(1)\n    perform Ready(103)\n    perform Ready(4)\n    perform Ready(2)\n    perform Ready(9)\n    print("left", perform Count())\n}\n')
+        self.assertEqual(self.command("run").stdout, b"ready 3\nready 1\nagain 3\nready 4\nready 2\nleft 3\n")
+
     def test_methods_that_pause(self):
         self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"30\n40\n-3\n-4\n")
@@ -872,8 +876,11 @@ job(int i) {
         self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
         self.source(run(1, "    perform Drop()\n    perform Drop()\n"))
         self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
-        self.reject(queue.replace("ready.pop(0)()", "ready.pop(1)()") + "apply (q = Q()) { perform Go() }\n",
-                    "popping an item other than the first or the last")
+        self.source(queue.replace("ready.pop(0)()", "ready.pop(ready.len() - 2)()").replace("while ready.len() > 0", "while ready.len() > 1") +
+                    "apply (q = Q()) {\n    for i in 1..4 {\n        c = start(job, i)\n        c()\n    }\n    perform Go()\n}\n")
+        self.assertEqual(self.command("run").stdout, b"1\n2\n3\n4\n103\n102\n101\n")
+        self.source(queue.replace("ready.pop(0)()", "ready.pop(3)()") + "apply (q = Q()) {\n    c = start(job, 1)\n    c()\n    perform Go()\n}\n")
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
         self.reject("class Box { items = [] }\nprint(1)\n", "an empty list field default needs a declared type")
 
     def test_named_and_scoped_handler_overrides(self):

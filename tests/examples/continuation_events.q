@@ -18,19 +18,15 @@ class EventLoop {
         }
         Ready(int fd), k => {
             mut i = 0
+            mut found = -1
             while i < fds.len() {
-                if fds[i] == fd {
-                    print("wake", fd)
-                    if i == 0 {
-                        fds.pop(0)
-                        parked.pop(0)(fd * 100)
-                    } else {
-                        fds.pop()
-                        parked.pop()(fd * 100)
-                    }
-                    i = fds.len()
-                }
+                if fds[i] == fd { found = i }
                 i += 1
+            }
+            if found >= 0 {
+                print("wake", fd)
+                fds.pop(found)
+                parked.pop(found)(fd * 100)
             }
             k()
         }
