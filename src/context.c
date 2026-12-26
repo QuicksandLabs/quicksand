@@ -55,6 +55,7 @@ struct Context {
     Binding *pinned[SLOT_COUNT];
     Rule *qualified, *handlers;
     Mock *mocks;
+    Binding *exited;
     Context *next;
 };
 
@@ -357,7 +358,7 @@ static bool same_rules(Rule *x, Rule *y) {
 }
 
 static bool same_context(Context *a, Context *b) {
-    if (a->mocks != b->mocks) return false;
+    if (a->mocks != b->mocks || a->exited != b->exited) return false;
     for (unsigned j = 0; j < SLOT_COUNT; ++j)
         if (a->slots[j] != b->slots[j] || a->pinned[j] != b->pinned[j]) return false;
     return same_rules(a->qualified, b->qualified) && same_rules(a->handlers, b->handlers);
@@ -381,6 +382,7 @@ Context *bind_scope(Program *p, Context *base, Scope *scope) {
     Context c = {0};
     if (base) c = *base;
     if (scope->exit) {
+        if (scope->exit->handler->continuation_cells) c.exited = scope->exit;
         for (Rule *r = c.handlers; r; r = r->next) {
             if (r->binding != scope->exit) continue;
             c.handlers = r->next;
@@ -563,21 +565,23 @@ Context *continuation_context(Check *s, Token *site) {
     unsupported(site, "resuming a continuation under handlers installed by separate apply blocks");
 }
 
+static Binding *uncalled_arm_binding(Check *s, Record *handler) {
+    if (binding_function(s)->handler_owner != handler || (s->context && s->context->exited)) return NULL;
+    for (int j = 0; s->program->contexts && j < s->program->contexts->count; ++j)
+        for (Binding *b = s->program->contexts->scopes[j]->bindings; b; b = b->next)
+            if (b->kind == HANDLER_SLOT && b->handler == handler) return b;
+    return NULL;
+}
+
 bool binding_active(Check *s, Binding *b) {
-    for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
-        if (r->binding == b) return true;
-    return binding_function(s)->handler_owner == b->handler;
+    return context_has(s->context, b) || (s->context && s->context->exited == b) || uncalled_arm_binding(s, b->handler) == b;
 }
 
 Binding *continuation_binding(Check *s, Record *handler) {
-    Binding *found = NULL;
-    for (int j = 0; s->program->contexts && j < s->program->contexts->count; ++j)
-        for (Binding *b = s->program->contexts->scopes[j]->bindings; b; b = b->next) {
-            if (b->kind != HANDLER_SLOT || b->handler != handler || b == found) continue;
-            if (found) unsupported(b->slot, "installing a handler whose arms keep their continuation in more than one place");
-            found = b;
-        }
-    return found;
+    for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
+        if (r->binding->handler == handler) return r->binding;
+    Binding *exited = s->context ? s->context->exited : NULL;
+    return exited && exited->handler == handler ? exited : uncalled_arm_binding(s, handler);
 }
 
 bool operation_handled(Check *s, Token *operation) {

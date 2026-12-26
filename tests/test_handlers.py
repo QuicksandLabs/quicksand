@@ -734,13 +734,18 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "outer() { down(2) }\napply (g = Gate()) {\n    c = start(outer)\n    c()\n}\n", "calls itself")
         self.reject(gate + worker + "apply (g = Gate()) { print(1) }\nc = start(worker, 1)\nc()\n",
                     "outside the apply block of its handler")
-        self.reject(gate + worker + "run() { apply (g = Gate()) { perform Go() } }\nrun()\n"
-                    "apply (g = Gate()) { perform Go() }\n", "in more than one place")
+        self.source(gate + worker + "run(int id) {\n    apply (g = Gate()) {\n        c = start(worker, id)\n        c()\n"
+                    "        perform Go()\n    }\n}\nrun(1)\nrun(2)\n")
+        self.assertEqual(self.command("run").stdout, b"1\n11\n2\n12\n")
         self.reject(source.replace("if r != none { r() }", "r(5, 6)"), "resumed with at most one value")
         valued = source.replace("if r != none { r() }", "r(7)").replace("    perform Wait()\n", "    print(perform Wait() * 2)\n")
         self.source(valued)
         self.assertEqual(self.command("run").stdout, b"1\n14\n11\n99\n")
         self.reject("class Box { held = none }\nprint(1)\n", "needs a handle block")
+
+    def test_kept_continuations_under_separate_applies(self):
+        self.source('class Turns {\n    ready = []\n    handle {\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\nclass Real { handle { Get(), k => k(1) } }\nclass Fake { handle { Get(), k => k(99) } }\n\njob(int id) {\n    perform Pause()\n    print(id + perform Get())\n}\n\napply (src = Real()) {\n    apply (t = Turns()) {\n        a = start(job, 100)\n        a()\n        perform Run()\n    }\n}\napply (src = Fake()) {\n    apply (t = Turns()) {\n        a = start(job, 200)\n        a()\n        perform Run()\n    }\n}\n')
+        self.assertEqual(self.command("run").stdout, b"101\n299\n")
 
     def test_lists_of_kept_continuations(self):
         queue = """class Q {
