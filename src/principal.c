@@ -2635,8 +2635,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 for (Node *arg = n->b->next; arg; arg = arg->next, ++count) {
                     if (arg->name || arg->mode || count == started->count) error(arg->token, "start expects the function's arguments");
                     TypeTermId actual = expression_type(s, scope, arg->a, depth + 1);
-                    TypeTermId expected = type_atom(s->solver, started->params[count].type, arg->token);
-                    type_require_storage(s->solver, actual, expected, arg->token, STORE_CONVERTIBLE);
+                    if (started->params[count].type) {
+                        TypeTermId expected = type_atom(s->solver, started->params[count].type, arg->token);
+                        type_require_storage(s->solver, actual, expected, arg->token, STORE_CONVERTIBLE);
+                    }
                 }
                 if (count != started->count) error(n->token, "start expects the function's arguments");
                 return type_atom(s->solver, s->program->continuation->type, n->token);

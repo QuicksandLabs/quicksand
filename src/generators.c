@@ -1172,9 +1172,22 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
         }
         if (n->kind == CALL || n->kind == METHOD) {
             Function *helper = called_generator(f->module, f, n);
+            if (!helper && n->kind == METHOD && depth < 16) {
+                unsigned most = 0;
+                for (Record *r = f->module->records; r; r = r->next) {
+                    Function *method = declared_method(r, n->name);
+                    if (!method || method == f || !(method->yields || method->pauses) || !method->body) continue;
+                    unsigned size = (unsigned)(param_cell(method, method->count) - FRAME_PARAMS) + (unsigned)method->count +
+                                    frame_need(method, method->body, depth + 1) + method->kept_cells +
+                                    (method->pauses ? 2 * PAUSED_RESULT_CELLS : 0) + (method->yields ? FRAME_PARAMS + 2 : 0);
+                    if (size > most) most = size;
+                }
+                need += most;
+            }
             if (helper && (helper->yields || helper->pauses) && helper != f && depth < 16)
                 need += (unsigned)(param_cell(helper, helper->count) - FRAME_PARAMS) + (unsigned)helper->count +
-                        frame_need(helper, helper->body, depth + 1) + helper->kept_cells + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0);
+                        frame_need(helper, helper->body, depth + 1) + helper->kept_cells + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0) +
+                        (helper->yields ? FRAME_PARAMS + 2 : 0);
             else if (helper && helper == f && f->pauses && f->recursion && depth < 16)
                 need += f->depth_limit * ((unsigned)(param_cell(f, f->count) - FRAME_PARAMS) + (unsigned)f->count +
                                           frame_need(f, f->body, 16) + 2 * PAUSED_RESULT_CELLS);
@@ -1345,7 +1358,7 @@ static void paused_body(Node *n, unsigned depth) {
         case GOTO: case GOTO_LABEL: case BECOME: case ATOMIC_DECL: case HOIST:
             unsupported(n->token, "this statement inside a stored generator");
         case EACH:
-            if ((n->b->kind != RANGE && n->b->kind != IDENT && n->b->kind != CALL) || n->a)
+            if ((n->b->kind != RANGE && n->b->kind != IDENT && n->b->kind != CALL && n->b->kind != METHOD) || n->a)
                 unsupported(n->token, "a loop other than a counted range, a named list or a generator call inside a stored generator");
             break;
         case WHILE: case FOR: break;
@@ -2055,10 +2068,16 @@ void prepare_continuations(Program *p) {
         f->yields = false;
         if (f->scheme || f->rest || f->keywords || f->heap || f->stack || f->yields)
             unsupported(f->name, "starting a generic, limited or generating function as a continuation");
-        for (int i = 0; i < f->count; ++i)
-            if (!f->params[i].type || !frame_param(f, i))
-                unsupported(f->params[i].name, "a started function's parameter other than a declared number, bool or record of them");
-        unsigned need = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + f->kept_cells + 2;
+        unsigned untyped = 0;
+        for (int i = 0; i < f->count; ++i) {
+            Param *param = &f->params[i];
+            if (!param->type && !param->reference && !param->atomic && !param->value && !param->shape && !param->rest) {
+                f->inferred_params = true;
+                ++untyped;
+            } else if (!param->type || !frame_param(f, i))
+                unsupported(param->name, "a started function's parameter other than a number, bool or record of them");
+        }
+        unsigned need = (unsigned)param_cell(f, f->count) + untyped + frame_need(f, f->body, 0) + f->kept_cells + 2;
         if (need > body) body = need;
     }
     if (p->keeping_count && p->continuation_args < RESUME_CELLS) p->continuation_args = RESUME_CELLS;
@@ -2347,13 +2366,24 @@ Ref continuation_start(Check *s, Node *n) {
         if (c == p->start_context_count && c < 16) p->start_contexts[p->start_context_count++] = at;
         if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
     }
+    if (f->inferred_params && code < STARTED_CONTEXT)
+        unsupported(site, "starting a function without declared parameter types under these handlers; declare the types of its parameters");
     emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
     int count = 0;
     for (Node *arg = n->b->next; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to start");
         if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
         Param *param = &f->params[count];
-        Ref v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
+        Ref v;
+        if (!param->type) {
+            if (f->step) error(param->name, "the type of '%s' is needed before its first start; declare it", param->name->text);
+            Ref given = value(s, arg->a, UNKNOWN);
+            Type type = unqualified(given.type) == BOOL || integer(given.type) || floating(given.type) ? unqualified(given.type) : given.type;
+            if (!saved_cells(type))
+                unsupported(arg->token, "starting a function with an argument other than a number, bool or record of them");
+            param->type = type;
+            v = convert(s, arg->token, given, type, false);
+        } else v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
         store_cells(s, arg->token, result, cont, param_cell(f, count), v, param->type);
         ++count;
     }
@@ -2452,6 +2482,12 @@ static void continuation_step(Check *s, Token *site, Function *f, Token *hidden,
     s->context = context;
 }
 
+static bool resolved_task(Function *f) {
+    for (int i = 0; i < f->count; ++i)
+        if (!f->params[i].type) return false;
+    return true;
+}
+
 static Function *continuation_dispatcher(Check *s, Token *site) {
     Program *p = s->program;
     if (p->dispatch) return p->dispatch->function;
@@ -2482,25 +2518,31 @@ bool continuation_dispatch_call(Check *s, Node *n) {
     Node step_name = {.kind = IDENT, .token = d->params[1].name};
     Ref frame = value(s, &frame_name, UNKNOWN), step = value(s, &step_name, I64);
     Label *done = label();
-    for (unsigned at = 0; at < p->start_context_count; ++at)
-        for (unsigned j = 0; j < p->started_count; ++j) {
-            Function *f = p->started[j];
-            Context *started_in = p->start_contexts[at];
-            if (!step_fits(s, f, started_in)) continue;
-            Label *other = label();
-            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
-            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
-            Function *stepper = generator_step(f);
-            Context *context = s->context;
-            s->context = started_in;
-            Node callee = {.kind = IDENT, .token = stepper->name};
-            Node call = {.kind = CALL, .token = site, .a = &callee};
-            Ref args[1] = {frame};
-            invoke_values(s, &call, stepper, (Ref){0}, args);
-            s->context = context;
-            jump(s, site, JUMP, 0, done);
-            bind_label(s, other);
-        }
+    bool emitted[16][16] = {{false}};
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (unsigned at = 0; at < p->start_context_count; ++at)
+            for (unsigned j = 0; j < p->started_count; ++j) {
+                Function *f = p->started[j];
+                Context *started_in = p->start_contexts[at];
+                if (emitted[at][j] || !resolved_task(f) || !step_fits(s, f, started_in)) continue;
+                emitted[at][j] = progress = true;
+                Label *other = label();
+                Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
+                emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+                Function *stepper = generator_step(f);
+                Context *context = s->context;
+                s->context = started_in;
+                Node callee = {.kind = IDENT, .token = stepper->name};
+                Node call = {.kind = CALL, .token = site, .a = &callee};
+                Ref args[1] = {frame};
+                invoke_values(s, &call, stepper, (Ref){0}, args);
+                s->context = context;
+                jump(s, site, JUMP, 0, done);
+                bind_label(s, other);
+            }
+    }
     bind_label(s, done);
     return true;
 }
@@ -2571,6 +2613,7 @@ Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
     Ref low = math_op(s, site, BIT_AND, step, constant(s, site, I64, STARTED_CONTEXT - 1));
     for (unsigned j = 0; j < p->started_count; ++j) {
         Function *f = p->started[j];
+        if (f->inferred_params) continue;
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
         emit(s, site, IF_COMPARE, 0, low.slot, id.slot, I64 | (NE << 8))->target = other;

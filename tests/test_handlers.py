@@ -946,6 +946,24 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "apply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n",
                     "1 10\n2 10\n1 20\n2 20\n1 30\n2 30\n1 rest -1\n2 rest -1\n")
 
+    def test_started_functions_without_declared_parameter_types(self):
+        sched = ("class Sched {\n    ready = []\n    handle {\n"
+                 "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                 "        Pause(), k => { ready.append(k) }\n"
+                 "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                 "    }\n}\n")
+        self.output(sched + "ping(n, loud) {\n    if loud { print(\"ping\", n) }\n    perform Pause()\n    print(\"done\", n)\n}\n"
+                    "relay(n) {\n    spawn ping(n + 1, true)\n}\n"
+                    "apply (s = Sched()) {\n    spawn ping(1, false)\n    spawn relay(5)\n    perform Run()\n}\n",
+                    "done 1\nping 6\ndone 6\n")
+        self.output(sched + "leaf(n) {\n    perform Pause()\n    print(\"leaf\", n)\n}\n"
+                    "middle(n) {\n    perform Pause()\n    spawn leaf(n * 2)\n}\n"
+                    "apply (s = Sched()) {\n    spawn middle(3)\n    perform Run()\n}\n", "leaf 6\n")
+
+    def test_tasks_use_generator_and_pausing_methods(self):
+        src = ('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Counter {\n    int base\n    int step\n    int panic tick(int n) {\n        perform Pause()\n        return base + n * step\n    }\n    ticks(int n) {\n        for i in 1..n { perform Yield(base + i * step) }\n    }\n}\njob(int id) {\n    c = Counter(id * 100, id)\n    print(id, c.tick(1))\n    for t in c.ticks(2) {\n        print(id, "t", t)\n        perform Pause()\n    }\n    let g = c.ticks(3)\n    perform Pause()\n    print(id, "g", g.next() ?? -1, g.next() ?? -1)\n}\napply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n')
+        self.output(src, "1 101\n1 t 101\n2 202\n2 t 202\n1 t 102\n2 t 204\n1 g 101 102\n2 g 202 204\n")
+
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
                     "unused(int n) { perform Note(n) }\nalso_unused() { unused(2) }\n"
