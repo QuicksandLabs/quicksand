@@ -803,7 +803,7 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.assertEqual(self.command("run").stdout, b"visit 1\nvisit 2\nvisit 3\nvisit 4\nvisit 5\nvisit 6\nvisit 7\ndone\n")
         self.source('class Visitor {\n    saved = none\n    handle {\n        Visit(int n), k => {\n            print("visit", n)\n            saved = k\n        }\n        Next(), k => {\n            saved()\n            k()\n        }\n    }\n}\nwalk(int lo, int hi) recursion(4) {\n    if lo > hi { return }\n    mid = floordiv(lo + hi, 2)\n    walk(lo, mid - 1)\n    perform Visit(mid)\n    walk(mid + 1, hi)\n}\njob() {\n    walk(1, 15)\n    print("done")\n}\napply (v = Visitor()) {\n    t = start(job)\n    t()\n    for i in 1..15 { perform Next() }\n}\n')
         self.assertIn(b"RecursionLimitExceeded", self.command("run", status=1).stderr)
-        self.source('class Ask {\n    saved = none\n    handle {\n        Get(int n), k => { saved = k }\n        Give(int v), k => {\n            saved(v)\n            k()\n        }\n    }\n}\nint sum_to(int n) recursion(5) {\n    if n == 0 { return 0 }\n    x = perform Get(n)\n    rest = sum_to(n - 1)\n    return x + rest\n}\njob() { print("total", sum_to(3)) }\napply (a = Ask()) {\n    t = start(job)\n    t()\n    perform Give(10)\n    perform Give(20)\n    perform Give(30)\n}\n')
+        self.source('class Ask {\n    saved = none\n    handle {\n        Get(int n), k => { saved = k }\n        Give(int v), k => {\n            saved(v)\n            k()\n        }\n    }\n}\nint panic sum_to(int n) recursion(5) {\n    if n == 0 { return 0 }\n    x = perform Get(n)\n    rest = sum_to(n - 1)\n    return x + rest\n}\njob() { print("total", sum_to(3)) }\napply (a = Ask()) {\n    t = start(job)\n    t()\n    perform Give(10)\n    perform Give(20)\n    perform Give(30)\n}\n')
         self.assertEqual(self.command("run").stdout, b"total 60\n")
         self.reject('class Ask {\n    saved = none\n    handle {\n        Get(int n), k => { saved = k }\n        Give(int v), k => {\n            saved(v)\n            k()\n        }\n    }\n}\nsum_to(int n) recursion(5) {\n    if n == 0 { return 0 }\n    x = perform Get(n)\n    rest = sum_to(n - 1)\n    return x + rest\n}\njob() { print("total", sum_to(3)) }\napply (a = Ask()) {\n    t = start(job)\n    t()\n    perform Give(10)\n    perform Give(20)\n    perform Give(30)\n}\n', "calls itself and returns a value without a declared result type")
         self.reject('class Visitor {\n    saved = none\n    handle {\n        Visit(int n), k => {\n            print("visit", n)\n            saved = k\n        }\n        Next(), k => {\n            saved()\n            k()\n        }\n    }\n}\nwalk(int lo, int hi) {\n    if lo > hi { return }\n    mid = floordiv(lo + hi, 2)\n    walk(lo, mid - 1)\n    perform Visit(mid)\n    walk(mid + 1, hi)\n}\njob() {\n    walk(1, 7)\n    print("done")\n}\napply (v = Visitor()) {\n    t = start(job)\n    t()\n    for i in 1..7 { perform Next() }\n}\n', "calls itself without a recursion(n) limit")
@@ -854,6 +854,25 @@ apply (q = Queue(1, 10)) { print(work()) }
                 if qemu:
                     result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
                     self.assertEqual(result.stdout, b"worker 5\nworker 6\ndone 5\ndone 6\n")
+
+    def test_started_functions_declare_their_outcomes(self):
+        sched = ("class Sched {\n    ready = []\n    handle {\n"
+                 "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                 "        Pause(), k => { ready.append(k) }\n"
+                 "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                 "    }\n}\n"
+                 "int err risky(int x) {\n    if x > 5 { return err(\"too big\") }\n    return x\n}\n")
+        run = "apply (s = Sched()) {\n    spawn job(1)\n    perform Run()\n}\n"
+        self.reject(sched + "int job(int x) {\n    perform Pause()\n    return risky(x)\n}\n" + run,
+                    "'job' can propagate an undeclared outcome, add 'err'")
+        self.reject(sched + "int helper(int x) {\n    perform Pause()\n    return risky(x)\n}\n"
+                    "job(int x) {\n    v = helper(x)\n    print(\"got\", v)\n}\n" + run,
+                    "'helper' can propagate an undeclared outcome, add 'err'")
+        self.output(sched + "int err helper(int x) {\n    perform Pause()\n    return risky(x)\n}\n"
+                    "int job(int x) {\n    v = perform Pause()\n    if v > x { return v }\n    return x\n}\n"
+                    "other(int x) {\n    v = helper(x)\n    print(\"got\", v)\n}\n"
+                    "apply (s = Sched()) {\n    spawn job(1)\n    spawn other(2)\n    perform Run()\n}\n",
+                    "got 2\n")
 
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"

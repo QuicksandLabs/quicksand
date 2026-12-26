@@ -517,6 +517,11 @@ static void check_outcomes(Program *program) {
                 }
             }
             op->reasons = reasons;
+            if (target_count(op))
+                for (unsigned r = op->paused_region; r && r <= i->paused_region_count; r = i->paused_regions[r - 1].parent) {
+                    PausedRegion *region = &i->paused_regions[r - 1];
+                    region->escaping |= reasons & ~(op->handled & ~region->entry_handled);
+                }
             if (op->op == IF_TAG || op->op == IF_REASON) i->has_handlers = true;
             if (op->op == CHECK_SCOPE) i->has_precheck = true;
             if (op->required & reasons)
@@ -531,6 +536,14 @@ static void check_outcomes(Program *program) {
         i->outcomes = families(i->reason_mask);
         if (i->mock_contract && (i->reason_mask & ~i->mock_contract->reason_mask))
             error(f->name, "mock of '%s' can propagate an undeclared outcome", f->name->text);
+        for (unsigned r = 0; r < i->paused_region_count; ++r) {
+            PausedRegion *region = &i->paused_regions[r];
+            unsigned missing = families(region->escaping) & ~region->function->outcomes;
+            if (missing)
+                error(region->function->name, "'%s' can propagate an undeclared outcome, add '%s' to its result or handle it",
+                      region->function->name->text, missing & PANIC ? "panic" : missing & ERROR ? "err" : "?");
+        }
+        if (f->resumable && f->resumable->started) f = f->resumable;
         if (!explicit_result(f) || (trial_generator(f) && !f->outcomes)) continue;
         unsigned builtin = i->reason_mask & ~(i->typed_return_mask & ~i->legacy_custom_mask);
         for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code) {

@@ -215,6 +215,7 @@ struct Check {
     struct Resumable *resumable;
     struct Check *paused_caller;
     Function *paused_function;
+    uint8_t paused_region;
     Label *paused_end, *inline_end;
     Ref *paused_result;
     struct InlinedCall *inlined;

@@ -940,6 +940,16 @@ static bool paused_recursion(Check *s, Token *site, Function *f) {
     return false;
 }
 
+static uint8_t paused_region(Check *s, Function *f) {
+    Instance *i = s->instance;
+    if (!explicit_result(f)) return s->paused_region;
+    if (i->paused_region_count == 255) unsupported(f->name, "more than 255 calls of functions that pause and declare their result in one started function");
+    if (!i->paused_regions) i->paused_regions = allocate(255 * sizeof(PausedRegion));
+    i->paused_regions[i->paused_region_count++] =
+        (PausedRegion){.function = f, .entry_handled = s->handled, .parent = s->paused_region};
+    return (uint8_t)i->paused_region_count;
+}
+
 static void limited_pausing(Function *f) {
     if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack)
         unsupported(f->name, "a generic, constrained or limited function that pauses");
@@ -993,6 +1003,7 @@ bool pausable_call(Check *s, Node *call) {
     g.resumable = s->resumable;
     g.paused_caller = s;
     g.paused_function = f;
+    g.paused_region = started && f->pauses ? paused_region(s, f) : s->paused_region;
     g.paused_end = label();
     Ref discarded = {0};
     if (f->pauses) g.paused_result = &discarded;
@@ -1033,6 +1044,7 @@ Ref pausing_value(Check *s, Node *call, Function *f) {
     g.resumable = s->resumable;
     g.paused_caller = s;
     g.paused_function = f;
+    g.paused_region = paused_region(s, f);
     g.paused_end = label();
     g.paused_result = &result;
     bool exits = statement(&g, f->body);
@@ -1425,12 +1437,19 @@ static Ref cell_word(Check *s, Token *site, Ref v) {
     return word;
 }
 
+static Ref stored_word(Check *s, Token *site, Ref cell, Type type) {
+    if (!integer(type) || !integer(cell.type) || type_concrete_subtype(cell.type, type)) return convert(s, site, cell, type, true);
+    int dst = slots(s, site, 1);
+    emit(s, site, CONVERT, dst, cell.slot, 0, cell.type | ((type | WRAP) << 8));
+    return reference(dst, type);
+}
+
 static void cell_value(Check *s, Token *site, Ref cell, Type type, int dst) {
     if (unqualified(type) == BOOL) {
         emit(s, site, COMPARE, dst, cell.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
         return;
     }
-    emit(s, site, COPY, dst, convert(s, site, cell, type, true).slot, 0, type);
+    emit(s, site, COPY, dst, stored_word(s, site, cell, type).slot, 0, type);
 }
 
 static bool started_step(Check *s) {
@@ -2363,7 +2382,7 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
     if (unqualified(expected) == BOOL) {
         given = reference(slots(s, site, 1), BOOL);
         emit(s, site, COMPARE, given.slot, word.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
-    } else given = convert(s, site, word, I32, true);
+    } else given = stored_word(s, site, word, I32);
     return paused_value(s, site, given);
 }
 
@@ -2538,7 +2557,7 @@ Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
         bind_label(s, skip);
         return result;
     }
-    return convert(s, site, returned, I32, true);
+    return stored_word(s, site, returned, I32);
 }
 
 int continuation_queue_field(Check *s, Token *name) {
@@ -2623,7 +2642,7 @@ static Ref list_item_load(Check *s, Token *site, int field, Ref index, Type item
         emit(s, site, COMPARE, flag, result.slot, zero.slot, I64 | (NE << 8));
         return reference(flag, BOOL);
     }
-    return convert(s, site, result, item, true);
+    return stored_word(s, site, result, item);
 }
 
 static Ref list_word(Check *s, Token *site, Ref v) {
@@ -2739,7 +2758,7 @@ Ref continuation_queue_method(Check *s, Node *n, int field) {
     Ref count = cell_load(s, site, queue_cell(s, field, QUEUE_COUNT));
     if (is(site, "len")) {
         if (args) error(site, "len takes no arguments");
-        return convert(s, site, count, I32, true);
+        return stored_word(s, site, count, I32);
     }
     bool append = is(site, "append"), pop = is(site, "pop");
     if (!append && !pop) unsupported(site, "this method on a handler list");
