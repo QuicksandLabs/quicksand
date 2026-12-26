@@ -1297,8 +1297,9 @@ static bool saved_type(Type type) {
 static int saved_cells(Type type) {
     if (saved_type(type)) return 1;
     Record *r = pointer_type(type) ? NULL : record(type);
-    if (!r || r->tag_type || r->callable || r->view_of || linear(type) || !r->flat) return 0;
+    if (!r || r->tag_type || r->callable || r->view_of || linear(type)) return 0;
     int count = value_slots(type);
+    if (!r->flat) return 0;
     for (int k = 0; k < r->slots; ++k)
         if (!saved_type(r->flat[k])) return 0;
     return count;

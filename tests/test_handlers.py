@@ -998,6 +998,17 @@ apply (s = Sched()) {
         src = ('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Counter {\n    int base\n    int step\n    int panic tick(int n) {\n        perform Pause()\n        return base + n * step\n    }\n    ticks(int n) {\n        for i in 1..n { perform Yield(base + i * step) }\n    }\n}\njob(int id) {\n    c = Counter(id * 100, id)\n    print(id, c.tick(1))\n    for t in c.ticks(2) {\n        print(id, "t", t)\n        perform Pause()\n    }\n    let g = c.ticks(3)\n    perform Pause()\n    print(id, "g", g.next() ?? -1, g.next() ?? -1)\n}\napply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n')
         self.output(src, "1 101\n1 t 101\n2 202\n2 t 202\n1 t 102\n2 t 204\n1 g 101 102\n2 g 202 204\n")
 
+    def test_tasks_with_declared_record_parameters(self):
+        self.output("dataclass Pt {\n    int a\n    int b\n}\n"
+                    "class Sched {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Pause(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "job(Pt p, int n) {\n    perform Pause()\n    print(p.a + p.b, n)\n}\n"
+                    "apply (s = Sched()) {\n    spawn job(Pt(2, 3), 1)\n    spawn job(Pt(10, 20), 2)\n    perform Run()\n}\n",
+                    "5 1\n30 2\n")
+
     def test_tasks_keep_text_literals_across_pauses(self):
         sched = ("class Sched {\n    ready = []\n    handle {\n"
                  "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
