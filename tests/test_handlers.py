@@ -1063,8 +1063,13 @@ apply (s = Sched()) {
         self.output(sched + jobs + "apply (s = Sched()) {\n    g = (int x) {\n        perform Pause()\n        print(\"lambda\", x)\n    }\n"
                     "    spawn g(1)\n    launch((int x) { print(\"passed\", x) }, 2)\n    perform Run()\n}\n"
                     "launch(f, int x) {\n    spawn f(x)\n}\n", "passed 2\nlambda 1\n")
-        self.reject(sched + jobs + "apply (s = Sched()) {\n    n = 3\n    g = (int x) { print(x + n) }\n    spawn g(1)\n    perform Run()\n}\n",
-                    "start expects a named function or a lambda without captures, or a parameter or local that holds one")
+        self.output(sched + jobs + "helper(int base) {\n    k = base * 10\n    h = (int x) {\n        perform Pause()\n        print(\"helper\", x + k)\n    }\n"
+                    "    spawn h(base)\n}\n"
+                    "apply (s = Sched()) {\n    n = 3\n    g = (int x) { print(x + n) }\n    spawn g(1)\n    helper(1)\n    helper(2)\n    perform Run()\n}\n",
+                    "4\nhelper 11\nhelper 22\n")
+        self.reject(sched + jobs + "apply (s = Sched()) {\n    mut total = 0\n    let g = (int x) {\n        perform Pause()\n        total += x\n    }\n"
+                    "    spawn g(1)\n    perform Run()\n    print(total)\n}\n",
+                    "starting a lambda that changes 'total', which it captures")
 
     def test_tasks_with_declared_record_parameters(self):
         self.output("dataclass Pt {\n    int a\n    int b\n}\n"

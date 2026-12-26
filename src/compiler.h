@@ -253,6 +253,7 @@ struct Function {
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined, keeps, pauses, performs, inferred_params, low_started;
     uint64_t task_params;
+    unsigned capture_reserve;
     Function *resumable, *step, *helper_next, *helper_of;
     Token *continuation;
     struct Record *handler_owner;
