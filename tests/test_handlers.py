@@ -998,6 +998,22 @@ apply (s = Sched()) {
         src = ('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Counter {\n    int base\n    int step\n    int panic tick(int n) {\n        perform Pause()\n        return base + n * step\n    }\n    ticks(int n) {\n        for i in 1..n { perform Yield(base + i * step) }\n    }\n}\njob(int id) {\n    c = Counter(id * 100, id)\n    print(id, c.tick(1))\n    for t in c.ticks(2) {\n        print(id, "t", t)\n        perform Pause()\n    }\n    let g = c.ticks(3)\n    perform Pause()\n    print(id, "g", g.next() ?? -1, g.next() ?? -1)\n}\napply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n')
         self.output(src, "1 101\n1 t 101\n2 202\n2 t 202\n1 t 102\n2 t 204\n1 g 101 102\n2 g 202 204\n")
 
+    def test_tasks_spawned_from_parameters_holding_functions(self):
+        sched = ("class Sched {\n    ready = []\n    saved = none\n    handle {\n"
+                 "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                 "        Pause(), k => { ready.append(k) }\n"
+                 "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                 "    }\n}\n")
+        jobs = ("job(int x) {\n    perform Pause()\n    print(\"job\", x)\n}\n"
+                "other(int x) {\n    print(\"other\", x)\n    perform Pause()\n    print(\"other done\", x)\n}\n")
+        self.output(sched + jobs + "launch(f, int x) {\n    spawn f(x)\n}\n"
+                    "twice(g, int x) {\n    launch(g, x)\n    launch(g, x + 1)\n}\n"
+                    "begin(f, int x) {\n    t = start(f, x)\n    t()\n}\n"
+                    "apply (s = Sched()) {\n    launch(job, 1)\n    twice(other, 5)\n    begin(job, 9)\n    perform Run()\n}\n",
+                    "other 5\nother 6\njob 9\njob 1\nother done 5\nother done 6\n")
+        self.reject(sched + jobs + "apply (s = Sched()) {\n    g = job\n    spawn g(1)\n    perform Run()\n}\n",
+                    "start expects a named function or a parameter that holds one")
+
     def test_tasks_with_declared_record_parameters(self):
         self.output("dataclass Pt {\n    int a\n    int b\n}\n"
                     "class Sched {\n    ready = []\n    handle {\n"

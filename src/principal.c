@@ -2643,6 +2643,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 if (count != started->count) error(n->token, "start expects the function's arguments");
                 return type_atom(s->solver, s->program->continuation->type, n->token);
             }
+            if (n->a->kind == IDENT && builtin_start(scope->function->module, n->a->token) && !local_binding(scope->locals, n->a->token) &&
+                n->b && n->b->a->kind == IDENT &&
+                (local_binding(scope->locals, n->b->a->token) || scope_parameter(scope->function, n->b->a->token) >= 0)) {
+                expression_type(s, scope, n->b->a, depth + 1);
+                for (Node *arg = n->b->next; arg; arg = arg->next) {
+                    if (arg->name || arg->mode) error(arg->token, "start expects the function's arguments");
+                    expression_type(s, scope, arg->a, depth + 1);
+                }
+                return type_atom(s->solver, s->program->continuation->type, n->token);
+            }
         }
         if ((principal_namespace(scope,n,"db",false) && is(n->name,"memory")) ||
             (principal_standard_call(scope,n,"db","memory") &&
