@@ -946,6 +946,40 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "apply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n",
                     "1 10\n2 10\n1 20\n2 20\n1 30\n2 30\n1 rest -1\n2 rest -1\n")
 
+    def test_untyped_tasks_spawned_by_tasks_under_inner_handlers(self):
+        self.output("""class Sched {
+    ready = []
+    handle {
+        Spawn(t), k => {
+            ready.append(t)
+            k()
+        }
+        Pause(), k => { ready.append(k) }
+        Run(), k => {
+            while ready.len() > 0 { ready.pop(0)() }
+            k()
+        }
+    }
+}
+class Console { handle { Log(int n), k => { print("console", n); k() } } }
+class Audit { handle { Log(int n), k => { print("audit", n); k() } } }
+leaf(x) {
+    perform Pause()
+    perform Log(x)
+}
+middle(int x) {
+    spawn leaf(x + 1)
+    print("middle", x)
+}
+apply (s = Sched()) {
+    apply (c = Console()) {
+        apply (a = Audit()) { spawn middle(10) }
+        spawn middle(20)
+        perform Run()
+    }
+}
+""", "middle 10\nmiddle 20\naudit 11\nconsole 21\n")
+
     def test_started_functions_without_declared_parameter_types(self):
         sched = ("class Sched {\n    ready = []\n    handle {\n"
                  "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"

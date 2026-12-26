@@ -2349,6 +2349,15 @@ Ref continuation_empty(Check *s, Token *site, Ref c, bool empty) {
     return reference(dst, BOOL);
 }
 
+static void refuse_inferred_start(Token *site) {
+    unsupported(site, "starting a function without declared parameter types under these handlers; declare the types of its parameters");
+}
+
+void refuse_unreached_starts(Program *p) {
+    for (unsigned j = 0; j < p->pending_count; ++j)
+        if (p->pending_within[j]->low_started) refuse_inferred_start(p->pending_sites[j]);
+}
+
 Ref continuation_start(Check *s, Node *n) {
     Program *p = s->program;
     Token *site = n->a->token;
@@ -2366,8 +2375,12 @@ Ref continuation_start(Check *s, Node *n) {
         if (c == p->start_context_count && c < 16) p->start_contexts[p->start_context_count++] = at;
         if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
     }
-    if (f->inferred_params && code < STARTED_CONTEXT)
-        unsupported(site, "starting a function without declared parameter types under these handlers; declare the types of its parameters");
+    if (code < STARTED_CONTEXT) f->low_started = true;
+    if (f->inferred_params && code < STARTED_CONTEXT) {
+        if (!p->low_step || p->pending_count == 64) refuse_inferred_start(site);
+        p->pending_within[p->pending_count] = p->low_step;
+        p->pending_sites[p->pending_count++] = site;
+    }
     emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
     int count = 0;
     for (Node *arg = n->b->next; arg; arg = arg->next) {
@@ -2624,7 +2637,10 @@ Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
             bind_label(s, other);
             continue;
         }
+        Function *outer = p->low_step;
+        p->low_step = f;
         continuation_step(s, site, f, hidden, inner);
+        p->low_step = outer;
         jump(s, site, JUMP, 0, stepped);
         bind_label(s, other);
     }
