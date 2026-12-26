@@ -1298,7 +1298,7 @@ static int saved_cells(Type type) {
     if (saved_type(type)) return 1;
     Record *r = pointer_type(type) ? NULL : record(type);
     if (r && r->callable && !r->count && value_slots(type) == 1) return 1;
-    if (!r || r->tag_type || r->callable || r->view_of || linear(type)) return 0;
+    if (!r || r->tag_type || (r->callable && !r->count) || r->view_of || linear(type)) return 0;
     int count = value_slots(type);
     if (!r->flat) return 0;
     for (int k = 0; k < r->slots; ++k)
@@ -2639,7 +2639,7 @@ Ref continuation_start(Check *s, Node *n) {
             Ref given = value(s, arg->a, UNKNOWN);
             Type type = unqualified(given.type) == BOOL || integer(given.type) || floating(given.type) ? unqualified(given.type) : given.type;
             if (!saved_cells(type))
-                unsupported(arg->token, "starting a function with an argument other than a number, bool, record of them or function without captures");
+                unsupported(arg->token, "starting a function with an argument other than a number, bool, record of them or function that captures only those");
             param->type = type;
             v = convert(s, arg->token, given, type, false);
         } else v = convert(s, where, value(s, arg->a, param->type), param->type, false);
