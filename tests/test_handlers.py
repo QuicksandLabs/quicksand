@@ -795,6 +795,11 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source('class H { handle { Tick(), k => { k() } } }\nclass Counter {\n    int n\n    bump() {\n        perform Tick()\n        n += 1\n    }\n}\nclass Pair { Counter a; Counter b }\njob(int x) {\n    p = Pair(Counter(x), Counter(10))\n    p.b.bump()\n    p.a.bump()\n    p.b.bump()\n    print(p.a.n, p.b.n)\n}\napply (h = H()) {\n    a = start(job, 3)\n    a()\n}\n')
         self.assertEqual(self.command("run").stdout, b"4 12\n")
 
+    def test_kept_continuations_with_record_arguments(self):
+        self.source('dataclass Fd {\n    int id\n    bool write\n}\nclass Loop {\n    saved = none\n    handle {\n        Wait(Fd fd, int tries), k => {\n            print(fd.id, fd.write, tries)\n            saved = k\n        }\n        Go(), k => {\n            saved(fd_count())\n            k()\n        }\n    }\n    fd_count() { return 7 }\n}\njob(int x) {\n    got = perform Wait(Fd(x, x > 2), x * 10)\n    print("done", x, got)\n}\napply (l = Loop()) {\n    a = start(job, 1)\n    a()\n    perform Go()\n    b = start(job, 3)\n    b()\n    perform Go()\n}\n')
+        self.assertEqual(self.command("run").stdout, b"1 false 10\ndone 1 7\n3 true 30\ndone 3 7\n")
+        self.reject('dataclass Fd {\n    int id\n    str name\n    bool write\n}\nclass Loop {\n    saved = none\n    handle {\n        Wait(Fd fd, int tries), k => {\n            print(fd.id, fd.write, tries)\n            saved = k\n        }\n        Go(), k => {\n            saved(fd_count())\n            k()\n        }\n    }\n    fd_count() { return 7 }\n}\njob(int x) {\n    got = perform Wait(Fd(x, "f", x > 2), x * 10)\n    print("done", x, got)\n}\napply (l = Loop()) {\n    a = start(job, 1)\n    a()\n    perform Go()\n    b = start(job, 3)\n    b()\n    perform Go()\n}\n', "an operation argument other than an integer, a bool or a declared record of them")
+
     def test_lists_of_kept_continuations(self):
         queue = """class Q {
     ready = []

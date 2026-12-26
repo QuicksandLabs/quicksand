@@ -1328,6 +1328,42 @@ enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3 };
 
 static int continuation_slot(Program *p, unsigned which);
 
+static int arm_cells(Type type) {
+    if (!type || integer(type) || unqualified(type) == BOOL) return 1;
+    Record *r = pointer_type(type) ? NULL : record(type);
+    if (!r || r->tag_type || r->callable || r->view_of || r->generator || linear(type)) return 0;
+    int count = value_slots(type);
+    if (!r->flat) return 0;
+    for (int k = 0; k < r->slots; ++k)
+        if (!integer(r->flat[k]) && unqualified(r->flat[k]) != BOOL) return 0;
+    return count;
+}
+
+static int arm_cell(Function *arm, int i) {
+    int at = 0;
+    for (int j = 0; j < i; ++j) at += arm_cells(arm->params[j].type) ? arm_cells(arm->params[j].type) : 1;
+    return at;
+}
+
+static Ref cell_word(Check *s, Token *site, Ref v) {
+    if (unqualified(v.type) != BOOL) return convert(s, site, v, I64, false);
+    Ref word = reference(slots(s, site, 1), I64);
+    Label *clear = label();
+    emit(s, site, CONSTANT, word.slot, 0, 0, 0);
+    jump(s, site, IF_FALSE, v.slot, clear);
+    emit(s, site, CONSTANT, word.slot, 0, 0, 1);
+    bind_label(s, clear);
+    return word;
+}
+
+static void cell_value(Check *s, Token *site, Ref cell, Type type, int dst) {
+    if (unqualified(type) == BOOL) {
+        emit(s, site, COMPARE, dst, cell.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
+        return;
+    }
+    emit(s, site, COPY, dst, convert(s, site, cell, type, true).slot, 0, type);
+}
+
 static bool started_step(Check *s) {
     return s->resumable && s->instance->function->resumable && s->instance->function->resumable->started;
 }
@@ -1816,7 +1852,8 @@ void prepare_continuations(Program *p) {
                     f->result = VOID;
                     f->outcomes |= PANIC | ERROR;
                 }
-                if ((unsigned)f->count > p->continuation_args) p->continuation_args = (unsigned)f->count;
+                unsigned cells = (unsigned)arm_cell(f, f->count);
+                if (cells > p->continuation_args) p->continuation_args = cells;
                 site = f->continuation;
             }
             for (int j = 0; r->arms && j < r->count; ++j)
@@ -1842,7 +1879,7 @@ void prepare_continuations(Program *p) {
         if (need > body) body = need;
     }
     unsigned cells = body + p->continuation_args + 3;
-    if (cells > FRAME_FIELDS) cells = FRAME_FIELDS;
+    if (cells > FRAME_FIELDS) unsupported(site, "a continuation that needs more than 64 cells for its locals and operation arguments");
     Record *cont = p->continuation = new_record(NULL, named_token(site, "continuation"));
     cont->fields = allocate(cells * sizeof(Field));
     for (unsigned j = 0; j < cells; ++j)
@@ -2111,20 +2148,18 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
     for (Node *arg = n->b; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread operation arguments");
         if (count + 1 >= arm->count) error(arg->token, "too many arguments for '%s'", n->name->text);
-        Ref v = value(s, arg->a, UNKNOWN);
-        bool flag = unqualified(v.type) == BOOL;
-        if (!integer(v.type) && !flag)
-            unsupported(arg->token, "an operation argument other than an integer or bool when its arm keeps the continuation");
-        if (flag) {
-            Ref word = reference(slots(s, arg->token, 1), I64);
-            Label *clear = label();
-            emit(s, arg->token, CONSTANT, word.slot, 0, 0, 0);
-            jump(s, arg->token, IF_FALSE, v.slot, clear);
-            emit(s, arg->token, CONSTANT, word.slot, 0, 0, 1);
-            bind_label(s, clear);
-            v = word;
+        Type declared = arm->params[count].type;
+        Ref v = value(s, arg->a, declared ? declared : UNKNOWN);
+        if (declared) v = convert(s, arg->token, v, declared, false);
+        int cells = arm_cells(v.type);
+        Record *r = cells && !integer(v.type) && unqualified(v.type) != BOOL ? record(v.type) : NULL;
+        if (!cells || (r && !declared))
+            unsupported(arg->token, "an operation argument other than an integer, a bool or a declared record of them when its arm keeps the continuation");
+        int at = arm_cell(arm, count);
+        for (int k = 0; k < cells; ++k) {
+            Ref part = r ? reference(v.slot + k, r->flat[k]) : v;
+            frame_store(s, arg->token, continuation_slot(p, CONT_ARG + (unsigned)(at + k)), cell_word(s, arg->token, part));
         }
-        frame_store(s, arg->token, continuation_slot(p, CONT_ARG + (unsigned)count), convert(s, arg->token, v, I64, false));
         ++count;
     }
     if (count + 1 != arm->count) error(site, "'%s' takes %d argument%s here", n->name->text, arm->count - 1, arm->count == 2 ? "" : "s");
@@ -2213,13 +2248,15 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
         emit(s, site, IF_COMPARE, 0, op.slot, id.slot, I64 | (NE << 8))->target = other;
         Ref args[MAX_ARGS];
         for (int i = 0; i + 1 < arm->count; ++i) {
-            Ref cell = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_ARG + (unsigned)i)]);
             Type type = arm->params[i].type ? arm->params[i].type : I64;
-            if (unqualified(type) == BOOL) {
-                int flag = slots(s, site, 1);
-                emit(s, site, COMPARE, flag, cell.slot, zero.slot, I64 | (NE << 8));
-                args[i] = reference(flag, BOOL);
-            } else args[i] = convert(s, site, cell, type, true);
+            int cells = arm_cells(type), at = arm_cell(arm, i);
+            if (!cells) unsupported(arm->params[i].name, "a parameter other than an integer, a bool or a record of them in an arm that keeps its continuation");
+            Record *r = !integer(type) && unqualified(type) != BOOL ? record(type) : NULL;
+            args[i] = reference(slots(s, site, cells), type);
+            for (int k = 0; k < cells; ++k) {
+                Ref cell = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_ARG + (unsigned)(at + k))]);
+                cell_value(s, site, cell, r ? r->flat[k] : type, args[i].slot + k);
+            }
         }
         emit(s, site, COPY, op.slot, zero.slot, 0, I64);
         Ref kept = reference(slots(s, site, value_slots(cont->type)), cont->type);
