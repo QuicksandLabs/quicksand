@@ -3095,8 +3095,47 @@ static void collect_types(Parser *p) {
     }
 }
 
+static bool constant_default(Node *n) {
+    if (n->kind == UNARY && is(n->token, "-")) n = n->a;
+    if (n->kind == ARRAY) return !n->a;
+    return n->kind == LITERAL && (n->token->kind == NUMBER || n->token->kind == REAL ||
+                                  n->token->kind == STRING || is(n->token, "true") || is(n->token, "false"));
+}
+
+static Type default_type(Node *n) {
+    Node *at = n->kind == UNARY ? n->a : n;
+    if (at->kind != LITERAL) return UNKNOWN;
+    if (at->token->kind == REAL) return F64;
+    if (at->token->kind == STRING) return STR;
+    if (at->token->kind == NUMBER) return I32;
+    return BOOL;
+}
+
+static void field_default(Parser *p, Record *r, Field *field, bool typed) {
+    Token *site = p->at - 1;
+    field->initial = expression(p, 1);
+    if (!constant_default(field->initial))
+        unsupported(site, "a field default other than a number, bool, string or empty list literal");
+    if (!typed) {
+        field->type = default_type(field->initial);
+        if (!field->type) error(site, "an empty list field default needs a declared type");
+    }
+    if (generic_record(r)) unsupported(site, "a field default in a generic record");
+}
+
 static void add_field(Parser *p, Record *r, bool hidden) {
     if (r->count == MAX_ARGS) error(p->at, "too many fields");
+    if (p->at->kind == NAME && is(ahead(p, 1), "=")) {
+        Token *field = name(p, false);
+        field->file_local = hidden;
+        for (int j = 0; j < r->count; ++j)
+            if (is(field, r->fields[j].name->text)) error(field, "duplicate field");
+        expect(p, "=");
+        Field *slot = &r->fields[r->count++];
+        *slot = (Field){.name = field, .scope = p->module};
+        field_default(p, r, slot, false);
+        return;
+    }
     Type type = function_type_ahead(p, p->at) ? function_view(p) : parse_type(p);
     if (type == VOID) error(p->at, "void record field");
     Function *owner = generic_record(r) ? p->function : NULL;
@@ -3112,6 +3151,10 @@ static void add_field(Parser *p, Record *r, bool hidden) {
     for (int j = 0; j < r->count; ++j)
         if (is(field, r->fields[j].name->text)) error(field, "duplicate field");
     r->fields[r->count++] = (Field){.type = type, .name = field, .scope = p->module, .shape = shape};
+    if (take(p, "=")) {
+        if (shape) unsupported(p->at - 1, "a default for a fixed array field");
+        field_default(p, r, &r->fields[r->count - 1], true);
+    }
 }
 
 static uint64_t variant_tag(Parser *p, Type type) {
@@ -3426,7 +3469,53 @@ static Node *state_access(Record *r, Function *arm, Node *n) {
     return n;
 }
 
+static void helper_call(Record *r, Node *n) {
+    if (n->kind != CALL || !n->a || n->a->kind != IDENT || n->name) return;
+    for (Function *f = r->helpers; f; f = f->helper_next)
+        if (is(n->a->token, f->helper_of->name->text)) {
+            n->a->token = derived_token(n->a->token, f->name->text);
+            return;
+        }
+}
+
+static void helper_calls(Record *r, Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        helper_call(r, n);
+        helper_calls(r, n->a);
+        helper_calls(r, n->b);
+        helper_calls(r, n->c);
+        helper_calls(r, n->d);
+        helper_calls(r, n->bound);
+    }
+}
+
+static Function **handler_helpers(Parser *p, Record *r, Function **at, Function **tail) {
+    if (!r->arms) return tail;
+    Function **link = &r->helpers;
+    for (; *at; at = &(*at)->next) {
+        Function *f = *at;
+        if (f->receiver != r || !instance_method(f) || f->test || f->example) continue;
+        if (f->scheme || generic_record(r)) unsupported(f->name, "a generic method in a handler");
+        Function *helper = allocate(sizeof(Function));
+        *helper = *f;
+        helper->receiver = NULL;
+        helper->helper_of = f;
+        helper->name = derived_token(f->name, format("%s.%s", r->name->text, f->name->text));
+        helper->params = f->params + 1;
+        helper->count = f->count - 1;
+        index_function(p->module, helper);
+        *link = helper;
+        link = &helper->helper_next;
+        *at = helper;
+        if (tail == &f->next) tail = &helper->next;
+    }
+    return tail;
+}
+
 static void handler_state(Parser *p, Record *r) {
+    for (HandlerArm *arm = r->arms; arm; arm = arm->next) helper_calls(r, arm->function->body);
+    for (Function *f = r->helpers; f; f = f->helper_next) helper_calls(r, f->body);
     if (!r->arms || !r->count) return;
     r->handler_state = allocate((size_t)r->count * sizeof(AtomicCell *));
     for (int j = 0; j < r->count; ++j) {
@@ -3447,9 +3536,16 @@ static void handler_state(Parser *p, Record *r) {
                 error(f->params[j].name, "an arm parameter cannot shadow the handler field '%s'", f->params[j].name->text);
         f->body = state_access(r, f, f->body);
     }
+    for (Function *f = r->helpers; f; f = f->helper_next) {
+        for (int j = 0; j < f->count; ++j)
+            if (handler_field(r, f->params[j].name) >= 0)
+                error(f->params[j].name, "a parameter cannot shadow the handler field '%s'", f->params[j].name->text);
+        f->body = state_access(r, f, f->body);
+    }
 }
 
 static Function **record_body(Parser *p, Function **tail, bool hidden) {
+    Function **declared = tail;
     Token *kind = p->at++;
     Token *t = name(p, false);
     Record *r = find_record(p->module, t);
@@ -3539,6 +3635,19 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
             doc_declaration(p->program->documentation, first, p->at, subject, t, method);
     }
     r->defined = true;
+    for (Function *f = *declared; f; f = f->next) {
+        if (f->receiver != r || !is_constructor(f) || !f->body) continue;
+        for (int j = r->count - 1; j >= 0; --j) {
+            Node *initial = r->fields[j].initial;
+            if (!initial) continue;
+            Node *store = node(ASSIGN, initial->token);
+            store->a = node(IDENT, r->fields[j].name);
+            store->b = initial;
+            store->next = f->body->a;
+            f->body->a = store;
+        }
+    }
+    tail = handler_helpers(p, r, declared, tail);
     handler_state(p, r);
     return tail;
 }

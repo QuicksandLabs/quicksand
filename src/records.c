@@ -768,6 +768,15 @@ Ref aggregate(Check *s, Node *n, Record *r) {
         if (!r) fields[j] = (Field){.name = arg->name, .type = field_type};
         else if (r->open_tuple) fields[j].type = field_type;
     }
+    if (r && !model && count < r->count)
+        for (int j = prefix; j < r->count; ++j) {
+            if (values[j].type || !fields[j].initial) continue;
+            Node *initial = fields[j].initial;
+            Ref v = initial->kind == ARRAY ? value(s, initial, fields[j].type) :
+                    convert(s, initial->token, value(s, initial, fields[j].type), fields[j].type, false);
+            values[j] = snapshot(s, initial->token, v, false);
+            ++count;
+        }
     if (r && count != r->count) error(t, "missing field in %s construction", record_name(r));
     if (model) {
         if (pending) {

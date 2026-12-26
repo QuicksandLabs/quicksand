@@ -241,3 +241,30 @@ print(B(5))
 """, "private base constructor")
         self.reject("class A {}\nstruct B extends A {}", "structs do not support inheritance")
         self.reject("struct A {}\nclass B extends A {}", "structs do not support inheritance")
+
+    def test_field_defaults(self):
+        self.output("""
+class CounterState { total = 0 }
+dataclass Point { x = 1; y = 2.5; label = "pt"; on = true; int z = -4 }
+struct Box { list(int) items = []; int count }
+class Sized {
+    int limit = 10
+    int used
+    Sized(int n) { used = n; limit = limit + n }
+}
+class B { int a = 1 }
+class C extends B { int c = 2 }
+print(CounterState(), CounterState(total = 7))
+print(Point(), Point(x = 9, label = "q"), Point(3, 4.0, "r", false, 6))
+b = Box(count = 2)
+print(b.items.len(), b.count)
+print(Sized(4), C(), C(a = 5))
+""", "CounterState(total=0) CounterState(total=7)\n"
+     "Point(x=1, y=2.5, label=pt, on=true, z=-4) Point(x=9, y=2.5, label=q, on=true, z=-4) "
+     "Point(x=3, y=4.0, label=r, on=false, z=6)\n0 2\nSized(limit=14, used=4) C(a=1, c=2) C(a=5, c=2)\n")
+
+    def test_field_default_limits(self):
+        self.reject("class E { xs = [] }\nprint(E())", "an empty list field default needs a declared type")
+        self.reject("f() { return 3 }\nclass E { int x = f() }\nprint(E())",
+                    "a field default other than a number, bool, string or empty list literal")
+        self.reject("class E { int x = 1; int y }\nprint(E())", "missing field in E construction")

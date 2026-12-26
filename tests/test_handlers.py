@@ -663,3 +663,43 @@ match run(7, 9, 600) { ok(_) => print("unlimited") err(e) => print(e) }
                     "        print(await t)\n    }\n}", "a task under a stateful handler")
         self.reject("class H {\n    int now\n    handle {\n        Set(now), k => k()\n    }\n}\n",
                     "an arm parameter cannot shadow the handler field 'now'")
+
+    def test_handler_methods_share_state_with_arms(self):
+        self.output("""class Queue {
+    int pending
+    int served
+    take() {
+        pending -= 1
+        served += 1
+        return served
+    }
+    drain() {
+        while pending > 0 { take() }
+        return served
+    }
+    handle {
+        Push(n), k => { pending += n; k(served) }
+        Flush(), k => k(drain())
+        Peek(), k => k(pending * 100 + served)
+    }
+}
+work() {
+    a = perform Push(3)
+    b = perform Flush()
+    c = perform Push(2)
+    d = perform Peek()
+    e = perform Flush()
+    return [a, b, c, d, e]
+}
+apply (q = Queue(0, 0)) { print(work()) }
+apply (q = Queue(1, 10)) { print(work()) }
+""", "[0, 3, 3, 203, 5]\n[10, 14, 14, 214, 16]\n")
+
+    def test_handler_method_limits(self):
+        state = "class H {\n    int n\n    get() { return n }\n    handle { Ask(), k => k(get()) }\n}\n"
+        self.reject(state + "x = H(5)\nprint(x.get())", "a method of the handler 'H' is called only from its arms")
+        self.reject("class H {\n    int n\n    put(int n) { return n }\n    handle { Ask(), k => k(put(1)) }\n}\n"
+                    "apply (h = H(1)) { print(perform Ask()) }", "a parameter cannot shadow the handler field 'n'")
+        self.source(state + "class G {\n    int m\n    unused() { return m }\n    handle { Ask(), k => k(m) }\n}\n"
+                    "apply (h = H(5)) { print(perform Ask()) }")
+        self.assertIn(b"unused method 'unused'", self.command("check").stderr)
