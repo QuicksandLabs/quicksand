@@ -619,6 +619,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             else if (slot->real != type) slot->real = 0;
             if (slot->real) f->uses_real = true;
         }
+        slot->text_literal = !slot->written && !slot->addressed && (op->op == TEXT || op->op == TEXT16);
         slot->constant = !slot->written && !slot->addressed && op->op == CONSTANT;
         if (slot->constant) slot->bits = op->imm;
         slot->pair |= pair;
@@ -1095,6 +1096,11 @@ RRegister r_read(Risc *e, RFunction *f, int slot, unsigned part, RRegister scrat
         }
     }
     if (!in.written || part > in.pair) fatal("invalid native source");
+    if (in.text_ready) {
+        if (part) r_load(e, scratch, in.text_count);
+        else r_address(e, scratch, in.text_at);
+        return scratch;
+    }
     if (in.reg) return r_reg(in, part);
     if (in.fp) r_from_float(e, scratch, in.fp - 1, in.real == F32);
     else if (in.constant) {

@@ -913,6 +913,37 @@ void propagate_yields(Program *program) {
 }
 
 static int saved_cells(Type type);
+static bool saved_type(Type type);
+
+static unsigned frame_mark(Check *s);
+static void frame_release(Check *s, unsigned mark);
+
+static bool paused_recursion(Check *s, Token *site, Function *f) {
+    static const void *step;
+    static unsigned inlined;
+    unsigned depth = f == s->instance->function->resumable;
+    for (Check *at = s; at; at = at->paused_caller) depth += at->paused_function == f;
+    if (!depth) return true;
+    if (!f->recursion || !s->resumable || !s->instance->function->resumable->started)
+        unsupported(site, "a function that pauses and calls itself without a recursion(n) limit");
+    if (step != s->resumable) {
+        step = s->resumable;
+        inlined = 0;
+    }
+    if (depth < f->depth_limit) {
+        if (++inlined > 128) unsupported(site, "a function that pauses and calls itself more than 128 times in one started function");
+        return true;
+    }
+    Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+    fail->reasons = 1u << P_DEPTH;
+    fallible(s, fail, PANIC);
+    return false;
+}
+
+static void limited_pausing(Function *f) {
+    if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack)
+        unsupported(f->name, "a generic, constrained or limited function that pauses");
+}
 
 Function *pausing_method(Check *s, Node *call) {
     if (call->kind != METHOD || !s->resumable || !s->instance->function->resumable->started) return NULL;
@@ -945,12 +976,19 @@ bool pausable_call(Check *s, Node *call) {
         return true;
     }
     Token *site = call->token;
-    limited_generator(f);
-    if (f == s->instance->function->resumable) unsupported(site, "a stored generator that calls itself");
-    for (Check *at = s; at; at = at->paused_caller)
-        if (at->paused_function == f) unsupported(site, "a stored generator that calls itself");
+    bool started = s->resumable && s->instance->function->resumable->started;
+    if (started && f->pauses) {
+        limited_pausing(f);
+        if (!paused_recursion(s, site, f)) return true;
+    } else {
+        limited_generator(f);
+        if (f == s->instance->function->resumable) unsupported(site, "a stored generator that calls itself");
+        for (Check *at = s; at; at = at->paused_caller)
+            if (at->paused_function == f) unsupported(site, "a stored generator that calls itself");
+    }
     paused_body(f->body, 0);
     f->driven = true;
+    unsigned mark = frame_mark(s);
     Check g = generator_call(s, call, f);
     g.resumable = s->resumable;
     g.paused_caller = s;
@@ -962,6 +1000,7 @@ bool pausable_call(Check *s, Node *call) {
     leave(&g, NULL);
     s->write_clock = g.write_clock;
     bind_label(s, g.paused_end);
+    if (started) frame_release(s, mark);
     return true;
 }
 
@@ -969,9 +1008,18 @@ static Ref paused_value(Check *s, Token *site, Ref v);
 
 Ref pausing_value(Check *s, Node *call, Function *f) {
     Token *site = call->token;
-    limited_generator(f);
-    for (Check *at = s; at; at = at->paused_caller)
-        if (at->paused_function == f) unsupported(site, "a function that pauses and calls itself");
+    limited_pausing(f);
+    if (!paused_recursion(s, site, f)) {
+        if (!f->result || !saved_cells(f->result))
+            unsupported(site, "a function that pauses, calls itself and returns a value without a declared result type");
+        Ref none = reference(slots(s, site, value_slots(f->result)), f->result);
+        Record *r = saved_type(f->result) ? NULL : record(f->result);
+        for (int k = 0; k < (r ? r->slots : 1); ++k) {
+            Type type = r ? r->flat[k] : f->result;
+            emit(s, site, COPY, none.slot + k, constant(s, site, type, 0).slot, 0, type);
+        }
+        return none;
+    }
     paused_body(f->body, 0);
     f->driven = true;
     Ref result = {0};
@@ -980,6 +1028,7 @@ Ref pausing_value(Check *s, Node *call, Function *f) {
             unsupported(site, "a function that pauses and returns a value other than a number, a bool or a record of them");
         result = reference(slots(s, site, value_slots(f->result)), f->result);
     }
+    unsigned mark = frame_mark(s);
     Check g = generator_call(s, call, f);
     g.resumable = s->resumable;
     g.paused_caller = s;
@@ -988,6 +1037,7 @@ Ref pausing_value(Check *s, Node *call, Function *f) {
     g.paused_result = &result;
     bool exits = statement(&g, f->body);
     leave(&g, NULL);
+    frame_release(s, mark);
     if (!exits || !result.type) error(f->name, "every path of '%s' must return a value, since it pauses and is used as one", f->name->text);
     s->write_clock = g.write_clock;
     bind_label(s, g.paused_end);
@@ -1098,6 +1148,9 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
             if (helper && (helper->yields || helper->pauses) && helper != f && depth < 16)
                 need += (unsigned)(param_cell(helper, helper->count) - FRAME_PARAMS) + (unsigned)helper->count +
                         frame_need(helper, helper->body, depth + 1) + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0);
+            else if (helper && helper == f && f->pauses && f->recursion && depth < 16)
+                need += f->depth_limit * ((unsigned)(param_cell(f, f->count) - FRAME_PARAMS) + (unsigned)f->count +
+                                          frame_need(f, f->body, 16) + 2 * PAUSED_RESULT_CELLS);
         }
         need += frame_need(f, n->a, depth + 1) + frame_need(f, n->b, depth + 1) +
                 frame_need(f, n->c, depth + 1) + frame_need(f, n->d, depth + 1);
@@ -1459,10 +1512,27 @@ static unsigned frame_limit(Check *s, Function *f) {
     return count > reserved ? count - reserved : 0;
 }
 
+enum { FREE_CELL = -2 };
+
+static unsigned frame_mark(Check *s) {
+    return s->resumable ? s->resumable->used : 0;
+}
+
+static void frame_release(Check *s, unsigned mark) {
+    Resumable *r = s->resumable;
+    for (unsigned j = mark; r && j < r->used; ++j)
+        if (r->fields[j] >= 0) r->fields[j] = FREE_CELL;
+}
+
 static int frame_field(Check *s, Token *site, int slot) {
     Resumable *r = s->resumable;
     for (unsigned j = FRAME_PARAMS; j < r->used; ++j)
         if (r->fields[j] == slot) return (int)j;
+    for (unsigned j = FRAME_PARAMS; j < r->used; ++j)
+        if (r->fields[j] == FREE_CELL) {
+            r->fields[j] = slot;
+            return (int)j;
+        }
     if (r->used >= frame_limit(s, s->instance->function->resumable)) unsupported(site, "more live locals in a stored generator than its frame holds");
     r->fields[r->used] = slot;
     return (int)r->used++;
@@ -1886,7 +1956,7 @@ void prepare_continuations(Program *p) {
     for (unsigned j = 0; j < p->started_count; ++j) {
         Function *f = p->started[j];
         f->yields = false;
-        if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion || f->yields)
+        if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->yields)
             unsupported(f->name, "starting a generic, constrained, limited or generating function as a continuation");
         for (int i = 0; i < f->count; ++i)
             if (!f->params[i].type || !frame_param(f, i))

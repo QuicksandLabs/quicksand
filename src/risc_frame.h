@@ -14,6 +14,8 @@ typedef struct {
     // A static text span points to immutable executable storage, never
     // a frame or a mutable allocation. This is a compiler fact only.
     bool constant, written, pair, addressed, array_indirect, array_packet, static_text;
+    bool text_literal, text_ready;
+    size_t text_at, text_count;
 } RSlot;
 
 typedef struct {

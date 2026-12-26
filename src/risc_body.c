@@ -14,7 +14,8 @@ static void literal(Risc *e, RFunction *f, Instruction *op) {
         append(&e->data, &count, TEXT_PREFIX);
     } else if (width == 2 && (e->data.size & 1)) append(&e->data, "", 1);
     RRegister data = r_destination(f, op->dst, RR_T0);
-    r_address(e, data, e->data.size);
+    size_t at = e->data.size;
+    r_address(e, data, at);
     append(&e->data, op->text, op->imm * width);
     if (header || !op->imm) {
         uint16_t zero = 0;
@@ -23,6 +24,12 @@ static void literal(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 0, data);
     r_load(e, RR_T1, op->imm);
     r_write(e, f, op->dst, 1, RR_T1);
+    RSlot *slot = f->slots + op->dst;
+    if (slot->text_literal && !header) {
+        slot->text_at = at;
+        slot->text_count = op->imm;
+        slot->text_ready = true;
+    }
 }
 
 static void print_bool(Risc *e, RRegister value) {
