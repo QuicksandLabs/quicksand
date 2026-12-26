@@ -899,6 +899,20 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "        spawn top(10)\n        perform Run()\n    }\n}\n",
                     "console 2\nconsole 12\n")
 
+    def test_yield_without_a_value_is_an_operation(self):
+        self.output('class Tick { handle { Yield(), k => { print("tick"); k() } } }\n'
+                    "work(int n) {\n    perform Yield()\n    return n + 1\n}\n"
+                    "apply (t = Tick()) { print(work(1)) }\n", "tick\n2\n")
+        self.output("class Sched {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Yield(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "int panic helper(int n) {\n    perform Yield()\n    return n * 2\n}\n"
+                    "job(int n) {\n    print(\"start\", n)\n    v = helper(n)\n    print(\"got\", v)\n}\n"
+                    "apply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n",
+                    "start 1\nstart 2\ngot 2\ngot 4\n")
+
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
                     "unused(int n) { perform Note(n) }\nalso_unused() { unused(2) }\n"
