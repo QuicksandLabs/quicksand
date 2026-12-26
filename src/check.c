@@ -1114,6 +1114,7 @@ static Ref infer(Check *s, Node *n, Type expected, Type adjacent) {
     if (s->program->querying && n->kind != PROPERTY)
         query_expression(s->program, s->instance, n, ref.type, ref.slot);
     if (n->kind != IDENT && n->kind != CAST) acquire_resource(s, n->token, ref, false);
+    if (s->program->kept_count && s->resumable) ref = hold_across_pause(s, n, ref);
     return ref;
 }
 

@@ -605,6 +605,7 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y);
 Ref yield_to_loop(Check *s, Node *perform);
 bool generator_return(Check *s, Node *n);
 Ref perform_call(Check *s, Node *n, Type expected);
+Ref hold_across_pause(Check *s, Node *n, Ref v);
 Ref index_value(Check *s, Node *n, bool *relative);
 Ref loop_limit(Check *s, Node *bound, bool *bounded);
 void charge_iteration(Check *s, Node *bound, Ref remaining, bool count_work);

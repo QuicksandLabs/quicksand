@@ -1138,6 +1138,7 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
         if (n->kind == LAMBDA) continue;
         if (n->kind == ASSIGN) need += 2;
         if (n->kind == EACH) need += 3;
+        if (n->kind == PERFORM) need += 2;
         if (n->kind == PERFORM && n->b && n->b->a && n->b->a->kind == CALL) {
             unsigned args = 0;
             for (Node *arg = n->b->a->b; arg; arg = arg->next) ++args;
@@ -1147,7 +1148,7 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
             Function *helper = called_generator(f->module, f, n);
             if (helper && (helper->yields || helper->pauses) && helper != f && depth < 16)
                 need += (unsigned)(param_cell(helper, helper->count) - FRAME_PARAMS) + (unsigned)helper->count +
-                        frame_need(helper, helper->body, depth + 1) + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0);
+                        frame_need(helper, helper->body, depth + 1) + helper->kept_cells + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0);
             else if (helper && helper == f && f->pauses && f->recursion && depth < 16)
                 need += f->depth_limit * ((unsigned)(param_cell(f, f->count) - FRAME_PARAMS) + (unsigned)f->count +
                                           frame_need(f, f->body, 16) + 2 * PAUSED_RESULT_CELLS);
@@ -1160,7 +1161,7 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
 
 static Record *frame_record(Function *f) {
     if (f->frame) return f->frame;
-    unsigned cells = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + 2;
+    unsigned cells = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + f->kept_cells + 2;
     if (cells > FRAME_FIELDS) cells = FRAME_FIELDS;
     Token *site = f->name;
     Record *frame = f->frame = new_record(NULL, named_token(site, format("%s generator", f->name->text)));
@@ -1961,7 +1962,7 @@ void prepare_continuations(Program *p) {
         for (int i = 0; i < f->count; ++i)
             if (!f->params[i].type || !frame_param(f, i))
                 unsupported(f->params[i].name, "a started function's parameter other than a declared number, bool or record of them");
-        unsigned need = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + 2;
+        unsigned need = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + f->kept_cells + 2;
         if (need > body) body = need;
     }
     unsigned cells = body + p->continuation_args + 3;
@@ -2087,8 +2088,16 @@ static void kept_operands(Program *p, Function *at, Node *n, unsigned depth) {
             for (unsigned i = 0; i < j; ++i) {
                 Node *before = ordered[i];
                 if (!before || before->kind == IDENT || before->kind == LITERAL || pause_node(p, at, before)) continue;
-                unsupported(before->token, "a value computed before an operation that may pause in the same expression; "
-                                           "store it in a variable first");
+                unsigned k = 0;
+                while (k < p->kept_count && p->kept_nodes[k] != before) ++k;
+                if (k < p->kept_count) continue;
+                at->kept_cells += PAUSED_RESULT_CELLS;
+                if (!(p->kept_count & 15)) {
+                    Node **grown = allocate((p->kept_count + 16) * sizeof(Node *));
+                    if (p->kept_count) memcpy(grown, p->kept_nodes, p->kept_count * sizeof(Node *));
+                    p->kept_nodes = grown;
+                }
+                p->kept_nodes[p->kept_count++] = before;
             }
         }
         kept_operands(p, at, n->a, depth + 1);
@@ -2271,6 +2280,17 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
 }
 
 static unsigned resumes;
+
+Ref hold_across_pause(Check *s, Node *n, Ref v) {
+    Program *p = s->program;
+    unsigned k = 0;
+    while (k < p->kept_count && p->kept_nodes[k] != n) ++k;
+    if (k == p->kept_count || !v.type || v.type == VOID) return v;
+    if (!saved_cells(v.type))
+        unsupported(n->token, "a value other than a number, a bool or a record of them computed before an operation "
+                              "that may pause in the same expression");
+    return paused_value(s, n->token, v);
+}
 
 static void continuation_step(Check *s, Token *site, Function *f, Token *hidden, Context *inner) {
     Function *stepper = generator_step(f);

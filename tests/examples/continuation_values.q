@@ -26,6 +26,7 @@ listener(int base) {
         total += receive_doubled()
         print(total)
     }
+    print("last two", total * 10 + receive_doubled(), receive_doubled() - total)
 }
 
 apply (m = Mailbox()) {
@@ -35,4 +36,6 @@ apply (m = Mailbox()) {
     perform Send(30)
     perform Send(70)
     perform Send(1)
+    perform Send(2)
+    perform Send(400)
 }

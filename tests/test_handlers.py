@@ -766,10 +766,15 @@ apply (q = Queue(1, 10)) { print(work()) }
 
     def test_values_held_across_a_pause_in_one_expression(self):
         source = 'class Gate {\n    waiting = none\n    handle {\n        Wait(), k => { waiting = k }\n        Go(int v), k => {\n            r = waiting\n            r(v)\n            k()\n        }\n    }\n}\ncalc(int n) { return n * 3 }\nworker(int n) {\n    print(7 + perform Wait())\n    print(calc(n) + perform Wait())\n    print(n * 2 + perform Wait() * 10)\n}\napply (g = Gate()) {\n    c = start(worker, 5)\n    c()\n    perform Go(1)\n    perform Go(2)\n    perform Go(3)\n}\n'
-        self.reject(source, "store it in a variable first")
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"8\n17\n40\n")
         self.source(source.replace("    print(calc(n) + perform Wait())\n", "    m = calc(n)\n    print(m + perform Wait())\n")
                     .replace("print(n * 2 + perform Wait() * 10)", "d = n * 2\n    print(d + perform Wait() * 10)"))
         self.assertEqual(self.command("run").stdout, b"8\n17\n40\n")
+        self.source('class Gate {\n    waiting = none\n    handle {\n        Wait(), k => { waiting = k }\n        Go(int v), k => {\n            r = waiting\n            r(v)\n            k()\n        }\n    }\n}\ncalc(int n) { return n * 3 }\nworker(int n) {\n    print(7 + perform Wait())\n    print(calc(n) + perform Wait())\n    print(n * 2 + perform Wait() * 10)\n    print("sum", calc(n + 1), perform Wait(), n - 1)\n}\napply (g = Gate()) {\n    c = start(worker, 5)\n    c()\n    perform Go(1)\n    perform Go(2)\n    perform Go(3)\n    perform Go(4)\n}\n')
+        self.assertEqual(self.command("run").stdout, b"8\n17\n40\nsum 18 4 4\n")
+        self.reject(source.replace("print(calc(n) + perform Wait())", 'print(str(calc(n)) + "x", perform Wait())'),
+                    "a value other than a number, a bool or a record of them computed before an operation")
 
     def test_continuation_resumed_without_its_handler(self):
         source = 'class Scheduler {\n    ready = []\n    handle {\n        Spawn(task), k => {\n            ready.append(task)\n            k()\n        }\n        Yield(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\nclass Pull {\n    source = none\n    handle { Emit(int x), k => { source = k } }\n}\nsquares(int n) {\n    for i in 1..n { perform Emit(i * i) }\n}\njob() {\n    print(1)\n    perform Yield()\n    print(2)\n}\napply (s = Scheduler()) {\n    perform Spawn(start(job))\n    apply (p = Pull()) { perform Spawn(start(squares, 3)) }\n    perform Run()\n}\n'
