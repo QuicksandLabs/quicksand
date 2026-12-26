@@ -584,6 +584,7 @@ bool inline_return(Check *s, Node *n);
 void propagate_yields(Program *program);
 void prepare_continuations(Program *p);
 void mark_performs(Program *p);
+Function *named_task(Module *m, Node *target);
 bool builtin_start(Module *m, Token *name);
 bool continuation_type(Program *p, Type type);
 int continuation_field(Check *s, Token *name);

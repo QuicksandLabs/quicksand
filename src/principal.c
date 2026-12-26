@@ -2628,7 +2628,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 type_effect_open(s->solver, scope->effects, ~0u);
                 return type_atom(s->solver, I32, n->token);
             }
-            Function *started = n->b && n->b->a->kind == IDENT ? resolve(scope->function->module, n->b->a->token) : NULL;
+            Function *started = n->b && (n->b->a->kind == IDENT || n->b->a->kind == FIELD) ? named_task(scope->function->module, n->b->a) : NULL;
             if (n->a->kind == IDENT && builtin_start(scope->function->module, n->a->token) && !local_binding(scope->locals, n->a->token) &&
                 started && started->started) {
                 int count = 0;

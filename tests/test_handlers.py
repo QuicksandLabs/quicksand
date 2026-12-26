@@ -1,3 +1,6 @@
+import subprocess
+
+from example_runner import emulator
 from support import CompilerCase
 
 
@@ -827,6 +830,30 @@ apply (q = Queue(1, 10)) { print(work()) }
     def test_started_functions_return_bools_and_records(self):
         self.source('dataclass Score {\n    int points\n    bool win\n}\nclass Turns {\n    waiting = none\n    handle {\n        Pause(), k => { waiting = k }\n        Finish(), k => {\n            Score s = waiting()\n            print("score", s.points, s.win)\n            k()\n        }\n        Check(), k => {\n            bool ok = waiting()\n            print("check", ok)\n            k()\n        }\n    }\n}\nplay(int seed) {\n    perform Pause()\n    return Score(seed * 3, seed > 2)\n}\neven(int n) {\n    perform Pause()\n    return n % 2 == 0\n}\napply (t = Turns()) {\n    a = start(play, 4)\n    Score early = a()\n    print("early", early.points, early.win)\n    perform Finish()\n    b = start(even, 6)\n    b()\n    perform Check()\n    c = start(even, 7)\n    c()\n    perform Check()\n}\n')
         self.assertEqual(self.command("run").stdout, b"early 0 false\nscore 12 true\ncheck true\ncheck false\n")
+
+    def test_tasks_from_another_module(self):
+        (self.work / "jobs.q").write_text(
+            "class Sched {\n    ready = []\n    handle {\n"
+            "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+            "        Pause(), k => { ready.append(k) }\n"
+            "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+            "    }\n}\n"
+            "worker(int n) {\n    print(\"worker\", n)\n    perform Pause()\n    print(\"done\", n)\n}\n")
+        self.output('#from "jobs.q" import Sched, worker\n'
+                    "local(int n) {\n    perform Pause()\n    print(\"local\", n)\n}\n"
+                    "apply (s = Sched()) {\n    spawn worker(1)\n    spawn local(2)\n    perform Run()\n}\n",
+                    "worker 1\ndone 1\nlocal 2\n")
+        self.output('#import "jobs.q" as jobs\n'
+                    "apply (s = jobs.Sched()) {\n    spawn jobs.worker(5)\n    k = start(jobs.worker, 6)\n"
+                    "    perform Spawn(k)\n    perform Run()\n}\n",
+                    "worker 5\nworker 6\ndone 5\ndone 6\n")
+        for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator(arch)
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, b"worker 5\nworker 6\ndone 5\ndone 6\n")
 
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"

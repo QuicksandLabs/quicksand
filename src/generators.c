@@ -1876,14 +1876,44 @@ static bool library_operation(Program *p, const char *name) {
     return false;
 }
 
+Function *named_task(Module *m, Node *target) {
+    if (target->kind == IDENT) {
+        Function *f = resolve(m, target->token);
+        for (Import *i = m->imports; !f && i; i = i->next)
+            if (!i->qualified && i->module && is(target->token, i->alias->text)) {
+                f = resolve_public(i->module, target->token);
+                if (f) i->used = true;
+            }
+        return f;
+    }
+    if (target->kind == FIELD && target->a->kind == IDENT)
+        for (Import *i = m->imports; i; i = i->next)
+            if (i->qualified && i->module && is(target->a->token, i->alias->text)) {
+                Function *f = resolve_public(i->module, target->name);
+                if (f) i->used = true;
+                return f;
+            }
+    return NULL;
+}
+
+static bool task_target(Node *call) {
+    if (call->kind == CALL) return call->a->kind == IDENT;
+    return call->kind == METHOD && call->a->kind == IDENT;
+}
+
 static void library_tasks(Program *p, Node *n, bool spawn, bool await, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
         if (n->kind == SPAWN && spawn) {
             Node *call = n->a;
-            if (call->kind != CALL || call->a->kind != IDENT)
+            if (!task_target(call))
                 unsupported(n->token, "spawning anything but a named function call with a library scheduler");
             Node *target = new_node(ARGUMENT, call->a->token);
-            target->a = new_node(IDENT, call->a->token);
+            if (call->kind == CALL) target->a = new_node(IDENT, call->a->token);
+            else {
+                target->a = new_node(FIELD, call->token);
+                target->a->a = call->a;
+                target->a->name = call->name;
+            }
             target->next = call->b;
             Node *started = new_node(CALL, n->token);
             started->a = new_node(IDENT, named_token(n->token, "start"));
@@ -1912,8 +1942,8 @@ static void library_tasks(Program *p, Node *n, bool spawn, bool await, unsigned 
 static void collect_started(Program *p, Module *m, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
         if (n->kind == CALL && n->a && n->a->kind == IDENT && builtin_start(m, n->a->token) &&
-            n->b && n->b->a && n->b->a->kind == IDENT) {
-            Function *f = resolve(m, n->b->a->token);
+            n->b && n->b->a && (n->b->a->kind == IDENT || n->b->a->kind == FIELD)) {
+            Function *f = named_task(m, n->b->a);
             if (f && !f->started && !f->receiver && !f->member && !f->test) {
                 if (p->started_count == 16) unsupported(n->token, "more than 16 functions started as continuations");
                 p->started[p->started_count++] = f;
@@ -2245,9 +2275,9 @@ Ref continuation_empty(Check *s, Token *site, Ref c, bool empty) {
 Ref continuation_start(Check *s, Node *n) {
     Program *p = s->program;
     Token *site = n->a->token;
-    if (!n->b || n->b->name || n->b->a->kind != IDENT) error(site, "start expects the function to run");
-    Function *f = resolve(s->module, n->b->a->token);
-    if (!f || !f->started) error(n->b->token, "start expects a function declared in this module");
+    if (!n->b || n->b->name || (n->b->a->kind != IDENT && n->b->a->kind != FIELD)) error(site, "start expects the function to run");
+    Function *f = named_task(s->module, n->b->a);
+    if (!f || !f->started) error(n->b->token, "start expects a named function");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
     uint64_t code = f->started;
