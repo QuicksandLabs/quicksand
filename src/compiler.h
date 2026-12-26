@@ -140,6 +140,7 @@ typedef struct {
     uint32_t shape;
     uint32_t byte_offset;
     Module *scope;
+    struct Node *initial;
 } Field;
 
 typedef struct LinkPair {
