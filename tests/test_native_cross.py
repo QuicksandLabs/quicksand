@@ -153,6 +153,13 @@ print(use(Rule("add", (x) { return x + n })))
     def test_function_values_chosen_per_record(self):
         self.output('dataclass Rule { str name; fn(int) -> int panic act; fn(int) -> bool panic keep }\na(int x) { return x + 1 }\nb(int x) { return x * 3 }\nc(int x) { return x - 4 }\neven(int x) { return x % 2 == 0 }\nbig(int x) { return x > 10 }\napply_rule(Rule r, int v) {\n    w = r.act(v)\n    if r.keep(w) { return w }\n    return 0\n}\nprint(apply_rule(Rule("a", a, even), 5), apply_rule(Rule("b", b, big), 5), apply_rule(Rule("c", c, even), 9), apply_rule(Rule("d", (x) { return x * x }, big), 4))\n', "6 15 0 16\n")
 
+    def test_integer_parsing(self):
+        self.output('noinline parse(str text) {\n    match int.parse(text) {\n        ok(n) => return n\n        err(_) => return -1\n    }\n}\nnoinline small(str text) {\n    match int8.parse(text) {\n        ok(n) => return (int) n\n        err(_) => return 99\n    }\n}\nnoinline unsigned_value(str text) {\n    match uint64.parse(text) {\n        ok(n) => return n\n        err(_) => return (uint64) 7\n    }\n}\nprint(parse("42"), parse("-17"), parse("+5"), parse(""), parse("-"), parse("12a"), parse("9223372036854775807"), parse("-9223372036854775808"), parse("9223372036854775808"))\nprint(small("127"), small("-128"), small("128"), small("-129"), small("+"))\nprint(unsigned_value("18446744073709551615"), unsigned_value("18446744073709551616"), unsigned_value("-1"))\nprint(int.parse("37") + 5, "balance".len())\n', "42 -17 5 -1 -1 -1 -1 -1 -1\n127 -128 99 99 99\n18446744073709551615 7 7\n42 7\n")
+        self.output('noinline big(str text) {\n    match int64.parse(text) {\n        ok(n) => return n\n        err(_) => return (int64) -1\n    }\n}\nnoinline word(str text) {\n    match uint8.parse(text) {\n        ok(n) => return (int) n\n        err(_) => return -1\n    }\n}\nprint(big("9223372036854775807"), big("-9223372036854775808"), big("9223372036854775808"), big("-9223372036854775809"), big("00012"), big("-0"))\nprint(word("255"), word("256"), word("+0"), word("-0"), word(" 1"))\n', "9223372036854775807 -9223372036854775808 -1 -1 12 0\n255 -1 0 -1 -1\n")
+
+    def test_quantity_parsing(self):
+        self.output('noinline parse(str text) {\n    match int(ms).parse(text) {\n        ok(n) => return (int) n\n        err(_) => return -1\n    }\n}\nprint(parse("25ms"), parse("25s"), parse("ms"), parse("-3ms"), parse("4mss"), parse(""), parse("7xms"))\n', "25 -1 -1 -3 -1 -1 -1\n")
+
     def test_plain_records_pass_and_return_by_value(self):
         self.output("""
 struct Point {

@@ -105,6 +105,80 @@ static void count_byte(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 0, RR_T2);
 }
 
+static void decimal_digits(Risc *e, uint64_t limit, Label *fail, Label *done) {
+    Label *loop = r_label();
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, fail);
+    r_load(e, RR_T2, 0);
+    r_bind(e, loop);
+    r_memory(e, true, 1, RR_T4, RR_T0, 0);
+    r_load(e, RR_T3, '0');
+    r_binary(e, SUB, RR_T4, RR_T4, RR_T3);
+    r_load(e, RR_T3, 9);
+    r_branch(e, RC_BELOW, RR_T3, RR_T4, fail);
+    r_load(e, RR_T3, limit / 10);
+    r_branch(e, RC_BELOW, RR_T3, RR_T2, fail);
+    r_load(e, RR_T3, 10);
+    r_binary(e, MUL, RR_T2, RR_T2, RR_T3);
+    r_binary(e, ADD, RR_T2, RR_T2, RR_T4);
+    r_branch(e, RC_BELOW, RR_T2, RR_T4, fail);
+    r_load(e, RR_T3, limit);
+    r_branch(e, RC_BELOW, RR_T3, RR_T2, fail);
+    r_step(e, RR_T0, RR_T0, 1);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
+    r_jump(e, done);
+}
+
+static void parse_integer(Risc *e, RFunction *f, Instruction *op) {
+    Type type = unqualified((Type)op->imm);
+    if (!integer(type) || maximum(type) < 9 || !f->slots[op->a].pair || (op->b && !f->slots[op->b].pair))
+        r_unsupported(e, op->token, "parsing this integer");
+    bool uns = unsigned_type(type);
+    Label *fail = r_failure(e, op->token, E_INTEGER), *done = r_label(), *negated = r_label();
+    Label *plus = r_label(), *minus = r_label();
+    r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
+    r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
+    if (op->b) {
+        Label *loop = r_label(), *matched = r_label();
+        r_move(e, RR_T2, r_read(e, f, op->b, 0, RR_T2));
+        r_move(e, RR_T3, r_length(e, f, op->b, RR_T3));
+        r_branch(e, RC_AT_LEAST, RR_T3, RR_T1, fail);
+        r_binary(e, SUB, RR_T1, RR_T1, RR_T3);
+        r_binary(e, ADD, RR_T4, RR_T0, RR_T1);
+        r_branch(e, RC_EQ, RR_T3, RR_ZERO, matched);
+        r_bind(e, loop);
+        r_memory(e, true, 1, RR_T5, RR_T4, 0);
+        r_memory(e, true, 1, RR_IP, RR_T2, 0);
+        r_branch(e, RC_NE, RR_T5, RR_IP, fail);
+        r_step(e, RR_T4, RR_T4, 1);
+        r_step(e, RR_T2, RR_T2, 1);
+        r_step(e, RR_T3, RR_T3, -1);
+        r_branch(e, RC_NE, RR_T3, RR_ZERO, loop);
+        r_bind(e, matched);
+    }
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, fail);
+    r_memory(e, true, 1, RR_T4, RR_T0, 0);
+    r_load(e, RR_T3, '+');
+    r_branch(e, RC_EQ, RR_T4, RR_T3, plus);
+    r_load(e, RR_T3, '-');
+    r_branch(e, RC_EQ, RR_T4, RR_T3, uns ? fail : minus);
+    decimal_digits(e, maximum(type), fail, done);
+    r_bind(e, plus);
+    r_step(e, RR_T0, RR_T0, 1);
+    r_step(e, RR_T1, RR_T1, -1);
+    decimal_digits(e, maximum(type), fail, done);
+    if (!uns) {
+        r_bind(e, minus);
+        r_step(e, RR_T0, RR_T0, 1);
+        r_step(e, RR_T1, RR_T1, -1);
+        decimal_digits(e, negative_limit(type), fail, negated);
+        r_bind(e, negated);
+        r_binary(e, SUB, RR_T2, RR_ZERO, RR_T2);
+    }
+    r_bind(e, done);
+    r_write(e, f, op->dst, 0, RR_T2);
+}
+
 static void advance(Risc *e, Instruction *op, RRegister dst, RRegister p, unsigned width) {
     unsigned delta = op->cursor_bytes ? op->cursor_bytes : width;
     r_step(e, dst, p, (int)delta);
@@ -658,6 +732,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         else r_search(e, f, op);
         break;
     case STRING_OP: r_text_method(e, f, op); break;
+    case PARSE_INT: parse_integer(e, f, op); break;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: cursor(e, f, op); break;
     case GET: case CHECK_INDEX:
         if (f->slots[op->a].array_count || f->slots[op->a].span_type) fixed_array_index(e, f, op);
