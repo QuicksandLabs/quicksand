@@ -946,6 +946,17 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "apply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n",
                     "1 10\n2 10\n1 20\n2 20\n1 30\n2 30\n1 rest -1\n2 rest -1\n")
 
+    def test_started_functions_without_declared_parameter_types(self):
+        sched = ("class Sched {\n    ready = []\n    handle {\n"
+                 "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                 "        Pause(), k => { ready.append(k) }\n"
+                 "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                 "    }\n}\n")
+        self.output(sched + "ping(n, loud) {\n    if loud { print(\"ping\", n) }\n    perform Pause()\n    print(\"done\", n)\n}\n"
+                    "relay(n) {\n    spawn ping(n + 1, true)\n}\n"
+                    "apply (s = Sched()) {\n    spawn ping(1, false)\n    spawn relay(5)\n    perform Run()\n}\n",
+                    "done 1\nping 6\ndone 6\n")
+
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
                     "unused(int n) { perform Note(n) }\nalso_unused() { unused(2) }\n"

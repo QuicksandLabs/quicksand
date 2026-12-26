@@ -2055,10 +2055,16 @@ void prepare_continuations(Program *p) {
         f->yields = false;
         if (f->scheme || f->rest || f->keywords || f->heap || f->stack || f->yields)
             unsupported(f->name, "starting a generic, limited or generating function as a continuation");
-        for (int i = 0; i < f->count; ++i)
-            if (!f->params[i].type || !frame_param(f, i))
-                unsupported(f->params[i].name, "a started function's parameter other than a declared number, bool or record of them");
-        unsigned need = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + f->kept_cells + 2;
+        unsigned untyped = 0;
+        for (int i = 0; i < f->count; ++i) {
+            Param *param = &f->params[i];
+            if (!param->type && !param->reference && !param->atomic && !param->value && !param->shape && !param->rest) {
+                f->inferred_params = true;
+                ++untyped;
+            } else if (!param->type || !frame_param(f, i))
+                unsupported(param->name, "a started function's parameter other than a number, bool or record of them");
+        }
+        unsigned need = (unsigned)param_cell(f, f->count) + untyped + frame_need(f, f->body, 0) + f->kept_cells + 2;
         if (need > body) body = need;
     }
     if (p->keeping_count && p->continuation_args < RESUME_CELLS) p->continuation_args = RESUME_CELLS;
@@ -2347,13 +2353,24 @@ Ref continuation_start(Check *s, Node *n) {
         if (c == p->start_context_count && c < 16) p->start_contexts[p->start_context_count++] = at;
         if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
     }
+    if (f->inferred_params && code < STARTED_CONTEXT)
+        unsupported(site, "starting a function without declared parameter types under these handlers; declare the types of its parameters");
     emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
     int count = 0;
     for (Node *arg = n->b->next; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to start");
         if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
         Param *param = &f->params[count];
-        Ref v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
+        Ref v;
+        if (!param->type) {
+            if (f->step) error(param->name, "the type of '%s' is needed before its first start; declare it", param->name->text);
+            Ref given = value(s, arg->a, UNKNOWN);
+            Type type = unqualified(given.type) == BOOL || integer(given.type) || floating(given.type) ? unqualified(given.type) : given.type;
+            if (!saved_cells(type))
+                unsupported(arg->token, "starting a function with an argument other than a number, bool or record of them");
+            param->type = type;
+            v = convert(s, arg->token, given, type, false);
+        } else v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
         store_cells(s, arg->token, result, cont, param_cell(f, count), v, param->type);
         ++count;
     }
@@ -2452,6 +2469,12 @@ static void continuation_step(Check *s, Token *site, Function *f, Token *hidden,
     s->context = context;
 }
 
+static bool resolved_task(Function *f) {
+    for (int i = 0; i < f->count; ++i)
+        if (!f->params[i].type) return false;
+    return true;
+}
+
 static Function *continuation_dispatcher(Check *s, Token *site) {
     Program *p = s->program;
     if (p->dispatch) return p->dispatch->function;
@@ -2486,7 +2509,7 @@ bool continuation_dispatch_call(Check *s, Node *n) {
         for (unsigned j = 0; j < p->started_count; ++j) {
             Function *f = p->started[j];
             Context *started_in = p->start_contexts[at];
-            if (!step_fits(s, f, started_in)) continue;
+            if (!resolved_task(f) || !step_fits(s, f, started_in)) continue;
             Label *other = label();
             Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
             emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
@@ -2571,6 +2594,7 @@ Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
     Ref low = math_op(s, site, BIT_AND, step, constant(s, site, I64, STARTED_CONTEXT - 1));
     for (unsigned j = 0; j < p->started_count; ++j) {
         Function *f = p->started[j];
+        if (f->inferred_params) continue;
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
         emit(s, site, IF_COMPARE, 0, low.slot, id.slot, I64 | (NE << 8))->target = other;
