@@ -1258,6 +1258,11 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             type_require_subtype(s->solver, actual, expected, arg->token);
         }
     }
+    for (int j = 0; j < shape->count && count != (unsigned)shape->count; ++j)
+        if (!provided[j] && shape->fields[j].initial) {
+            provided[j] = true;
+            ++count;
+        }
     if (count != (unsigned)shape->count) error(call->token, "missing field in constructor");
     if (generic) {
         // When no nonliteral field determines a type argument, infer the
