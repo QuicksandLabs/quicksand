@@ -882,7 +882,11 @@ bool statement(Check *s, Node *n) {
     ++s->statement_depth;
     s->rebind_borrows = s->statement_depth == 2 && n->kind == ASSIGN &&
                         !s->jumps && !s->loop && !s->handler && !s->guards;
+    Variable *before = s->vars;
     bool exits = lower_statement(s, n);
+    for (Variable **link = &s->vars; *link && *link != before;)
+        if ((*link)->paused_copy) *link = (*link)->next;
+        else link = &(*link)->next;
     // A used but unbound removal result owns the selected allocation
     // only within this statement. This compiler-only marker is stripped
     // along with named binding lifetime markers before code generation.

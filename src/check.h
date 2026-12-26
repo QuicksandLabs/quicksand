@@ -52,7 +52,7 @@ typedef struct Variable {
     bool immutable, used, borrowed, parameter, fuel, explicit_mut, changed, output;
     uint8_t collection_access, pin, row_layout;
     bool released : 1, keywords : 1, expired : 1, pattern_copy : 1, captured : 1, capture : 1, reference : 1,
-         generator_capture : 1;
+         generator_capture : 1, paused_copy : 1;
     unsigned written_at;
     uint8_t atomic;
     uint16_t collection, index, column, payload;

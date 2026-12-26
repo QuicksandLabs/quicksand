@@ -676,6 +676,10 @@ apply (s = Stop()) {
                     "    for x in a {\n        perform Yield(x * 10 + (b.next() ?? 0))\n    }\n}\n"
                     "let p = pairs(3)\nfor v in p { print(v) }\nprint(sum(pairs(4)))\n", "12\n23\n30\n109\n")
 
+    def test_stored_generators_with_many_yields(self):
+        self.output("many(int x) {\n" + "".join(f"    perform Yield(x + {i})\n" for i in range(150)) + "}\n"
+                    "mut total = 0\nlet g = many(1)\nfor v in g { total += v }\nprint(total)\n", "11325\n")
+
     def test_stored_generators_keep_text_literals(self):
         self.output("labels(int n) {\n    prefix = \"item\"\n    for i in 0..n {\n        perform Yield(i)\n        print(prefix, i)\n    }\n}\n"
                     "g = labels(1)\nfor v in g { print(\"got\", v) }\n", "got 0\nitem 0\ngot 1\nitem 1\n")
