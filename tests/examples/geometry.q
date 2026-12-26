@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: Point.dot: no alloc, no bounds check
 // EXPECT: split: no alloc, effects(panic)
 dataclass Point {

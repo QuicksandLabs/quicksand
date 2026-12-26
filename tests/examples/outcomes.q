@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: divide: no alloc, no division check
 // EXPECT: report: no alloc, effects(io.write)
 int? err panic divide(int n, int divisor) {
