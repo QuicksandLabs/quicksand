@@ -1265,15 +1265,15 @@ Ref call(Check *s, Node *n, Type expected) {
     }
     if (n->a->kind != IDENT) {
         Ref callee = value(s, n->a, UNKNOWN);
-        if (continuation_type(s->program, callee.type)) return continuation_resume(s, n, callee);
+        if (continuation_type(s->program, callee.type)) return continuation_resume(s, n, callee, expected);
         if (callable_view_rule(callee.type)) return call_view(s, n, callee);
         return invoke_value(s, n, callee, NULL);
     }
     Variable *local = lookup(s, name, false);
     if (s->program->continuation) {
         if (local && continuation_type(s->program, local->ref.type))
-            return continuation_resume(s, n, value(s, n->a, UNKNOWN));
-        if (!local && continuation_field(s, name) >= 0) return continuation_resume(s, n, value(s, n->a, UNKNOWN));
+            return continuation_resume(s, n, value(s, n->a, UNKNOWN), expected);
+        if (!local && continuation_field(s, name) >= 0) return continuation_resume(s, n, value(s, n->a, UNKNOWN), expected);
         if (!local && builtin_start(s->module, name)) return continuation_start(s, n);
     }
     if (local && callable_view_rule(local->ref.type)) return invoke_view(s, n, local, NULL);

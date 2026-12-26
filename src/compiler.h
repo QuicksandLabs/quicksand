@@ -265,7 +265,7 @@ struct Function {
     struct SectionSlot *section;
     Token *example;
     Token *heap, *stack, *recursion;
-    unsigned heap_limit, stack_limit, depth_limit;
+    unsigned heap_limit, stack_limit, depth_limit, kept_cells;
     bool heap_static;
     Constraint *constraint;
     struct Scheme *scheme;
@@ -1185,7 +1185,8 @@ typedef struct {
     uint64_t start_ns, parsing_ns, analysis_ns, encoding_ns;
     struct Record *continuation, *continuation_queue;
     Function *started[16], *keeping[16];
-    unsigned started_count, keeping_count, continuation_args, start_context_count, resume_count;
+    unsigned started_count, keeping_count, continuation_args, start_context_count, resume_count, kept_count;
+    struct Node **kept_nodes;
     struct Context *start_contexts[16];
 } Program;
 

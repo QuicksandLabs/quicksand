@@ -766,10 +766,15 @@ apply (q = Queue(1, 10)) { print(work()) }
 
     def test_values_held_across_a_pause_in_one_expression(self):
         source = 'class Gate {\n    waiting = none\n    handle {\n        Wait(), k => { waiting = k }\n        Go(int v), k => {\n            r = waiting\n            r(v)\n            k()\n        }\n    }\n}\ncalc(int n) { return n * 3 }\nworker(int n) {\n    print(7 + perform Wait())\n    print(calc(n) + perform Wait())\n    print(n * 2 + perform Wait() * 10)\n}\napply (g = Gate()) {\n    c = start(worker, 5)\n    c()\n    perform Go(1)\n    perform Go(2)\n    perform Go(3)\n}\n'
-        self.reject(source, "store it in a variable first")
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"8\n17\n40\n")
         self.source(source.replace("    print(calc(n) + perform Wait())\n", "    m = calc(n)\n    print(m + perform Wait())\n")
                     .replace("print(n * 2 + perform Wait() * 10)", "d = n * 2\n    print(d + perform Wait() * 10)"))
         self.assertEqual(self.command("run").stdout, b"8\n17\n40\n")
+        self.source('class Gate {\n    waiting = none\n    handle {\n        Wait(), k => { waiting = k }\n        Go(int v), k => {\n            r = waiting\n            r(v)\n            k()\n        }\n    }\n}\ncalc(int n) { return n * 3 }\nworker(int n) {\n    print(7 + perform Wait())\n    print(calc(n) + perform Wait())\n    print(n * 2 + perform Wait() * 10)\n    print("sum", calc(n + 1), perform Wait(), n - 1)\n}\napply (g = Gate()) {\n    c = start(worker, 5)\n    c()\n    perform Go(1)\n    perform Go(2)\n    perform Go(3)\n    perform Go(4)\n}\n')
+        self.assertEqual(self.command("run").stdout, b"8\n17\n40\nsum 18 4 4\n")
+        self.reject(source.replace("print(calc(n) + perform Wait())", 'print(str(calc(n)) + "x", perform Wait())'),
+                    "a value other than a number, a bool or a record of them computed before an operation")
 
     def test_continuation_resumed_without_its_handler(self):
         source = 'class Scheduler {\n    ready = []\n    handle {\n        Spawn(task), k => {\n            ready.append(task)\n            k()\n        }\n        Yield(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\nclass Pull {\n    source = none\n    handle { Emit(int x), k => { source = k } }\n}\nsquares(int n) {\n    for i in 1..n { perform Emit(i * i) }\n}\njob() {\n    print(1)\n    perform Yield()\n    print(2)\n}\napply (s = Scheduler()) {\n    perform Spawn(start(job))\n    apply (p = Pull()) { perform Spawn(start(squares, 3)) }\n    perform Run()\n}\n'
@@ -805,6 +810,23 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.assertEqual(self.command("run").stdout,
                          b"plain 1\nplain 2\nplain 101\nplain 102\nfancy 10\nfancy 11\nfancy 110\nfancy 111\n"
                          b"plain 20\nplain 21\nplain 120\nplain 121\n")
+
+    def test_continuations_resumed_with_records(self):
+        self.source('dataclass Reply {\n    int status\n    bool cached\n}\nclass Net {\n    waiting = none\n    handle {\n        Fetch(int path), k => {\n            print("fetch", path)\n            waiting = k\n        }\n        Deliver(int code), k => {\n            waiting(Reply(code, code > 300))\n            k()\n        }\n    }\n}\npage(int path) {\n    Reply r = perform Fetch(path)\n    print(r.status, r.cached)\n    Reply again = perform Fetch(path + 1)\n    print(again.status + r.status, again.cached)\n}\napply (n = Net()) {\n    p = start(page, 4)\n    p()\n    perform Deliver(200)\n    perform Deliver(404)\n}\n')
+        self.assertEqual(self.command("run").stdout, b"fetch 4\n200 false\nfetch 5\n604 true\n")
+        self.source('dataclass Reply {\n    int status\n    bool cached\n}\nclass Net {\n    waiting = none\n    handle {\n        Fetch(int path), k => {\n            print("fetch", path)\n            waiting = k\n        }\n        Deliver(int code), k => {\n            waiting(code)\n            k()\n        }\n    }\n}\npage(int path) {\n    Reply r = perform Fetch(path)\n    print(r.status, r.cached)\n    Reply again = perform Fetch(path + 1)\n    print(again.status + r.status, again.cached)\n}\napply (n = Net()) {\n    p = start(page, 4)\n    p()\n    perform Deliver(200)\n    perform Deliver(404)\n}\n')
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"fetch 4\n")
+        self.assertIn(b"InvariantFailed", result.stderr)
+        self.reject('dataclass Big { int a; int b; int c; int d; int e; int f; int g }\nclass H {\n    w = none\n    handle {\n        Get(), k => { w = k }\n        Put(), k => {\n            w(Big(1, 2, 3, 4, 5, 6, 7))\n            k()\n        }\n    }\n}\njob() {\n    Big b = perform Get()\n    print(b.g)\n}\napply (h = H()) {\n    t = start(job)\n    t()\n    perform Put()\n}\n', "a record resume value larger than 6 words")
+
+    def test_handler_lists_pop_any_item(self):
+        self.source('class Poll {\n    parked = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            parked.append(k)\n            fds.append(fd)\n        }\n        Ready(int fd), k => {\n            mut i = 0\n            mut found = -1\n            while i < fds.len() {\n                if fds[i] == fd { found = i }\n                i += 1\n            }\n            if found >= 0 {\n                fds.pop(found)\n                parked.pop(found)()\n            }\n            k()\n        }\n        Count(), k => k(fds.len())\n    }\n}\nconn(int fd) {\n    perform Await(fd)\n    print("ready", fd)\n    perform Await(fd + 100)\n    print("again", fd)\n}\napply (p = Poll()) {\n    for fd in 1..4 {\n        let c = start(conn, fd)\n        c()\n    }\n    perform Ready(3)\n    perform Ready(1)\n    perform Ready(103)\n    perform Ready(4)\n    perform Ready(2)\n    perform Ready(9)\n    print("left", perform Count())\n}\n')
+        self.assertEqual(self.command("run").stdout, b"ready 3\nready 1\nagain 3\nready 4\nready 2\nleft 3\n")
+
+    def test_started_functions_return_bools_and_records(self):
+        self.source('dataclass Score {\n    int points\n    bool win\n}\nclass Turns {\n    waiting = none\n    handle {\n        Pause(), k => { waiting = k }\n        Finish(), k => {\n            Score s = waiting()\n            print("score", s.points, s.win)\n            k()\n        }\n        Check(), k => {\n            bool ok = waiting()\n            print("check", ok)\n            k()\n        }\n    }\n}\nplay(int seed) {\n    perform Pause()\n    return Score(seed * 3, seed > 2)\n}\neven(int n) {\n    perform Pause()\n    return n % 2 == 0\n}\napply (t = Turns()) {\n    a = start(play, 4)\n    Score early = a()\n    print("early", early.points, early.win)\n    perform Finish()\n    b = start(even, 6)\n    b()\n    perform Check()\n    c = start(even, 7)\n    c()\n    perform Check()\n}\n')
+        self.assertEqual(self.command("run").stdout, b"early 0 false\nscore 12 true\ncheck true\ncheck false\n")
 
     def test_methods_that_pause(self):
         self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')
@@ -854,12 +876,15 @@ job(int i) {
             return queue + "apply (q = Q()) {\n    for i in 1..%d {\n        c = start(job, i)\n        c()\n    }\n%s}\n" % (count, tail)
         self.source(run(3, "    perform Drop()\n    perform Go()\n"))
         self.assertEqual(self.command("run").stdout, b"1\n2\n3\n101\n102\n")
-        self.source(run(17, "    perform Go()\n"))
+        self.source(run(65, "    perform Go()\n"))
         self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
         self.source(run(1, "    perform Drop()\n    perform Drop()\n"))
         self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
-        self.reject(queue.replace("ready.pop(0)()", "ready.pop(1)()") + "apply (q = Q()) { perform Go() }\n",
-                    "popping an item other than the first or the last")
+        self.source(queue.replace("ready.pop(0)()", "ready.pop(ready.len() - 2)()").replace("while ready.len() > 0", "while ready.len() > 1") +
+                    "apply (q = Q()) {\n    for i in 1..4 {\n        c = start(job, i)\n        c()\n    }\n    perform Go()\n}\n")
+        self.assertEqual(self.command("run").stdout, b"1\n2\n3\n4\n103\n102\n101\n")
+        self.source(queue.replace("ready.pop(0)()", "ready.pop(3)()") + "apply (q = Q()) {\n    c = start(job, 1)\n    c()\n    perform Go()\n}\n")
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
         self.reject("class Box { items = [] }\nprint(1)\n", "an empty list field default needs a declared type")
 
     def test_named_and_scoped_handler_overrides(self):
