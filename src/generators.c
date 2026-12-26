@@ -1938,7 +1938,18 @@ Ref continuation_pause(Check *s, Node *n, Function *arm) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread operation arguments");
         if (count + 1 >= arm->count) error(arg->token, "too many arguments for '%s'", n->name->text);
         Ref v = value(s, arg->a, UNKNOWN);
-        if (!integer(v.type)) unsupported(arg->token, "an operation argument other than an integer when its arm keeps the continuation");
+        bool flag = unqualified(v.type) == BOOL;
+        if (!integer(v.type) && !flag)
+            unsupported(arg->token, "an operation argument other than an integer or bool when its arm keeps the continuation");
+        if (flag) {
+            Ref word = reference(slots(s, arg->token, 1), I64);
+            Label *clear = label();
+            emit(s, arg->token, CONSTANT, word.slot, 0, 0, 0);
+            jump(s, arg->token, IF_FALSE, v.slot, clear);
+            emit(s, arg->token, CONSTANT, word.slot, 0, 0, 1);
+            bind_label(s, clear);
+            v = word;
+        }
         frame_store(s, arg->token, continuation_slot(p, CONT_ARG + (unsigned)count), convert(s, arg->token, v, I64, false));
         ++count;
     }
@@ -2001,7 +2012,11 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
         for (int i = 0; i + 1 < arm->count; ++i) {
             Ref cell = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_ARG + (unsigned)i)]);
             Type type = arm->params[i].type ? arm->params[i].type : I64;
-            args[i] = convert(s, site, cell, type, true);
+            if (unqualified(type) == BOOL) {
+                int flag = slots(s, site, 1);
+                emit(s, site, COMPARE, flag, cell.slot, zero.slot, I64 | (NE << 8));
+                args[i] = reference(flag, BOOL);
+            } else args[i] = convert(s, site, cell, type, true);
         }
         emit(s, site, COPY, op.slot, zero.slot, 0, I64);
         Ref kept = reference(slots(s, site, value_slots(cont->type)), cont->type);

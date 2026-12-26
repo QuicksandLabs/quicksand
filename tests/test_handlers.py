@@ -747,6 +747,10 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source('class Turns {\n    ready = []\n    handle {\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\nclass Real { handle { Get(), k => k(1) } }\nclass Fake { handle { Get(), k => k(99) } }\n\njob(int id) {\n    perform Pause()\n    print(id + perform Get())\n}\n\napply (src = Real()) {\n    apply (t = Turns()) {\n        a = start(job, 100)\n        a()\n        perform Run()\n    }\n}\napply (src = Fake()) {\n    apply (t = Turns()) {\n        a = start(job, 200)\n        a()\n        perform Run()\n    }\n}\n')
         self.assertEqual(self.command("run").stdout, b"101\n299\n")
 
+    def test_kept_continuations_with_bool_arguments(self):
+        self.source('class Gate {\n    waiting = none\n    int seen = 0\n    handle {\n        Wait(bool loud, int n), k => {\n            if loud { seen += n }\n            waiting = k\n        }\n        Go(), k => {\n            r = waiting\n            r()\n            k(seen)\n        }\n    }\n}\nworker() {\n    perform Wait(true, 5)\n    perform Wait(false, 7)\n    perform Wait(true, 9)\n}\napply (g = Gate()) {\n    c = start(worker)\n    c()\n    print(perform Go())\n    print(perform Go())\n}\n')
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"5\n14\n")
+
     def test_lists_of_kept_continuations(self):
         queue = """class Q {
     ready = []
