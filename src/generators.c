@@ -2577,6 +2577,7 @@ Ref continuation_start(Check *s, Node *n) {
     Token *site = n->a->token;
     if (!n->b || n->b->name || (n->b->a->kind != IDENT && n->b->a->kind != FIELD)) error(site, "start expects the function to run");
     Variable *held = n->b->a->kind == IDENT ? lookup(s, n->b->a->token, false) : NULL;
+    if (held) held->used = true;
     Function *f = held ? NULL : named_task(s->module, n->b->a);
     Record *held_type = held ? record(held->ref.type) : NULL;
     if (held_type && held_type->callable && !held_type->count) f = held_type->callable;

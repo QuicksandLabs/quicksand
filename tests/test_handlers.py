@@ -1016,6 +1016,16 @@ apply (s = Sched()) {
         self.reject('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Pt {\n    int a\n    int b\n}\nsquare(int x) {\n    perform Pause()\n    print("square", x * x)\n}\nshift(Pt p) {\n    perform Pause()\n    print("shift", p.a + p.b)\n}\ntwice(f, int n) {\n    spawn f(n)\n    perform Pause()\n    spawn f(n + 1)\n}\nonce(g, Pt p) {\n    spawn g(p)\n}\napply (s = Sched()) {\n    spawn twice(square, 3)\n    spawn twice(square, 10)\n    k = 7\n    spawn once((Pt q) { print(q.a + k) }, Pt(1, 2))\n    perform Run()\n}\n',
                     "starting a function with an argument other than a number, bool, record of them or function without captures")
 
+    def test_spawned_lambda_locals_count_as_used(self):
+        self.source("class Sched {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Pause(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "apply (s = Sched()) {\n    greet = (int n) {\n        perform Pause()\n        print(\"hello\", n)\n    }\n"
+                    "    spawn greet(1)\n    perform Run()\n}\n")
+        self.assertNotIn(b"unused variable 'greet'", self.command("check").stderr)
+
     def test_imported_helpers_spawn_functions_they_are_given(self):
         (self.work / "jobs.q").write_text(
             "class Sched {\n    ready = []\n    handle {\n"
