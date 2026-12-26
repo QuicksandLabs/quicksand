@@ -1011,6 +1011,11 @@ apply (s = Sched()) {
                   "    perform Run()", "}"]
         self.output("\n".join(lines) + "\n", "1 0\n2 0\n1 40\n2 40\n1 80\n2 80\nend 1\nend 2\n")
 
+    def test_tasks_take_named_functions_as_arguments(self):
+        self.output('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Pt {\n    int a\n    int b\n}\nsquare(int x) {\n    perform Pause()\n    print("square", x * x)\n}\nshift(Pt p) {\n    perform Pause()\n    print("shift", p.a + p.b)\n}\ntwice(f, int n) {\n    spawn f(n)\n    perform Pause()\n    spawn f(n + 1)\n}\nonce(g, Pt p) {\n    spawn g(p)\n}\napply (s = Sched()) {\n    spawn twice(square, 3)\n    spawn twice(square, 10)\n    spawn once(shift, Pt(1, 2))\n    perform Run()\n}\n', "square 9\nsquare 100\nshift 3\nsquare 16\nsquare 121\n")
+        self.reject('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Pt {\n    int a\n    int b\n}\nsquare(int x) {\n    perform Pause()\n    print("square", x * x)\n}\nshift(Pt p) {\n    perform Pause()\n    print("shift", p.a + p.b)\n}\ntwice(f, int n) {\n    spawn f(n)\n    perform Pause()\n    spawn f(n + 1)\n}\nonce(g, Pt p) {\n    spawn g(p)\n}\napply (s = Sched()) {\n    spawn twice(square, 3)\n    spawn twice(square, 10)\n    spawn once((Pt q) { print(q.a) }, Pt(1, 2))\n    perform Run()\n}\n',
+                    "start expects a named function, or a parameter or local that holds one")
+
     def test_imported_helpers_spawn_functions_they_are_given(self):
         (self.work / "jobs.q").write_text(
             "class Sched {\n    ready = []\n    handle {\n"
