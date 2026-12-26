@@ -2500,8 +2500,8 @@ Ref continuation_start(Check *s, Node *n) {
     Program *p = s->program;
     Token *site = n->a->token;
     if (!n->b || n->b->name || (n->b->a->kind != IDENT && n->b->a->kind != FIELD)) error(site, "start expects the function to run");
-    Function *f = named_task(s->module, n->b->a);
-    Variable *held = !f && n->b->a->kind == IDENT ? lookup(s, n->b->a->token, false) : NULL;
+    Variable *held = n->b->a->kind == IDENT ? lookup(s, n->b->a->token, false) : NULL;
+    Function *f = held ? NULL : named_task(s->module, n->b->a);
     Record *held_type = held ? record(held->ref.type) : NULL;
     if (held_type && held_type->callable && !held_type->count) f = held_type->callable;
     if (!f || !f->started) error(n->b->token, "start expects a named function or a parameter that holds one");

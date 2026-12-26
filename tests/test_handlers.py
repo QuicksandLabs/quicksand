@@ -1011,6 +1011,8 @@ apply (s = Sched()) {
                     "begin(f, int x) {\n    t = start(f, x)\n    t()\n}\n"
                     "apply (s = Sched()) {\n    launch(job, 1)\n    twice(other, 5)\n    begin(job, 9)\n    perform Run()\n}\n",
                     "other 5\nother 6\njob 9\njob 1\nother done 5\nother done 6\n")
+        self.output(sched + jobs + "launch(job, int x) {\n    spawn job(x)\n}\n"
+                    "apply (s = Sched()) {\n    launch(other, 3)\n    perform Run()\n}\n", "other 3\nother done 3\n")
         self.reject(sched + jobs + "apply (s = Sched()) {\n    g = job\n    spawn g(1)\n    perform Run()\n}\n",
                     "start expects a named function or a parameter that holds one")
 
