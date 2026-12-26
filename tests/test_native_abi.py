@@ -1603,6 +1603,38 @@ run()
         self.assertNotIn(b"<rt_get_view_list>",listing)
         self.assertNotIn(b"<rt_drop_view_list>",listing)
 
+    def test_two_returned_piece_lists_share_one_static_owner(self):
+        for kind, init, method, data in (
+            ("str", "read_line(stdin)", 'split(",")', b"abc,def\n"),
+            ("utf16", "utf16(read_line(stdin))", "lines()", "😀\u0085def\n".encode()),
+        ):
+            self.source(f"""
+noinline parts(tainted {kind} text) {{return text.{method}}}
+noinline measure(tainted {kind} text,int n) {{return text.len()+(int)text[n]}}
+noinline run(int n) {{
+    t={init}
+    p=parts(t)
+    q=parts(t)
+    return measure(p[0],n)+measure(q[1],0)
+}}
+match run(99) {{ok(v)=>print(v);panic(p)=>print(p)}}
+print(run(0))
+""")
+            expected = 3 + 97 + 3 + 100 if kind == "str" else 2 + 0xd83d + 3 + 100
+            for profile in ("v1","v3"):
+                flags=("--target="+profile,)
+                self.assertEqual(self.command("run",*flags,stdin=data+data).stdout,
+                                 f"OutOfBounds\n{expected}\n".encode())
+                report=self.command("lower",*flags).stdout
+                self.assertIn(b"unique caller-borrowed text piece result",report)
+                listing=self.command("build","--asm","--no-cache",*flags).stdout
+                for helper in (b"<rt_copy_whole_text>",b"<rt_drop_whole_text>",b"<rt_move_whole_text>",
+                               b"<rt_copy_view_list>",b"<rt_drop_view_list>"):
+                    self.assertNotIn(helper,listing)
+                cold=(self.work/"main").read_bytes()
+                self.command("build",*flags)
+                self.assertEqual((self.work/"main").read_bytes(),cold)
+
     def test_compact_view_list_loop_and_failure_cleanup(self):
         self.source("""
 noinline measure(tainted str text, int n) {

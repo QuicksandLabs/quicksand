@@ -2231,10 +2231,12 @@ static void local_text_anchors(Graph *g, Instance *fn) {
     if (cfg)
         for (int j = 0; j < g->count; ++j)
             if (g->blocks[j].next[0] == 0 || g->blocks[j].next[1] == 0) return;
-    bool views = false;
+    bool views = false, piece_calls = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (!local_text_step(op)) return;
-        views |= straight_text_loan(op);
+        unsigned kind = straight_text_loan(op);
+        views |= kind != 0;
+        piece_calls |= kind == LOCAL_RESULT_VIEWS;
     }
     if (!views) return;
     size_t slots = (size_t)fn->slots;
@@ -2242,6 +2244,8 @@ static void local_text_anchors(Graph *g, Instance *fn) {
     int *anchors = allocate(slots * sizeof(*anchors));
     TextAnchor **extra = NULL;
     int *array_anchors = allocate(slots * sizeof(*array_anchors));
+    int *whole_aliases = piece_calls ? allocate(slots * sizeof(*whole_aliases)) : NULL;
+    unsigned char *copy_uses = piece_calls ? allocate(slots) : NULL;
     unsigned char *kinds = allocate(slots);
     for (int j = 1; j <= fn->arguments; ++j) {
         defs[j] = 1;
@@ -2253,6 +2257,8 @@ static void local_text_anchors(Graph *g, Instance *fn) {
         if (op == entry_end) in_entry = false;
         if (op->op >= KEEP_ALIVE || !op->dst) continue;
         if (op->op == COPY && value_slots(op->imm) != 1) return;
+        if (copy_uses && op->op == COPY && string(op->imm) && !text_view_type(op->imm) &&
+            op->a && copy_uses[op->a] < 2) ++copy_uses[op->a];
         int outputs = instruction_output_slots(op);
         for (int j = op->dst; j < op->dst + outputs; ++j) {
             if (defs[j] < 2) ++defs[j];
@@ -2275,6 +2281,10 @@ static void local_text_anchors(Graph *g, Instance *fn) {
                 if (anchors[op->a + (int)__builtin_ctzll(bits)]) return;
             continue;
         }
+        if (whole_aliases && op->op == COPY && string(op->imm) && !text_view_type(op->imm) &&
+            op->a && defs[op->a] == 1 && g->index[op->a] &&
+            (!entry || entry[op->a]) && !anchors[op->a])
+            whole_aliases[op->dst] = copy_uses[op->a] > 1 ? op->a : whole_aliases[op->a];
         unsigned kind = straight_text_loan(op);
         if (kind) {
             if (call_sources) {
@@ -2287,6 +2297,8 @@ static void local_text_anchors(Graph *g, Instance *fn) {
                     int source = op->a + (int)__builtin_ctzll(bits);
                     if (defs[source] != 1 || !g->index[source]) { valid = false; break; }
                     add_text_anchor(&root, &others, anchors[source] ? anchors[source] : source);
+                    if (kind == LOCAL_RESULT_VIEWS && whole_aliases[source])
+                        add_text_anchor(&root, &others, whole_aliases[source]);
                     for (TextAnchor *at = extra ? extra[source] : NULL; at; at = at->next)
                         add_text_anchor(&root, &others, at->owner);
                 }

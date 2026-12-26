@@ -147,6 +147,20 @@ int64 total=0
 for i in 1..n {total+=work(i)}
 print(total)
 """, f"{sum(len(str(j))+1 for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-shared-source-piece-results": Case("""
+noinline parts(utf16 text) {return text.split(utf16(","))}
+noinline measure(utf16 text) {return text.len()}
+noinline work(int i) {
+    source=utf16(str(i)+",x")
+    p=parts(source)
+    q=parts(source)
+    return measure(p[0])+measure(q[1])
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=work(i)}
+print(total)
+""", f"{sum(len(str(j))+1 for j in range(1,loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-piece-span-call": Case("""
 noinline measure(str text) {return text.len()}
 noinline work(int i) {

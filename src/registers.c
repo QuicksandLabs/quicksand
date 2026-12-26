@@ -13807,6 +13807,19 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
         if (end.source_drop && (op->a == source || op->b == source || op->c == source)) return false;
     }
     if (!read || (self_growth && control)) return false;
+    if (source_drop_pc && text) {
+        size_t remaining = last - source_drop_pc;
+        Instruction *next = end.source_drop->next;
+        while (remaining && next && next->op == DROP && members[next->dst].definition &&
+               !next->target && !next->reasons) {
+            --remaining;
+            next = next->next;
+        }
+        if (!remaining) {
+            source_drop_pc = 0;
+            end.source_drop = NULL;
+        }
+    }
     if (source_drop_pc) {
         if (!allow_defer || instructions > *budget) return false;
         *budget -= instructions;
