@@ -2103,12 +2103,19 @@ static bool starts_parameter(Module *m, Node *n, Token *name, unsigned depth) {
     return false;
 }
 
+static Function *called_function(Module *m, Node *n) {
+    if (n->kind == CALL && n->a && n->a->kind == IDENT) return named_task(m, n->a);
+    if (n->kind != METHOD || !n->a || n->a->kind != IDENT || !n->name) return NULL;
+    Node field = {.kind = FIELD, .token = n->token, .a = n->a, .name = n->name};
+    return named_task(m, &field);
+}
+
 static bool passes_parameter(Program *p, Module *m, Node *n, Token *name, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
-        if (n->kind == CALL && n->a && n->a->kind == IDENT) {
-            Function *callee = resolve(m, n->a->token);
+        Function *callee = called_function(m, n);
+        if (callee) {
             int k = 0;
-            for (Node *arg = n->b; callee && callee->task_params && arg; arg = arg->next, ++k)
+            for (Node *arg = n->b; callee->task_params && arg; arg = arg->next, ++k)
                 if (!arg->name && k < callee->count && (callee->task_params >> k & 1) && arg->a &&
                     arg->a->kind == IDENT && is(arg->a->token, name->text))
                     return true;
@@ -2122,10 +2129,10 @@ static bool passes_parameter(Program *p, Module *m, Node *n, Token *name, unsign
 
 static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
-        if (n->kind == CALL && n->a && n->a->kind == IDENT) {
-            Function *callee = resolve(m, n->a->token);
+        Function *callee = called_function(m, n);
+        if (callee) {
             int k = 0;
-            for (Node *arg = n->b; callee && callee->task_params && arg; arg = arg->next, ++k) {
+            for (Node *arg = n->b; callee->task_params && arg; arg = arg->next, ++k) {
                 if (arg->name || k >= callee->count || !(callee->task_params >> k & 1) || !arg->a ||
                     (arg->a->kind != IDENT && arg->a->kind != FIELD))
                     continue;
