@@ -251,7 +251,7 @@ struct Function {
     OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined, keeps, pauses, performs, inferred_params;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined, keeps, pauses, performs, inferred_params, low_started;
     Function *resumable, *step, *helper_next, *helper_of;
     Token *continuation;
     struct Record *handler_owner;
@@ -1193,11 +1193,14 @@ typedef struct {
     Instance **ordered;
     uint64_t start_ns, parsing_ns, analysis_ns, encoding_ns;
     struct Record *continuation, *continuation_queue;
-    Function *started[16], *keeping[16];
+    Function *started[64], *keeping[64];
     unsigned started_count, keeping_count, continuation_args, start_context_count, resume_count, kept_count;
     struct Node **kept_nodes;
     struct Context *start_contexts[16];
     struct Instance *dispatch;
+    Function *low_step, *pending_within[64];
+    Token *pending_sites[64];
+    unsigned pending_count;
 } Program;
 
 static inline bool thread_edge(Instruction *op) {

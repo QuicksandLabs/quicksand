@@ -590,6 +590,7 @@ void mark_performs(Program *p);
 Function *named_task(Module *m, Node *target);
 Instance *deferred_instance(Program *program, Function *f, const Type *args);
 bool continuation_dispatch_call(Check *s, Node *n);
+void refuse_unreached_starts(Program *p);
 bool builtin_start(Module *m, Token *name);
 bool continuation_type(Program *p, Type type);
 int continuation_field(Check *s, Token *name);

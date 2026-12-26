@@ -2760,6 +2760,7 @@ void analyze(Program *program) {
         }
     }
     if (program->dispatch) lower_body(program, program->dispatch, 0);
+    refuse_unreached_starts(program);
     stabilize_results(program);
     specialize_physical_outcomes(program);
     if (program->has_invariants) validate_invariants(program);
