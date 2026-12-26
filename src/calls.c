@@ -1265,6 +1265,7 @@ Ref call(Check *s, Node *n, Type expected) {
     }
     if (n->a->kind != IDENT) {
         Ref callee = value(s, n->a, UNKNOWN);
+        if (continuation_type(s->program, callee.type)) return continuation_resume(s, n, callee);
         if (callable_view_rule(callee.type)) return call_view(s, n, callee);
         return invoke_value(s, n, callee, NULL);
     }

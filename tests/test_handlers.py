@@ -742,6 +742,39 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.assertEqual(self.command("run").stdout, b"1\n14\n11\n99\n")
         self.reject("class Box { held = none }\nprint(1)\n", "needs a handle block")
 
+    def test_lists_of_kept_continuations(self):
+        queue = """class Q {
+    ready = []
+    handle {
+        Wait(), k => { ready.append(k) }
+        Go(), k => {
+            while ready.len() > 0 { ready.pop(0)() }
+            k()
+        }
+        Drop(), k => {
+            ready.pop()
+            k()
+        }
+    }
+}
+job(int i) {
+    print(i)
+    perform Wait()
+    print(i + 100)
+}
+"""
+        def run(count, tail):
+            return queue + "apply (q = Q()) {\n    for i in 1..%d {\n        c = start(job, i)\n        c()\n    }\n%s}\n" % (count, tail)
+        self.source(run(3, "    perform Drop()\n    perform Go()\n"))
+        self.assertEqual(self.command("run").stdout, b"1\n2\n3\n101\n102\n")
+        self.source(run(17, "    perform Go()\n"))
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
+        self.source(run(1, "    perform Drop()\n    perform Drop()\n"))
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
+        self.reject(queue.replace("ready.pop(0)()", "ready.pop(1)()") + "apply (q = Q()) { perform Go() }\n",
+                    "popping a continuation other than the first or the last")
+        self.reject("class Box { items = [] }\nprint(1)\n", "an empty list field default needs a declared type")
+
     def test_named_and_scoped_handler_overrides(self):
         source = """class Real { handle { Get(), k => k(1) } }
 class Fake { handle { Get(), k => k(99) } }

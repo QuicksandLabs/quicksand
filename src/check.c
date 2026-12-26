@@ -1015,7 +1015,12 @@ static Ref lower(Check *s, Node *n, Type expected) {
     case CALL: return call(s, n, expected);
     case LAMBDA: return function_value(s, t, lambda_function(s->module, t));
     case SPREAD: error(t, "this operation does not accept spread arguments");
-    case METHOD: return method(s, n, expected);
+    case METHOD:
+        if (s->program->continuation_queue && n->a->kind == IDENT && !lookup(s, n->a->token, false)) {
+            int queue = continuation_queue_field(s, n->a->token);
+            if (queue >= 0) return continuation_queue_method(s, n, queue);
+        }
+        return method(s, n, expected);
     case DESTRUCT: return destruct(s, n);
     case MEASURE: return measure_value(s, n);
     case COMPTIME: return comptime_value(s, n->a, expected);

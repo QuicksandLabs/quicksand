@@ -1279,6 +1279,8 @@ static void install_handler_state(Check *s, Scope *scope) {
         if (object.type != r->type) error(b->expression->token, "expected a %s handler", r->name->text);
         for (int j = 0; j < r->count; ++j) {
             if (continuation_type(s->program, r->fields[j].type)) continuation_reset(s, b->slot, r, j);
+            else if (s->program->continuation_queue && r->fields[j].type == s->program->continuation_queue->type)
+                continuation_queue_reset(s, b->slot, r, j);
             else store_handler_state(s, b->slot, r->handler_state[j], field_ref(object, r->fields[j]));
         }
     }

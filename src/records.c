@@ -772,8 +772,12 @@ Ref aggregate(Check *s, Node *n, Record *r) {
         for (int j = prefix; j < r->count; ++j) {
             if (values[j].type || !fields[j].initial) continue;
             Node *initial = fields[j].initial;
-            if (continuation_type(s->program, fields[j].type)) {
-                values[j] = continuation_none(s, initial->token);
+            if (continuation_type(s->program, fields[j].type) ||
+                (s->program->continuation_queue && fields[j].type == s->program->continuation_queue->type)) {
+                values[j] = continuation_type(s->program, fields[j].type) ? continuation_none(s, initial->token) :
+                            reference(slots(s, initial->token, 1), fields[j].type);
+                if (!continuation_type(s->program, fields[j].type))
+                    emit(s, initial->token, CONSTANT, values[j].slot, 0, 0, 0);
                 ++count;
                 continue;
             }

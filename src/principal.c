@@ -2126,8 +2126,17 @@ static TypeTermId principal_task(Inference *s, const PrincipalScope *scope, Node
     return type_task_shape(s->solver, result, task, spawn->token);
 }
 
+static bool principal_queue(Inference *s, const PrincipalScope *scope, Node *n) {
+    Record *queue = s->program->continuation_queue, *r = scope->function->handler_owner;
+    if (!queue || !r || n->kind != IDENT || local_binding(scope->locals, n->token)) return false;
+    for (int j = 0; j < r->count; ++j)
+        if (r->fields[j].type == queue->type && is(n->token, r->fields[j].name->text)) return true;
+    return false;
+}
+
 static bool principal_continuation(Inference *s, const PrincipalScope *scope, Node *n) {
     Record *cont = s->program->continuation;
+    if (cont && n->kind == METHOD && is(n->name, "pop") && principal_queue(s, scope, n->a)) return true;
     if (!cont || n->kind != IDENT) return false;
     const FlowBinding *local = local_binding(scope->locals, n->token);
     if (local) return type_single_atom(s->solver, local->type) == cont->type;
@@ -2596,7 +2605,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         TypeTermId database_result;
         if (principal_database_call(s, scope, n, depth, &database_result)) return database_result;
-        if (s->program->continuation && !spawn && n->kind == CALL && n->a->kind == IDENT) {
+        if (s->program->continuation_queue && !spawn && n->kind == METHOD && principal_queue(s, scope, n->a)) {
+            for (Node *arg = n->b; arg; arg = arg->next) (void)expression_type(s, scope, arg->a, depth + 1);
+            if (is(n->name, "len")) return type_atom(s->solver, I32, n->name);
+            if (is(n->name, "pop")) return type_atom(s->solver, s->program->continuation->type, n->name);
+            return type_atom(s->solver, VOID, n->name);
+        }
+        if (s->program->continuation && !spawn && n->kind == CALL && (n->a->kind == IDENT || n->a->kind == METHOD)) {
             if (principal_continuation(s, scope, n->a)) {
                 if (n->b && (n->b->next || n->b->name || n->b->mode))
                     error(n->b->token, "a continuation is resumed with at most one value");
@@ -2608,7 +2623,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 return type_atom(s->solver, VOID, n->token);
             }
             Function *started = n->b && n->b->a->kind == IDENT ? resolve(scope->function->module, n->b->a->token) : NULL;
-            if (builtin_start(scope->function->module, n->a->token) && !local_binding(scope->locals, n->a->token) &&
+            if (n->a->kind == IDENT && builtin_start(scope->function->module, n->a->token) && !local_binding(scope->locals, n->a->token) &&
                 started && started->started) {
                 int count = 0;
                 for (Node *arg = n->b->next; arg; arg = arg->next, ++count) {

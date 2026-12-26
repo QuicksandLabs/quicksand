@@ -3120,7 +3120,6 @@ static void field_default(Parser *p, Record *r, Field *field, bool typed) {
     if (none && typed) unsupported(site, "a none default for a typed field");
     if (!typed) {
         field->type = default_type(field->initial);
-        if (!field->type && !none) error(site, "an empty list field default needs a declared type");
     }
     if (generic_record(r)) unsupported(site, "a field default in a generic record");
 }
@@ -3650,7 +3649,8 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
     if (!r->arms)
         for (int j = 0; j < r->count; ++j)
             if (!r->fields[j].type && r->fields[j].initial)
-                error(r->fields[j].name, "a field that starts as none holds a handler's paused continuation, so it needs a handle block");
+                error(r->fields[j].name, r->fields[j].initial->kind == ARRAY ? "an empty list field default needs a declared type" :
+                      "a field that starts as none holds a handler's paused continuation, so it needs a handle block");
     for (Function *f = *declared; f; f = f->next) {
         if (f->receiver != r || !is_constructor(f) || !f->body) continue;
         for (int j = r->count - 1; j >= 0; --j) {
