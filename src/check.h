@@ -111,7 +111,7 @@ typedef struct Loop {
     Instruction *header, *prologue;
     struct Motion *motion;
     ListPlace *path;
-    bool breaks, clause;
+    bool breaks, clause, driven;
     unsigned entry_clock;
     TextViewRead *text_reads;
 } Loop;
@@ -127,6 +127,8 @@ typedef struct YieldLoop {
     struct YieldLoop *outer;
     void (*each)(struct Check *s, struct YieldLoop *y, Ref item);
     void *data;
+    struct Check *generator;
+    struct YieldLoop *driven_outer;
 } YieldLoop;
 
 typedef struct RowEdit RowEdit;
@@ -211,7 +213,7 @@ struct Check {
     bool lifting;
     unsigned jump_steps;
     unsigned handled;
-    YieldLoop *yielding;
+    YieldLoop *yielding, *driving;
     struct Resumable *resumable;
     struct Check *paused_caller;
     Function *paused_function;

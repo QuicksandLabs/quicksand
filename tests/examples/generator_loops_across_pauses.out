@@ -1,0 +1,11 @@
+sensor 1 read 101
+sensor 2 read 201
+sensor 1 read 102
+sensor 2 read 202
+sensor 1 read 103
+sensor 2 read 203
+sensor 1 total 306
+sensor 2 total 606
+7011
+7022
+7033
