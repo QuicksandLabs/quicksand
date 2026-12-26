@@ -1134,7 +1134,7 @@ bool generator_return(Check *s, Node *n) {
     return true;
 }
 
-enum { FRAME_FIELDS = 64, FRAME_STATE = 0, FRAME_ITEM = 1, FRAME_PARAMS = 2, MAX_RESUMES = 64 };
+enum { FRAME_FIELDS = 64, FRAME_STATE = 0, FRAME_ITEM = 1, FRAME_PARAMS = 2, MAX_RESUMES = 256 };
 
 typedef struct Resumable {
     Variable *frame;
@@ -2581,6 +2581,7 @@ static Ref paused_value(Check *s, Token *site, Ref v) {
     copy_cells(s, site, kept.slot, v);
     Variable *var = declare(s, named_token(site, format("paused value %u", ++paused_values)), kept, true);
     var->used = true;
+    var->paused_copy = true;
     return kept;
 }
 
