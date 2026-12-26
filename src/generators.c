@@ -765,6 +765,7 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
     y->guards = s->guards;
     if (!y->exit) y->exit = y->end;
     y->outer = s->yielding;
+    y->generator = &g;
     g.yielding = y;
     statement(&g, f->body);
     leave(&g, NULL);
@@ -1074,7 +1075,7 @@ Ref yield_to_loop(Check *g, Node *n) {
     Node *each = y->loop;
     if (g->write_clock > s->write_clock) s->write_clock = g->write_clock;
     Loop loop = {.step = label(), .end = y->exit, .node = each, .outer = s->loop,
-                 .scope = s->vars, .entry_clock = s->write_clock};
+                 .scope = s->vars, .entry_clock = s->write_clock, .driven = true};
     s->loop = &loop;
     if (y->each) {
         y->each(s, y, item);
@@ -1101,7 +1102,10 @@ Ref yield_to_loop(Check *g, Node *n) {
     } else if (!is(each->name, "_")) {
         declare(s, each->name, local_slot(s, each->name, item), false)->parameter = true;
     }
+    y->driven_outer = s->driving;
+    s->driving = y;
     statement(s, each->d);
+    s->driving = y->driven_outer;
     leave(s, loop.scope);
     bind_label(s, loop.step);
     if (loop.motion) unsupported(each->token, "hoisting out of a loop over a generator function");
@@ -1331,8 +1335,8 @@ static void paused_body(Node *n, unsigned depth) {
         case GOTO: case GOTO_LABEL: case BECOME: case ATOMIC_DECL: case HOIST:
             unsupported(n->token, "this statement inside a stored generator");
         case EACH:
-            if ((n->b->kind != RANGE && n->b->kind != IDENT) || n->a)
-                unsupported(n->token, "a loop other than a counted range or a named list inside a stored generator");
+            if ((n->b->kind != RANGE && n->b->kind != IDENT && n->b->kind != CALL) || n->a)
+                unsupported(n->token, "a loop other than a counted range, a named list or a generator call inside a stored generator");
             break;
         case WHILE: case FOR: break;
         case LAMBDA: continue;
@@ -1599,37 +1603,52 @@ Ref resumable_yield(Check *s, Node *n) {
     return reference(0, VOID);
 }
 
+static void save_live(Check *s, Check *c, Token *site, int *saved, int *fields, unsigned *count, unsigned depth) {
+    Resumable *r = s->resumable;
+    if (depth > 16) unsupported(site, "generators nested this deeply around a pause");
+    for (Variable *v = c->vars; v; v = v->next) {
+        if (v == r->frame || v->owner || !v->ref.slot || v->ref.slot <= s->instance->arguments) continue;
+        int cells = saved_cells(v->ref.type);
+        if (!cells)
+            unsupported(v->name, "a stored generator keeping a value other than a number, bool or record of them across a yield");
+        for (int k = 0; k < cells; ++k) {
+            unsigned j = 0;
+            while (j < *count && saved[j] != v->ref.slot + k) ++j;
+            if (j < *count) continue;
+            if (*count == FRAME_FIELDS) unsupported(v->name, "more live locals in a stored generator than its frame holds");
+            saved[*count] = v->ref.slot + k;
+            fields[*count] = frame_field(s, v->name, v->ref.slot + k);
+            ++*count;
+        }
+    }
+    for (Loop *loop = c->loop; loop; loop = loop->outer) {
+        if (loop->driven) continue;
+        if (loop->node->kind == EACH &&
+            (!loop->carried[0] || (loop->source >= 0 && (!loop->source || loop->source > s->instance->arguments))))
+            unsupported(loop->node->token, "a loop over something other than a range or a generator parameter, around a yield");
+        for (int j = 0; j < 3; ++j) {
+            int slot = j < 2 ? loop->carried[j] : loop->remaining;
+            if (!slot) continue;
+            unsigned k = 0;
+            while (k < *count && saved[k] != slot) ++k;
+            if (k < *count) continue;
+            if (*count == FRAME_FIELDS) unsupported(site, "more live locals in a stored generator than its frame holds");
+            saved[*count] = slot;
+            fields[*count] = frame_field(s, site, slot);
+            ++*count;
+        }
+    }
+    for (YieldLoop *y = c->driving; y; y = y->driven_outer)
+        if (y->generator) save_live(s, y->generator, site, saved, fields, count, depth + 1);
+}
+
 static void resumable_pause(Check *s, Token *site) {
     Resumable *r = s->resumable;
     if (r->count == MAX_RESUMES) unsupported(site, "more pauses in a stored generator than its frame holds");
     int saved[FRAME_FIELDS], fields[FRAME_FIELDS];
     unsigned count = 0;
     for (Check *c = s; c; c = c->paused_caller) {
-        for (Variable *v = c->vars; v; v = v->next) {
-            if (v == r->frame || v->owner || !v->ref.slot || v->ref.slot <= s->instance->arguments) continue;
-            int cells = saved_cells(v->ref.type);
-            if (!cells)
-                unsupported(v->name, "a stored generator keeping a value other than a number, bool or record of them across a yield");
-            for (int k = 0; k < cells; ++k) {
-                if (count == FRAME_FIELDS) unsupported(v->name, "more live locals in a stored generator than its frame holds");
-                saved[count] = v->ref.slot + k;
-                fields[count] = frame_field(s, v->name, v->ref.slot + k);
-                ++count;
-            }
-        }
-        for (Loop *loop = c->loop; loop; loop = loop->outer) {
-            if (loop->node->kind == EACH &&
-                (!loop->carried[0] || (loop->source >= 0 && (!loop->source || loop->source > s->instance->arguments))))
-                unsupported(loop->node->token, "a loop over something other than a range or a generator parameter, around a yield");
-            for (int j = 0; j < 3; ++j) {
-                int slot = j < 2 ? loop->carried[j] : loop->remaining;
-                if (!slot) continue;
-                if (count == FRAME_FIELDS) unsupported(site, "more live locals in a stored generator than its frame holds");
-                saved[count] = slot;
-                fields[count] = frame_field(s, site, slot);
-                ++count;
-            }
-        }
+        save_live(s, c, site, saved, fields, &count, 0);
     }
     for (unsigned j = 0; j < count; ++j) emit(s, site, POINTER_STORE, 0, r->frame->ref.slot, saved[j], (uint64_t)fields[j]);
     frame_store(s, site, FRAME_STATE, constant(s, site, I64, r->count + 1));

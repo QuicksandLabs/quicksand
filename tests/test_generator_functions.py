@@ -663,10 +663,17 @@ apply (s = Stop()) {
 }
 """, "14:5: error: unsupported feature in this development profile: pulling a stored generator whose handler arm for 'Check' may not resume, outside that arm's apply block")
 
+    def test_loops_over_generators_across_pauses(self):
+        self.output("inner(int n) {\n    for i in 1..n { perform Yield(i) }\n}\n"
+                    "outer(int n) {\n    mut seen = 0\n    for x in inner(n) {\n        seen += 1\n        perform Yield(x * 10 + seen)\n    }\n"
+                    "    perform Yield(-seen)\n}\n"
+                    "let g = outer(3)\nprint(g.next() ?? -1)\nfor y in g { print(y) }\nprint(sum(outer(4)))\n",
+                    "11\n22\n33\n-3\n106\n")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
-                    "for x in g { print(x) }\n", "a loop other than a counted range or a named list")
+                    "for x in g { print(x) }\n", "a loop other than a counted range, a named list or a generator call")
         self.reject("gen(int n) {\n    let xs = [n, 2]\n    for x in xs { perform Yield(x) }\n}\nlet g = gen(1)\n"
                     "for x in g { print(x) }\n", "keeping a value other than")
         self.reject("gen(int n) {\n    let s = str(n)\n    perform Yield(n)\n    print(s)\n}\nlet g = gen(1)\n"
