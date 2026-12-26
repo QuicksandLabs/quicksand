@@ -22,7 +22,8 @@ def gen(seed):
                 elif c < 0.6: out.append(("update", rnd.randint(1, 9)))
                 elif c < 0.7 and depth < 2: out.append(("loop", rnd.randint(1, 3), stmts(depth + 1, budget)))
                 elif c < 0.8 and depth < 2: out.append(("if", rnd.randint(0, 9), stmts(depth + 1, budget), stmts(depth + 1, budget)))
-                elif c < 0.9: out.append(("helper",))
+                elif c < 0.85: out.append(("helper",))
+                elif c < 0.93: out.append(("ask", rnd.randint(1, 5)))
                 elif i > 0: out.append(("spawn", rnd.randrange(i), rnd.randint(0, 5)))
                 else: out.append(("print",))
             return out
@@ -31,10 +32,11 @@ def gen(seed):
     return jobs, starts
 
 def render(jobs, starts):
-    lines = ["class Sched {", "    ready = []", "    handle {",
-             "        Spawn(t), k => {", "            ready.append(t)", "            k()", "        }",
-             "        Pause(), k => { ready.append(k) }",
-             "        Run(), k => {", "            while ready.len() > 0 { ready.pop(0)() }", "            k()", "        }",
+    lines = ["class Sched {", "    ready = []", "    list(int) answers = []", "    handle {",
+             "        Spawn(t), k => {", "            ready.append(t)", "            answers.append(0)", "            k()", "        }",
+             "        Pause(), k => {", "            ready.append(k)", "            answers.append(0)", "        }",
+             "        Ask(int q), k => {", "            ready.append(k)", "            answers.append(q * 7 % 23)", "        }",
+             "        Run(), k => {", "            while ready.len() > 0 {", "                a = answers.pop(0)", "                ready.pop(0)(a)", "            }", "            k()", "        }",
              "    }", "}",
              "helper(int v) {", "    perform Pause()", "    return v + 1", "}"]
     for i, body in enumerate(jobs):
@@ -59,6 +61,7 @@ def render(jobs, starts):
                     emit(s[3], indent + 1)
                     lines.append(f"{pad}}}")
                 elif s[0] == "helper": lines.append(f"{pad}v = helper(v) + 0")
+                elif s[0] == "ask": lines.append(f"{pad}v = (v * {s[1]} + perform Ask(v)) % 1000")
                 elif s[0] == "spawn": lines.append(f"{pad}spawn job{s[1]}(v % 7 + {s[2]})")
         emit(body, 1)
         lines.append(f"    print({i}, \"end\", v)")
@@ -86,6 +89,10 @@ def simulate(jobs, starts):
                 elif s[0] == "helper":
                     yield
                     state["v"] = state["v"] + 1
+                elif s[0] == "ask":
+                    before = state["v"] * s[1]
+                    yield
+                    state["v"] = (before + state["v"] * 7 % 23) % 1000
                 elif s[0] == "spawn":
                     ready.append(run_job(s[1], state["v"] % 7 + s[2]))
         yield from ex(jobs[i])
@@ -99,7 +106,6 @@ def simulate(jobs, starts):
         except StopIteration:
             pass
     return "\n".join(out) + ("\n" if out else "")
-
 
 
 class ContinuationModel(CompilerCase):
