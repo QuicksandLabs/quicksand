@@ -174,6 +174,7 @@ struct Record {
     HandlerArm *arms;
     struct Function *generator, *helpers;
     struct AtomicCell **handler_state, **continuation_cells;
+    Type *state_lists;
     struct Quantity *quantity;
     struct RecordApplication *application;
     Type type, *flat, tag_type;

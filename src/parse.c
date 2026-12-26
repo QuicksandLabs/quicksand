@@ -3532,6 +3532,10 @@ static void handler_state(Parser *p, Record *r) {
         Field *field = &r->fields[j];
         Type type = unqualified(field->type);
         if (!type && field->initial) continue;
+        Type leaf = list_leaf(type);
+        if (list_depth(type) == 1 && (integer(leaf) || leaf == BOOL) && field->initial && field->initial->kind == ARRAY &&
+            !field->shape)
+            continue;
         if ((!integer(type) && type != BOOL) || field->shape)
             unsupported(field->name, "handler state other than integer and bool fields");
         AtomicCell *cell = allocate(sizeof(AtomicCell));

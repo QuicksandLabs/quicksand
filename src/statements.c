@@ -417,6 +417,13 @@ static void assignment(Check *s, Node *n) {
         assign_field(s, n);
         return;
     }
+    if (place->kind == INDEX && s->program->continuation_queue && place->a->kind == IDENT && !lookup(s, place->a->token, false)) {
+        int list = continuation_queue_field(s, place->a->token);
+        if (list >= 0) {
+            handler_list_assign(s, n, list);
+            return;
+        }
+    }
     if (place->kind == INDEX) {
         if (n->kind == ASSIGN && n->mode) error(place->token, "declaration requires a name or tuple");
         indexed_assignment(s, n, false);
