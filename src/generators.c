@@ -1297,8 +1297,9 @@ static bool saved_type(Type type) {
 static int saved_cells(Type type) {
     if (saved_type(type)) return 1;
     Record *r = pointer_type(type) ? NULL : record(type);
-    if (!r || r->tag_type || r->callable || r->view_of || linear(type) || !r->flat) return 0;
+    if (!r || r->tag_type || r->callable || r->view_of || linear(type)) return 0;
     int count = value_slots(type);
+    if (!r->flat) return 0;
     for (int k = 0; k < r->slots; ++k)
         if (!saved_type(r->flat[k])) return 0;
     return count;
@@ -2090,6 +2091,78 @@ static void collect_started(Program *p, Module *m, Node *n, unsigned depth) {
     }
 }
 
+static bool starts_parameter(Module *m, Node *n, Token *name, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == CALL && n->a && n->a->kind == IDENT && builtin_start(m, n->a->token) && n->b && n->b->a &&
+            n->b->a->kind == IDENT && is(n->b->a->token, name->text))
+            return true;
+        if (starts_parameter(m, n->a, name, depth + 1) || starts_parameter(m, n->b, name, depth + 1) ||
+            starts_parameter(m, n->c, name, depth + 1) || starts_parameter(m, n->d, name, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static bool passes_parameter(Program *p, Module *m, Node *n, Token *name, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == CALL && n->a && n->a->kind == IDENT) {
+            Function *callee = resolve(m, n->a->token);
+            int k = 0;
+            for (Node *arg = n->b; callee && callee->task_params && arg; arg = arg->next, ++k)
+                if (!arg->name && k < callee->count && (callee->task_params >> k & 1) && arg->a &&
+                    arg->a->kind == IDENT && is(arg->a->token, name->text))
+                    return true;
+        }
+        if (passes_parameter(p, m, n->a, name, depth + 1) || passes_parameter(p, m, n->b, name, depth + 1) ||
+            passes_parameter(p, m, n->c, name, depth + 1) || passes_parameter(p, m, n->d, name, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == CALL && n->a && n->a->kind == IDENT) {
+            Function *callee = resolve(m, n->a->token);
+            int k = 0;
+            for (Node *arg = n->b; callee && callee->task_params && arg; arg = arg->next, ++k) {
+                if (arg->name || k >= callee->count || !(callee->task_params >> k & 1) || !arg->a ||
+                    (arg->a->kind != IDENT && arg->a->kind != FIELD))
+                    continue;
+                Function *f = named_task(m, arg->a);
+                if (f && !f->started && !f->receiver && !f->member && !f->test) {
+                    if (p->started_count == 64) unsupported(arg->token, "more than 64 functions started as continuations");
+                    p->started[p->started_count++] = f;
+                    f->started = p->started_count;
+                }
+            }
+        }
+        start_passed(p, m, n->a, depth + 1);
+        start_passed(p, m, n->b, depth + 1);
+        start_passed(p, m, n->c, depth + 1);
+        start_passed(p, m, n->d, depth + 1);
+    }
+}
+
+static void collect_passed(Program *p) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (Module *m = p->modules; m; m = m->next)
+            for (Function *f = m->functions; f; f = f->next)
+                for (int k = 0; k < f->count && k < 64; ++k) {
+                    if (f->task_params >> k & 1) continue;
+                    if (starts_parameter(m, f->body, f->params[k].name, 0) ||
+                        passes_parameter(p, m, f->body, f->params[k].name, 0)) {
+                        f->task_params |= (uint64_t)1 << k;
+                        changed = true;
+                    }
+                }
+    }
+    for (Module *m = p->modules; m; m = m->next)
+        for (Function *f = m->functions; f; f = f->next) start_passed(p, m, f->body, 0);
+}
+
 void prepare_continuations(Program *p) {
     Token *site = NULL;
     bool fields = false;
@@ -2099,6 +2172,9 @@ void prepare_continuations(Program *p) {
             for (Function *f = m->functions; f; f = f->next) library_tasks(p, f->body, spawn, await, 0);
     for (Module *m = p->modules; m; m = m->next) {
         for (Function *f = m->functions; f; f = f->next) collect_started(p, m, f->body, 0);
+    }
+    collect_passed(p);
+    for (Module *m = p->modules; m; m = m->next) {
         for (Record *r = m->records; r; r = r->next) {
             for (HandlerArm *arm = r->arms; arm; arm = arm->next) {
                 Function *f = arm->function;
@@ -2424,8 +2500,11 @@ Ref continuation_start(Check *s, Node *n) {
     Program *p = s->program;
     Token *site = n->a->token;
     if (!n->b || n->b->name || (n->b->a->kind != IDENT && n->b->a->kind != FIELD)) error(site, "start expects the function to run");
-    Function *f = named_task(s->module, n->b->a);
-    if (!f || !f->started) error(n->b->token, "start expects a named function");
+    Variable *held = n->b->a->kind == IDENT ? lookup(s, n->b->a->token, false) : NULL;
+    Function *f = held ? NULL : named_task(s->module, n->b->a);
+    Record *held_type = held ? record(held->ref.type) : NULL;
+    if (held_type && held_type->callable && !held_type->count) f = held_type->callable;
+    if (!f || !f->started) error(n->b->token, "start expects a named function or a parameter that holds one");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
     uint64_t code = f->started;
