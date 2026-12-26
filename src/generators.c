@@ -1324,7 +1324,7 @@ bool resumable_abort(Check *s, Token *site, Binding *b, Token *operation) {
     return true;
 }
 
-enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3 };
+enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3, STARTED_CONTEXT = 256 };
 
 static int continuation_slot(Program *p, unsigned which);
 
@@ -2117,7 +2117,15 @@ Ref continuation_start(Check *s, Node *n) {
     if (!f || !f->started) error(n->b->token, "start expects a function declared in this module");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
-    emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, f->started);
+    uint64_t code = f->started;
+    Context *at = continuation_context(s, site);
+    if (at && step_fits(s, f, at)) {
+        unsigned c = 0;
+        while (c < p->start_context_count && p->start_contexts[c] != at) ++c;
+        if (c == p->start_context_count && c < 16 && !p->resume_count) p->start_contexts[p->start_context_count++] = at;
+        if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
+    }
+    emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
     int count = 0;
     for (Node *arg = n->b->next; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to start");
@@ -2176,6 +2184,19 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
 
 static unsigned resumes;
 
+static void continuation_step(Check *s, Token *site, Function *f, Token *hidden, Context *inner) {
+    Function *stepper = generator_step(f);
+    Node target = {.kind = IDENT, .token = hidden};
+    Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
+    Ref args[1] = {value(s, &address, UNKNOWN)};
+    Context *context = s->context;
+    s->context = inner;
+    Node callee = {.kind = IDENT, .token = stepper->name};
+    Node call = {.kind = CALL, .token = site, .a = &callee};
+    invoke_values(s, &call, stepper, (Ref){0}, args);
+    s->context = context;
+}
+
 Ref continuation_resume(Check *s, Node *n, Ref c) {
     Program *p = s->program;
     Record *cont = p->continuation;
@@ -2200,7 +2221,12 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     Label *stepped = label(), *done = label();
     Context *inner = continuation_context(s, site);
     bool fits = false;
-    for (unsigned j = 0; j < p->started_count; ++j) fits |= step_fits(s, p->started[j], inner);
+    unsigned known = p->start_context_count;
+    ++p->resume_count;
+    for (unsigned j = 0; j < p->started_count; ++j) {
+        fits |= step_fits(s, p->started[j], inner);
+        for (unsigned at = 0; at < known; ++at) fits |= step_fits(s, p->started[j], p->start_contexts[at]);
+    }
     if (p->started_count && !fits) error(site, "resuming a continuation outside the apply block of its handler");
     Ref returned = reference(slots(s, site, 1), I64);
     emit(s, site, CONSTANT, returned.slot, 0, 0, 0);
@@ -2208,9 +2234,23 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     emit(s, site, IF_COMPARE, 0, step.slot, none.slot, I64 | (EQ << 8))->target = done;
     for (unsigned j = 0; j < p->started_count; ++j) {
         Function *f = p->started[j];
+        for (unsigned at = 0; at < known; ++at) {
+            Context *started_in = p->start_contexts[at];
+            if (!step_fits(s, f, started_in)) continue;
+            Label *other = label();
+            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
+            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+            continuation_step(s, site, f, hidden, started_in);
+            jump(s, site, JUMP, 0, stepped);
+            bind_label(s, other);
+        }
+    }
+    Ref low = math_op(s, site, BIT_AND, step, constant(s, site, I64, STARTED_CONTEXT - 1));
+    for (unsigned j = 0; j < p->started_count; ++j) {
+        Function *f = p->started[j];
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
-        emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+        emit(s, site, IF_COMPARE, 0, low.slot, id.slot, I64 | (NE << 8))->target = other;
         if (!step_fits(s, f, inner)) {
             Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
             fail->reasons = 1u << P_INVARIANT;
@@ -2218,16 +2258,7 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
             bind_label(s, other);
             continue;
         }
-        Function *stepper = generator_step(f);
-        Node target = {.kind = IDENT, .token = hidden};
-        Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
-        Ref args[1] = {value(s, &address, UNKNOWN)};
-        Context *context = s->context;
-        s->context = inner;
-        Node callee = {.kind = IDENT, .token = stepper->name};
-        Node call = {.kind = CALL, .token = site, .a = &callee};
-        invoke_values(s, &call, stepper, (Ref){0}, args);
-        s->context = context;
+        continuation_step(s, site, f, hidden, inner);
         jump(s, site, JUMP, 0, stepped);
         bind_label(s, other);
     }
@@ -2242,10 +2273,16 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     for (unsigned j = 0; j < p->keeping_count; ++j) {
         Function *arm = p->keeping[j];
         Binding *b = continuation_binding(s, arm->handler_owner);
-        if (!b) continue;
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
         emit(s, site, IF_COMPARE, 0, op.slot, id.slot, I64 | (NE << 8))->target = other;
+        if (!b) {
+            Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+            fail->reasons = 1u << P_INVARIANT;
+            fallible(s, fail, PANIC);
+            bind_label(s, other);
+            continue;
+        }
         Ref args[MAX_ARGS];
         for (int i = 0; i + 1 < arm->count; ++i) {
             Type type = arm->params[i].type ? arm->params[i].type : I64;

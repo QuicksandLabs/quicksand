@@ -780,6 +780,10 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.reject(source.replace("    perform Spawn(start(job))\n", "").replace("apply (p = Pull()) { perform Spawn(start(squares, 3)) }",
                                    "perform Spawn(start(squares, 3))"), "outside the apply block of its handler")
 
+    def test_tasks_keep_the_handlers_of_their_spawn(self):
+        self.source('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => {\n            ready.append(k)\n        }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\nclass Loud { handle { Say(int n), k => { print("loud", n); k() } } }\nclass Quiet { handle { Say(int n), k => { print("quiet", n); k() } } }\njob(int n) {\n    perform Say(n)\n    perform Pause()\n    perform Say(n + 10)\n}\napply (s = Sched()) {\n    apply (l = Loud()) {\n        apply (q = Quiet()) { spawn job(1) }\n        spawn job(2)\n        perform Run()\n    }\n}\n')
+        self.assertEqual(self.command("run").stdout, b"quiet 1\nloud 2\nquiet 11\nloud 12\n")
+
     def test_methods_that_pause(self):
         self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"30\n40\n-3\n-4\n")
