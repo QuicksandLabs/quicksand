@@ -1297,6 +1297,7 @@ static bool saved_type(Type type) {
 static int saved_cells(Type type) {
     if (saved_type(type)) return 1;
     Record *r = pointer_type(type) ? NULL : record(type);
+    if (r && r->callable && !r->count && value_slots(type) == 1) return 1;
     if (!r || r->tag_type || r->callable || r->view_of || linear(type)) return 0;
     int count = value_slots(type);
     if (!r->flat) return 0;
@@ -2107,7 +2108,13 @@ static bool starts_parameter(Module *m, Node *n, Token *name, unsigned depth) {
     return false;
 }
 
-static Function *called_function(Module *m, Node *n) {
+static Function *called_function(Module *m, Node *n, Node **args) {
+    *args = n->b;
+    if (n->kind == CALL && n->a && n->a->kind == IDENT && builtin_start(m, n->a->token) && n->b && n->b->a &&
+        (n->b->a->kind == IDENT || n->b->a->kind == FIELD)) {
+        *args = n->b->next;
+        return named_task(m, n->b->a);
+    }
     if (n->kind == CALL && n->a && n->a->kind == IDENT) return named_task(m, n->a);
     if (n->kind != METHOD || !n->a || n->a->kind != IDENT || !n->name) return NULL;
     Node field = {.kind = FIELD, .token = n->token, .a = n->a, .name = n->name};
@@ -2116,10 +2123,11 @@ static Function *called_function(Module *m, Node *n) {
 
 static bool passes_parameter(Program *p, Module *m, Node *n, Token *name, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
-        Function *callee = called_function(m, n);
+        Node *args;
+        Function *callee = called_function(m, n, &args);
         if (callee) {
             int k = 0;
-            for (Node *arg = n->b; callee->task_params && arg; arg = arg->next, ++k)
+            for (Node *arg = args; callee->task_params && arg; arg = arg->next, ++k)
                 if (!arg->name && k < callee->count && (callee->task_params >> k & 1) && arg->a &&
                     arg->a->kind == IDENT && is(arg->a->token, name->text))
                     return true;
@@ -2133,10 +2141,11 @@ static bool passes_parameter(Program *p, Module *m, Node *n, Token *name, unsign
 
 static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
-        Function *callee = called_function(m, n);
+        Node *args;
+        Function *callee = called_function(m, n, &args);
         if (callee) {
             int k = 0;
-            for (Node *arg = n->b; callee->task_params && arg; arg = arg->next, ++k) {
+            for (Node *arg = args; callee->task_params && arg; arg = arg->next, ++k) {
                 if (arg->name || k >= callee->count || !(callee->task_params >> k & 1) || !arg->a ||
                     (arg->a->kind != IDENT && arg->a->kind != FIELD))
                     continue;
