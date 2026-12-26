@@ -594,7 +594,7 @@ void continuation_store(Check *s, Node *n, int field);
 Ref continuation_start(Check *s, Node *n);
 Ref continuation_empty(Check *s, Token *site, Ref c, bool empty);
 Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected);
-Ref continuation_resume(Check *s, Node *n, Ref c);
+Ref continuation_resume(Check *s, Node *n, Ref c, Type expected);
 int continuation_queue_field(Check *s, Token *name);
 Type continuation_list_item(Check *s, int field);
 Ref handler_list_index(Check *s, Node *n, int field);

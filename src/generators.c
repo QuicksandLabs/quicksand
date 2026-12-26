@@ -1483,9 +1483,15 @@ bool resumable_return(Check *s, Node *n) {
     }
     if (n->kind != BECOME && n->a && started_step(s) && !s->paused_end) {
         Ref v = value(s, n->a, UNKNOWN);
-        if (!integer(v.type) && unqualified(v.type) != BOOL)
-            unsupported(n->a->token, "a started function that returns a value other than an integer or bool");
-        Ref word = list_word(s, n->a->token, v);
+        Program *p = s->program;
+        int cells = arm_cells(v.type);
+        Record *r = cells && !integer(v.type) && unqualified(v.type) != BOOL ? record(v.type) : NULL;
+        if (!cells || (r && (unsigned)cells > p->continuation_args))
+            unsupported(n->a->token, "a started function that returns a value other than a number, a bool or a record of them of at most 6 words");
+        Ref word = r ? constant(s, n->token, I64, (int64_t)r->type) : list_word(s, n->a->token, v);
+        for (int k = 0; r && k < cells; ++k)
+            frame_store(s, n->token, continuation_slot(p, CONT_ARG + (unsigned)k), cell_word(s, n->token, reference(v.slot + k, r->flat[k])));
+        if (r) frame_store(s, n->token, continuation_slot(p, CONT_OP), constant(s, n->token, I64, RECORD_RESUME));
         for (Variable *at = s->vars; at; at = at->next)
             if (linear(at->ref.type)) emit(s, n->token, END_BINDING, at->ref.slot, 0, 0, 0);
         frame_store(s, n->token, FRAME_STATE, constant(s, n->token, I64, UINT64_MAX));
@@ -2330,7 +2336,7 @@ static void continuation_step(Check *s, Token *site, Function *f, Token *hidden,
     s->context = context;
 }
 
-Ref continuation_resume(Check *s, Node *n, Ref c) {
+Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
     Program *p = s->program;
     Record *cont = p->continuation;
     Token *site = n->token;
@@ -2454,6 +2460,27 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
         bind_label(s, other);
     }
     bind_label(s, done);
+    if (unqualified(expected) == BOOL) {
+        Ref flag = reference(slots(s, site, 1), BOOL);
+        emit(s, site, COMPARE, flag.slot, returned.slot, zero.slot, I64 | (NE << 8));
+        return flag;
+    }
+    Record *wanted = !integer(expected) && arm_cells(expected) ? record(expected) : NULL;
+    if (wanted) {
+        int cells = arm_cells(expected);
+        Ref result = reference(slots(s, site, cells), expected);
+        for (int k = 0; k < cells; ++k) emit(s, site, COPY, result.slot + k, constant(s, site, wanted->flat[k], 0).slot, 0, wanted->flat[k]);
+        Label *skip = label();
+        emit(s, site, IF_COMPARE, 0, state.slot, zero.slot, I64 | (GE << 8))->target = skip;
+        emit(s, site, IF_COMPARE, 0, op.slot, constant(s, site, I64, RECORD_RESUME).slot, I64 | (NE << 8))->target = skip;
+        emit(s, site, IF_COMPARE, 0, given.slot, constant(s, site, I64, (int64_t)wanted->type).slot, I64 | (NE << 8))->target = skip;
+        for (int k = 0; k < cells; ++k) {
+            Ref cell = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_ARG + (unsigned)k)]);
+            cell_value(s, site, cell, wanted->flat[k], result.slot + k);
+        }
+        bind_label(s, skip);
+        return result;
+    }
     return convert(s, site, returned, I32, true);
 }
 
