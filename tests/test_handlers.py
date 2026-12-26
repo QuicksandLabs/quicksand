@@ -732,9 +732,10 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "outside the apply block of its handler")
         self.reject(gate + worker + "run() { apply (g = Gate()) { perform Go() } }\nrun()\n"
                     "apply (g = Gate()) { perform Go() }\n", "in more than one place")
-        self.reject(source.replace("if r != none { r() }", "r(5)"), "resuming a continuation with a value")
-        self.reject(source.replace("    perform Wait()\n", "    x = perform Wait()\n    print(x)\n"),
-                    "operation produces no value")
+        self.reject(source.replace("if r != none { r() }", "r(5, 6)"), "resumed with at most one value")
+        valued = source.replace("if r != none { r() }", "r(7)").replace("    perform Wait()\n", "    print(perform Wait() * 2)\n")
+        self.source(valued)
+        self.assertEqual(self.command("run").stdout, b"1\n14\n11\n99\n")
         self.reject("class Box { held = none }\nprint(1)\n", "needs a handle block")
 
     def test_named_and_scoped_handler_overrides(self):

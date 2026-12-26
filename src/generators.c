@@ -1318,7 +1318,7 @@ bool resumable_return(Check *s, Node *n) {
 
 static unsigned frame_limit(Check *s, Function *f) {
     unsigned count = (unsigned)frame_record(f)->count;
-    return f->started ? count - 2 - s->program->continuation_args : count;
+    return f->started ? count - 3 - s->program->continuation_args : count;
 }
 
 static int frame_field(Check *s, Token *site, int slot) {
@@ -1676,7 +1676,7 @@ void prepare_continuations(Program *p) {
         unsigned need = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + 2;
         if (need > body) body = need;
     }
-    unsigned cells = body + p->continuation_args + 2;
+    unsigned cells = body + p->continuation_args + 3;
     if (cells > FRAME_FIELDS) cells = FRAME_FIELDS;
     Record *cont = p->continuation = new_record(NULL, named_token(site, "continuation"));
     cont->fields = allocate(cells * sizeof(Field));
@@ -1720,10 +1720,10 @@ void prepare_continuations(Program *p) {
 
 static int continuation_slot(Program *p, unsigned which) {
     unsigned cells = (unsigned)p->continuation->count;
-    return (int)(which == 0 ? cells - 1 : which == 1 ? cells - 2 : cells - 2 - p->continuation_args + (which - 2));
+    return (int)(which < 3 ? cells - 1 - which : cells - 3 - p->continuation_args + (which - 3));
 }
 
-enum { CONT_STEP = 0, CONT_OP = 1, CONT_ARG = 2 };
+enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3 };
 
 int continuation_field(Check *s, Token *name) {
     Record *r = binding_function(s)->handler_owner;
@@ -1843,7 +1843,7 @@ Ref continuation_pause(Check *s, Node *n, Function *arm) {
     if (count + 1 != arm->count) error(site, "'%s' takes %d argument%s here", n->name->text, arm->count - 1, arm->count == 2 ? "" : "s");
     frame_store(s, site, continuation_slot(p, CONT_OP), constant(s, site, I64, arm->keeping));
     resumable_pause(s, site);
-    return reference(0, VOID);
+    return convert(s, site, frame_load(s, site, continuation_slot(p, CONT_VALUE), I64), I32, true);
 }
 
 static unsigned resumes;
@@ -1852,7 +1852,8 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     Program *p = s->program;
     Record *cont = p->continuation;
     Token *site = n->token;
-    if (n->b) unsupported(n->b->token, "resuming a continuation with a value");
+    if (n->b && (n->b->next || n->b->name || n->b->a->kind == SPREAD))
+        error(n->b->token, "a continuation is resumed with at most one value");
     if (s->contract || s->comptime_budget || s->unevaluated) unsupported(site, "resuming a continuation here");
     Token *hidden = named_token(site, format("continuation %u", ++resumes));
     Ref copy = reference(slots(s, site, value_slots(cont->type)), cont->type);
@@ -1860,6 +1861,9 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     Variable *frame = declare(s, hidden, copy, false);
     Ref step = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_STEP)]);
     Ref op = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_OP)]);
+    Ref given = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_VALUE)]);
+    Ref resumed = n->b ? convert(s, n->b->token, value(s, n->b->a, I32), I32, false) : constant(s, site, I32, 0);
+    emit(s, site, COPY, given.slot, convert(s, site, resumed, I64, false).slot, 0, I64);
     Label *stepped = label(), *done = label();
     Context *inner = continuation_context(s, site);
     Ref none = constant(s, site, I64, 0);

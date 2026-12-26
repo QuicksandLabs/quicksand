@@ -2554,7 +2554,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 Type type = arm->params[j].type ? arm->params[j].type : I64;
                 type_require_storage(s->solver, args[j], type_atom(s->solver, type, n->name), n->name, STORE_CONVERTIBLE);
             }
-            return type_atom(s->solver, VOID, n->name);
+            return type_atom(s->solver, I32, n->name);
         }
         if (arm) {
             if ((unsigned)arm->count != count)
@@ -2598,7 +2598,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (principal_database_call(s, scope, n, depth, &database_result)) return database_result;
         if (s->program->continuation && !spawn && n->kind == CALL && n->a->kind == IDENT) {
             if (principal_continuation(s, scope, n->a)) {
-                if (n->b) unsupported(n->b->token, "resuming a continuation with a value");
+                if (n->b && (n->b->next || n->b->name || n->b->mode))
+                    error(n->b->token, "a continuation is resumed with at most one value");
+                if (n->b) {
+                    TypeTermId given = expression_type(s, scope, n->b->a, depth + 1);
+                    type_require_storage(s->solver, given, type_atom(s->solver, I32, n->b->token), n->b->token, STORE_CONVERTIBLE);
+                }
                 type_effect_open(s->solver, scope->effects, ~0u);
                 return type_atom(s->solver, VOID, n->token);
             }
