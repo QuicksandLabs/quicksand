@@ -575,6 +575,7 @@ bool resumable_return(Check *s, Node *n);
 Function *yielding_function(Check *s, Node *call);
 bool pausable_call(Check *s, Node *call);
 Ref pausing_value(Check *s, Node *call, Function *f);
+Function *pausing_method(Check *s, Node *call);
 bool inline_aborting_call(Check *s, Node *call);
 Function *binding_function(Check *s);
 bool inline_aborting_value(Check *s, Node *call, Function *f, Ref *result);
