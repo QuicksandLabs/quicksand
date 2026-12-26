@@ -2138,15 +2138,26 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     emit(s, site, COPY, given.slot, convert(s, site, resumed, I64, false).slot, 0, I64);
     Label *stepped = label(), *done = label();
     Context *inner = continuation_context(s, site);
+    bool fits = false;
+    for (unsigned j = 0; j < p->started_count; ++j) fits |= step_fits(s, p->started[j], inner);
+    if (p->started_count && !fits) error(site, "resuming a continuation outside the apply block of its handler");
     Ref returned = reference(slots(s, site, 1), I64);
     emit(s, site, CONSTANT, returned.slot, 0, 0, 0);
     Ref none = constant(s, site, I64, 0);
     emit(s, site, IF_COMPARE, 0, step.slot, none.slot, I64 | (EQ << 8))->target = done;
     for (unsigned j = 0; j < p->started_count; ++j) {
-        Function *f = p->started[j], *stepper = generator_step(f);
+        Function *f = p->started[j];
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
         emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+        if (!step_fits(s, f, inner)) {
+            Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+            fail->reasons = 1u << P_INVARIANT;
+            fallible(s, fail, PANIC);
+            bind_label(s, other);
+            continue;
+        }
+        Function *stepper = generator_step(f);
         Node target = {.kind = IDENT, .token = hidden};
         Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
         Ref args[1] = {value(s, &address, UNKNOWN)};

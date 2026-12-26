@@ -546,23 +546,16 @@ static bool context_has(Context *c, Binding *b) {
     return false;
 }
 
+static Binding *uncalled_arm_binding(Check *s, Record *handler);
+
 Context *continuation_context(Check *s, Token *site) {
-    Binding *active[16];
-    unsigned count = 0;
-    for (unsigned j = 0; j < s->program->keeping_count; ++j) {
-        Binding *b = continuation_binding(s, s->program->keeping[j]->handler_owner);
-        bool seen = false;
-        for (unsigned i = 0; i < count; ++i) seen |= active[i] == b;
-        if (b && !seen && b->inner && binding_active(s, b)) active[count++] = b;
-    }
-    if (!s->program->keeping_count) return s->context;
-    if (!count) error(site, "resuming a continuation outside the apply block of its handler");
-    for (unsigned j = 0; j < count; ++j) {
-        bool all = true;
-        for (unsigned i = 0; i < count; ++i) all &= context_has(active[j]->inner, active[i]);
-        if (all) return active[j]->inner;
-    }
-    unsupported(site, "resuming a continuation under handlers installed by separate apply blocks");
+    (void)site;
+    if (s->context && s->context->exited && s->context->exited->inner) return s->context->exited->inner;
+    for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
+        if (r->binding->inner) return r->binding->inner;
+    Record *owner = binding_function(s)->handler_owner;
+    Binding *uncalled = owner ? uncalled_arm_binding(s, owner) : NULL;
+    return uncalled && uncalled->inner ? uncalled->inner : s->context;
 }
 
 static Binding *uncalled_arm_binding(Check *s, Record *handler) {
@@ -582,6 +575,55 @@ Binding *continuation_binding(Check *s, Record *handler) {
         if (r->binding->handler == handler) return r->binding;
     Binding *exited = s->context ? s->context->exited : NULL;
     return exited && exited->handler == handler ? exited : uncalled_arm_binding(s, handler);
+}
+
+typedef struct LocalHandlers {
+    Record *handler;
+    struct LocalHandlers *outer;
+} LocalHandlers;
+
+static bool arm_named(Record *r, Token *operation) {
+    for (HandlerArm *arm = r->arms; arm; arm = arm->next)
+        if (is(arm->function->start, operation->text)) return true;
+    return false;
+}
+
+static bool fits_context(Program *p, Context *context, Function *at, Node *n, LocalHandlers *local, unsigned depth) {
+    for (; n && depth < 48; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == APPLY) {
+            LocalHandlers *inner = local;
+            LocalHandlers frames[16];
+            unsigned used = 0;
+            for (Binding *b = context_scope(p, n)->bindings; b; b = b->next)
+                if (b->kind == HANDLER_SLOT && used < 16) {
+                    frames[used] = (LocalHandlers){b->handler, inner};
+                    inner = &frames[used++];
+                }
+            if (!fits_context(p, context, at, n->a, inner, depth + 1)) return false;
+            continue;
+        }
+        if (n->kind == PERFORM) {
+            bool handled = false;
+            for (LocalHandlers *h = local; h && !handled; h = h->outer) handled = arm_named(h->handler, n->name);
+            Binding *b = NULL;
+            if (!handled && !handler_arm(context, n->name, &b)) return false;
+        }
+        if (n->kind == CALL && n->a && n->a->kind == IDENT) {
+            Function *f = resolve(at->module, n->a->token);
+            if (f && f != at && f->body && !f->yields && !f->receiver && !f->member && depth < 24 &&
+                !fits_context(p, context, f, f->body, local, depth + 1))
+                return false;
+        }
+        if (!fits_context(p, context, at, n->a, local, depth + 1) || !fits_context(p, context, at, n->b, local, depth + 1) ||
+            !fits_context(p, context, at, n->c, local, depth + 1) || !fits_context(p, context, at, n->d, local, depth + 1))
+            return false;
+    }
+    return true;
+}
+
+bool step_fits(Check *s, Function *f, Context *context) {
+    return fits_context(s->program, context, f, f->body, NULL, 0);
 }
 
 bool operation_handled(Check *s, Token *operation) {
