@@ -75,6 +75,9 @@ class Scheduler {
     }
 }
 
+class Console { handle { Log(int n), k => { print("console", n); k() } } }
+class Audit { handle { Log(int n), k => { print("audit", n); k() } } }
+
 int panic deep(int n) recursion(5) {
     if n == 0 { return 0 }
     perform Pause()
@@ -104,6 +107,7 @@ def gen(seed):
                 elif c < 0.47: out.append(("update", rnd.randint(1, 9)))
                 elif c < 0.55 and depth < 2: out.append(("loop", rnd.randint(1, 3), stmts(depth + 1, budget)))
                 elif c < 0.63 and depth < 2: out.append(("if", rnd.randint(0, 9), stmts(depth + 1, budget), stmts(depth + 1, budget)))
+                elif c < 0.66: out.append(("log",))
                 elif c < 0.7: out.append(("deep", rnd.randint(0, 4)))
                 elif c < 0.78: out.append(("rec", rnd.randint(1, 9)))
                 elif c < 0.9 and i > 0 and depth == 0: out.append(("spawn", rnd.randrange(i), rnd.randint(0, 5)))
@@ -111,7 +115,7 @@ def gen(seed):
                 else: out.append(("print",))
             return out
         jobs.append(stmts(0, [10]))
-    starts = [(rnd.randrange(njobs), rnd.randint(0, 20)) for _ in range(rnd.randint(1, 4))]
+    starts = [(rnd.randrange(njobs), rnd.randint(0, 20), rnd.random() < 0.4, rnd.random() < 0.3) for _ in range(rnd.randint(1, 5))]
     return jobs, starts
 
 def render(jobs, starts):
@@ -126,6 +130,7 @@ def render(jobs, starts):
             for s in stmts:
                 pad = "    " * indent
                 if s[0] == "print": lines.append(f"{pad}print({i}, v, p.a, p.b)")
+                elif s[0] == "log": lines.append(f"{pad}perform Log({i} * 1000 + v)")
                 elif s[0] == "yield": lines.append(f"{pad}perform Pause()")
                 elif s[0] == "update": lines.append(f"{pad}v = (v * 3 + {s[1]}) % 1000")
                 elif s[0] == "loop":
@@ -153,8 +158,13 @@ def render(jobs, starts):
         lines.append("    return (v + p.a) % 1000")
         lines.append("}")
     lines.append("apply (s = Scheduler()) {")
-    for n, (j, x) in enumerate(starts): lines.append(f"    s{n} = spawn job{j}({x})")
-    lines.append("    perform Run()")
+    lines.append("    apply (c = Console()) {")
+    for n, (j, x, audit, run) in enumerate(starts):
+        if audit: lines.append(f"        apply (a = Audit()) {{ spawn job{j}({x}) }}")
+        else: lines.append(f"        spawn job{j}({x})")
+        if run: lines.append("        perform Run()")
+    lines.append("        perform Run()")
+    lines.append("    }")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -162,17 +172,18 @@ def simulate(jobs, starts):
     out = []
     ready, joiners, done, results = [], [], [], []
     state = {"running": 0}
-    def spawn(j, x):
+    def spawn(j, x, h):
         tid = len(done)
         done.append(0); results.append(0)
-        ready.append((run_job(j, x), tid, 0))
+        ready.append((run_job(j, x, h), tid, 0))
         return tid
-    def run_job(i, x):
+    def run_job(i, x, h):
         st = {"v": x, "p": (x % 13, 3)}
         tasks = []
         def ex(stmts):
             for s in stmts:
                 if s[0] == "print": out.append(f"{i} {st['v']} {st['p'][0]} {st['p'][1]}")
+                elif s[0] == "log": out.append(f"{h} {i * 1000 + st['v']}")
                 elif s[0] == "yield": yield ("yield",)
                 elif s[0] == "update": st["v"] = (st["v"] * 3 + s[1]) % 1000
                 elif s[0] == "loop":
@@ -188,7 +199,7 @@ def simulate(jobs, starts):
                     yield ("yield",)
                     st["p"] = (b, (a + b) % 97)
                 elif s[0] == "spawn":
-                    tasks.append(spawn(s[1], st["v"] % 7 + s[2]))
+                    tasks.append(spawn(s[1], st["v"] % 7 + s[2], h))
                 elif s[0] == "await":
                     if tasks:
                         t = tasks.pop(0)
@@ -206,9 +217,8 @@ def simulate(jobs, starts):
             if target == tid: ready.append((g, who, value))
             else: joiners.append((g, target, who))
             waiting -= 1
-    for j, x in starts: spawn(j, x)
-    started = set()
-    while ready:
+    def run_all():
+      while ready:
         g, tid, value = ready.pop(0)
         state["running"] = tid
         try:
@@ -220,11 +230,14 @@ def simulate(jobs, starts):
                 else: joiners.append((g, target, tid))
         except StopIteration as e:
             finish(tid, e.value)
+    for j, x, audit, run in starts:
+        spawn(j, x, "audit" if audit else "console")
+        if run: run_all()
+    run_all()
     return "\n".join(out) + ("\n" if out else "")
 
-
 class TaskModel(CompilerCase):
-    def test_random_tasks_with_results_match_a_model(self):
+    def test_random_tasks_with_results_and_handlers_match_a_model(self):
         for seed in range(15):
             jobs, starts = gen(seed)
             self.source(render(jobs, starts))

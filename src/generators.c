@@ -2301,6 +2301,7 @@ Ref continuation_start(Check *s, Node *n) {
     Ref result = continuation_none(s, site);
     uint64_t code = f->started;
     Context *at = continuation_context(s, site);
+    depend_on_handlers(s);
     if (at && step_fits(s, f, at)) {
         unsigned c = 0;
         while (c < p->start_context_count && p->start_contexts[c] != at) ++c;

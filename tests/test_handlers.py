@@ -886,6 +886,18 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "apply (s = Scheduler()) {\n    apply (c = Console()) {\n        spawn step(1)\n        perform Run()\n"
                     "        apply (a = Audit()) { spawn step(2) }\n        spawn step(3)\n        perform Run()\n    }\n}\n",
                     "console 1\nconsole 10\naudit 2\nconsole 3\naudit 20\nconsole 30\n")
+        self.output("class Scheduler {\n    ready = []\n    handle {\n"
+                    "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                    "        Pause(), k => { ready.append(k) }\n"
+                    "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                    "    }\n}\n"
+                    "class Console { handle { Log(int n), k => { print(\"console\", n); k() } } }\n"
+                    "leaf(int n) {\n    perform Pause()\n    perform Log(n)\n}\n"
+                    "middle(int n) {\n    spawn leaf(n + 1)\n}\n"
+                    "top(int n) {\n    spawn middle(n + 1)\n}\n"
+                    "apply (s = Scheduler()) {\n    apply (c = Console()) {\n        spawn middle(1)\n        perform Run()\n"
+                    "        spawn top(10)\n        perform Run()\n    }\n}\n",
+                    "console 2\nconsole 12\n")
 
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
