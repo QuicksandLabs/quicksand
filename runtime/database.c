@@ -191,7 +191,7 @@ static bool writable_table(State *s, Value *table, size_t width, size_t count) {
     Allocation *old = table->owner;
     if (old && exclusive_owner(old) && count * row <= payload_bytes(old)) return true;
     size_t capacity = count + count / 2;
-    if (block_bytes(capacity * row) > available_heap(s)) capacity = count;
+    if (block_bytes(capacity * row) > growth_room(s)) capacity = count;
     Allocation *fresh = acquire(s, capacity * row);
     if (!fresh && capacity > count) fresh = acquire(s, count * row);
     if (!fresh) return false;

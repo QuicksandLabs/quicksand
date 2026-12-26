@@ -72,7 +72,7 @@ int unique(State *s, Value *v, size_t extra, Type type) {
     if (!needed) return OK;
     size_t capacity = needed;
     if (extra && needed < 2 * length) capacity = 2 * length;
-    size_t available = available_heap(s);
+    size_t available = growth_room(s);
     bool remap = !s->region && exclusive && direct_block(p);
     if (remap) available += allocated_bytes(p);
     if (capacity > MAX_LENGTH || block_bytes(capacity * size + prefix) > available) capacity = needed;
@@ -206,7 +206,7 @@ static int view_room(State *s, Value *list, size_t extra) {
         return OK;
     size_t capacity = extra && needed < 2 * length ? 2 * length : needed;
     if (capacity > MAX_HEAP / sizeof(DynamicView) ||
-        block_bytes(capacity * sizeof(DynamicView)) > available_heap(s))
+        block_bytes(capacity * sizeof(DynamicView)) > growth_room(s))
         capacity = needed;
     Allocation *storage = acquire(s, capacity * sizeof(DynamicView));
     if (!storage) return failure(s, E_MEMORY);

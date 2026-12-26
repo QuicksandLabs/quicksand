@@ -18,7 +18,7 @@ static bool append_borrowed_part(State *s, PackedList *out, TextSpan source, int
     size_t required = borrowed_view_list_payload(needed);
     if (!array || required > payload_bytes(array)) {
         size_t capacity = 2 * out->length;
-        size_t available = available_heap(s);
+        size_t available = growth_room(s);
         bool remap = array && !s->region && direct_block(array);
         if (remap) available += allocated_bytes(array);
         if (capacity < needed || capacity > MAX_LENGTH ||

@@ -183,7 +183,7 @@ static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t 
 #ifdef QS_NUMA
     w->local.pages.policy = current_cache(s)->policy;
 #endif
-    w->local.limit = available_heap(s);
+    w->local.limit = shared_heap(s);
     w->local.stack_limit = stack;
     w->local.cpu = s->cpu;
     w->local.facilities = s->facilities;

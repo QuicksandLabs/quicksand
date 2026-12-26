@@ -196,7 +196,7 @@ static int ensure_rows(State *s, Value *v, size_t extra) {
     size_t old_capacity = exclusive ? stored_capacity(p) : 0;
     if (old_capacity >= needed) return OK;
     size_t capacity = extra && 2 * length > needed ? 2 * length : needed;
-    size_t available = available_heap(s);
+    size_t available = growth_room(s);
     bool remap = !s->region && exclusive && direct_block(p);
     if (remap) available += allocated_bytes(p);
     if (block_bytes(row_payload(layout, capacity)) > available) capacity = needed;

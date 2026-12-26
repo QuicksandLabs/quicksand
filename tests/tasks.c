@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "pages.h"
 #include "task_layout.h"
 #include "task_reason.h"
 #include "outcome_entry.h"
@@ -13,6 +14,8 @@
 #include <time.h>
 
 void rt_catch(State *s, Value *dst);
+int rt_reserve(State *, size_t, Frame *, const Limits *);
+int rt_leave_empty(State *);
 void native_outcome_task_matrix(State *, unsigned, Duty *);
 int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem);
 
@@ -215,6 +218,51 @@ static void check_shared_work_budget(State *s) {
     assert(!s->budget && !credit && handle);
     result = rt_task_await_word_raw(s, &handle);
     assert(!result.status && result.bits == 42 && !handle);
+}
+
+static int shared_heap_word(State *s, uint64_t *out, const uint64_t *args) {
+    assert(s != remote_origin && s->share && s->frame && s->frame->limits);
+    Allocation *held = acquire_unique(s, 40 << 10);
+    assert(held);
+    atomic_store_explicit(&remote_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
+    reclaim_local(held);
+    return word_pair(s, out, args);
+}
+
+static void check_shared_heap_limit(State *s) {
+    static const Limits limits = {64 << 10, UINT32_MAX, UINT32_MAX, 0};
+    Frame frame;
+    uint64_t handle = 0;
+    uint64_t input[] = {31, 11};
+    size_t limit = s->limit;
+    remote_origin = s;
+    atomic_store(&remote_entered, 0);
+    atomic_store(&remote_release, 0);
+    assert(!rt_reserve(s, 64, &frame, &limits));
+    assert(!rt_task_spawn_word_raw(s, &handle, input, shared_heap_word, (1u << 16) | 2));
+    assert(s->share && s->share->frame == &frame);
+    struct timespec begin, now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
+    while (!atomic_load_explicit(&remote_entered, memory_order_acquire)) {
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        assert(now.tv_sec - begin.tv_sec < 10);
+        sched_yield();
+    }
+    // The worker holds most of the budget, so the spawner cannot take the
+    // same bytes again while that task is still running.
+    assert(!acquire_unique(s, 40 << 10));
+    Allocation *small = acquire_unique(s, 8 << 10);
+    assert(small);
+    atomic_store_explicit(&remote_release, 1, memory_order_release);
+    TaskWord result = rt_task_await_word_raw(s, &handle);
+    assert(!result.status && result.bits == 42 && !handle);
+    Allocation *again = acquire_unique(s, 40 << 10);
+    assert(again);
+    reclaim_local(again);
+    reclaim_local(small);
+    assert(!rt_leave_empty(s));
+    assert(!s->share && s->limit == limit && s->frame == frame.parent);
 }
 
 static int word_custom(State *s, uint64_t *out, const uint64_t *args) {
@@ -1098,6 +1146,7 @@ void task_tests(State *s, unsigned workers) {
     if (workers > 1) {
         check_remote_word(s, false);
         check_shared_work_budget(s);
+        check_shared_heap_limit(s);
     }
     check_compact_diagnostics(s, false);
     if (workers > 1) check_static_reason_transfer(s, false);

@@ -190,7 +190,7 @@ static int packed_room(State *s, Allocation **home, size_t length, size_t offset
     bool exclusive = owner && !offset && exclusive_owner(owner);
     if (exclusive && needed * width <= payload_bytes(owner)) return OK;
     if (!needed) return OK;
-    size_t available = available_heap(s);
+    size_t available = growth_room(s);
     bool remap = !s->region && exclusive && direct_block(owner);
     if (remap) available += allocated_bytes(owner);
     size_t capacity = packed_capacity(length, extra, width, available);
@@ -214,7 +214,7 @@ int reserve_unique_packed(State *s, PackedList *list, size_t extra, size_t width
     if (needed > MAX_LENGTH) return failure(s, E_MEMORY);
     Allocation *owner = list->allocation;
     if (owner && needed * width <= payload_bytes(owner)) return OK;
-    size_t available = available_heap(s);
+    size_t available = growth_room(s);
     bool remap = !s->region && owner && direct_block(owner);
     if (remap) available += allocated_bytes(owner);
     size_t capacity = packed_capacity(list->length, extra, width, available);
