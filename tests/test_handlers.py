@@ -811,6 +811,15 @@ apply (q = Queue(1, 10)) { print(work()) }
                          b"plain 1\nplain 2\nplain 101\nplain 102\nfancy 10\nfancy 11\nfancy 110\nfancy 111\n"
                          b"plain 20\nplain 21\nplain 120\nplain 121\n")
 
+    def test_continuations_resumed_with_records(self):
+        self.source('dataclass Reply {\n    int status\n    bool cached\n}\nclass Net {\n    waiting = none\n    handle {\n        Fetch(int path), k => {\n            print("fetch", path)\n            waiting = k\n        }\n        Deliver(int code), k => {\n            waiting(Reply(code, code > 300))\n            k()\n        }\n    }\n}\npage(int path) {\n    Reply r = perform Fetch(path)\n    print(r.status, r.cached)\n    Reply again = perform Fetch(path + 1)\n    print(again.status + r.status, again.cached)\n}\napply (n = Net()) {\n    p = start(page, 4)\n    p()\n    perform Deliver(200)\n    perform Deliver(404)\n}\n')
+        self.assertEqual(self.command("run").stdout, b"fetch 4\n200 false\nfetch 5\n604 true\n")
+        self.source('dataclass Reply {\n    int status\n    bool cached\n}\nclass Net {\n    waiting = none\n    handle {\n        Fetch(int path), k => {\n            print("fetch", path)\n            waiting = k\n        }\n        Deliver(int code), k => {\n            waiting(code)\n            k()\n        }\n    }\n}\npage(int path) {\n    Reply r = perform Fetch(path)\n    print(r.status, r.cached)\n    Reply again = perform Fetch(path + 1)\n    print(again.status + r.status, again.cached)\n}\napply (n = Net()) {\n    p = start(page, 4)\n    p()\n    perform Deliver(200)\n    perform Deliver(404)\n}\n')
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"fetch 4\n")
+        self.assertIn(b"InvariantFailed", result.stderr)
+        self.reject('dataclass Big { int a; int b; int c; int d; int e; int f; int g }\nclass H {\n    w = none\n    handle {\n        Get(), k => { w = k }\n        Put(), k => {\n            w(Big(1, 2, 3, 4, 5, 6, 7))\n            k()\n        }\n    }\n}\njob() {\n    Big b = perform Get()\n    print(b.g)\n}\napply (h = H()) {\n    t = start(job)\n    t()\n    perform Put()\n}\n', "a record resume value larger than 6 words")
+
     def test_methods_that_pause(self):
         self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"30\n40\n-3\n-4\n")

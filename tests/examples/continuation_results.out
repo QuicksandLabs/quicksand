@@ -1,0 +1,7 @@
+sample 1
+reading 1 40 true
+sample 2
+reading 2 -1 false
+sample 3
+reading 3 20 true
+average 30

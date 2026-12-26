@@ -1392,6 +1392,8 @@ bool resumable_abort(Check *s, Token *site, Binding *b, Token *operation) {
 }
 
 enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3, STARTED_CONTEXT = 256 };
+static const int64_t RECORD_RESUME = INT64_C(1) << 40;
+enum { RESUME_CELLS = 6 };
 
 static int continuation_slot(Program *p, unsigned which);
 
@@ -1965,6 +1967,7 @@ void prepare_continuations(Program *p) {
         unsigned need = (unsigned)param_cell(f, f->count) + frame_need(f, f->body, 0) + f->kept_cells + 2;
         if (need > body) body = need;
     }
+    if (p->keeping_count && p->continuation_args < RESUME_CELLS) p->continuation_args = RESUME_CELLS;
     unsigned cells = body + p->continuation_args + 3;
     if (p->continuation_args + 3 + FRAME_PARAMS + 2 > FRAME_FIELDS)
         unsupported(site, "operation arguments that need more than 57 words when their arm keeps the continuation");
@@ -2272,6 +2275,28 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
     resumable_pause(s, site);
     Ref word = frame_load(s, site, continuation_slot(p, CONT_VALUE), I64);
     Ref given;
+    Record *wanted = unqualified(expected) != BOOL && !integer(expected) && arm_cells(expected) ? record(expected) : NULL;
+    if (wanted) {
+        int cells = arm_cells(expected);
+        if ((unsigned)cells > p->continuation_args)
+            unsupported(site, "a record resume value larger than 6 words or than the operation arguments of this program");
+        Ref op = frame_load(s, site, continuation_slot(p, CONT_OP), I64);
+        Label *bad = label(), *good = label();
+        emit(s, site, IF_COMPARE, 0, op.slot, constant(s, site, I64, RECORD_RESUME).slot, I64 | (NE << 8))->target = bad;
+        emit(s, site, IF_COMPARE, 0, word.slot, constant(s, site, I64, (int64_t)wanted->type).slot, I64 | (EQ << 8))->target = good;
+        bind_label(s, bad);
+        Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+        fail->reasons = 1u << P_INVARIANT;
+        fallible(s, fail, PANIC);
+        bind_label(s, good);
+        frame_store(s, site, continuation_slot(p, CONT_OP), constant(s, site, I64, 0));
+        given = reference(slots(s, site, cells), expected);
+        for (int k = 0; k < cells; ++k) {
+            Ref cell = frame_load(s, site, continuation_slot(p, CONT_ARG + (unsigned)k), I64);
+            cell_value(s, site, cell, wanted->flat[k], given.slot + k);
+        }
+        return paused_value(s, site, given);
+    }
     if (unqualified(expected) == BOOL) {
         given = reference(slots(s, site, 1), BOOL);
         emit(s, site, COMPARE, given.slot, word.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
@@ -2322,7 +2347,19 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     Ref resumed = constant(s, site, I64, 0);
     if (n->b) {
         resumed = value(s, n->b->a, UNKNOWN);
-        if (unqualified(resumed.type) == BOOL) resumed = list_word(s, n->b->token, resumed);
+        int cells = arm_cells(resumed.type);
+        if (cells && unqualified(resumed.type) != BOOL && !integer(resumed.type)) {
+            Record *r = record(resumed.type);
+            if ((unsigned)cells > p->continuation_args)
+                unsupported(n->b->token, "a record resume value larger than 6 words or than the operation arguments of this program");
+            for (int k = 0; k < cells; ++k) {
+                Ref cell = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_ARG + (unsigned)k)]);
+                emit(s, site, COPY, cell.slot, cell_word(s, site, reference(resumed.slot + k, r->flat[k])).slot, 0, I64);
+            }
+            Ref marker = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_OP)]);
+            emit(s, site, COPY, marker.slot, constant(s, site, I64, RECORD_RESUME).slot, 0, I64);
+            resumed = constant(s, site, I64, (int64_t)r->type);
+        } else if (unqualified(resumed.type) == BOOL) resumed = list_word(s, n->b->token, resumed);
         else resumed = convert(s, site, convert(s, n->b->token, resumed, I32, false), I64, false);
     }
     emit(s, site, COPY, given.slot, resumed.slot, 0, I64);
