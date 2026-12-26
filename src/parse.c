@@ -1779,7 +1779,6 @@ static Scope *settings(Parser *p, Token *t, bool test) {
             continue;
         }
         b->kind = builtin_slot(b->slot) ? slot_index(b->slot) : HANDLER_SLOT;
-        if (b->kind == HANDLER_SLOT && b->scope) unsupported(first, "a named or scoped handler override");
         if ((b->kind == BUDGET_SLOT || b->kind == AUTHORITY_SLOT) && (b->scope || test))
             error(first, "a restriction cannot be overridden");
         expect(p, "=");
@@ -3098,8 +3097,8 @@ static void collect_types(Parser *p) {
 static bool constant_default(Node *n) {
     if (n->kind == UNARY && is(n->token, "-")) n = n->a;
     if (n->kind == ARRAY) return !n->a;
-    return n->kind == LITERAL && (n->token->kind == NUMBER || n->token->kind == REAL ||
-                                  n->token->kind == STRING || is(n->token, "true") || is(n->token, "false"));
+    return n->kind == LITERAL && (n->token->kind == NUMBER || n->token->kind == REAL || n->token->kind == STRING ||
+                                  is(n->token, "true") || is(n->token, "false") || is(n->token, "none"));
 }
 
 static Type default_type(Node *n) {
@@ -3108,6 +3107,7 @@ static Type default_type(Node *n) {
     if (at->token->kind == REAL) return F64;
     if (at->token->kind == STRING) return STR;
     if (at->token->kind == NUMBER) return I32;
+    if (is(at->token, "none")) return UNKNOWN;
     return BOOL;
 }
 
@@ -3116,9 +3116,10 @@ static void field_default(Parser *p, Record *r, Field *field, bool typed) {
     field->initial = expression(p, 1);
     if (!constant_default(field->initial))
         unsupported(site, "a field default other than a number, bool, string or empty list literal");
+    bool none = field->initial->kind == LITERAL && is(field->initial->token, "none");
+    if (none && typed) unsupported(site, "a none default for a typed field");
     if (!typed) {
         field->type = default_type(field->initial);
-        if (!field->type) error(site, "an empty list field default needs a declared type");
     }
     if (generic_record(r)) unsupported(site, "a field default in a generic record");
 }
@@ -3332,6 +3333,7 @@ static Function **handler_arms(Parser *p, Record *r, Function **tail) {
         Function *f = allocate(sizeof(Function));
         f->start = operation;
         f->module = p->module;
+        f->handler_owner = r;
         f->name = allocate(sizeof(Token));
         *f->name = *operation;
         f->name->text = format("%s.%s", r->name->text, operation->text);
@@ -3352,12 +3354,19 @@ static Function **handler_arms(Parser *p, Record *r, Function **tail) {
             while (*at && (*at)->next) at = &(*at)->next;
             last = *at;
             bool leaves = false;
-            unsigned named = 0;
+            unsigned named = 0, called = 0;
             for (Token *scan = first; scan < p->at; ++scan) {
-                if (scan->kind == NAME && is(scan, k->text)) ++named;
+                if (scan->kind == NAME && is(scan, k->text)) {
+                    ++named;
+                    if (is(scan + 1, "(") && (scan == first || !is(scan - 1, "."))) ++called;
+                }
                 leaves |= is(scan, "return");
             }
-            if (resume_call(last, k) && named == 1 && !leaves) *at = resumed(last);
+            if (named > called) {
+                f->keeps = true;
+                f->continuation = k;
+                resumes = named;
+            } else if (resume_call(last, k) && named == 1 && !leaves) *at = resumed(last);
             else {
                 f->abortive = true;
                 resumes = abortive_arm(&f->body->a, k, derived_token(first, "none"));
@@ -3433,7 +3442,7 @@ static Node *state_access(Record *r, Function *arm, Node *n) {
     if (n->kind == LAMBDA) return n;
     if ((n->kind == ASSIGN || n->kind == UPDATE) && n->a && n->a->kind == IDENT) {
         int field = handler_field(r, n->a->token);
-        if (field >= 0) {
+        if (field >= 0 && r->handler_state[field]) {
             if (n->kind == ASSIGN && (n->type || n->mode || n->name))
                 error(n->a->token, "a handler arm cannot declare a local named after the field '%s'", n->a->token->text);
             Node *stored = state_access(r, arm, n->b);
@@ -3455,7 +3464,7 @@ static Node *state_access(Record *r, Function *arm, Node *n) {
             return statement;
         }
     }
-    if (n->kind == IDENT && handler_field(r, n->token) >= 0) {
+    if (n->kind == IDENT && handler_field(r, n->token) >= 0 && r->handler_state[handler_field(r, n->token)]) {
         Node *load = state_call(r, handler_field(r, n->token), n->token, "load", NULL);
         load->next = state_access(r, arm, n->next);
         return load;
@@ -3501,6 +3510,7 @@ static Function **handler_helpers(Parser *p, Record *r, Function **at, Function 
         *helper = *f;
         helper->receiver = NULL;
         helper->helper_of = f;
+        helper->handler_owner = r;
         helper->name = derived_token(f->name, format("%s.%s", r->name->text, f->name->text));
         helper->params = f->params + 1;
         helper->count = f->count - 1;
@@ -3521,6 +3531,7 @@ static void handler_state(Parser *p, Record *r) {
     for (int j = 0; j < r->count; ++j) {
         Field *field = &r->fields[j];
         Type type = unqualified(field->type);
+        if (!type && field->initial) continue;
         if ((!integer(type) && type != BOOL) || field->shape)
             unsupported(field->name, "handler state other than integer and bool fields");
         AtomicCell *cell = allocate(sizeof(AtomicCell));
@@ -3635,6 +3646,11 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
             doc_declaration(p->program->documentation, first, p->at, subject, t, method);
     }
     r->defined = true;
+    if (!r->arms)
+        for (int j = 0; j < r->count; ++j)
+            if (!r->fields[j].type && r->fields[j].initial)
+                error(r->fields[j].name, r->fields[j].initial->kind == ARRAY ? "an empty list field default needs a declared type" :
+                      "a field that starts as none holds a handler's paused continuation, so it needs a handle block");
     for (Function *f = *declared; f; f = f->next) {
         if (f->receiver != r || !is_constructor(f) || !f->body) continue;
         for (int j = r->count - 1; j >= 0; --j) {

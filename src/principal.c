@@ -2126,6 +2126,30 @@ static TypeTermId principal_task(Inference *s, const PrincipalScope *scope, Node
     return type_task_shape(s->solver, result, task, spawn->token);
 }
 
+static bool principal_queue(Inference *s, const PrincipalScope *scope, Node *n) {
+    Record *queue = s->program->continuation_queue, *r = scope->function->handler_owner;
+    if (!queue || !r || n->kind != IDENT || local_binding(scope->locals, n->token)) return false;
+    for (int j = 0; j < r->count; ++j)
+        if (r->fields[j].type == queue->type && is(n->token, r->fields[j].name->text)) return true;
+    return false;
+}
+
+static bool principal_continuation(Inference *s, const PrincipalScope *scope, Node *n) {
+    Record *cont = s->program->continuation;
+    if (cont && n->kind == METHOD && is(n->name, "pop") && principal_queue(s, scope, n->a)) return true;
+    if (!cont || n->kind != IDENT) return false;
+    const FlowBinding *local = local_binding(scope->locals, n->token);
+    if (local) return type_single_atom(s->solver, local->type) == cont->type;
+    if (scope_parameter(scope->function, n->token) >= 0) {
+        Function *f = scope->function;
+        return f->params[scope_parameter(f, n->token)].type == cont->type;
+    }
+    Record *r = scope->function->handler_owner;
+    for (int j = 0; r && j < r->count; ++j)
+        if (r->fields[j].type == cont->type && is(n->token, r->fields[j].name->text)) return true;
+    return false;
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -2176,6 +2200,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         if (global_atomic(scope->function->module, n->token))
             error(n->token, "use an atomic operation to access this binding");
+        if (principal_continuation(s, scope, n)) return type_atom(s->solver, s->program->continuation->type, n->token);
         Function *f = resolve(scope->function->module, n->token);
         if (!f || operator_function(f))
             error(n->token, "unknown parameter or local-module function in principal inference");
@@ -2366,6 +2391,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Node *other = n->b->a;
         bool left_none = n->a->kind == LITERAL && is(n->a->token, "none");
         bool right_none = other->kind == LITERAL && is(other->token, "none");
+        if (!n->b->next && (n->b->mode == EQ || n->b->mode == NE) && left_none != right_none &&
+            principal_continuation(s, scope, left_none ? other : n->a))
+            return type_boolean();
         if (!n->b->next && (n->b->mode == EQ || n->b->mode == NE) && left_none != right_none) {
             unsigned pointer = expression_type(s, scope, left_none ? other : n->a, depth + 1);
             type_require_link_pointer(s->solver, pointer, false, n->token);
@@ -2528,6 +2556,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Function *arm = scope->handler_context_known ?
                         context_principal_arm(s->program, scope->context, n->name, &outer) : NULL;
         type_effect_open(s->solver, scope->effects, arm ? 0 : ~0u);
+        if (arm && arm->keeps) {
+            if ((unsigned)arm->count != count + 1)
+                error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count - 1, arm->count == 2 ? "" : "s");
+            for (unsigned j = 0; j < count; ++j) {
+                Type type = arm->params[j].type ? arm->params[j].type : I64;
+                type_require_storage(s->solver, args[j], type_atom(s->solver, type, n->name), n->name, STORE_CONVERTIBLE);
+            }
+            return type_atom(s->solver, I32, n->name);
+        }
         if (arm) {
             if ((unsigned)arm->count != count)
                 error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
@@ -2568,6 +2605,37 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         TypeTermId database_result;
         if (principal_database_call(s, scope, n, depth, &database_result)) return database_result;
+        if (s->program->continuation_queue && !spawn && n->kind == METHOD && principal_queue(s, scope, n->a)) {
+            for (Node *arg = n->b; arg; arg = arg->next) (void)expression_type(s, scope, arg->a, depth + 1);
+            if (is(n->name, "len")) return type_atom(s->solver, I32, n->name);
+            if (is(n->name, "pop")) return type_atom(s->solver, s->program->continuation->type, n->name);
+            return type_atom(s->solver, VOID, n->name);
+        }
+        if (s->program->continuation && !spawn && n->kind == CALL && (n->a->kind == IDENT || n->a->kind == METHOD)) {
+            if (principal_continuation(s, scope, n->a)) {
+                if (n->b && (n->b->next || n->b->name || n->b->mode))
+                    error(n->b->token, "a continuation is resumed with at most one value");
+                if (n->b) {
+                    TypeTermId given = expression_type(s, scope, n->b->a, depth + 1);
+                    type_require_storage(s->solver, given, type_atom(s->solver, I32, n->b->token), n->b->token, STORE_CONVERTIBLE);
+                }
+                type_effect_open(s->solver, scope->effects, ~0u);
+                return type_atom(s->solver, VOID, n->token);
+            }
+            Function *started = n->b && n->b->a->kind == IDENT ? resolve(scope->function->module, n->b->a->token) : NULL;
+            if (n->a->kind == IDENT && builtin_start(scope->function->module, n->a->token) && !local_binding(scope->locals, n->a->token) &&
+                started && started->started) {
+                int count = 0;
+                for (Node *arg = n->b->next; arg; arg = arg->next, ++count) {
+                    if (arg->name || arg->mode || count == started->count) error(arg->token, "start expects the function's arguments");
+                    TypeTermId actual = expression_type(s, scope, arg->a, depth + 1);
+                    TypeTermId expected = type_atom(s->solver, started->params[count].type, arg->token);
+                    type_require_storage(s->solver, actual, expected, arg->token, STORE_CONVERTIBLE);
+                }
+                if (count != started->count) error(n->token, "start expects the function's arguments");
+                return type_atom(s->solver, s->program->continuation->type, n->token);
+            }
+        }
         if ((principal_namespace(scope,n,"db",false) && is(n->name,"memory")) ||
             (principal_standard_call(scope,n,"db","memory") &&
              !builtin_named(scope->function,scope->locals,n,"memory"))) {
@@ -5817,6 +5885,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     if (r && r->type == type && (r->tag_type || r->tuple || r->refinement || r->generator) && !r->capability && !r->view_of &&
         !r->active)
         return type_atom(s->solver, type, site);
+    if (r && r == s->program->continuation) return type_atom(s->solver, type, site);
     if (r && r->type == type && r->callable && !context_has_mocks(r->callable_context) &&
         r->count == r->callable->captures && r->count <= MAX_ARGS) {
         TypeTermId captures[MAX_ARGS];

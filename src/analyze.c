@@ -2633,6 +2633,7 @@ static Function *infer_batch(Program *p, Function *first) {
 
 void analyze(Program *program) {
     group_inputs(program);
+    prepare_continuations(program);
     prepare_records(program);
     propagate_yields(program);
     prepare_atomics(program);
@@ -2710,7 +2711,7 @@ void analyze(Program *program) {
         for (Module *m = program->modules; m; m = m->next) {
             for (Function *f = m->functions; f; f = f->next) {
                 if (f->test || (f->yields && !f->implicit) || f->inlined || f->specializations || generic_record(f->receiver) ||
-                    (f->scheme && f->scheme->dimensions)) continue;
+                    (f->scheme && f->scheme->dimensions) || f->started || f->pauses) continue;
                 Type types[MAX_ARGS];
                 int j = 0;
                 while (j < f->count && f->params[j].type) {

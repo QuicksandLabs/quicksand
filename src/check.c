@@ -874,7 +874,25 @@ static Ref range_contains(Check *s, Node *n, Label *target, Opcode branch, int p
     return result;
 }
 
+static bool continuation_operand(Check *s, Node *n) {
+    if (n->kind != IDENT) return false;
+    Variable *local = lookup(s, n->token, false);
+    return local ? continuation_type(s->program, local->ref.type) : continuation_field(s, n->token) >= 0;
+}
+
 static Ref chain(Check *s, Node *n, Label *target, Opcode branch, int preference) {
+    if (s->program->continuation && !n->b->next && (is(n->b->token, "==") || is(n->b->token, "!="))) {
+        Node *x = n->a, *y = n->b->a;
+        Node *other = x->kind == LITERAL && is(x->token, "none") ? y : y->kind == LITERAL && is(y->token, "none") ? x : NULL;
+        if (other && continuation_operand(s, other)) {
+            Variable *local = lookup(s, other->token, false);
+            if (local) local->used = true;
+            Ref held = local ? local->ref : continuation_load(s, other->token, continuation_field(s, other->token), false);
+            Ref v = continuation_empty(s, n->b->token, held, is(n->b->token, "=="));
+            if (target) jump_predicate(s, n->b->token, branch, n, v, target, preference);
+            return v;
+        }
+    }
     if (n->b->mode == CONTAINS && n->b->a->kind == RANGE) {
         if (n->b->next) error(n->b->next->token, "a range membership test cannot be chained");
         return range_contains(s, n, target, branch, preference);
@@ -959,6 +977,11 @@ static Ref lower(Check *s, Node *n, Type expected) {
             Function *f = named_function(s, t);
             if (f) return function_value(s, t, f);
         }
+        if (s->program->continuation) {
+            if (named && continuation_type(s->program, named->ref.type)) return continuation_take(s, t, named);
+            int field = named ? -1 : continuation_field(s, t);
+            if (field >= 0) return continuation_load(s, t, field, true);
+        }
         Variable *v = lookup(s, t, true);
         if (pool_layout(v->ref.type)) error(t, "a pool owner cannot be copied, borrow its address");
         if (v->ref.merged && s->variant_source != n && record(v->ref.type) && record(v->ref.type)->tag_type)
@@ -992,7 +1015,12 @@ static Ref lower(Check *s, Node *n, Type expected) {
     case CALL: return call(s, n, expected);
     case LAMBDA: return function_value(s, t, lambda_function(s->module, t));
     case SPREAD: error(t, "this operation does not accept spread arguments");
-    case METHOD: return method(s, n, expected);
+    case METHOD:
+        if (s->program->continuation_queue && n->a->kind == IDENT && !lookup(s, n->a->token, false)) {
+            int queue = continuation_queue_field(s, n->a->token);
+            if (queue >= 0) return continuation_queue_method(s, n, queue);
+        }
+        return method(s, n, expected);
     case DESTRUCT: return destruct(s, n);
     case MEASURE: return measure_value(s, n);
     case COMPTIME: return comptime_value(s, n->a, expected);

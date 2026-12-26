@@ -355,7 +355,7 @@ apply (stop = Stop()) { down(3) }
             ("Ask(x), k => x", "does not end by resuming"),
             ("Ask(x), k => { k(1); k(2) }", "resumed only as the last statement of its block"),
             ("Ask(x), k => { if x > 1 { return 3 } k(x) }", "returns only by resuming its continuation"),
-            ("Ask(x), k => { let j = k }", "a continuation used other than to resume it"),
+            ("Ask(x), k => { let j = k }", "performed outside a function run by start"),
             ("Ask(x), k => k(x, x)", "resumed with at most one value"),
         ]:
             with self.subTest(arm=arm):
@@ -371,7 +371,7 @@ apply (stop = Stop()) { down(3) }
         self.reject("apply (foo = 3) { print(1) }", "unknown slot 'foo'")
         self.reject("class Plain { int x }\napply (foo = Plain(1)) { print(1) }", "unknown slot 'foo'")
         self.reject("apply (clock = 3) { print(1) }", "this implementation slot")
-        self.reject(STUB + "apply (x.stub = Stub()) { print(1) }", "a named or scoped handler override")
+        self.reject(STUB + "apply (x.stub = Stub()) { print(1) }", "unknown override scope 'x'")
 
     def test_handlers_from_another_module(self):
         (self.work / "stubs.q").write_text(STUB + "ask(int n) { return perform Ask(n) }\n")
@@ -703,3 +703,104 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source(state + "class G {\n    int m\n    unused() { return m }\n    handle { Ask(), k => k(m) }\n}\n"
                     "apply (h = H(5)) { print(perform Ask()) }")
         self.assertIn(b"unused method 'unused'", self.command("check").stderr)
+
+    def test_arms_that_keep_their_continuation(self):
+        gate = """class Gate {
+    waiting = none
+    handle {
+        Wait(), k => { waiting = k }
+        Go(), k => {
+            r = waiting
+            if r != none { r() }
+            r()
+            k()
+        }
+    }
+}
+"""
+        worker = "worker(int id) {\n    print(id)\n    perform Wait()\n    print(id + 10)\n}\n"
+        source = gate + worker + "apply (g = Gate()) {\n    c = start(worker, 1)\n    c()\n    c()\n" \
+                 "    perform Go()\n    perform Go()\n    print(99)\n}\n"
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"1\n11\n99\n")
+        self.reject(gate + worker + "apply (g = Gate()) { perform Wait() }\n",
+                    "performed outside a function run by start")
+        self.source(gate + "inner() {\n    perform Wait()\n    return 5\n}\nouter() {\n    print(inner() + 1)\n    inner()\n"
+                    "    print(2)\n}\napply (g = Gate()) {\n    c = start(outer)\n    c()\n    perform Go()\n    perform Go()\n}\n")
+        self.assertEqual(self.command("run").stdout, b"6\n2\n")
+        self.reject(gate + "inner() { perform Wait() }\nouter() { inner() }\napply (g = Gate()) { outer() }\n",
+                    "performed outside a function run by start")
+        self.reject(gate + "down(int n) {\n    perform Wait()\n    if n > 0 { down(n - 1) }\n}\n"
+                    "outer() { down(2) }\napply (g = Gate()) {\n    c = start(outer)\n    c()\n}\n", "calls itself")
+        self.reject(gate + worker + "apply (g = Gate()) { print(1) }\nc = start(worker, 1)\nc()\n",
+                    "outside the apply block of its handler")
+        self.reject(gate + worker + "run() { apply (g = Gate()) { perform Go() } }\nrun()\n"
+                    "apply (g = Gate()) { perform Go() }\n", "in more than one place")
+        self.reject(source.replace("if r != none { r() }", "r(5, 6)"), "resumed with at most one value")
+        valued = source.replace("if r != none { r() }", "r(7)").replace("    perform Wait()\n", "    print(perform Wait() * 2)\n")
+        self.source(valued)
+        self.assertEqual(self.command("run").stdout, b"1\n14\n11\n99\n")
+        self.reject("class Box { held = none }\nprint(1)\n", "needs a handle block")
+
+    def test_lists_of_kept_continuations(self):
+        queue = """class Q {
+    ready = []
+    handle {
+        Wait(), k => { ready.append(k) }
+        Go(), k => {
+            while ready.len() > 0 { ready.pop(0)() }
+            k()
+        }
+        Drop(), k => {
+            ready.pop()
+            k()
+        }
+    }
+}
+job(int i) {
+    print(i)
+    perform Wait()
+    print(i + 100)
+}
+"""
+        def run(count, tail):
+            return queue + "apply (q = Q()) {\n    for i in 1..%d {\n        c = start(job, i)\n        c()\n    }\n%s}\n" % (count, tail)
+        self.source(run(3, "    perform Drop()\n    perform Go()\n"))
+        self.assertEqual(self.command("run").stdout, b"1\n2\n3\n101\n102\n")
+        self.source(run(17, "    perform Go()\n"))
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
+        self.source(run(1, "    perform Drop()\n    perform Drop()\n"))
+        self.assertIn(b"OutOfBounds", self.command("run", status=1).stderr)
+        self.reject(queue.replace("ready.pop(0)()", "ready.pop(1)()") + "apply (q = Q()) { perform Go() }\n",
+                    "popping a continuation other than the first or the last")
+        self.reject("class Box { items = [] }\nprint(1)\n", "an empty list field default needs a declared type")
+
+    def test_named_and_scoped_handler_overrides(self):
+        source = """class Real { handle { Get(), k => k(1) } }
+class Fake { handle { Get(), k => k(99) } }
+class Other { handle { Get(), k => k(7) } }
+read() { return perform Get() }
+lib() {
+    apply parser (src = Real()) { return read() }
+}
+both() {
+    apply nested (src = Real()) {
+        apply (alt = Other()) { return read() }
+    }
+}
+print(lib())
+apply (parser.src = Fake()) { print(lib()) }
+apply (src = Fake()) { print(lib()) }
+apply (*.src = Fake()) { print(lib(), both()) }
+apply (*.alt = Fake()) { print(lib(), both()) }
+test "fake" (src = Fake()) { assert lib() == 99 }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"1\n99\n1\n99 7\n1 99\n")
+        self.assertIn(b"PASS fake", self.command("test").stdout)
+        self.reject(source.replace("apply (parser.src", "apply (ghost.src"), "unknown override scope 'ghost'")
+        self.reject(source.replace("apply (parser.src", "apply (parser.dst"), "scope 'parser' does not bind 'dst'")
+        stateful = "class Count {\n    int n\n    handle { Get(), k => { n += 1; k(n) } }\n}\n" \
+                   "lib() { apply parser (c = Count(0)) { return perform Get() } }\n"
+        self.reject(stateful + "apply (parser.c = Count(5)) { print(lib()) }", "overriding a handler that has state")
+        self.reject(stateful + "apply (*.c = Count(5)) { print(lib()) }", "overriding a handler that has state")

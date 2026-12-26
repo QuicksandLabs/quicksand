@@ -26,6 +26,7 @@ struct Binding {
     struct Instance *abort_instance;
     struct Guard *abort_guards;
     struct Variable *abort_vars;
+    struct Context *inner;
     Binding *next;
 };
 
@@ -62,7 +63,12 @@ typedef struct {
 
 Function *perform_arm(Check *s, Node *n, HandlerExit *saved);
 void leave_handler_arm(Check *s, HandlerExit saved);
+void enter_handler_binding(Check *s, Binding *b, Token *operation, HandlerExit *saved);
 bool stateful_handler(Check *s);
+Function *keeping_arm(Check *s, Token *operation);
+Binding *continuation_binding(Check *s, Record *handler);
+bool binding_active(Check *s, Binding *b);
+Context *continuation_context(Check *s, Token *site);
 void prepare_contexts(Program *p);
 void check_mocks(Program *p, Instance *test);
 Instance *mock_contract(Program *p, Function *f, Type *args, int depth, Context *context, unsigned profile);
