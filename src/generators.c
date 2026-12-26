@@ -912,6 +912,8 @@ void propagate_yields(Program *program) {
     }
 }
 
+static int saved_cells(Type type);
+
 Function *pausing_method(Check *s, Node *call) {
     if (call->kind != METHOD || !s->resumable || !s->instance->function->resumable->started) return NULL;
     Record *r = record(stored_type(s, call->a));
@@ -974,9 +976,9 @@ Ref pausing_value(Check *s, Node *call, Function *f) {
     f->driven = true;
     Ref result = {0};
     if (f->result) {
-        if (!integer(f->result) && unqualified(f->result) != BOOL)
-            unsupported(site, "a function that pauses and returns a value other than an integer or bool");
-        result = reference(slots(s, site, 1), f->result);
+        if (!saved_cells(f->result))
+            unsupported(site, "a function that pauses and returns a value other than a number, a bool or a record of them");
+        result = reference(slots(s, site, value_slots(f->result)), f->result);
     }
     Check g = generator_call(s, call, f);
     g.resumable = s->resumable;
@@ -1078,6 +1080,8 @@ static Token *named_token(Token *site, const char *text) {
 
 static int param_cell(Function *f, int i);
 
+enum { PAUSED_RESULT_CELLS = 4 };
+
 static unsigned frame_need(Function *f, Node *n, unsigned depth) {
     unsigned need = 0;
     for (; n && depth < MAX_DEPTH; n = n->next) {
@@ -1089,11 +1093,11 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
             for (Node *arg = n->b->a->b; arg; arg = arg->next) ++args;
             need += args;
         }
-        if (n->kind == EVAL && n->a && (n->a->kind == CALL || n->a->kind == METHOD)) {
-            Function *helper = called_generator(f->module, f, n->a);
+        if (n->kind == CALL || n->kind == METHOD) {
+            Function *helper = called_generator(f->module, f, n);
             if (helper && (helper->yields || helper->pauses) && helper != f && depth < 16)
                 need += (unsigned)(param_cell(helper, helper->count) - FRAME_PARAMS) + (unsigned)helper->count +
-                        frame_need(helper, helper->body, depth + 1);
+                        frame_need(helper, helper->body, depth + 1) + (helper->pauses ? 2 * PAUSED_RESULT_CELLS : 0);
         }
         need += frame_need(f, n->a, depth + 1) + frame_need(f, n->b, depth + 1) +
                 frame_need(f, n->c, depth + 1) + frame_need(f, n->d, depth + 1);
@@ -1216,6 +1220,15 @@ static Type param_type(Function *f, int i) {
 static bool frame_param(Function *f, int i) {
     Type type = param_type(f, i);
     return type && saved_cells(type) > 0;
+}
+
+static void copy_cells(Check *s, Token *site, int dst, Ref v) {
+    Record *r = saved_type(v.type) ? NULL : record(v.type);
+    if (!r) {
+        emit(s, site, COPY, dst, v.slot, 0, v.type);
+        return;
+    }
+    for (int k = 0; k < r->slots; ++k) emit(s, site, COPY, dst + k, v.slot + k, 0, r->flat[k]);
 }
 
 static int param_cell(Function *f, int i) {
@@ -1400,12 +1413,12 @@ bool resumable_return(Check *s, Node *n) {
         Ref *result = s->paused_result;
         Ref v = value(s, n->a, result->type ? result->type : UNKNOWN);
         if (!result->type) {
-            if (!integer(v.type) && unqualified(v.type) != BOOL)
-                unsupported(n->a->token, "a function that pauses and returns a value other than an integer or bool");
-            *result = reference(slots(s, n->token, 1), v.type);
+            if (!saved_cells(v.type))
+                unsupported(n->a->token, "a function that pauses and returns a value other than a number, a bool or a record of them");
+            *result = reference(slots(s, n->token, value_slots(v.type)), v.type);
         }
         v = convert(s, n->a->token, v, result->type, false);
-        emit(s, n->token, COPY, result->slot, v.slot, 0, result->type);
+        copy_cells(s, n->token, result->slot, v);
         for (Variable *at = s->vars; at; at = at->next)
             if (linear(at->ref.type)) emit(s, n->token, END_BINDING, at->ref.slot, 0, 0, 0);
         if (s->guards) leave_context(s, n->token, true);
@@ -2147,8 +2160,8 @@ Ref continuation_start(Check *s, Node *n) {
 static unsigned paused_values;
 
 static Ref paused_value(Check *s, Token *site, Ref v) {
-    Ref kept = reference(slots(s, site, 1), v.type);
-    emit(s, site, COPY, kept.slot, v.slot, 0, v.type);
+    Ref kept = reference(slots(s, site, value_slots(v.type)), v.type);
+    copy_cells(s, site, kept.slot, v);
     Variable *var = declare(s, named_token(site, format("paused value %u", ++paused_values)), kept, true);
     var->used = true;
     return kept;
