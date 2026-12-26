@@ -2116,6 +2116,33 @@ static void kept_operands(Program *p, Function *at, Node *n, unsigned depth) {
     }
 }
 
+static bool body_performs(Module *m, Function *at, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == PERFORM) return true;
+        if (n->kind == CALL || n->kind == METHOD) {
+            Function *f = called_generator(m, at, n);
+            if (f && f->performs) return true;
+        }
+        if (body_performs(m, at, n->a, depth + 1) || body_performs(m, at, n->b, depth + 1) ||
+            body_performs(m, at, n->c, depth + 1) || body_performs(m, at, n->d, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+void mark_performs(Program *p) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (Module *m = p->modules; m; m = m->next)
+            for (Function *f = m->functions; f; f = f->next) {
+                if (f->performs || f->test || f->implicit || !f->body) continue;
+                if (body_performs(m, f, f->body, 0)) f->performs = changed = true;
+            }
+    }
+}
+
 static void mark_pauses(Program *p) {
     bool changed = p->keeping_count > 0;
     while (changed) {

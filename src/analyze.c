@@ -2708,10 +2708,11 @@ void analyze(Program *program) {
     }
     if (program->contexts || program->cpu_regions) {
         Instance *checked = program->instances;
+        mark_performs(program);
         for (Module *m = program->modules; m; m = m->next) {
             for (Function *f = m->functions; f; f = f->next) {
                 if (f->test || (f->yields && !f->implicit) || f->inlined || f->specializations || generic_record(f->receiver) ||
-                    (f->scheme && f->scheme->dimensions) || f->started || f->pauses) continue;
+                    (f->scheme && f->scheme->dimensions) || f->started || f->pauses || f->performs) continue;
                 Type types[MAX_ARGS];
                 int j = 0;
                 while (j < f->count && f->params[j].type) {

@@ -828,6 +828,15 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source('dataclass Score {\n    int points\n    bool win\n}\nclass Turns {\n    waiting = none\n    handle {\n        Pause(), k => { waiting = k }\n        Finish(), k => {\n            Score s = waiting()\n            print("score", s.points, s.win)\n            k()\n        }\n        Check(), k => {\n            bool ok = waiting()\n            print("check", ok)\n            k()\n        }\n    }\n}\nplay(int seed) {\n    perform Pause()\n    return Score(seed * 3, seed > 2)\n}\neven(int n) {\n    perform Pause()\n    return n % 2 == 0\n}\napply (t = Turns()) {\n    a = start(play, 4)\n    Score early = a()\n    print("early", early.points, early.win)\n    perform Finish()\n    b = start(even, 6)\n    b()\n    perform Check()\n    c = start(even, 7)\n    c()\n    perform Check()\n}\n')
         self.assertEqual(self.command("run").stdout, b"early 0 false\nscore 12 true\ncheck true\ncheck false\n")
 
+    def test_uncalled_functions_that_perform(self):
+        self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
+                    "unused(int n) { perform Note(n) }\nalso_unused() { unused(2) }\n"
+                    "apply (l = Log()) { perform Note(1) }\n")
+        result = self.command("run")
+        self.assertEqual(result.stdout, b"1\n")
+        self.assertIn(b"unused function 'unused'", result.stderr)
+        self.reject("used(int n) { perform Note(n) }\nused(1)\n", "no enclosing handler accepts 'Note'")
+
     def test_methods_that_pause(self):
         self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"30\n40\n-3\n-4\n")
