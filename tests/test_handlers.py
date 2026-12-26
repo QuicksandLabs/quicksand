@@ -1074,7 +1074,7 @@ apply (s = Sched()) {
                     "        print(name, i)\n        name = \"second\"\n    }\n}\n" + run,
                     "text from a literal that is not reassigned")
         self.reject(sched + "job(int x) {\n    name = \"n\" + str(x)\n    perform Pause()\n    print(name)\n}\n" + run,
-                    "text from a literal that is not reassigned")
+                    "a task keeping a value other than a number, bool, record of them or text from a literal that is not reassigned, across a pause")
 
     def test_schedulers_installed_under_many_outer_handlers(self):
         count = 20
