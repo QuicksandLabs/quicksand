@@ -1013,8 +1013,8 @@ apply (s = Sched()) {
 
     def test_tasks_take_named_functions_as_arguments(self):
         self.output('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Pt {\n    int a\n    int b\n}\nsquare(int x) {\n    perform Pause()\n    print("square", x * x)\n}\nshift(Pt p) {\n    perform Pause()\n    print("shift", p.a + p.b)\n}\ntwice(f, int n) {\n    spawn f(n)\n    perform Pause()\n    spawn f(n + 1)\n}\nonce(g, Pt p) {\n    spawn g(p)\n}\napply (s = Sched()) {\n    spawn twice(square, 3)\n    spawn twice(square, 10)\n    spawn once(shift, Pt(1, 2))\n    perform Run()\n}\n', "square 9\nsquare 100\nshift 3\nsquare 16\nsquare 121\n")
-        self.reject('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Pt {\n    int a\n    int b\n}\nsquare(int x) {\n    perform Pause()\n    print("square", x * x)\n}\nshift(Pt p) {\n    perform Pause()\n    print("shift", p.a + p.b)\n}\ntwice(f, int n) {\n    spawn f(n)\n    perform Pause()\n    spawn f(n + 1)\n}\nonce(g, Pt p) {\n    spawn g(p)\n}\napply (s = Sched()) {\n    spawn twice(square, 3)\n    spawn twice(square, 10)\n    spawn once((Pt q) { print(q.a) }, Pt(1, 2))\n    perform Run()\n}\n',
-                    "start expects a named function, or a parameter or local that holds one")
+        self.reject('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Pt {\n    int a\n    int b\n}\nsquare(int x) {\n    perform Pause()\n    print("square", x * x)\n}\nshift(Pt p) {\n    perform Pause()\n    print("shift", p.a + p.b)\n}\ntwice(f, int n) {\n    spawn f(n)\n    perform Pause()\n    spawn f(n + 1)\n}\nonce(g, Pt p) {\n    spawn g(p)\n}\napply (s = Sched()) {\n    spawn twice(square, 3)\n    spawn twice(square, 10)\n    k = 7\n    spawn once((Pt q) { print(q.a + k) }, Pt(1, 2))\n    perform Run()\n}\n',
+                    "starting a function with an argument other than a number, bool, record of them or function without captures")
 
     def test_imported_helpers_spawn_functions_they_are_given(self):
         (self.work / "jobs.q").write_text(
@@ -1050,8 +1050,11 @@ apply (s = Sched()) {
         self.output(sched + jobs + "run(int x) {\n    h = other\n    spawn h(x)\n}\n"
                     "apply (s = Sched()) {\n    g = job\n    spawn g(1)\n    run(2)\n    perform Run()\n}\n",
                     "other 2\njob 1\nother done 2\n")
-        self.reject(sched + jobs + "apply (s = Sched()) {\n    g = (int x) { print(x) }\n    spawn g(1)\n    perform Run()\n}\n",
-                    "start expects a named function, or a parameter or local that holds one")
+        self.output(sched + jobs + "apply (s = Sched()) {\n    g = (int x) {\n        perform Pause()\n        print(\"lambda\", x)\n    }\n"
+                    "    spawn g(1)\n    launch((int x) { print(\"passed\", x) }, 2)\n    perform Run()\n}\n"
+                    "launch(f, int x) {\n    spawn f(x)\n}\n", "passed 2\nlambda 1\n")
+        self.reject(sched + jobs + "apply (s = Sched()) {\n    n = 3\n    g = (int x) { print(x + n) }\n    spawn g(1)\n    perform Run()\n}\n",
+                    "start expects a named function or a lambda without captures, or a parameter or local that holds one")
 
     def test_tasks_with_declared_record_parameters(self):
         self.output("dataclass Pt {\n    int a\n    int b\n}\n"

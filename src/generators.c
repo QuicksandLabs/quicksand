@@ -2139,6 +2139,31 @@ static bool passes_parameter(Program *p, Module *m, Node *n, Token *name, unsign
     return false;
 }
 
+static bool assigns_name(Node *n, const char *name, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if ((n->kind == ASSIGN || n->kind == UPDATE) && n->a && n->a->kind == IDENT && is(n->a->token, name)) return true;
+        if ((n->kind == EACH || n->kind == FOR) && n->a && n->a->kind == IDENT && is(n->a->token, name)) return true;
+        if (assigns_name(n->a, name, depth + 1) || assigns_name(n->b, name, depth + 1) ||
+            assigns_name(n->c, name, depth + 1) || assigns_name(n->d, name, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static bool capture_free(Function *lambda) {
+    Function *owner = lambda->owner;
+    for (Token *t = lambda->start; t < lambda->end; ++t) {
+        if (t->kind != NAME || (t > lambda->start && is(t - 1, "."))) continue;
+        bool own = false;
+        for (int j = 0; j < lambda->count && !own; ++j) own = is(t, lambda->params[j].name->text);
+        if (own || !owner) continue;
+        for (int j = 0; j < owner->count; ++j)
+            if (is(t, owner->params[j].name->text)) return false;
+        if (assigns_name(owner->body, t->text, 0)) return false;
+    }
+    return true;
+}
+
 static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
         Node *args;
@@ -2147,9 +2172,10 @@ static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
             int k = 0;
             for (Node *arg = args; callee->task_params && arg; arg = arg->next, ++k) {
                 if (arg->name || k >= callee->count || !(callee->task_params >> k & 1) || !arg->a ||
-                    (arg->a->kind != IDENT && arg->a->kind != FIELD))
+                    (arg->a->kind != IDENT && arg->a->kind != FIELD && arg->a->kind != LAMBDA))
                     continue;
-                Function *f = named_task(m, arg->a);
+                Function *f = arg->a->kind == LAMBDA ? lambda_function(m, arg->a->token) : named_task(m, arg->a);
+                if (arg->a->kind == LAMBDA && (f->moves_captures || !capture_free(f))) continue;
                 if (f && !f->started && !f->receiver && !f->member && !f->test) {
                     if (p->started_count == 64) unsupported(arg->token, "more than 64 functions started as continuations");
                     p->started[p->started_count++] = f;
@@ -2166,6 +2192,15 @@ static void start_passed(Program *p, Module *m, Node *n, unsigned depth) {
 
 static void start_assigned(Program *p, Module *m, Node *body, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == ASSIGN && n->a && n->a->kind == IDENT && n->b && n->b->kind == LAMBDA &&
+            starts_parameter(m, body, n->a->token, 0)) {
+            Function *f = lambda_function(m, n->b->token);
+            if (!f->started && !f->moves_captures && capture_free(f)) {
+                if (p->started_count == 64) unsupported(n->token, "more than 64 functions started as continuations");
+                p->started[p->started_count++] = f;
+                f->started = p->started_count;
+            }
+        }
         if (n->kind == ASSIGN && n->a && n->a->kind == IDENT && n->b && (n->b->kind == IDENT || n->b->kind == FIELD) &&
             starts_parameter(m, body, n->a->token, 0)) {
             Function *f = named_task(m, n->b);
@@ -2545,7 +2580,7 @@ Ref continuation_start(Check *s, Node *n) {
     Function *f = held ? NULL : named_task(s->module, n->b->a);
     Record *held_type = held ? record(held->ref.type) : NULL;
     if (held_type && held_type->callable && !held_type->count) f = held_type->callable;
-    if (!f || !f->started) error(n->b->token, "start expects a named function, or a parameter or local that holds one");
+    if (!f || !f->started) error(n->b->token, "start expects a named function or a lambda without captures, or a parameter or local that holds one");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
     uint64_t code = f->started;
@@ -2576,7 +2611,7 @@ Ref continuation_start(Check *s, Node *n) {
             Ref given = value(s, arg->a, UNKNOWN);
             Type type = unqualified(given.type) == BOOL || integer(given.type) || floating(given.type) ? unqualified(given.type) : given.type;
             if (!saved_cells(type))
-                unsupported(arg->token, "starting a function with an argument other than a number, bool or record of them");
+                unsupported(arg->token, "starting a function with an argument other than a number, bool, record of them or function without captures");
             param->type = type;
             v = convert(s, arg->token, given, type, false);
         } else v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
