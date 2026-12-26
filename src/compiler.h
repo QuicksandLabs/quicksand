@@ -1196,7 +1196,7 @@ typedef struct {
     Function *started[64], *keeping[64];
     unsigned started_count, keeping_count, continuation_args, start_context_count, resume_count, kept_count;
     struct Node **kept_nodes;
-    struct Context *start_contexts[16];
+    struct Context *start_contexts[64];
     struct Instance *dispatch;
     Function *low_step, *pending_within[64];
     Token *pending_sites[64];

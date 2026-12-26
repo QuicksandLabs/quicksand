@@ -998,6 +998,21 @@ apply (s = Sched()) {
         src = ('class Sched {\n    ready = []\n    handle {\n        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n        Pause(), k => { ready.append(k) }\n        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n    }\n}\ndataclass Counter {\n    int base\n    int step\n    int panic tick(int n) {\n        perform Pause()\n        return base + n * step\n    }\n    ticks(int n) {\n        for i in 1..n { perform Yield(base + i * step) }\n    }\n}\njob(int id) {\n    c = Counter(id * 100, id)\n    print(id, c.tick(1))\n    for t in c.ticks(2) {\n        print(id, "t", t)\n        perform Pause()\n    }\n    let g = c.ticks(3)\n    perform Pause()\n    print(id, "g", g.next() ?? -1, g.next() ?? -1)\n}\napply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n')
         self.output(src, "1 101\n1 t 101\n2 202\n2 t 202\n1 t 102\n2 t 204\n1 g 101 102\n2 g 202 204\n")
 
+    def test_tasks_spawned_under_many_handler_sets(self):
+        def program(count):
+            lines = ["class Sched {", "    ready = []", "    handle {",
+                     "        Spawn(t), k => {", "            ready.append(t)", "            k()", "        }",
+                     "        Pause(), k => { ready.append(k) }",
+                     "        Run(), k => {", "            while ready.len() > 0 { ready.pop(0)() }", "            k()", "        }",
+                     "    }", "}"]
+            lines += [f"class H{i} {{ handle {{ Log(int v), k => {{ print({i}, v); k() }} }} }}" for i in range(count)]
+            lines += ["job(int x) {", "    perform Pause()", "    perform Log(x)", "}", "apply (s = Sched()) {"]
+            lines += [f"    apply (h{i} = H{i}()) {{ spawn job({i * 10}) }}" for i in range(count)]
+            lines += ["    apply (h = H0()) { perform Run() }", "}"]
+            return "\n".join(lines) + "\n"
+        self.output(program(64), "".join(f"{i} {i * 10}\n" for i in range(64)))
+        self.reject(program(65), "starting functions under more than 64 different sets of handlers")
+
     def test_many_started_functions_and_keeping_arms(self):
         count = 40
         lines = ["class Sched {", "    ready = []", "    handle {",

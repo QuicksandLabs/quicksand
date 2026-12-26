@@ -2372,8 +2372,9 @@ Ref continuation_start(Check *s, Node *n) {
     if (at && step_fits(s, f, at)) {
         unsigned c = 0;
         while (c < p->start_context_count && p->start_contexts[c] != at) ++c;
-        if (c == p->start_context_count && c < 16) p->start_contexts[p->start_context_count++] = at;
-        if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
+        if (c == 64) unsupported(site, "starting functions under more than 64 different sets of handlers");
+        if (c == p->start_context_count) p->start_contexts[p->start_context_count++] = at;
+        code += STARTED_CONTEXT * (c + 1);
     }
     if (code < STARTED_CONTEXT) f->low_started = true;
     if (f->inferred_params && code < STARTED_CONTEXT) {
@@ -2531,7 +2532,7 @@ bool continuation_dispatch_call(Check *s, Node *n) {
     Node step_name = {.kind = IDENT, .token = d->params[1].name};
     Ref frame = value(s, &frame_name, UNKNOWN), step = value(s, &step_name, I64);
     Label *done = label();
-    bool emitted[16][64] = {{false}};
+    bool emitted[64][64] = {{false}};
     bool progress = true;
     while (progress) {
         progress = false;
