@@ -621,6 +621,7 @@ bool precheck(Check *s, Node *n);
 void check_prechecks(Program *p, Instance *i);
 void check_preconditions(Check *s, Function *f, Token *caller);
 void check_postconditions(Check *s, Ref result);
+void check_function_postconditions(Check *s, Function *f, Ref result);
 void invariants(Check *s, Node *loop);
 Ref old_value(Check *s, Node *n);
 Ref each(Check *s, Node *n, Type expected);

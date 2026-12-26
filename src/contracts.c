@@ -91,6 +91,19 @@ void check_preconditions(Check *s, Function *f, Token *caller) {
     }
 }
 
+void check_function_postconditions(Check *s, Function *f, Ref result) {
+    if (!f->contracts) return;
+    Check post = *s;
+    post.vars = s->parameters;
+    post.result = result;
+    post.handler = NULL;
+    post.handled = 0;
+    post.typed_handled = (OutcomeRow){0};
+    for (Node *n = f->contracts; n; n = n->next) {
+        if (is(n->token, "ensures")) check_clause(&post, n, P_POST);
+    }
+}
+
 void check_postconditions(Check *s, Ref result) {
     if (!s->instance->function->contracts) return;
     Check post = *s;
