@@ -4659,6 +4659,10 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, No
     SymbolicDriver *s = state;
     TypeSolver *solver = s->inference->solver;
     unsigned storage = symbolic_declared_shape(s, declared, site);
+    if (s->inference->program->continuation && initializer->kind == CALL && initializer->a &&
+        (initializer->a->kind == IDENT || initializer->a->kind == METHOD) &&
+        (unqualified(declared) == BOOL || record(declared)) && principal_continuation(s->inference, &s->scope, initializer->a))
+        return storage;
     /* Only an annotation on the expression itself is a literal context.
        A later conversion of a previously inferred binding cannot alter it. */
     if (initializer->kind == MATCH || initializer->kind == CONDITIONAL || initializer->kind == COALESCE)
