@@ -519,6 +519,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case CONSTANT: case CONVERT: case MATH: case COMPARE: case INTRINSIC:
     case LENGTH: case GET: case CHECK_INDEX: case ITER_BEGIN: case ITER_END:
     case ITER_LOAD: case ITER_NEXT: break;
+    case PARSE_INT: break;
     case POWER_MOD:
         f->calls = e->powers = true;
         break;

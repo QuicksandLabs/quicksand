@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: scale: no alloc
 unit ticks
 unit batch = 4 ticks

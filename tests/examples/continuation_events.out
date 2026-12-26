@@ -1,0 +1,12 @@
+park 4 false 54
+park 9 false 59
+wake 9
+read 9 900
+park 9 true 99
+wake 4
+read 4 400
+park 4 true 94
+wake 4
+wrote 4 400
+wake 9
+wrote 9 900

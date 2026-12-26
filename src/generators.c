@@ -1324,9 +1324,45 @@ bool resumable_abort(Check *s, Token *site, Binding *b, Token *operation) {
     return true;
 }
 
-enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3 };
+enum { CONT_STEP = 0, CONT_OP = 1, CONT_VALUE = 2, CONT_ARG = 3, STARTED_CONTEXT = 256 };
 
 static int continuation_slot(Program *p, unsigned which);
+
+static int arm_cells(Type type) {
+    if (!type || integer(type) || unqualified(type) == BOOL) return 1;
+    Record *r = pointer_type(type) ? NULL : record(type);
+    if (!r || r->tag_type || r->callable || r->view_of || r->generator || linear(type)) return 0;
+    int count = value_slots(type);
+    if (!r->flat) return 0;
+    for (int k = 0; k < r->slots; ++k)
+        if (!integer(r->flat[k]) && unqualified(r->flat[k]) != BOOL) return 0;
+    return count;
+}
+
+static int arm_cell(Function *arm, int i) {
+    int at = 0;
+    for (int j = 0; j < i; ++j) at += arm_cells(arm->params[j].type) ? arm_cells(arm->params[j].type) : 1;
+    return at;
+}
+
+static Ref cell_word(Check *s, Token *site, Ref v) {
+    if (unqualified(v.type) != BOOL) return convert(s, site, v, I64, false);
+    Ref word = reference(slots(s, site, 1), I64);
+    Label *clear = label();
+    emit(s, site, CONSTANT, word.slot, 0, 0, 0);
+    jump(s, site, IF_FALSE, v.slot, clear);
+    emit(s, site, CONSTANT, word.slot, 0, 0, 1);
+    bind_label(s, clear);
+    return word;
+}
+
+static void cell_value(Check *s, Token *site, Ref cell, Type type, int dst) {
+    if (unqualified(type) == BOOL) {
+        emit(s, site, COMPARE, dst, cell.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
+        return;
+    }
+    emit(s, site, COPY, dst, convert(s, site, cell, type, true).slot, 0, type);
+}
 
 static bool started_step(Check *s) {
     return s->resumable && s->instance->function->resumable && s->instance->function->resumable->started;
@@ -1404,7 +1440,10 @@ bool resumable_return(Check *s, Node *n) {
 
 static unsigned frame_limit(Check *s, Function *f) {
     unsigned count = (unsigned)frame_record(f)->count;
-    return f->started ? count - 3 - s->program->continuation_args : count;
+    if (!f->started) return count;
+    unsigned cells = (unsigned)s->program->continuation->count, reserved = 3 + s->program->continuation_args;
+    if (cells < count) count = cells;
+    return count > reserved ? count - reserved : 0;
 }
 
 static int frame_field(Check *s, Token *site, int slot) {
@@ -1816,7 +1855,8 @@ void prepare_continuations(Program *p) {
                     f->result = VOID;
                     f->outcomes |= PANIC | ERROR;
                 }
-                if ((unsigned)f->count > p->continuation_args) p->continuation_args = (unsigned)f->count;
+                unsigned cells = (unsigned)arm_cell(f, f->count);
+                if (cells > p->continuation_args) p->continuation_args = cells;
                 site = f->continuation;
             }
             for (int j = 0; r->arms && j < r->count; ++j)
@@ -1842,6 +1882,8 @@ void prepare_continuations(Program *p) {
         if (need > body) body = need;
     }
     unsigned cells = body + p->continuation_args + 3;
+    if (p->continuation_args + 3 + FRAME_PARAMS + 2 > FRAME_FIELDS)
+        unsupported(site, "operation arguments that need more than 57 words when their arm keeps the continuation");
     if (cells > FRAME_FIELDS) cells = FRAME_FIELDS;
     Record *cont = p->continuation = new_record(NULL, named_token(site, "continuation"));
     cont->fields = allocate(cells * sizeof(Field));
@@ -2080,7 +2122,15 @@ Ref continuation_start(Check *s, Node *n) {
     if (!f || !f->started) error(n->b->token, "start expects a function declared in this module");
     Record *cont = p->continuation;
     Ref result = continuation_none(s, site);
-    emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, f->started);
+    uint64_t code = f->started;
+    Context *at = continuation_context(s, site);
+    if (at && step_fits(s, f, at)) {
+        unsigned c = 0;
+        while (c < p->start_context_count && p->start_contexts[c] != at) ++c;
+        if (c == p->start_context_count && c < 16 && !p->resume_count) p->start_contexts[p->start_context_count++] = at;
+        if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
+    }
+    emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
     int count = 0;
     for (Node *arg = n->b->next; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to start");
@@ -2111,20 +2161,18 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
     for (Node *arg = n->b; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread operation arguments");
         if (count + 1 >= arm->count) error(arg->token, "too many arguments for '%s'", n->name->text);
-        Ref v = value(s, arg->a, UNKNOWN);
-        bool flag = unqualified(v.type) == BOOL;
-        if (!integer(v.type) && !flag)
-            unsupported(arg->token, "an operation argument other than an integer or bool when its arm keeps the continuation");
-        if (flag) {
-            Ref word = reference(slots(s, arg->token, 1), I64);
-            Label *clear = label();
-            emit(s, arg->token, CONSTANT, word.slot, 0, 0, 0);
-            jump(s, arg->token, IF_FALSE, v.slot, clear);
-            emit(s, arg->token, CONSTANT, word.slot, 0, 0, 1);
-            bind_label(s, clear);
-            v = word;
+        Type declared = arm->params[count].type;
+        Ref v = value(s, arg->a, declared ? declared : UNKNOWN);
+        if (declared) v = convert(s, arg->token, v, declared, false);
+        int cells = arm_cells(v.type);
+        Record *r = cells && !integer(v.type) && unqualified(v.type) != BOOL ? record(v.type) : NULL;
+        if (!cells || (r && !declared))
+            unsupported(arg->token, "an operation argument other than an integer, a bool or a declared record of them when its arm keeps the continuation");
+        int at = arm_cell(arm, count);
+        for (int k = 0; k < cells; ++k) {
+            Ref part = r ? reference(v.slot + k, r->flat[k]) : v;
+            frame_store(s, arg->token, continuation_slot(p, CONT_ARG + (unsigned)(at + k)), cell_word(s, arg->token, part));
         }
-        frame_store(s, arg->token, continuation_slot(p, CONT_ARG + (unsigned)count), convert(s, arg->token, v, I64, false));
         ++count;
     }
     if (count + 1 != arm->count) error(site, "'%s' takes %d argument%s here", n->name->text, arm->count - 1, arm->count == 2 ? "" : "s");
@@ -2140,6 +2188,19 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
 }
 
 static unsigned resumes;
+
+static void continuation_step(Check *s, Token *site, Function *f, Token *hidden, Context *inner) {
+    Function *stepper = generator_step(f);
+    Node target = {.kind = IDENT, .token = hidden};
+    Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
+    Ref args[1] = {value(s, &address, UNKNOWN)};
+    Context *context = s->context;
+    s->context = inner;
+    Node callee = {.kind = IDENT, .token = stepper->name};
+    Node call = {.kind = CALL, .token = site, .a = &callee};
+    invoke_values(s, &call, stepper, (Ref){0}, args);
+    s->context = context;
+}
 
 Ref continuation_resume(Check *s, Node *n, Ref c) {
     Program *p = s->program;
@@ -2165,7 +2226,12 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     Label *stepped = label(), *done = label();
     Context *inner = continuation_context(s, site);
     bool fits = false;
-    for (unsigned j = 0; j < p->started_count; ++j) fits |= step_fits(s, p->started[j], inner);
+    unsigned known = p->start_context_count;
+    ++p->resume_count;
+    for (unsigned j = 0; j < p->started_count; ++j) {
+        fits |= step_fits(s, p->started[j], inner);
+        for (unsigned at = 0; at < known; ++at) fits |= step_fits(s, p->started[j], p->start_contexts[at]);
+    }
     if (p->started_count && !fits) error(site, "resuming a continuation outside the apply block of its handler");
     Ref returned = reference(slots(s, site, 1), I64);
     emit(s, site, CONSTANT, returned.slot, 0, 0, 0);
@@ -2173,9 +2239,23 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     emit(s, site, IF_COMPARE, 0, step.slot, none.slot, I64 | (EQ << 8))->target = done;
     for (unsigned j = 0; j < p->started_count; ++j) {
         Function *f = p->started[j];
+        for (unsigned at = 0; at < known; ++at) {
+            Context *started_in = p->start_contexts[at];
+            if (!step_fits(s, f, started_in)) continue;
+            Label *other = label();
+            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
+            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+            continuation_step(s, site, f, hidden, started_in);
+            jump(s, site, JUMP, 0, stepped);
+            bind_label(s, other);
+        }
+    }
+    Ref low = math_op(s, site, BIT_AND, step, constant(s, site, I64, STARTED_CONTEXT - 1));
+    for (unsigned j = 0; j < p->started_count; ++j) {
+        Function *f = p->started[j];
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
-        emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+        emit(s, site, IF_COMPARE, 0, low.slot, id.slot, I64 | (NE << 8))->target = other;
         if (!step_fits(s, f, inner)) {
             Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
             fail->reasons = 1u << P_INVARIANT;
@@ -2183,16 +2263,7 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
             bind_label(s, other);
             continue;
         }
-        Function *stepper = generator_step(f);
-        Node target = {.kind = IDENT, .token = hidden};
-        Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
-        Ref args[1] = {value(s, &address, UNKNOWN)};
-        Context *context = s->context;
-        s->context = inner;
-        Node callee = {.kind = IDENT, .token = stepper->name};
-        Node call = {.kind = CALL, .token = site, .a = &callee};
-        invoke_values(s, &call, stepper, (Ref){0}, args);
-        s->context = context;
+        continuation_step(s, site, f, hidden, inner);
         jump(s, site, JUMP, 0, stepped);
         bind_label(s, other);
     }
@@ -2207,19 +2278,27 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     for (unsigned j = 0; j < p->keeping_count; ++j) {
         Function *arm = p->keeping[j];
         Binding *b = continuation_binding(s, arm->handler_owner);
-        if (!b) continue;
         Label *other = label();
         Ref id = constant(s, site, I64, j + 1);
         emit(s, site, IF_COMPARE, 0, op.slot, id.slot, I64 | (NE << 8))->target = other;
+        if (!b) {
+            Instruction *fail = emit(s, site, FAIL, 0, 0, 0, 0);
+            fail->reasons = 1u << P_INVARIANT;
+            fallible(s, fail, PANIC);
+            bind_label(s, other);
+            continue;
+        }
         Ref args[MAX_ARGS];
         for (int i = 0; i + 1 < arm->count; ++i) {
-            Ref cell = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_ARG + (unsigned)i)]);
             Type type = arm->params[i].type ? arm->params[i].type : I64;
-            if (unqualified(type) == BOOL) {
-                int flag = slots(s, site, 1);
-                emit(s, site, COMPARE, flag, cell.slot, zero.slot, I64 | (NE << 8));
-                args[i] = reference(flag, BOOL);
-            } else args[i] = convert(s, site, cell, type, true);
+            int cells = arm_cells(type), at = arm_cell(arm, i);
+            if (!cells) unsupported(arm->params[i].name, "a parameter other than an integer, a bool or a record of them in an arm that keeps its continuation");
+            Record *r = !integer(type) && unqualified(type) != BOOL ? record(type) : NULL;
+            args[i] = reference(slots(s, site, cells), type);
+            for (int k = 0; k < cells; ++k) {
+                Ref cell = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_ARG + (unsigned)(at + k))]);
+                cell_value(s, site, cell, r ? r->flat[k] : type, args[i].slot + k);
+            }
         }
         emit(s, site, COPY, op.slot, zero.slot, 0, I64);
         Ref kept = reference(slots(s, site, value_slots(cont->type)), cont->type);
