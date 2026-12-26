@@ -1193,7 +1193,7 @@ typedef struct {
     Instance **ordered;
     uint64_t start_ns, parsing_ns, analysis_ns, encoding_ns;
     struct Record *continuation, *continuation_queue;
-    Function *started[16], *keeping[16];
+    Function *started[64], *keeping[64];
     unsigned started_count, keeping_count, continuation_args, start_context_count, resume_count, kept_count;
     struct Node **kept_nodes;
     struct Context *start_contexts[16];

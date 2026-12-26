@@ -2016,7 +2016,7 @@ static void collect_started(Program *p, Module *m, Node *n, unsigned depth) {
             n->b && n->b->a && (n->b->a->kind == IDENT || n->b->a->kind == FIELD)) {
             Function *f = named_task(m, n->b->a);
             if (f && !f->started && !f->receiver && !f->member && !f->test) {
-                if (p->started_count == 16) unsupported(n->token, "more than 16 functions started as continuations");
+                if (p->started_count == 64) unsupported(n->token, "more than 64 functions started as continuations");
                 p->started[p->started_count++] = f;
                 f->started = p->started_count;
             }
@@ -2041,7 +2041,7 @@ void prepare_continuations(Program *p) {
             for (HandlerArm *arm = r->arms; arm; arm = arm->next) {
                 Function *f = arm->function;
                 if (!f->keeps) continue;
-                if (p->keeping_count == 16) unsupported(f->continuation, "more than 16 handler arms that keep their continuation");
+                if (p->keeping_count == 64) unsupported(f->continuation, "more than 64 handler arms that keep their continuation");
                 p->keeping[p->keeping_count++] = f;
                 f->keeping = p->keeping_count;
                 if (!f->result) {
@@ -2518,7 +2518,7 @@ bool continuation_dispatch_call(Check *s, Node *n) {
     Node step_name = {.kind = IDENT, .token = d->params[1].name};
     Ref frame = value(s, &frame_name, UNKNOWN), step = value(s, &step_name, I64);
     Label *done = label();
-    bool emitted[16][16] = {{false}};
+    bool emitted[16][64] = {{false}};
     bool progress = true;
     while (progress) {
         progress = false;
