@@ -417,6 +417,16 @@ static Instance *new_instance(Program *program, Function *f, const Type *args) {
     return i;
 }
 
+Instance *deferred_instance(Program *program, Function *f, const Type *args) {
+    Instance *i = new_instance(program, f, args);
+    if (program->contexts) i->context = function_context(program, f, NULL);
+    i->result = VOID;
+    i->active = i->recursive = true;
+    i->pointers = allocate(sizeof(PointerSummary));
+    i->pointers->writes = 1;
+    return i;
+}
+
 Instance *specialize_sizes(Program *program, Function *f, Type *args, int depth, Context *context,
                            unsigned profile, const Type *bindings) {
     return specialize_layout(program, f, args, depth, context, profile, bindings, NULL);
@@ -2749,6 +2759,7 @@ void analyze(Program *program) {
             if (!f->specializations && j == f->count) cpu_entry(program, f, types, false);
         }
     }
+    if (program->dispatch) lower_body(program, program->dispatch, 0);
     stabilize_results(program);
     specialize_physical_outcomes(program);
     if (program->has_invariants) validate_invariants(program);

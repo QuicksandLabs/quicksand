@@ -2304,7 +2304,7 @@ Ref continuation_start(Check *s, Node *n) {
     if (at && step_fits(s, f, at)) {
         unsigned c = 0;
         while (c < p->start_context_count && p->start_contexts[c] != at) ++c;
-        if (c == p->start_context_count && c < 16 && !p->resume_count) p->start_contexts[p->start_context_count++] = at;
+        if (c == p->start_context_count && c < 16) p->start_contexts[p->start_context_count++] = at;
         if (c < p->start_context_count) code += STARTED_CONTEXT * (c + 1);
     }
     emit(s, site, CONSTANT, result.slot + continuation_slot(p, CONT_STEP), 0, 0, code);
@@ -2412,6 +2412,59 @@ static void continuation_step(Check *s, Token *site, Function *f, Token *hidden,
     s->context = context;
 }
 
+static Function *continuation_dispatcher(Check *s, Token *site) {
+    Program *p = s->program;
+    if (p->dispatch) return p->dispatch->function;
+    Function *f = allocate(sizeof(Function));
+    f->name = named_token(site, "continuation dispatch");
+    f->module = s->module;
+    f->start = f->end = site;
+    f->implicit = true;
+    f->count = 2;
+    f->params = allocate(2 * sizeof(Param));
+    f->params[0] = (Param){.name = named_token(site, "continuation frame"), .type = POINTER_TYPE | p->continuation->type};
+    f->params[1] = (Param){.name = named_token(site, "continuation step"), .type = I64};
+    Node *call = new_node(CALL, site);
+    call->a = new_node(IDENT, f->name);
+    f->body = new_node(EVAL, site);
+    f->body->a = call;
+    Type args[2] = {f->params[0].type, I64};
+    p->dispatch = deferred_instance(p, f, args);
+    return f;
+}
+
+bool continuation_dispatch_call(Check *s, Node *n) {
+    Program *p = s->program;
+    if (!p->dispatch || s->instance != p->dispatch || n->a->kind != IDENT || n->a->token != p->dispatch->function->name) return false;
+    Function *d = p->dispatch->function;
+    Token *site = n->token;
+    Node frame_name = {.kind = IDENT, .token = d->params[0].name};
+    Node step_name = {.kind = IDENT, .token = d->params[1].name};
+    Ref frame = value(s, &frame_name, UNKNOWN), step = value(s, &step_name, I64);
+    Label *done = label();
+    for (unsigned at = 0; at < p->start_context_count; ++at)
+        for (unsigned j = 0; j < p->started_count; ++j) {
+            Function *f = p->started[j];
+            Context *started_in = p->start_contexts[at];
+            if (!step_fits(s, f, started_in)) continue;
+            Label *other = label();
+            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
+            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
+            Function *stepper = generator_step(f);
+            Context *context = s->context;
+            s->context = started_in;
+            Node callee = {.kind = IDENT, .token = stepper->name};
+            Node call = {.kind = CALL, .token = site, .a = &callee};
+            Ref args[1] = {frame};
+            invoke_values(s, &call, stepper, (Ref){0}, args);
+            s->context = context;
+            jump(s, site, JUMP, 0, done);
+            bind_label(s, other);
+        }
+    bind_label(s, done);
+    return true;
+}
+
 Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
     Program *p = s->program;
     Record *cont = p->continuation;
@@ -2459,18 +2512,21 @@ Ref continuation_resume(Check *s, Node *n, Ref c, Type expected) {
     emit(s, site, CONSTANT, returned.slot, 0, 0, 0);
     Ref none = constant(s, site, I64, 0);
     emit(s, site, IF_COMPARE, 0, step.slot, none.slot, I64 | (EQ << 8))->target = done;
-    for (unsigned j = 0; j < p->started_count; ++j) {
-        Function *f = p->started[j];
-        for (unsigned at = 0; at < known; ++at) {
-            Context *started_in = p->start_contexts[at];
-            if (!step_fits(s, f, started_in)) continue;
-            Label *other = label();
-            Ref id = constant(s, site, I64, (int64_t)(j + 1 + STARTED_CONTEXT * (at + 1)));
-            emit(s, site, IF_COMPARE, 0, step.slot, id.slot, I64 | (NE << 8))->target = other;
-            continuation_step(s, site, f, hidden, started_in);
-            jump(s, site, JUMP, 0, stepped);
-            bind_label(s, other);
-        }
+    if (p->started_count && p->contexts) {
+        Function *d = continuation_dispatcher(s, site);
+        Label *local = label();
+        emit(s, site, IF_COMPARE, 0, step.slot, constant(s, site, I64, STARTED_CONTEXT).slot, I64 | (LT << 8))->target = local;
+        Node target = {.kind = IDENT, .token = hidden};
+        Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = hidden};
+        Ref args[2] = {value(s, &address, UNKNOWN), step};
+        Context *context = s->context;
+        s->context = p->dispatch->context;
+        Node callee = {.kind = IDENT, .token = d->name};
+        Node call = {.kind = CALL, .token = site, .a = &callee};
+        invoke_values(s, &call, d, (Ref){0}, args);
+        s->context = context;
+        jump(s, site, JUMP, 0, stepped);
+        bind_label(s, local);
     }
     Ref low = math_op(s, site, BIT_AND, step, constant(s, site, I64, STARTED_CONTEXT - 1));
     for (unsigned j = 0; j < p->started_count; ++j) {

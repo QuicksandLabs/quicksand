@@ -1197,6 +1197,7 @@ typedef struct {
     unsigned started_count, keeping_count, continuation_args, start_context_count, resume_count, kept_count;
     struct Node **kept_nodes;
     struct Context *start_contexts[16];
+    struct Instance *dispatch;
 } Program;
 
 static inline bool thread_edge(Instruction *op) {
