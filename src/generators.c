@@ -1760,7 +1760,7 @@ void prepare_continuations(Program *p) {
     for (unsigned j = 0; j < p->keeping_count; ++j) {
         Function *f = p->keeping[j];
         Param *params = allocate((size_t)(f->count + 1) * sizeof(Param));
-        memcpy(params, f->params, (size_t)f->count * sizeof(Param));
+        if (f->count) memcpy(params, f->params, (size_t)f->count * sizeof(Param));
         params[f->count] = (Param){.name = f->continuation, .type = cont->type};
         f->params = params;
         ++f->count;
