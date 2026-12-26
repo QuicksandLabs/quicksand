@@ -913,6 +913,27 @@ apply (q = Queue(1, 10)) { print(work()) }
                     "apply (s = Sched()) {\n    spawn job(1)\n    spawn job(2)\n    perform Run()\n}\n",
                     "start 1\nstart 2\ngot 2\ngot 4\n")
 
+    def test_contracts_of_functions_that_pause(self):
+        sched = ("class Sched {\n    ready = []\n    handle {\n"
+                 "        Spawn(t), k => {\n            ready.append(t)\n            k()\n        }\n"
+                 "        Pause(), k => { ready.append(k) }\n"
+                 "        Run(), k => {\n            while ready.len() > 0 { ready.pop(0)() }\n            k()\n        }\n"
+                 "    }\n}\n")
+        def program(helper, job, first, second):
+            return (sched + helper + "\n" + job + "\n"
+                    f"apply (s = Sched()) {{\n    spawn job({first})\n    spawn job({second})\n    perform Run()\n}}\n")
+        helper = "int panic helper(int n) requires n > 0 ensures result > n {\n    perform Pause()\n    return n * 2\n}"
+        job = "job(int n) requires n < 10 {\n    print(\"start\", n)\n    perform Pause()\n    print(\"got\", helper(n))\n}"
+        self.output(program(helper, job, 1, 2), "start 1\nstart 2\ngot 2\ngot 4\n")
+        self.source(program(helper, job, 1, 12))
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"start 1\n")
+        self.assertIn(b"PreconditionFailed", result.stderr)
+        self.source(program(helper.replace("result > n", "result > n * 3"), job, 1, 2))
+        self.assertIn(b"PostconditionFailed", self.command("run", status=1).stderr)
+        self.source(program(helper.replace("n > 0", "n > 1"), job, 1, 2))
+        self.assertIn(b"PreconditionFailed", self.command("run", status=1).stderr)
+
     def test_uncalled_functions_that_perform(self):
         self.source("class Log { handle { Note(int n), k => { print(n); k() } } }\n"
                     "unused(int n) { perform Note(n) }\nalso_unused() { unused(2) }\n"

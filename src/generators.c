@@ -733,6 +733,7 @@ static Check generator_call(Check *s, Node *call, Function *f) {
     g.paused_function = NULL;
     g.paused_end = NULL;
     g.inline_end = NULL;
+    g.driving = NULL;
     for (int i = 0; i < count; ++i) {
         Ref binding = local_slot(&g, f->params[i].name, args[i]);
         Variable *var = declare(&g, f->params[i].name, binding, true);
@@ -952,8 +953,8 @@ static uint8_t paused_region(Check *s, Function *f) {
 }
 
 static void limited_pausing(Function *f) {
-    if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack)
-        unsupported(f->name, "a generic, constrained or limited function that pauses");
+    if (f->scheme || f->rest || f->keywords || f->heap || f->stack)
+        unsupported(f->name, "a generic or limited function that pauses");
 }
 
 Function *pausing_method(Check *s, Node *call) {
@@ -1008,7 +1009,12 @@ bool pausable_call(Check *s, Node *call) {
     g.paused_end = label();
     Ref discarded = {0};
     if (f->pauses) g.paused_result = &discarded;
-    statement(&g, f->body);
+    if (started && f->pauses && f->contracts) {
+        check_preconditions(&g, f, NULL);
+        check_preconditions(&g, f, site);
+    }
+    bool ended = statement(&g, f->body);
+    if (started && f->pauses && !ended) check_function_postconditions(&g, f, reference(0, VOID));
     leave(&g, NULL);
     s->write_clock = g.write_clock;
     bind_label(s, g.paused_end);
@@ -1048,6 +1054,10 @@ Ref pausing_value(Check *s, Node *call, Function *f) {
     g.paused_region = paused_region(s, f);
     g.paused_end = label();
     g.paused_result = &result;
+    if (f->contracts) {
+        check_preconditions(&g, f, NULL);
+        check_preconditions(&g, f, site);
+    }
     bool exits = statement(&g, f->body);
     leave(&g, NULL);
     frame_release(s, mark);
@@ -1388,6 +1398,11 @@ void resumable_start(Check *s, Function *step) {
         s->receiver = lookup(s, f->params[0].name, false);
         bind_fields(s, f);
     }
+    if (f->started && f->contracts) {
+        s->parameters = s->vars;
+        check_preconditions(s, f, NULL);
+        check_preconditions(s, f, f->name);
+    }
 }
 
 static const uint64_t FRAME_ABORTED = UINT64_MAX - 1;
@@ -1470,6 +1485,7 @@ static void finish_frame(Check *s, Token *site) {
 void resumable_finish(Check *s, Function *step) {
     Resumable *r = s->resumable;
     Token *site = step->resumable->name;
+    if (step->resumable->started) check_function_postconditions(s, step->resumable, reference(0, VOID));
     finish_frame(s, site);
     bind_label(s, r->dispatch);
     Ref state = frame_load(s, site, FRAME_STATE, I64);
@@ -1497,6 +1513,7 @@ bool resumable_return(Check *s, Node *n) {
             *result = reference(slots(s, n->token, value_slots(v.type)), v.type);
         }
         v = convert(s, n->a->token, v, result->type, false);
+        if (s->paused_function) check_function_postconditions(s, s->paused_function, v);
         copy_cells(s, n->token, result->slot, v);
         for (Variable *at = s->vars; at; at = at->next)
             if (linear(at->ref.type)) emit(s, n->token, END_BINDING, at->ref.slot, 0, 0, 0);
@@ -1511,6 +1528,7 @@ bool resumable_return(Check *s, Node *n) {
         Record *r = cells && !integer(v.type) && unqualified(v.type) != BOOL ? record(v.type) : NULL;
         if (!cells || (r && (unsigned)cells > p->continuation_args))
             unsupported(n->a->token, "a started function that returns a value other than a number, a bool or a record of them of at most 6 words");
+        check_function_postconditions(s, s->instance->function->resumable, v);
         Ref word = r ? constant(s, n->token, I64, (int64_t)r->type) : list_word(s, n->a->token, v);
         for (int k = 0; r && k < cells; ++k)
             frame_store(s, n->token, continuation_slot(p, CONT_ARG + (unsigned)k), cell_word(s, n->token, reference(v.slot + k, r->flat[k])));
@@ -1525,12 +1543,14 @@ bool resumable_return(Check *s, Node *n) {
     }
     if (n->kind == BECOME || n->a) error(n->token, "a stored generator returns no value");
     if (s->paused_end) {
+        if (s->paused_function) check_function_postconditions(s, s->paused_function, reference(0, VOID));
         for (Variable *v = s->vars; v; v = v->next)
             if (linear(v->ref.type)) emit(s, n->token, END_BINDING, v->ref.slot, 0, 0, 0);
         if (s->guards) leave_context(s, n->token, true);
         jump(s, n->token, JUMP, 0, s->paused_end);
         return true;
     }
+    if (started_step(s)) check_function_postconditions(s, s->instance->function->resumable, reference(0, VOID));
     finish_frame(s, n->token);
     s->bare_return = true;
     return true;
@@ -2033,8 +2053,8 @@ void prepare_continuations(Program *p) {
     for (unsigned j = 0; j < p->started_count; ++j) {
         Function *f = p->started[j];
         f->yields = false;
-        if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->yields)
-            unsupported(f->name, "starting a generic, constrained, limited or generating function as a continuation");
+        if (f->scheme || f->rest || f->keywords || f->heap || f->stack || f->yields)
+            unsupported(f->name, "starting a generic, limited or generating function as a continuation");
         for (int i = 0; i < f->count; ++i)
             if (!f->params[i].type || !frame_param(f, i))
                 unsupported(f->params[i].name, "a started function's parameter other than a declared number, bool or record of them");
