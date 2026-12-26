@@ -548,11 +548,44 @@ static bool context_has(Context *c, Binding *b) {
 
 static Binding *uncalled_arm_binding(Check *s, Record *handler);
 
+static bool same_bindings(Rule *a, Rule *b) {
+    for (; a && b; a = a->next, b = b->next)
+        if (a->binding != b->binding) return false;
+    return !a && !b;
+}
+
+static unsigned rule_count(Rule *r) {
+    unsigned count = 0;
+    for (; r; r = r->next) ++count;
+    return count;
+}
+
+static Context *inner_from_arm(Binding *b, Context *arm) {
+    for (unsigned j = 0; j < b->inner_count; ++j) {
+        Rule *r = b->inners[j]->handlers;
+        while (r && r->binding != b) r = r->next;
+        if (r && same_bindings(r->next, arm->handlers)) return b->inners[j];
+    }
+    return b->inner;
+}
+
+static Context *inner_from_body(Binding *b, Context *at) {
+    unsigned count = rule_count(at->handlers);
+    for (unsigned j = 0; j < b->inner_count; ++j) {
+        unsigned own = rule_count(b->inners[j]->handlers);
+        if (own > count) continue;
+        Rule *r = at->handlers;
+        for (unsigned k = own; k < count; ++k) r = r->next;
+        if (same_bindings(r, b->inners[j]->handlers)) return b->inners[j];
+    }
+    return b->inner;
+}
+
 Context *continuation_context(Check *s, Token *site) {
     (void)site;
-    if (s->context && s->context->exited && s->context->exited->inner) return s->context->exited->inner;
+    if (s->context && s->context->exited && s->context->exited->inner) return inner_from_arm(s->context->exited, s->context);
     for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
-        if (r->binding->inner) return r->binding->inner;
+        if (r->binding->inner) return inner_from_body(r->binding, s->context);
     Record *owner = binding_function(s)->handler_owner;
     Binding *uncalled = owner ? uncalled_arm_binding(s, owner) : NULL;
     return uncalled && uncalled->inner ? uncalled->inner : s->context;
@@ -1351,9 +1384,14 @@ bool apply_context(Check *s, Node *n) {
     s->path = path;
     for (Binding *b = scope->bindings; b; b = b->next) {
         if (b->kind != HANDLER_SLOT) continue;
-        if (b->inner && b->inner != s->context && b->handler->continuation_cells)
-            unsupported(b->slot, "a handler whose arms keep their continuation, installed under more than one context");
-        b->inner = s->context;
+        if (!b->inner) b->inner = s->context;
+        unsigned j = 0;
+        while (j < b->inner_count && b->inners[j] != s->context) ++j;
+        if (j == b->inner_count) {
+            if (j == 8 && b->handler->continuation_cells)
+                unsupported(b->slot, "a handler whose arms keep their continuation, installed under more than 8 contexts");
+            if (j < 8) b->inners[b->inner_count++] = s->context;
+        }
     }
     uint8_t profile = s->profile, ceiling = s->ceiling;
     narrow_cpu(s);

@@ -417,8 +417,10 @@ print(big(2147483647))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout, b"4\n")
                 self.source("call(f) { return f(1) }\nk = 3\nprint(call((v) { return v + k }))")
-                result = self.command("build", "--target=" + target, status=1)
-                self.assertIn("this argument type is unavailable", result.stderr.decode())
+                self.command("build", "--target=" + target)
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, b"4\n")
                 self.source(local)
 
 

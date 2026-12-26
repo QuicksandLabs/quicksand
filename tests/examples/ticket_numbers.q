@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: issue_tickets: no alloc
 
 ticket_counter(int first) {
