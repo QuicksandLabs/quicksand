@@ -2608,8 +2608,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 return type_atom(s->solver, VOID, n->token);
             }
             Function *started = n->b && n->b->a->kind == IDENT ? resolve(scope->function->module, n->b->a->token) : NULL;
-            if (is(n->a->token, "start") && !local_binding(scope->locals, n->a->token) &&
-                !resolve(scope->function->module, n->a->token) && started && started->started) {
+            if (builtin_start(scope->function->module, n->a->token) && !local_binding(scope->locals, n->a->token) &&
+                started && started->started) {
                 int count = 0;
                 for (Node *arg = n->b->next; arg; arg = arg->next, ++count) {
                     if (arg->name || arg->mode || count == started->count) error(arg->token, "start expects the function's arguments");

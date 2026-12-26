@@ -722,6 +722,7 @@ static Check generator_call(Check *s, Node *call, Function *f) {
     Check g = *s;
     g.module = f->module;
     g.vars = g.parameters = g.receiver = NULL;
+    g.paused_result = NULL;
     g.loop = NULL;
     g.jumps = NULL;
     g.jump_region = NULL;
@@ -919,6 +920,10 @@ bool pausable_call(Check *s, Node *call) {
         return false;
     }
     Function *f = yielding_function(s, call);
+    if (!f && s->resumable && s->instance->function->resumable->started) {
+        Function *helper = called_generator(s->module, s->instance->function->resumable, call);
+        if (helper && helper->pauses && call->kind == CALL && !lookup(s, call->a->token, false)) f = helper;
+    }
     if (!f) return false;
     if (s->yielding) {
         YieldLoop *outer = s->yielding, y = *outer;
@@ -940,11 +945,40 @@ bool pausable_call(Check *s, Node *call) {
     g.paused_caller = s;
     g.paused_function = f;
     g.paused_end = label();
+    Ref discarded = {0};
+    if (f->pauses) g.paused_result = &discarded;
     statement(&g, f->body);
     leave(&g, NULL);
     s->write_clock = g.write_clock;
     bind_label(s, g.paused_end);
     return true;
+}
+
+Ref pausing_value(Check *s, Node *call, Function *f) {
+    Token *site = call->token;
+    limited_generator(f);
+    for (Check *at = s; at; at = at->paused_caller)
+        if (at->paused_function == f) unsupported(site, "a function that pauses and calls itself");
+    paused_body(f->body, 0);
+    f->driven = true;
+    Ref result = {0};
+    if (f->result) {
+        if (!integer(f->result) && unqualified(f->result) != BOOL)
+            unsupported(site, "a function that pauses and returns a value other than an integer or bool");
+        result = reference(slots(s, site, 1), f->result);
+    }
+    Check g = generator_call(s, call, f);
+    g.resumable = s->resumable;
+    g.paused_caller = s;
+    g.paused_function = f;
+    g.paused_end = label();
+    g.paused_result = &result;
+    bool exits = statement(&g, f->body);
+    leave(&g, NULL);
+    if (!exits || !result.type) error(f->name, "every path of '%s' must return a value, since it pauses and is used as one", f->name->text);
+    s->write_clock = g.write_clock;
+    bind_label(s, g.paused_end);
+    return result;
 }
 
 Ref yield_to_loop(Check *g, Node *n) {
@@ -1046,7 +1080,7 @@ static unsigned frame_need(Function *f, Node *n, unsigned depth) {
         }
         if (n->kind == EVAL && n->a && (n->a->kind == CALL || n->a->kind == METHOD)) {
             Function *helper = called_generator(f->module, f, n->a);
-            if (helper && helper->yields && helper != f && depth < 16)
+            if (helper && (helper->yields || helper->pauses) && helper != f && depth < 16)
                 need += (unsigned)(param_cell(helper, helper->count) - FRAME_PARAMS) + (unsigned)helper->count +
                         frame_need(helper, helper->body, depth + 1);
         }
@@ -1303,6 +1337,22 @@ void resumable_finish(Check *s, Function *step) {
 }
 
 bool resumable_return(Check *s, Node *n) {
+    if (n->kind != BECOME && n->a && s->paused_result) {
+        Ref *result = s->paused_result;
+        Ref v = value(s, n->a, result->type ? result->type : UNKNOWN);
+        if (!result->type) {
+            if (!integer(v.type) && unqualified(v.type) != BOOL)
+                unsupported(n->a->token, "a function that pauses and returns a value other than an integer or bool");
+            *result = reference(slots(s, n->token, 1), v.type);
+        }
+        v = convert(s, n->a->token, v, result->type, false);
+        emit(s, n->token, COPY, result->slot, v.slot, 0, result->type);
+        for (Variable *at = s->vars; at; at = at->next)
+            if (linear(at->ref.type)) emit(s, n->token, END_BINDING, at->ref.slot, 0, 0, 0);
+        if (s->guards) leave_context(s, n->token, true);
+        jump(s, n->token, JUMP, 0, s->paused_end);
+        return true;
+    }
     if (n->kind == BECOME || n->a) error(n->token, "a stored generator returns no value");
     if (s->paused_end) {
         for (Variable *v = s->vars; v; v = v->next)
@@ -1622,9 +1672,18 @@ static void paused_loop(Check *s, Node *n, Variable *variable) {
     s->loop = loop.outer;
 }
 
+static void mark_pauses(Program *p);
+
+bool builtin_start(Module *m, Token *name) {
+    if (!is(name, "start") || resolve(m, name)) return false;
+    for (Import *i = m->imports; i; i = i->next)
+        if (!i->qualified && i->alias && is(name, i->alias->text)) return false;
+    return true;
+}
+
 static void collect_started(Program *p, Module *m, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
-        if (n->kind == CALL && n->a && n->a->kind == IDENT && is(n->a->token, "start") && !resolve(m, n->a->token) &&
+        if (n->kind == CALL && n->a && n->a->kind == IDENT && builtin_start(m, n->a->token) &&
             n->b && n->b->a && n->b->a->kind == IDENT) {
             Function *f = resolve(m, n->b->a->token);
             if (f && !f->started && !f->receiver && !f->member && !f->test) {
@@ -1663,6 +1722,7 @@ void prepare_continuations(Program *p) {
         }
     }
     if (!p->started_count && !p->keeping_count && !fields) return;
+    mark_pauses(p);
     if (!site) site = p->started_count ? p->started[0]->name : p->modules->functions->name;
     unsigned body = FRAME_PARAMS + 2;
     for (unsigned j = 0; j < p->started_count; ++j) {
@@ -1716,6 +1776,35 @@ void prepare_continuations(Program *p) {
                 }
             }
         }
+}
+
+static bool performs_kept(Program *p, Function *at, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == PERFORM)
+            for (unsigned j = 0; j < p->keeping_count; ++j)
+                if (is(n->name, p->keeping[j]->start->text)) return true;
+        if ((n->kind == CALL || n->kind == METHOD) && n != at->body) {
+            Function *f = called_generator(at->module, at, n);
+            if (f && f->pauses && f != at) return true;
+        }
+        if (performs_kept(p, at, n->a, depth + 1) || performs_kept(p, at, n->b, depth + 1) ||
+            performs_kept(p, at, n->c, depth + 1) || performs_kept(p, at, n->d, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static void mark_pauses(Program *p) {
+    bool changed = p->keeping_count > 0;
+    while (changed) {
+        changed = false;
+        for (Module *m = p->modules; m; m = m->next)
+            for (Function *f = m->functions; f; f = f->next) {
+                if (f->pauses || f->started || f->handler_owner || f->test || f->implicit || !f->body) continue;
+                if (performs_kept(p, f, f->body, 0)) f->pauses = changed = true;
+            }
+    }
 }
 
 static int continuation_slot(Program *p, unsigned which) {

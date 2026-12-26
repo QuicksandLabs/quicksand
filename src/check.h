@@ -216,6 +216,7 @@ struct Check {
     struct Check *paused_caller;
     Function *paused_function;
     Label *paused_end, *inline_end;
+    Ref *paused_result;
     struct InlinedCall *inlined;
     OutcomeRow typed_handled;
     int depth, call_depth;
@@ -573,6 +574,7 @@ Ref resumable_yield(Check *s, Node *perform);
 bool resumable_return(Check *s, Node *n);
 Function *yielding_function(Check *s, Node *call);
 bool pausable_call(Check *s, Node *call);
+Ref pausing_value(Check *s, Node *call, Function *f);
 bool inline_aborting_call(Check *s, Node *call);
 Function *binding_function(Check *s);
 bool inline_aborting_value(Check *s, Node *call, Function *f, Ref *result);
@@ -580,6 +582,7 @@ bool resumable_abort(Check *s, Token *site, struct Binding *b, Token *operation)
 bool inline_return(Check *s, Node *n);
 void propagate_yields(Program *program);
 void prepare_continuations(Program *p);
+bool builtin_start(Module *m, Token *name);
 bool continuation_type(Program *p, Type type);
 int continuation_field(Check *s, Token *name);
 Ref continuation_none(Check *s, Token *site);

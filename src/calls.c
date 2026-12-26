@@ -1273,7 +1273,7 @@ Ref call(Check *s, Node *n, Type expected) {
         if (local && continuation_type(s->program, local->ref.type))
             return continuation_resume(s, n, value(s, n->a, UNKNOWN));
         if (!local && continuation_field(s, name) >= 0) return continuation_resume(s, n, value(s, n->a, UNKNOWN));
-        if (!local && is(name, "start") && !resolve(s->module, name)) return continuation_start(s, n);
+        if (!local && builtin_start(s->module, name)) return continuation_start(s, n);
     }
     if (local && callable_view_rule(local->ref.type)) return invoke_view(s, n, local, NULL);
     if (local && callable_record(local->ref.type)) {
@@ -1315,6 +1315,7 @@ Ref call(Check *s, Node *n, Type expected) {
             if (!i->qualified && i->module && is(name, i->alias->text)) error(name, "contract requires a pure expression");
     }
     if (f && operator_function(f) && !is(name, "floordiv")) return named_operation(s, n, (Ref){0}, f);
+    if (f && f->pauses && s->resumable && s->instance->function->resumable->started) return pausing_value(s, n, f);
     Ref inlined;
     if (f && !operator_function(f) && inline_aborting_value(s, n, f, &inlined)) return inlined;
     if (f && f->yields && !f->receiver && !f->member && !f->implicit && !f->test && !s->yielding && !s->resumable &&

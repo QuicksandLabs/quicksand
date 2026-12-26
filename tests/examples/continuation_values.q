@@ -15,11 +15,15 @@ class Mailbox {
     }
 }
 
+receive_doubled() {
+    got = perform Receive()
+    return got * 2
+}
+
 listener(int base) {
     total = base
     while total < 100 {
-        got = perform Receive()
-        total += got
+        total += receive_doubled()
         print(total)
     }
 }

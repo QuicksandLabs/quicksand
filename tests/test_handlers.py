@@ -725,9 +725,13 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.assertEqual(self.command("run").stdout, b"1\n11\n99\n")
         self.reject(gate + worker + "apply (g = Gate()) { perform Wait() }\n",
                     "performed outside a function run by start")
-        self.reject(gate + "inner() { perform Wait() }\nouter() { inner() }\n"
-                    "apply (g = Gate()) {\n    c = start(outer)\n    c()\n}\n",
+        self.source(gate + "inner() {\n    perform Wait()\n    return 5\n}\nouter() {\n    print(inner() + 1)\n    inner()\n"
+                    "    print(2)\n}\napply (g = Gate()) {\n    c = start(outer)\n    c()\n    perform Go()\n    perform Go()\n}\n")
+        self.assertEqual(self.command("run").stdout, b"6\n2\n")
+        self.reject(gate + "inner() { perform Wait() }\nouter() { inner() }\napply (g = Gate()) { outer() }\n",
                     "performed outside a function run by start")
+        self.reject(gate + "down(int n) {\n    perform Wait()\n    if n > 0 { down(n - 1) }\n}\n"
+                    "outer() { down(2) }\napply (g = Gate()) {\n    c = start(outer)\n    c()\n}\n", "calls itself")
         self.reject(gate + worker + "apply (g = Gate()) { print(1) }\nc = start(worker, 1)\nc()\n",
                     "outside the apply block of its handler")
         self.reject(gate + worker + "run() { apply (g = Gate()) { perform Go() } }\nrun()\n"
