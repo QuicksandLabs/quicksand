@@ -532,6 +532,54 @@ bool aborting_operation(Check *s, Token *operation) {
     return arm && arm->function->abortive && b->abort && b->abort_instance == s->instance;
 }
 
+Function *keeping_arm(Check *s, Token *operation) {
+    Binding *b = NULL;
+    HandlerArm *arm = s->program->contexts ? handler_arm(s->context, operation, &b) : NULL;
+    return arm && arm->function->keeps ? arm->function : NULL;
+}
+
+static bool context_has(Context *c, Binding *b) {
+    for (Rule *r = c ? c->handlers : NULL; r; r = r->next)
+        if (r->binding == b) return true;
+    return false;
+}
+
+Context *continuation_context(Check *s, Token *site) {
+    Binding *active[16];
+    unsigned count = 0;
+    for (unsigned j = 0; j < s->program->keeping_count; ++j) {
+        Binding *b = continuation_binding(s, s->program->keeping[j]->handler_owner);
+        bool seen = false;
+        for (unsigned i = 0; i < count; ++i) seen |= active[i] == b;
+        if (b && !seen && b->inner && binding_active(s, b)) active[count++] = b;
+    }
+    if (!s->program->keeping_count) return s->context;
+    if (!count) error(site, "resuming a continuation outside the apply block of its handler");
+    for (unsigned j = 0; j < count; ++j) {
+        bool all = true;
+        for (unsigned i = 0; i < count; ++i) all &= context_has(active[j]->inner, active[i]);
+        if (all) return active[j]->inner;
+    }
+    unsupported(site, "resuming a continuation under handlers installed by separate apply blocks");
+}
+
+bool binding_active(Check *s, Binding *b) {
+    for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
+        if (r->binding == b) return true;
+    return binding_function(s)->handler_owner == b->handler;
+}
+
+Binding *continuation_binding(Check *s, Record *handler) {
+    Binding *found = NULL;
+    for (int j = 0; s->program->contexts && j < s->program->contexts->count; ++j)
+        for (Binding *b = s->program->contexts->scopes[j]->bindings; b; b = b->next) {
+            if (b->kind != HANDLER_SLOT || b->handler != handler || b == found) continue;
+            if (found) unsupported(b->slot, "installing a handler whose arms keep their continuation in more than one place");
+            found = b;
+        }
+    return found;
+}
+
 bool operation_handled(Check *s, Token *operation) {
     Binding *b = NULL;
     return s->program->contexts && handler_arm(s->context, operation, &b);
@@ -643,6 +691,25 @@ Function *perform_arm(Check *s, Node *n, HandlerExit *saved) {
     s->context = bind_scope(s->program, s->context, b->exit);
     s->path = path;
     return arm->function;
+}
+
+void enter_handler_binding(Check *s, Binding *b, Token *operation, HandlerExit *saved) {
+    if (s->program->contexts) {
+        ContextUse *u = use(s);
+        u->slot = HANDLER_SLOT;
+        u->operation = operation;
+        u->binding = b;
+    }
+    if (!b->exit) {
+        Scope *exit = allocate(sizeof(Scope));
+        *exit = (Scope){.module = b->handler->module, .token = b->slot, .exit = b, .index = -1};
+        b->exit = exit;
+    }
+    *saved = (HandlerExit){s->context, s->path, b};
+    ContextPath *path = allocate(sizeof(ContextPath));
+    *path = (ContextPath){b->exit, s->path};
+    s->context = bind_scope(s->program, s->context, b->exit);
+    s->path = path;
 }
 
 void leave_handler_arm(Check *s, HandlerExit saved) {
@@ -1186,7 +1253,7 @@ Scope *context_scope(Program *p, Node *n) {
 
 bool stateful_handler(Check *s) {
     for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
-        if (r->binding->handler->handler_state) return true;
+        if (r->binding->handler->handler_state || r->binding->handler->continuation_cells) return true;
     return false;
 }
 
@@ -1194,7 +1261,7 @@ static void install_handler_state(Check *s, Scope *scope) {
     for (Binding *b = scope->bindings; b; b = b->next) {
         if (b->kind != HANDLER_SLOT) continue;
         Record *r = b->handler;
-        if (!r->handler_state) {
+        if (!r->handler_state && !r->continuation_cells) {
             if (b->expression->b) error(b->expression->token, "a handler without fields takes no arguments");
             continue;
         }
@@ -1210,8 +1277,10 @@ static void install_handler_state(Check *s, Scope *scope) {
                 unsupported(b->slot, "a stateful handler installed inside another instance of itself");
         Ref object = value(s, b->expression, r->type);
         if (object.type != r->type) error(b->expression->token, "expected a %s handler", r->name->text);
-        for (int j = 0; j < r->count; ++j)
-            store_handler_state(s, b->slot, r->handler_state[j], field_ref(object, r->fields[j]));
+        for (int j = 0; j < r->count; ++j) {
+            if (continuation_type(s->program, r->fields[j].type)) continuation_reset(s, b->slot, r, j);
+            else store_handler_state(s, b->slot, r->handler_state[j], field_ref(object, r->fields[j]));
+        }
     }
 }
 
@@ -1232,6 +1301,12 @@ bool apply_context(Check *s, Node *n) {
     *path = (ContextPath){scope, s->path};
     s->context = bind_scope(s->program, saved, scope);
     s->path = path;
+    for (Binding *b = scope->bindings; b; b = b->next) {
+        if (b->kind != HANDLER_SLOT) continue;
+        if (b->inner && b->inner != s->context && b->handler->continuation_cells)
+            unsupported(b->slot, "a handler whose arms keep their continuation, installed under more than one context");
+        b->inner = s->context;
+    }
     uint8_t profile = s->profile, ceiling = s->ceiling;
     narrow_cpu(s);
     install_allocator(s, scope);

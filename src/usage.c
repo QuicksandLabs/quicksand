@@ -128,7 +128,7 @@ void report_usage(Program *p) {
             if (!f->test && !trial_generator(f) && !f->implicit && !used && !f->driven)
                 add(&list, f->helper_of ? method_token(f->name) : f->name,
                     f->receiver || f->helper_of ? UNUSED_METHOD : UNUSED_FUNCTION);
-            if (f->specializations && explicit_result(f) && (f->outcomes & ~outcomes))
+            if (f->specializations && explicit_result(f) && !f->keeps && (f->outcomes & ~outcomes))
                 add(&list, f->name, EXCESS_OUTCOME);
         }
         for (Import *item = m->imports; item; item = item->next) {

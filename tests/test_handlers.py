@@ -355,7 +355,7 @@ apply (stop = Stop()) { down(3) }
             ("Ask(x), k => x", "does not end by resuming"),
             ("Ask(x), k => { k(1); k(2) }", "resumed only as the last statement of its block"),
             ("Ask(x), k => { if x > 1 { return 3 } k(x) }", "returns only by resuming its continuation"),
-            ("Ask(x), k => { let j = k }", "a continuation used other than to resume it"),
+            ("Ask(x), k => { let j = k }", "performed outside a function run by start"),
             ("Ask(x), k => k(x, x)", "resumed with at most one value"),
         ]:
             with self.subTest(arm=arm):
@@ -371,7 +371,7 @@ apply (stop = Stop()) { down(3) }
         self.reject("apply (foo = 3) { print(1) }", "unknown slot 'foo'")
         self.reject("class Plain { int x }\napply (foo = Plain(1)) { print(1) }", "unknown slot 'foo'")
         self.reject("apply (clock = 3) { print(1) }", "this implementation slot")
-        self.reject(STUB + "apply (x.stub = Stub()) { print(1) }", "a named or scoped handler override")
+        self.reject(STUB + "apply (x.stub = Stub()) { print(1) }", "unknown override scope 'x'")
 
     def test_handlers_from_another_module(self):
         (self.work / "stubs.q").write_text(STUB + "ask(int n) { return perform Ask(n) }\n")
@@ -703,6 +703,39 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source(state + "class G {\n    int m\n    unused() { return m }\n    handle { Ask(), k => k(m) }\n}\n"
                     "apply (h = H(5)) { print(perform Ask()) }")
         self.assertIn(b"unused method 'unused'", self.command("check").stderr)
+
+    def test_arms_that_keep_their_continuation(self):
+        gate = """class Gate {
+    waiting = none
+    handle {
+        Wait(), k => { waiting = k }
+        Go(), k => {
+            r = waiting
+            if r != none { r() }
+            r()
+            k()
+        }
+    }
+}
+"""
+        worker = "worker(int id) {\n    print(id)\n    perform Wait()\n    print(id + 10)\n}\n"
+        source = gate + worker + "apply (g = Gate()) {\n    c = start(worker, 1)\n    c()\n    c()\n" \
+                 "    perform Go()\n    perform Go()\n    print(99)\n}\n"
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"1\n11\n99\n")
+        self.reject(gate + worker + "apply (g = Gate()) { perform Wait() }\n",
+                    "performed outside a function run by start")
+        self.reject(gate + "inner() { perform Wait() }\nouter() { inner() }\n"
+                    "apply (g = Gate()) {\n    c = start(outer)\n    c()\n}\n",
+                    "performed outside a function run by start")
+        self.reject(gate + worker + "apply (g = Gate()) { print(1) }\nc = start(worker, 1)\nc()\n",
+                    "outside the apply block of its handler")
+        self.reject(gate + worker + "run() { apply (g = Gate()) { perform Go() } }\nrun()\n"
+                    "apply (g = Gate()) { perform Go() }\n", "in more than one place")
+        self.reject(source.replace("if r != none { r() }", "r(5)"), "resuming a continuation with a value")
+        self.reject(source.replace("    perform Wait()\n", "    x = perform Wait()\n    print(x)\n"),
+                    "operation produces no value")
+        self.reject("class Box { held = none }\nprint(1)\n", "needs a handle block")
 
     def test_named_and_scoped_handler_overrides(self):
         source = """class Real { handle { Get(), k => k(1) } }

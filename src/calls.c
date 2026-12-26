@@ -547,8 +547,15 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
 
 Ref perform_call(Check *s, Node *n) {
     if (pure_clause(s)) error(n->name, "a contract cannot perform an operation");
+    bool started = s->resumable && s->instance->function->resumable->started;
     if (s->yielding && is(n->name, "Yield")) return yield_to_loop(s, n);
-    if (s->resumable && is(n->name, "Yield")) return resumable_yield(s, n);
+    if (s->resumable && !started && is(n->name, "Yield")) return resumable_yield(s, n);
+    Function *keep = s->program->continuation ? keeping_arm(s, n->name) : NULL;
+    if (keep) {
+        if (!started || s->inlined)
+            unsupported(n->name, "an operation whose arm keeps its continuation, performed outside a function run by start");
+        return continuation_pause(s, n, keep);
+    }
     Ref args[MAX_ARGS];
     int count = 0;
     for (Node *arg = n->b; arg; arg = arg->next) {
@@ -1262,6 +1269,12 @@ Ref call(Check *s, Node *n, Type expected) {
         return invoke_value(s, n, callee, NULL);
     }
     Variable *local = lookup(s, name, false);
+    if (s->program->continuation) {
+        if (local && continuation_type(s->program, local->ref.type))
+            return continuation_resume(s, n, value(s, n->a, UNKNOWN));
+        if (!local && continuation_field(s, name) >= 0) return continuation_resume(s, n, value(s, n->a, UNKNOWN));
+        if (!local && is(name, "start") && !resolve(s->module, name)) return continuation_start(s, n);
+    }
     if (local && callable_view_rule(local->ref.type)) return invoke_view(s, n, local, NULL);
     if (local && callable_record(local->ref.type)) {
         Ref result = invoke_value(s, n, value(s, n->a, UNKNOWN), local->bound);

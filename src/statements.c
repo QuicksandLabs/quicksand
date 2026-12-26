@@ -742,6 +742,13 @@ static bool lower_statement(Check *s, Node *n) {
         return exit;
     }
     case ASSIGN: case UPDATE:
+        if (s->program->continuation && n->a->kind == IDENT && !lookup(s, n->a->token, false)) {
+            int field = continuation_field(s, n->a->token);
+            if (field >= 0) {
+                continuation_store(s, n, field);
+                return false;
+            }
+        }
         if (!n->name && n->kind == ASSIGN && bind_fuel(s, n)) return false;
         assignment(s, n);
         return false;

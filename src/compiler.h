@@ -173,7 +173,7 @@ struct Record {
     Module *module;
     HandlerArm *arms;
     struct Function *generator, *helpers;
-    struct AtomicCell **handler_state;
+    struct AtomicCell **handler_state, **continuation_cells;
     struct Quantity *quantity;
     struct RecordApplication *application;
     Type type, *flat, tag_type;
@@ -250,8 +250,11 @@ struct Function {
     OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined, keeps;
     Function *resumable, *step, *helper_next, *helper_of;
+    Token *continuation;
+    struct Record *handler_owner;
+    unsigned started, keeping;
     struct Record *frame, *frame_value;
     Type yield_type;
     short item_at, item_cells;
@@ -1179,6 +1182,9 @@ typedef struct {
     Pool *pool;
     Instance **ordered;
     uint64_t start_ns, parsing_ns, analysis_ns, encoding_ns;
+    struct Record *continuation;
+    Function *started[16], *keeping[16];
+    unsigned started_count, keeping_count, continuation_args;
 } Program;
 
 static inline bool thread_edge(Instruction *op) {

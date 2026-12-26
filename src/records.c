@@ -772,6 +772,11 @@ Ref aggregate(Check *s, Node *n, Record *r) {
         for (int j = prefix; j < r->count; ++j) {
             if (values[j].type || !fields[j].initial) continue;
             Node *initial = fields[j].initial;
+            if (continuation_type(s->program, fields[j].type)) {
+                values[j] = continuation_none(s, initial->token);
+                ++count;
+                continue;
+            }
             Ref v = initial->kind == ARRAY ? value(s, initial, fields[j].type) :
                     convert(s, initial->token, value(s, initial, fields[j].type), fields[j].type, false);
             values[j] = snapshot(s, initial->token, v, false);
