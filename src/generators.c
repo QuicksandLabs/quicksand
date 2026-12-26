@@ -2242,11 +2242,16 @@ static void collect_passed(Program *p) {
                     }
                 }
     }
-    for (Module *m = p->modules; m; m = m->next)
+    for (Module *m = p->modules; m; m = m->next) {
         for (Function *f = m->functions; f; f = f->next) {
             start_passed(p, m, f->body, 0);
             start_assigned(p, m, f->body, f->body, 0);
         }
+        for (Function *f = m->lambdas; f; f = f->next) {
+            start_passed(p, m, f->body, 0);
+            start_assigned(p, m, f->body, f->body, 0);
+        }
+    }
 }
 
 void prepare_continuations(Program *p) {
@@ -2256,8 +2261,12 @@ void prepare_continuations(Program *p) {
     if (spawn || await)
         for (Module *m = p->modules; m; m = m->next)
             for (Function *f = m->functions; f; f = f->next) library_tasks(p, f->body, spawn, await, 0);
+    if (spawn || await)
+        for (Module *m = p->modules; m; m = m->next)
+            for (Function *f = m->lambdas; f; f = f->next) library_tasks(p, f->body, spawn, await, 0);
     for (Module *m = p->modules; m; m = m->next) {
         for (Function *f = m->functions; f; f = f->next) collect_started(p, m, f->body, 0);
+        for (Function *f = m->lambdas; f; f = f->next) collect_started(p, m, f->body, 0);
     }
     collect_passed(p);
     for (Module *m = p->modules; m; m = m->next) {

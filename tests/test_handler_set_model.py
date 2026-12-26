@@ -42,7 +42,8 @@ def gen(seed):
     for job in range(njobs):
         budget = [2]
         jobs.append([statement(0, job, budget) for _ in range(rnd.randint(1, 5))])
-    batches = [(rnd.randrange(handlers), rnd.randint(0, njobs - 1), rnd.randint(0, 9)) for _ in range(rnd.randint(1, 4))]
+    batches = [(rnd.randrange(handlers), rnd.randint(0, njobs - 1), rnd.randint(0, 9), rnd.random() < 0.5)
+               for _ in range(rnd.randint(1, 4))]
     return handlers, jobs, batches
 
 
@@ -76,9 +77,13 @@ def render(handlers, jobs, batches):
         lines.append("}")
     lines += ["launch(f, int x) {", "    spawn f(x)", "}"]
     lines += ["batch(int x) {", "    apply (s = Sched()) {"]
-    lines += [f"        if x == {b} {{ spawn job{job}({x}) }}" for b, (_, job, x) in enumerate(batches)]
+    for b, (_, job, x, hop) in enumerate(batches):
+        if hop:
+            lines += [f"        if x == {b} {{", f"            h = (int y) {{ spawn job{job}(y + x) }}",
+                      f"            spawn h({x - b})", "        }"]
+        else: lines.append(f"        if x == {b} {{ spawn job{job}({x}) }}")
     lines += ["        perform Run()", "    }", "}"]
-    lines += [f"apply (h = H{h}()) {{ batch({b}) }}" for b, (h, _, _) in enumerate(batches)]
+    lines += [f"apply (h = H{h}()) {{ batch({b}) }}" for b, (h, _, _, _) in enumerate(batches)]
     return SCHED + "\n".join(lines) + "\n"
 
 
@@ -95,8 +100,12 @@ def simulate(handlers, jobs, batches):
                 else: yield from run(s[2], s[1])
         return run(jobs[job], handler)
 
-    for handler, job, x in batches:
-        ready = [task(job, x, handler)]
+    for handler, job, x, hop in batches:
+        if hop:
+            def first(job=job, x=x, handler=handler):
+                yield ("spawn", job, x, handler)
+            ready = [first()]
+        else: ready = [task(job, x, handler)]
         while ready:
             t = ready.pop(0)
             for event in t:
