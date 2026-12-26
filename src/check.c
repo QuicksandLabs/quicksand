@@ -999,7 +999,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
         return result;
     }
     case UNARY: {
-        Ref a = value(s, n->a, UNKNOWN);
+        Ref a = value(s, n->a, n->mode == NOT && n->a->kind == PERFORM ? BOOL : UNKNOWN);
         return math_op(s, t, n->mode, a, (Ref){0});
     }
     case BINARY: return binary(s, n, expected);
@@ -1011,7 +1011,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
         return chain(s, n, NULL, IF_FALSE, 0);
     }
     case SPAWN: case AWAIT: return task_expression(s, n);
-    case PERFORM: return perform_call(s, n);
+    case PERFORM: return perform_call(s, n, expected);
     case CALL: return call(s, n, expected);
     case LAMBDA: return function_value(s, t, lambda_function(s->module, t));
     case SPREAD: error(t, "this operation does not accept spread arguments");
@@ -1126,7 +1126,7 @@ Ref value(Check *s, Node *n, Type expected) {
 }
 
 Ref predicate(Check *s, Node *n) {
-    Ref ref = value(s, n, UNKNOWN);
+    Ref ref = value(s, n, n->kind == PERFORM ? BOOL : UNKNOWN);
     if (unqualified(ref.type) != BOOL) error(n->token, "condition requires bool");
     return ref;
 }

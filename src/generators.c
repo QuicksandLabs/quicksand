@@ -2104,7 +2104,7 @@ static Ref paused_value(Check *s, Token *site, Ref v) {
     return kept;
 }
 
-Ref continuation_pause(Check *s, Node *n, Function *arm) {
+Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
     Program *p = s->program;
     Token *site = n->name;
     int count = 0;
@@ -2130,7 +2130,12 @@ Ref continuation_pause(Check *s, Node *n, Function *arm) {
     if (count + 1 != arm->count) error(site, "'%s' takes %d argument%s here", n->name->text, arm->count - 1, arm->count == 2 ? "" : "s");
     frame_store(s, site, continuation_slot(p, CONT_OP), constant(s, site, I64, arm->keeping));
     resumable_pause(s, site);
-    Ref given = convert(s, site, frame_load(s, site, continuation_slot(p, CONT_VALUE), I64), I32, true);
+    Ref word = frame_load(s, site, continuation_slot(p, CONT_VALUE), I64);
+    Ref given;
+    if (unqualified(expected) == BOOL) {
+        given = reference(slots(s, site, 1), BOOL);
+        emit(s, site, COMPARE, given.slot, word.slot, constant(s, site, I64, 0).slot, I64 | (NE << 8));
+    } else given = convert(s, site, word, I32, true);
     return paused_value(s, site, given);
 }
 
@@ -2150,8 +2155,13 @@ Ref continuation_resume(Check *s, Node *n, Ref c) {
     Ref step = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_STEP)]);
     Ref op = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_OP)]);
     Ref given = field_ref(frame->ref, cont->fields[continuation_slot(p, CONT_VALUE)]);
-    Ref resumed = n->b ? convert(s, n->b->token, value(s, n->b->a, I32), I32, false) : constant(s, site, I32, 0);
-    emit(s, site, COPY, given.slot, convert(s, site, resumed, I64, false).slot, 0, I64);
+    Ref resumed = constant(s, site, I64, 0);
+    if (n->b) {
+        resumed = value(s, n->b->a, UNKNOWN);
+        if (unqualified(resumed.type) == BOOL) resumed = list_word(s, n->b->token, resumed);
+        else resumed = convert(s, site, convert(s, n->b->token, resumed, I32, false), I64, false);
+    }
+    emit(s, site, COPY, given.slot, resumed.slot, 0, I64);
     Label *stepped = label(), *done = label();
     Context *inner = continuation_context(s, site);
     bool fits = false;

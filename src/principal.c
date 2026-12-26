@@ -2624,10 +2624,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (principal_continuation(s, scope, n->a)) {
                 if (n->b && (n->b->next || n->b->name || n->b->mode))
                     error(n->b->token, "a continuation is resumed with at most one value");
-                if (n->b) {
-                    TypeTermId given = expression_type(s, scope, n->b->a, depth + 1);
-                    type_require_storage(s->solver, given, type_atom(s->solver, I32, n->b->token), n->b->token, STORE_CONVERTIBLE);
-                }
+                if (n->b) expression_type(s, scope, n->b->a, depth + 1);
                 type_effect_open(s->solver, scope->effects, ~0u);
                 return type_atom(s->solver, I32, n->token);
             }

@@ -784,6 +784,17 @@ apply (q = Queue(1, 10)) { print(work()) }
         self.source('class Poller {\n    waiting = []\n    list(int) fds = []\n    handle {\n        Await(int fd), k => {\n            waiting.append(k)\n            fds.append(fd)\n        }\n        Wake(), k => {\n            while waiting.len() > 0 {\n                fds.pop(0)\n                waiting.pop(0)()\n            }\n            k()\n        }\n    }\n}\n\nclass Socket {\n    int fd\n    read() {\n        perform Await(fd)\n        return fd * 10\n    }\n    close() { perform Await(-fd) }\n}\n\nclient(int fd) {\n    s = Socket(fd)\n    got = s.read()\n    print(got)\n    s.close()\n    print(-fd)\n}\n\napply (p = Poller()) {\n    a = start(client, 3)\n    b = start(client, 4)\n    a()\n    b()\n    perform Wake()\n    perform Wake()\n}\n')
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"30\n40\n-3\n-4\n")
 
+    def test_continuations_resumed_with_bool_values(self):
+        self.source('class H {\n    saved = none\n    handle {\n        Ask(), k => { saved = k }\n        Answer(bool yes), k => {\n            saved(yes)\n            k()\n        }\n    }\n}\njob(int x) {\n    if perform Ask() { print(x) } else { print(-x) }\n}\napply (h = H()) {\n    a = start(job, 3)\n    a()\n    perform Answer(true)\n    b = start(job, 4)\n    b()\n    perform Answer(false)\n}\n')
+        self.assertEqual(self.command("run").stdout, b"3\n-4\n")
+        self.source('class H {\n    saved = none\n    handle {\n        Ask(int q), k => { saved = k }\n        Answer(bool yes), k => {\n            saved(yes)\n            k()\n        }\n    }\n}\njob(int x) {\n    bool ok = perform Ask(x)\n    while ok && perform Ask(x) { print(x) }\n    if !ok { print(0) }\n}\napply (h = H()) {\n    a = start(job, 3)\n    a()\n    perform Answer(true)\n    perform Answer(true)\n    perform Answer(true)\n    perform Answer(false)\n    b = start(job, 5)\n    b()\n    perform Answer(false)\n}\n')
+        self.assertEqual(self.command("run").stdout, b"3\n3\n0\n")
+        self.reject('class H {\n    saved = none\n    handle {\n        Ask(), k => { saved = k }\n        Answer(bool yes), k => {\n            saved(yes)\n            k()\n        }\n    }\n}\njob(int x) {\n    got = perform Ask()\n    if got { print(x) } else { print(-x) }\n}\napply (h = H()) {\n    a = start(job, 3)\n    a()\n    perform Answer(true)\n    b = start(job, 4)\n    b()\n    perform Answer(false)\n}\n', "condition requires bool")
+
+    def test_methods_that_pause_change_their_receiver(self):
+        self.source('class H { handle { Tick(), k => { k() } } }\nclass Counter {\n    int n\n    bump() {\n        perform Tick()\n        n += 1\n    }\n}\nclass Pair { Counter a; Counter b }\njob(int x) {\n    p = Pair(Counter(x), Counter(10))\n    p.b.bump()\n    p.a.bump()\n    p.b.bump()\n    print(p.a.n, p.b.n)\n}\napply (h = H()) {\n    a = start(job, 3)\n    a()\n}\n')
+        self.assertEqual(self.command("run").stdout, b"4 12\n")
+
     def test_lists_of_kept_continuations(self):
         queue = """class Q {
     ready = []

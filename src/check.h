@@ -593,7 +593,7 @@ void continuation_reset(Check *s, Token *site, struct Record *r, int field);
 void continuation_store(Check *s, Node *n, int field);
 Ref continuation_start(Check *s, Node *n);
 Ref continuation_empty(Check *s, Token *site, Ref c, bool empty);
-Ref continuation_pause(Check *s, Node *n, Function *arm);
+Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected);
 Ref continuation_resume(Check *s, Node *n, Ref c);
 int continuation_queue_field(Check *s, Token *name);
 Type continuation_list_item(Check *s, int field);
@@ -604,7 +604,7 @@ void continuation_queue_reset(Check *s, Token *site, struct Record *r, int field
 void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y);
 Ref yield_to_loop(Check *s, Node *perform);
 bool generator_return(Check *s, Node *n);
-Ref perform_call(Check *s, Node *n);
+Ref perform_call(Check *s, Node *n, Type expected);
 Ref index_value(Check *s, Node *n, bool *relative);
 Ref loop_limit(Check *s, Node *bound, bool *bounded);
 void charge_iteration(Check *s, Node *bound, Ref remaining, bool count_work);

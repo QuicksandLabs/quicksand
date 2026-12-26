@@ -1024,17 +1024,20 @@ print(read("zz") ?? -1)
         result = self.command("build", status=1)
         self.assertIn("the lambda at 47:30 returns double but fn(int) -> int panic requires int", result.stderr.decode())
 
-    def test_cross_targets_reject_the_indirect_call(self):
-        for source in (
-            "inc(int v) { return v + 1 }\nfn(int) -> int panic f = inc\nprint(f(1))\n",
-            "inc(int v) { return v + 1 }\nlist(fn(int) -> int panic) fs = [inc]\nfor f in fs { print(f(1)) }\n",
-        ):
-            self.source(source)
-            for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
-                with self.subTest(source=source, target=target):
-                    result = self.command("build", "--target=" + target, status=1)
-                    self.assertIn(f"calling a fn(int) -> int panic value is unavailable on {arch}",
-                                  result.stderr.decode())
+    def test_cross_targets_call_function_values(self):
+        self.source("inc(int v) { return v + 1 }\nfn(int) -> int panic f = inc\nprint(f(1))\n")
+        for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator(arch)
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, b"2\n")
+        self.source("inc(int v) { return v + 1 }\nlist(fn(int) -> int panic) fs = [inc]\nfor f in fs { print(f(1)) }\n")
+        for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
+            with self.subTest(target=target):
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn(f"unavailable on {arch}", result.stderr.decode())
 
 
 AGGREGATE_CAPTURES = """
@@ -1540,12 +1543,15 @@ print(adder(1)(2), g(), greet("al")(), shifted(3)(1), f(1), same((v) { return v 
         self.assertEqual(images[0], images[1])
         self.assertEqual(images[0], images[2])
 
-    def test_cross_targets_reject_the_indirect_call(self):
+    def test_cross_targets_call_returned_function_values(self):
         self.source("inc(int v) { return v + 1 }\nfn(int) -> int panic make() { return inc }\nprint(make()(1))\n")
         for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
             with self.subTest(target=target):
-                result = self.command("build", "--target=" + target, status=1)
-                self.assertIn(f"calling a fn(int) -> int panic value is unavailable on {arch}", result.stderr.decode())
+                self.command("build", "--target=" + target)
+                qemu = emulator(arch)
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, b"2\n")
 
 
 WRITING_VALUES = """

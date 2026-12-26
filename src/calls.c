@@ -545,7 +545,7 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
     return invoke_bound(s, &call_node, f, receiver, values, NULL);
 }
 
-Ref perform_call(Check *s, Node *n) {
+Ref perform_call(Check *s, Node *n, Type expected) {
     if (pure_clause(s)) error(n->name, "a contract cannot perform an operation");
     bool started = s->resumable && s->instance->function->resumable->started;
     if (s->yielding && is(n->name, "Yield")) return yield_to_loop(s, n);
@@ -554,7 +554,7 @@ Ref perform_call(Check *s, Node *n) {
     if (keep) {
         if (!started || s->inlined)
             unsupported(n->name, "an operation whose arm keeps its continuation, performed outside a function run by start");
-        return continuation_pause(s, n, keep);
+        return continuation_pause(s, n, keep, expected);
     }
     Ref args[MAX_ARGS];
     int count = 0;
