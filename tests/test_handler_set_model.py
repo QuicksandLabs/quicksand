@@ -33,7 +33,7 @@ def gen(seed):
         if c < 0.6: return ("print", rnd.randint(0, 9))
         if c < 0.75 and job + 1 < njobs and budget[0] > 0:
             budget[0] -= 1
-            return ("spawn", rnd.randint(job + 1, njobs - 1), rnd.randint(0, 9), rnd.randrange(3))
+            return ("spawn", rnd.randint(job + 1, njobs - 1), rnd.randint(0, 9), rnd.randrange(4))
         if c < 0.9 and depth < 2:
             return ("apply", rnd.randrange(handlers), [statement(depth + 1, job, budget) for _ in range(rnd.randint(1, 3))])
         return ("pause",)
@@ -61,6 +61,10 @@ def render(handlers, jobs, batches):
             elif s[0] == "print": out.append(pad + f"print(\"j{job}\", x, {s[1]})")
             elif s[0] == "spawn" and s[3] == 0: out.append(pad + f"spawn job{s[1]}(x + {s[2]})")
             elif s[0] == "spawn" and s[3] == 1: out.append(pad + f"launch(job{s[1]}, x + {s[2]})")
+            elif s[0] == "spawn" and s[3] == 3:
+                aliases[0] += 1
+                out.append(pad + f"h{aliases[0]} = (int y) {{ spawn job{s[1]}(y + x) }}")
+                out.append(pad + f"spawn h{aliases[0]}({s[2]})")
             elif s[0] == "spawn":
                 aliases[0] += 1
                 out.append(pad + f"g{aliases[0]} = job{s[1]}")
@@ -96,6 +100,7 @@ def simulate(handlers, jobs, batches):
                 if s[0] == "pause": yield ("pause",)
                 elif s[0] == "log": out.append(f"h{handler} {x * 10 + s[1]}")
                 elif s[0] == "print": out.append(f"j{job} {x} {s[1]}")
+                elif s[0] == "spawn" and s[3] == 3: yield ("hop", s[1], x + s[2], handler)
                 elif s[0] == "spawn": yield ("spawn", s[1], x + s[2], handler)
                 else: yield from run(s[2], s[1])
         return run(jobs[job], handler)
@@ -112,7 +117,11 @@ def simulate(handlers, jobs, batches):
                 if event[0] == "pause":
                     ready.append(t)
                     break
-                ready.append(task(event[1], event[2], event[3]))
+                if event[0] == "hop":
+                    def hop(job=event[1], x=event[2], handler=event[3]):
+                        yield ("spawn", job, x, handler)
+                    ready.append(hop())
+                else: ready.append(task(event[1], event[2], event[3]))
     return "".join(line + "\n" for line in out)
 
 
