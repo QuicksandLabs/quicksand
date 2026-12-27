@@ -3269,13 +3269,13 @@ static void linear_header(Parser *p) {
 }
 
 static bool resume_call(Node *n, Token *k) {
-    if (n && n->kind == EVAL) n = n->a;
+    if (n && (n->kind == EVAL || n->kind == BECOME)) n = n->a;
     return n && n->kind == CALL && n->a && n->a->kind == IDENT && !n->a->name && is(n->a->token, k->text) &&
            !n->name;
 }
 
 static Node *resumed(Node *call) {
-    if (call->kind == EVAL) call = call->a;
+    if (call->kind == EVAL || call->kind == BECOME) call = call->a;
     Node *result = node(RETURN, call->token);
     if (!call->b) return result;
     if (call->b->next || call->b->name || call->b->a->kind == SPREAD)
