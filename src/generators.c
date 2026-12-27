@@ -877,6 +877,7 @@ bool inline_return(Check *s, Node *n) {
 static Token *named_token(Token *site, const char *text);
 
 static Function *called_generator(Module *m, Function *at, Node *call) {
+    if (!call->a) return NULL;
     if (call->kind == METHOD && at->receiver && call->a->kind == IDENT && is(call->a->token, "this")) {
         Function *f = declared_method(at->receiver, call->name);
         return f && f->receiver == at->receiver ? f : NULL;
