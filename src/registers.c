@@ -6143,7 +6143,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         list_layout(ranges, op, weight);
         if (op->dst && op->op != DROP) {
             Range *dst = ranges + op->dst;
-            if (dst->origin == CREATED_LIST || dst->origin > 0) {
+            if (dst->origin == CREATED_LIST || dst->origin > 0 || (op->op == APPEND && op->native)) {
                 if (!dst->first) dst->first = pc;
                 dst->last = pc;
             }
