@@ -531,12 +531,46 @@ twice += twice
 print(total, twice.len(), pick(true, "go"), pick(false, "go"))
 """, "2000020000 200000 go! quiet\n")
 
+    def test_scalar_lists_grow_copy_and_cross_calls(self):
+        self.output("""noinline evens(int n) {
+    list(int) out = []
+    i = 0
+    while i < n {
+        out.append(i * 2)
+        i = i + 1
+    }
+    return out
+}
+noinline total(list(int) xs) {
+    t = 0
+    for x in xs { t = t + x }
+    return t
+}
+noinline same(list(int) xs) { return xs }
+big = evens(5000)
+saved = copy(big)
+big[0] = -1
+list(int8) small = [1, -2]
+small.append(-128)
+list(bool) flags = [true]
+flags.append(false)
+churn = 0
+k = 0
+while k < 2000 {
+    churn = churn + same(evens(50)).len()
+    k = k + 1
+}
+print(total(big), saved[0], big[0], 4998 in big, big.count(6), small, flags, churn, same(saved).len())
+""", "24994999 0 -1 true 1 [1, -2, -128] [true, false] 100000 5000\n")
+
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
             "noinline f(str a) {\n    s = a + \"x\"\n    return s[0:1].len()\n}\nprint(f(\"a\"))":
                 b"built or borrowed text in this operation",
             "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":
                 b"a heap limit with built text",
+            "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":
+                b"this list",
         }
         for text, message in cases.items():
             self.source(text)

@@ -195,8 +195,8 @@ static void cursor(Risc *e, RFunction *f, Instruction *op) {
     Type type = instruction_type(op->imm);
     RSlot source = f->slots[op->a];
     bool fixed = source.array_count != 0;
-    bool scalar = fixed || source.span_type != 0;
-    if (scalar) type = fixed ? source.array_type : source.span_type;
+    bool scalar = r_scalar_sequence(source);
+    if (scalar) type = r_sequence_type(source);
     unsigned width = scalar ? element_bytes(element(type)) : (unsigned)text_width(type);
     if (!scalar && !string(type) && op->op != ITER_BEGIN) r_unsupported(e, op->token, "this sequence");
     RRegister dst = r_destination(f, op->dst, RR_T2);
@@ -365,7 +365,7 @@ static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
     bool store = op->op == SET, address = op->op == POINTER_VIEW;
     int source = store ? op->dst : op->a;
     RSlot array = f->slots[source];
-    Type item = element(array.array_count ? array.array_type : array.span_type);
+    Type item = element(r_sequence_type(array));
     unsigned width = element_bytes(item);
     bool relative = (op->imm & (address ? UINT64_C(0x80000000) : RELATIVE)) != 0;
     fixed_array_position(e, f, op, source, width, relative);
@@ -407,7 +407,7 @@ static void fixed_cell(Risc *e, RFunction *f, Instruction *op) {
 
 static void fixed_array_search(Risc *e, RFunction *f, Instruction *op) {
     RSlot array = f->slots[op->a];
-    Type item = element(array.array_count ? array.array_type : array.span_type);
+    Type item = element(r_sequence_type(array));
     unsigned width = element_bytes(item), bits = width * 8;
     bool uns = unsigned_type(item) || unqualified(item) == BOOL, count = op->op == COUNT;
     Label *loop = r_label(), *next = r_label(), *done = r_label();
@@ -440,7 +440,7 @@ static void fixed_array_search(Risc *e, RFunction *f, Instruction *op) {
 
 static void fixed_array_reduce(Risc *e, RFunction *f, Instruction *op) {
     RSlot array = f->slots[op->a];
-    Type item = element(array.array_count ? array.array_type : array.span_type);
+    Type item = element(r_sequence_type(array));
     unsigned width = element_bytes(item), bits = width * 8;
     unsigned method = (unsigned)(op->imm >> 8) & 255;
     bool uns = unsigned_type(item), sum = method == SUM;
@@ -714,15 +714,15 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         }
         break;
     case TEXT: case TEXT16:
-        if (f->slots[op->dst].owned_text) r_heap_release_slot(e, f, op->dst);
+        if (f->slots[op->dst].heap_owned) r_heap_release_slot(e, f, op->dst);
         literal(e, f, op);
         break;
-    case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: r_heap_instruction(e, f, op); break;
+    case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case NEW_LIST: case APPEND: r_heap_instruction(e, f, op); break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
     case REVERSE: fixed_array_reverse(e,f,op); break;
     case CLONE: case COPY:
         if (op->dst == op->a) return;
-        if (f->slots[op->dst].owned_text) {
+        if (f->slots[op->dst].heap_owned) {
             r_heap_instruction(e, f, op);
             break;
         }
@@ -741,7 +741,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case VIEW: r_view(e, f, op); break;
     case COUNT: case FIND: case SUBSTRING:
-        if (op->op != SUBSTRING && op->b && (f->slots[op->a].array_count || f->slots[op->a].span_type))
+        if (op->op != SUBSTRING && op->b && r_scalar_sequence(f->slots[op->a]))
             fixed_array_search(e, f, op);
         else if (op->op == COUNT && !op->b) count_byte(e, f, op);
         else r_search(e, f, op);
@@ -750,7 +750,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case PARSE_INT: parse_integer(e, f, op); break;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: cursor(e, f, op); break;
     case GET: case CHECK_INDEX:
-        if (f->slots[op->a].array_count || f->slots[op->a].span_type) fixed_array_index(e, f, op);
+        if (r_scalar_sequence(f->slots[op->a])) fixed_array_index(e, f, op);
         else index_text(e, f, op);
         break;
     case SET: case POINTER_VIEW: fixed_array_index(e, f, op); break;
@@ -759,7 +759,13 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE:
         pointer(e, f, op);
         break;
-    case PRINT: output(e, f, op); break;
+    case PRINT:
+        if (f->slots[op->a].list_type) {
+            r_heap_print_list(e, f, op);
+            r_branch(e, RC_NE, RR_A0, RR_ZERO, r_failure(e, op->token, E_WRITE));
+            if (f->handlers) r_success(e);
+        } else output(e, f, op);
+        break;
     case MATH: r_math(e, f, op); break;
     case CONVERT: r_convert(e, f, op); break;
     case INTRINSIC: r_intrinsic(e, f, op); break;
@@ -793,7 +799,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case PROPAGATE: r_jump(e, e->landing); break;
     case DROP:
-        if (op->dst > 0 && f->slots[op->dst].owned_text) r_heap_instruction(e, f, op);
+        if (op->dst > 0 && f->slots[op->dst].heap_owned) r_heap_instruction(e, f, op);
         break;
     case ATOMIC_OP: global_atomic(e, f, op); break;
     case BORROW_VIEW:

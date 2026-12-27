@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: spikes: no alloc
 
 spikes(list(int) readings, int limit) {

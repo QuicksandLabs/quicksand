@@ -154,8 +154,8 @@ void r_math(Risc *e, RFunction *f, Instruction *op) {
 
 static void fixed_comparison(Risc *e, RFunction *f, Instruction *op, Operator kind) {
     RSlot left = f->slots[op->a], right = f->slots[op->b];
-    Type type = left.array_count ? left.array_type : left.span_type;
-    Type other = right.array_count ? right.array_type : right.span_type;
+    Type type = r_sequence_type(left);
+    Type other = r_sequence_type(right);
     Type item = element(type);
     if ((kind != EQ && kind != NE) || !other || element(other) != item ||
         (!integer(item) && unqualified(item) != BOOL))
@@ -196,9 +196,50 @@ static void fixed_comparison(Risc *e, RFunction *f, Instruction *op, Operator ki
     r_write(e, f, op->dst, 0, dst);
 }
 
+static void sequence_contains(Risc *e, RFunction *f, Instruction *op) {
+    RSlot list = f->slots[op->b];
+    Type item = element(r_sequence_type(list));
+    if (!integer(item) && unqualified(item) != BOOL) r_unsupported(e, op->token, "this comparison");
+    unsigned width = element_bytes(item);
+    bool uns = unsigned_type(item) || unqualified(item) == BOOL;
+    Label *loop = r_label(), *found = r_label(), *missing = r_label(), *done = r_label();
+    r_move(e, RR_T4, r_read(e, f, op->a, 0, RR_T4));
+    r_move(e, RR_T0, r_read(e, f, op->b, 0, RR_T0));
+    if (list.array_count) r_load(e, RR_T1, list.array_count);
+    else r_move(e, RR_T1, r_length(e, f, op->b, RR_T1));
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, missing);
+    r_bind(e, loop);
+    r_memory(e, true, width, RR_T3, RR_T0, 0);
+    if (!uns && width < 8) r_extend(e, RR_T3, RR_T3, width * 8, false);
+    r_branch(e, RC_EQ, RR_T3, RR_T4, found);
+    r_step(e, RR_T0, RR_T0, (int)width);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
+    if (op->op == IF_COMPARE) {
+        r_bind(e, missing);
+        r_jump(e, done);
+        r_bind(e, found);
+        r_jump(e, op->target);
+        r_bind(e, done);
+        return;
+    }
+    RRegister dst = r_destination(f, op->dst, RR_T2);
+    r_bind(e, missing);
+    r_load(e, dst, 0);
+    r_jump(e, done);
+    r_bind(e, found);
+    r_load(e, dst, 1);
+    r_bind(e, done);
+    r_write(e, f, op->dst, 0, dst);
+}
+
 void r_comparison(Risc *e, RFunction *f, Instruction *op) {
     Type type = op->imm & 255;
-    if (f->slots[op->a].array_count || f->slots[op->a].span_type) {
+    if ((Operator)((op->imm >> 8) & 255) == CONTAINS && op->b > 0 && r_scalar_sequence(f->slots[op->b])) {
+        sequence_contains(e, f, op);
+        return;
+    }
+    if (r_scalar_sequence(f->slots[op->a])) {
         fixed_comparison(e, f, op, (Operator)((op->imm >> 8) & 255));
         return;
     }

@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: show: frame <= 288
 // EXPECT: sum6: frame <= 184
 
