@@ -225,7 +225,7 @@ class ForkCompiler:
     def __call__(self, folder):
         client = getattr(self.local, "client", None)
         if client is None:
-            client = subprocess.Popen([self.driver], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            client = subprocess.Popen([self.driver, *build_arguments()[2:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       start_new_session=True)
             self.local.client = client
             with self.lock:
@@ -248,8 +248,15 @@ class ForkCompiler:
         return code, log.read_bytes() if log.is_file() else b""
 
 
+BUILD_TARGET = None
+
+
+def build_arguments():
+    return ["build", "--no-cache"] + ([f"--target={BUILD_TARGET}"] if BUILD_TARGET else [])
+
+
 def exec_compiler(folder):
-    result = subprocess.run([QS, "build", "--no-cache"], cwd=folder, capture_output=True, timeout=8)
+    result = subprocess.run([QS, *build_arguments()], cwd=folder, capture_output=True, timeout=8)
     return result.returncode, result.stderr
 
 
@@ -543,6 +550,7 @@ if __name__ == "__main__":
     parser.add_argument("--run", action="store_true", help="also run each program that compiles, and fail if it dies by a signal")
     parser.add_argument("--cross", default="", help="with --run, also build each program for these comma-separated targets with the ordinary compiler (QS_CROSS, default ./qs), run it under qemu and require the same output and status")
     parser.add_argument("--test-seeds", action="store_true", help="with --splice, also draw from the program texts in tests/test_*.py")
+    parser.add_argument("--target", help="build every case for this target instead of the host; with --run, only native builds run")
     parser.add_argument("--repeat", action="store_true", help="with --inproc-driver, compile every case twice in a row in the same process and require the same result")
     parser.add_argument("--seeds", action="store_true", help="check the seeds themselves (with --test-seeds, the test programs too) instead of mutations")
     parser.add_argument("--splice", action="store_true", help="recombine whole declarations and statements of two seeds instead of mutating bytes")
@@ -559,6 +567,9 @@ if __name__ == "__main__":
         print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
         raise SystemExit(0)
     RUN_PROGRAMS = args.run
+    BUILD_TARGET = args.target
+    if args.target and (args.run or args.fork_driver):
+        parser.error("--target builds for another target; it does not run programs or use the fork driver")
     if args.test_seeds:
         SPLICE_SEEDS = SEEDS + test_programs()
     CROSS_TARGETS = tuple(target for target in args.cross.split(",") if target)

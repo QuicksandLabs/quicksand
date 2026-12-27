@@ -183,6 +183,15 @@ class InProcessDriver(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "twice in one process"):
                 check((2, b"flip"), compiler)
 
+    def test_a_target_reaches_both_the_driver_and_the_fresh_process(self):
+        self.driver.write_text("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/arguments\"\nwhile read folder; do echo 1; done\n")
+        fuzz.BUILD_TARGET = "riscv64"
+        self.addCleanup(setattr, fuzz, "BUILD_TARGET", None)
+        self.assertEqual(fuzz.build_arguments(), ["build", "--no-cache", "--target=riscv64"])
+        with InProcessCompiler(self.driver, audit=0) as compiler:
+            self.assertEqual(check((0, b"reject"), compiler), 1)
+        self.assertEqual((self.driver.parent / "arguments").read_text(), "--target=riscv64\n")
+
     def test_an_in_process_failure_that_a_fresh_process_lacks_is_reported(self):
         with InProcessCompiler(self.driver, audit=0) as compiler:
             fuzz.exec_compiler = lambda folder: (1, b"")
