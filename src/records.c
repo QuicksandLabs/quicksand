@@ -11,6 +11,14 @@ enum { MAX_RECORDS = 4096, MAX_FIELDS = 1024 };
 static Record *registry[MAX_RECORDS];
 static unsigned registered;
 
+static Type failure_types[R_COUNT];
+
+void reset_records(void) {
+    memset(registry, 0, sizeof(registry));
+    memset(failure_types, 0, sizeof(failure_types));
+    registered = 0;
+}
+
 Record *record(Type type) {
     if (vector_type(type)) return vector_record(type);
     if (type < 256 || (type & (LIST | TYPE_VARIABLE | POINTER_TYPE | SIZE_ARGUMENT)) || table_type(type)) return NULL;
@@ -272,12 +280,11 @@ size_t layout_size(Type type, bool alignment) {
 /* Built-in reasons have no fields. Their usual family travels as a
  * reason code; the other family uses a nominal, empty alternative. */
 static Type failure_record(Token *name, Reason reason) {
-    static Type types[R_COUNT];
-    if (types[reason]) return types[reason];
+    if (failure_types[reason]) return failure_types[reason];
     Record *r = new_record(NULL, name);
     r->defined = true;
     value_slots(r->type);
-    return types[reason] = r->type;
+    return failure_types[reason] = r->type;
 }
 
 Type built_in_failure(Module *module, Token *name, unsigned family) {

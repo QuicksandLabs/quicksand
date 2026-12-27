@@ -578,8 +578,7 @@ static int compile(Program *program, int argc, char **argv) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    if (atexit(release_all)) return 1;
+int compile_command(int argc, char **argv) {
     Program *program = allocate(sizeof(Program));
     program->start_ns = nanos();
     program->jobs = available_jobs();
@@ -589,7 +588,8 @@ int main(int argc, char **argv) {
         catch_errors(NULL);
         finish_pool(program);
         cache_close(program);
-        error(failure->location.source ? &failure->location : NULL, "%s", failure->message);
+        report_error(failure->location.source ? &failure->location : NULL, failure->message);
+        return 1;
     }
     int result = compile(program, argc, argv);
     catch_errors(NULL);
@@ -597,4 +597,9 @@ int main(int argc, char **argv) {
     finish_pool(program);
     cache_close(program);
     return result;
+}
+
+int main(int argc, char **argv) {
+    if (atexit(release_all)) return 1;
+    return compile_command(argc, argv);
 }

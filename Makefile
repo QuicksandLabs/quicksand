@@ -35,7 +35,7 @@ IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
          build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
 
 .DELETE_ON_ERROR:
-.PHONY: test-c sanitize-c all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check value-inventory value-free ownership-inventory ownership-static principal-inventory principal-regressions principal-result-gate principal-test-inventory principal-test-result-gate
+.PHONY: test-c sanitize-c all clean install test sanitize race fuzz fuzz-inproc examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check value-inventory value-free ownership-inventory ownership-static principal-inventory principal-regressions principal-result-gate principal-test-inventory principal-test-result-gate
 all: qs
 
 build:
@@ -214,6 +214,9 @@ build/fuzz-main.o: src/main.c Makefile | build
 build/qs-fuzz-fork: tests/fuzz_fork.c $(patsubst build/san-main.o,build/fuzz-main.o,$(SANITIZED))
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
+build/qs-fuzz-inproc: tests/fuzz_inproc.c $(patsubst build/san-main.o,build/fuzz-main.o,$(SANITIZED))
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
+
 FUZZ_DRIVER = $(if $(filter fork,$(FUZZ_MODE)),build/qs-fuzz-fork)
 
 build/numeric-sanitize: tests/numeric.c src/numeric.h src/decimal_integer.h src/types.h src/native_fma.h | build
@@ -268,6 +271,12 @@ release-check:
 
 fuzz: build/qs-sanitize $(FUZZ_DRIVER)
 	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --jobs $(FUZZ_JOBS) $(if $(FUZZ_DRIVER),--fork-driver $(FUZZ_DRIVER)) $(if $(FUZZ_RESULTS),--results "$(FUZZ_RESULTS)")
+
+FUZZ_START ?= 0
+FUZZ_AUDIT ?= 64
+
+fuzz-inproc: build/qs-sanitize build/qs-fuzz-inproc
+	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --start $(FUZZ_START) --jobs $(FUZZ_JOBS) --inproc-driver build/qs-fuzz-inproc --audit $(FUZZ_AUDIT) $(if $(FUZZ_RESULTS),--results "$(FUZZ_RESULTS)")
 
 examples: qs
 	python3 -B tests/example_runner.py $(EXAMPLE_ARGS)

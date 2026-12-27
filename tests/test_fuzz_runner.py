@@ -2,7 +2,8 @@ import unittest
 from pathlib import Path
 import tempfile
 
-from fuzz import ForkCompiler, cached_run_cases, cases, check, mutate, run_cases
+import fuzz
+from fuzz import ForkCompiler, InProcessCompiler, cached_run_cases, cases, check, mutate, run_cases
 
 
 class FuzzWindows(unittest.TestCase):
@@ -94,3 +95,72 @@ for line in sys.stdin:
                 for source in (b"bad-publish",b"sanitizer",b"crash"):
                     with self.subTest(source=source), self.assertRaises(AssertionError):
                         check((0,source),compiler)
+
+
+IN_PROCESS_DRIVER = r"""#!/usr/bin/env python3
+import pathlib
+import sys
+poisoned = False
+for line in sys.stdin:
+    folder = pathlib.Path(line.rstrip('\n'))
+    code = (folder / 'main.q').read_bytes()
+    if code == b'poison':
+        poisoned = True
+    if code == b'crash':
+        sys.exit(3)
+    if code == b'accept' and not poisoned:
+        (folder / 'main').write_bytes(b'image')
+        print(0, flush=True)
+    else:
+        print(1, flush=True)
+"""
+
+
+class InProcessDriver(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.driver = Path(self.directory.name) / "driver"
+        self.driver.write_text(IN_PROCESS_DRIVER)
+        self.driver.chmod(0o700)
+        self.fresh = []
+        def exec_compiler(folder):
+            code = (Path(folder) / "main.q").read_bytes()
+            self.fresh.append(code)
+            if code == b"crash":
+                return -11, b""
+            if code == b"accept":
+                (Path(folder) / "main").write_bytes(b"image")
+                return 0, b""
+            return 1, b""
+        original = fuzz.exec_compiler
+        fuzz.exec_compiler = exec_compiler
+        self.addCleanup(setattr, fuzz, "exec_compiler", original)
+
+    def test_cases_run_in_one_process_and_audits_agree(self):
+        inputs = [(i, b"accept" if i % 2 else b"reject") for i in range(40)]
+        with InProcessCompiler(self.driver, audit=8) as compiler:
+            self.assertEqual(run_cases(inputs, 1, compiler), [0 if i % 2 else 1 for i in range(40)])
+            self.assertEqual(len(compiler.clients), 1)
+        self.assertEqual(len(self.fresh), 5)
+
+    def test_state_kept_between_cases_is_a_failure(self):
+        inputs = [(0, b"poison")] + [(i, b"accept") for i in range(1, 9)]
+        with InProcessCompiler(self.driver, audit=4) as compiler:
+            with self.assertRaisesRegex(AssertionError, "state kept"):
+                run_cases(inputs, 1, compiler)
+
+    def test_a_lost_driver_is_confirmed_in_a_fresh_process_and_replaced(self):
+        with InProcessCompiler(self.driver, audit=0) as compiler:
+            with self.assertRaises(AssertionError) as failure:
+                check((0, b"crash"), compiler)
+            self.assertNotIn("in-process", str(failure.exception))
+            self.assertEqual(self.fresh, [b"crash"])
+            self.assertEqual(run_cases([(1, b"accept"), (2, b"reject")], 1, compiler), [0, 1])
+            self.assertEqual(len(compiler.clients), 1)
+
+    def test_an_in_process_failure_that_a_fresh_process_lacks_is_reported(self):
+        with InProcessCompiler(self.driver, audit=0) as compiler:
+            fuzz.exec_compiler = lambda folder: (1, b"")
+            with self.assertRaisesRegex(AssertionError, "fresh process did not"):
+                check((0, b"crash"), compiler)

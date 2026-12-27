@@ -99,6 +99,12 @@ void release_all(void) {
     reserved = 0;
 }
 
+void reset_compiler(void) {
+    release_all();
+    reset_records();
+    reset_pauses();
+}
+
 char *slice(const char *s, size_t n) {
     char *p = allocate(n + 1);
     if (n) memcpy(p, s, n);
@@ -136,6 +142,12 @@ static void __attribute__((format(printf, 2, 0))) failure(Token *t, const char *
     size_t offset = cell ? (size_t)snprintf(handler->message, sizeof(handler->message),
                                             "cell %.96s: ", cell->name) : 0;
     vsnprintf(handler->message + offset, sizeof(handler->message) - offset, fmt, ap);
+}
+
+void report_error(Token *where, const char *message) {
+    if (where) fprintf(stderr, "%s:%u:%u: ", where->source->path, where->line, where->column);
+    else fputs("qs: ", stderr);
+    fprintf(stderr, "error: %s\n", message);
 }
 
 _Noreturn void fatal(const char *fmt, ...) {
