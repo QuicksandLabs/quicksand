@@ -789,7 +789,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case PRINT:
         if (f->slots[op->a].table_type && f->slots[op->a].table_type == (Type)op->imm) {
             Type value = table_item(f->slots[op->a].table_type);
-            r_heap_note_table(e, f->slots[op->a].table_type);
+            r_heap_note_table_print(e, f->slots[op->a].table_type);
             e->writes = f->calls = f->decimal = e->prints = true;
             if (value != UNKNOWN && floating(unqualified(value & ~(Type)TAINT))) e->prints_real = f->shows_real = true;
             break;

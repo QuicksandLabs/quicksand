@@ -110,6 +110,7 @@ unsigned r_table_bytes(Type type);
 void r_heap_table(Risc *e, RFunction *f, Instruction *op);
 void r_heap_print_table(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_table(Risc *e, Type type);
+void r_heap_note_table_print(Risc *e, Type type);
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_list_print(Risc *e, RSlot list);

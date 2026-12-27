@@ -720,6 +720,15 @@ print(flags, s == s)
 f({1: 1, 2: 2, 3: 3})
 """, "22\n33\n")
 
+    def test_tables_without_printed_numbers(self):
+        self.output("""noinline f(int n) {
+    dict(int, int) d = {}
+    d[n] = 1
+    if n in d { print("yes") }
+}
+f(3)
+""", "yes\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }

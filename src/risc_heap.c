@@ -820,6 +820,10 @@ static unsigned table_value_kind(Type type) {
 }
 
 void r_heap_note_table(Risc *e, Type type) {
+    e->tables = e->tables || r_table_bytes(type) != 0;
+}
+
+void r_heap_note_table_print(Risc *e, Type type) {
     e->tables = true;
     e->table_prints[table_key_kind(type)][table_value_kind(type)] = true;
 }
