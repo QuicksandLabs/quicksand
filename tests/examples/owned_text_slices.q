@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: <rt_view_text_span>
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: main: alloc
+// CHECK x86-64: <rt_view_text_span>
 noinline show(str text) { print(text,text.len(),text.count("b")) }
 noinline join(str a, str b) { return a + b }
 run(str left, str right) {

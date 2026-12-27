@@ -2,6 +2,7 @@
 #include "listing.h"
 #include "native_ops.h"
 #include "unit.h"
+#include "text_loan.h"
 
 enum {
     HEAP_BASE = 0, HEAP_END = 8, HEAP_NEXT = 16, HEAP_FREE = 24,
@@ -63,9 +64,144 @@ static bool writes_owned_text(Instruction *op) {
     }
 }
 
+static bool text_view(Instruction *op) {
+    if (op->op == VIEW) return string(instruction_type(op->imm)) || r_heap_list_type(instruction_type(op->imm));
+    if (op->op != STRING_OP) return false;
+    unsigned method = op->imm & 255;
+    return (method >= STRIP && method <= RSTRIP) || method == VALIDATE;
+}
+
 static void check_operand(Risc *e, RFunction *f, Instruction *op, int slot) {
+    if (slot == op->a && text_view(op) && heap_text(f, slot)) return;
     if (heap_text(f, slot) && !reads_heap_text(op, slot))
         r_unsupported(e, op->token, "built or borrowed text in this operation");
+}
+
+typedef struct {
+    int first, last, write, end, events, drop;
+    bool blocked;
+} HeapLoan;
+
+static void loan_use(RFunction *f, HeapLoan *loans, int slot, int pc, int n) {
+    if (slot <= 0 || slot >= n || !f->slots[slot].loan_root) return;
+    HeapLoan *loan = loans + f->slots[slot].loan_root;
+    if (!loan->first) loan->first = pc;
+    loan->last = pc;
+}
+
+static bool straight(Instruction **code, int from, int to) {
+    for (int pc = from; pc <= to; ++pc) {
+        Instruction *op = code[pc];
+        if (op->op == LABEL || op->op == JUMP || op->op == FINISH || op->op == PROPAGATE || op->tail ||
+            (op->target && op->op != LABEL)) return false;
+    }
+    return true;
+}
+
+static bool loan_read(RFunction *f, int slot, int root, int n, const bool *defined) {
+    return slot > 0 && slot < n && f->slots[slot].loan_root == (uint32_t)root && !defined[slot];
+}
+
+static bool loan_iteration(RFunction *f, HeapLoan loan, int root, const int *rewind, int n) {
+    if (!text_loan_iteration_interval(loan.first, loan.last, loan.write, loan.end,
+                                      rewind[loan.write], rewind[loan.last])) return false;
+    bool *defined = allocate((size_t)n * sizeof(*defined));
+    int pc = 1, owners = 0;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL && !text_loan_iteration_edge(loan.write, loan.last, pc, (int)op->target->position))
+            return false;
+        if (pc < loan.write || pc > loan.last || omitted_check(op) || op->op == DROP || op->op == LABEL ||
+            op->op == JUMP || op->op == IF_TAG || op->op == IF_REASON) continue;
+        if (op->op == FINISH || op->op == PROPAGATE || op->tail) return false;
+        int extra = op->op == INVOKE ? op->callee->arguments : op->op == TEXT_JOIN ? (int)(op->imm & TEXT_PARTS) : 1;
+        for (int k = 0; k < extra; ++k)
+            if (loan_read(f, op->a + k, root, n, defined)) return false;
+        if (loan_read(f, op->b, root, n, defined) || loan_read(f, op->c, root, n, defined)) return false;
+        if (op->dst == root) ++owners;
+        if (op->dst > 0 && op->dst < n && f->slots[op->dst].loan_root == (uint32_t)root) defined[op->dst] = true;
+    }
+    return owners == 1;
+}
+
+static void prove_loans(Risc *e, RFunction *f) {
+    int n = native_body(f->instance)->slots;
+    bool any = false;
+    for (int j = 1; j < n; ++j) any |= f->slots[j].loan_root != 0;
+    if (!any) return;
+    HeapLoan *loans = allocate((size_t)n * sizeof(*loans));
+    int operations = 1;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++operations;
+        if (op->op == LABEL) op->target->position = (size_t)operations;
+        if (omitted_check(op) || op->op == DROP || op->op == LABEL || op->op == JUMP ||
+            op->op == IF_TAG || op->op == IF_REASON) continue;
+        loan_use(f, loans, op->dst, operations, n);
+        loan_use(f, loans, op->a, operations, n);
+        loan_use(f, loans, op->b, operations, n);
+        loan_use(f, loans, op->c, operations, n);
+        int extra = op->op == INVOKE ? op->callee->arguments : op->op == TEXT_JOIN ? (int)(op->imm & TEXT_PARTS) : 0;
+        for (int j = 1; j < extra; ++j) loan_use(f, loans, op->a + j, operations, n);
+    }
+    int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
+    Instruction **code = allocate(((size_t)operations + 1) * sizeof(*code));
+    int pc = 1;
+    for (Instruction *op = f->first; op; op = op->next) {
+        code[++pc] = op;
+        if (op->target && op->op != LABEL) {
+            if (!op->target->position || op->target->position > (size_t)operations)
+                r_unsupported(e, op->token, "this text view control-flow edge");
+            if (op->target->position < (size_t)pc) rewind[op->target->position] = pc;
+        }
+        if (!omitted_check(op) && op->op == COPY && op->a > 0 && op->a < n && f->slots[op->a].heap_owned &&
+            op->next && op->next->op == DROP && op->next->dst == op->a) {
+            HeapLoan *moved = loans + op->a;
+            if (moved->first && pc >= moved->first && pc <= moved->last) {
+                moved->blocked = true;
+                moved->events += 2;
+            }
+        }
+        if (omitted_check(op) || op->dst <= 0 || op->dst >= n || op->op == IF_TAG || op->op == IF_REASON) continue;
+        HeapLoan *loan = loans + op->dst;
+        if (!f->slots[op->dst].heap_owned || !loan->first) continue;
+        if (pc >= loan->first && pc <= loan->last) {
+            ++loan->events;
+            loan->drop = op->op == DROP ? pc : 0;
+        }
+        text_loan_owner_event(loan->first, loan->last, pc, op->op == DROP, &loan->write, &loan->end, &loan->blocked);
+    }
+    text_loan_rewinds(rewind, operations);
+    for (int j = 1; j < n; ++j) {
+        HeapLoan loan = loans[j];
+        if (!loan.first) continue;
+        bool deferred = false;
+        if (loan.blocked && loan.events == 1 && loan.drop && !loan.end && straight(code, loan.drop, loan.last)) {
+            loan.blocked = false;
+            loan.end = loan.last + 1;
+            deferred = true;
+        }
+        if (loan.blocked ||
+            (!text_loan_interval(loan.first, loan.last, loan.write, loan.end, rewind[loan.write], rewind[loan.last]) &&
+             !loan_iteration(f, loan, j, rewind, n)))
+            r_unsupported(e, f->instance->function->name, "a view of built text that may outlive or see a change to it");
+        if (deferred) {
+            if (!f->heap_skip) {
+                f->heap_skip = allocate(((size_t)operations + 2) * sizeof(*f->heap_skip));
+                f->heap_release = allocate(((size_t)operations + 2) * sizeof(*f->heap_release));
+            }
+            if (f->heap_release[loan.last]) r_unsupported(e, f->instance->function->name, "two deferred text releases");
+            f->heap_skip[loan.drop] = true;
+            f->heap_release[loan.last] = j;
+        }
+    }
+}
+
+void r_heap_deferred(Risc *e, RFunction *f, Instruction *op, int position) {
+    (void)op;
+    if (!f->heap_release || !f->heap_release[position]) return;
+    int slot = f->heap_release[position];
+    r_heap_release_slot(e, f, slot);
+    r_write(e, f, slot, 0, RR_ZERO);
 }
 
 void r_heap_parameters(RFunction *f) {
@@ -95,17 +231,41 @@ void r_heap_slots(Risc *e, RFunction *f) {
         changed = false;
         for (Instruction *op = f->first; op; op = op->next) {
             if (omitted_check(op) || (op->op != COPY && op->op != CLONE) || !heap_type(op->imm) || op->dst <= 0 ||
-                op->dst >= n || f->slots[op->dst].heap_owned || !heap_text(f, op->a)) continue;
+                op->dst >= n || f->slots[op->dst].heap_owned) continue;
+            if (op->op != CLONE && !f->slots[op->a].heap_owned) continue;
             f->slots[op->dst].heap_owned = changed = true;
             f->slots[op->dst].list_type = f->slots[op->a].list_type;
         }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (Instruction *op = f->first; op; op = op->next) {
+            if (omitted_check(op) || op->dst <= arguments || op->dst >= n || op->a <= 0 || op->a >= n ||
+                f->slots[op->dst].heap_borrowed || f->slots[op->dst].heap_owned) continue;
+            RSlot source = f->slots[op->a];
+            bool view = text_view(op) && (source.heap_borrowed || source.heap_owned);
+            if (!view && !(op->op == COPY && heap_type(op->imm) && source.heap_borrowed)) continue;
+            f->slots[op->dst].heap_borrowed = changed = true;
+            f->slots[op->dst].list_type = source.list_type;
+            f->slots[op->dst].loan_root = source.heap_owned ? (uint32_t)op->a : source.loan_root;
+        }
+    }
+    for (Instruction *op = f->first; op; op = op->next) {
+        if (omitted_check(op) || op->dst <= 0 || op->dst >= n || op->a <= 0 || op->a >= n) continue;
+        RSlot source = f->slots[op->a], *target = f->slots + op->dst;
+        if (!target->heap_borrowed || target->heap_owned || !(text_view(op) || op->op == COPY) ||
+            !(source.heap_owned || source.heap_borrowed)) continue;
+        uint32_t root = source.heap_owned ? (uint32_t)op->a : source.loan_root;
+        if (root != target->loan_root) r_unsupported(e, op->token, "a view of more than one built text");
     }
     bool any = false;
     for (int j = 1; j < n; ++j) {
         if (!f->slots[j].heap_owned) continue;
         any = true;
-        if (j <= arguments || f->slots[j].heap_borrowed)
+        if (j <= arguments)
             r_unsupported(e, f->instance->function->name, "reassigning a text parameter with built text");
+        if (f->slots[j].heap_borrowed)
+            r_unsupported(e, f->instance->function->name, "a variable holding both built and borrowed text");
     }
     for (Instruction *op = f->first; op; op = op->next) {
         if (omitted_check(op)) continue;
@@ -130,12 +290,14 @@ void r_heap_slots(Risc *e, RFunction *f) {
             break;
         }
         if ((op->op == COPY || op->op == CLONE) && heap_text(f, op->a)) any = true;
-        if (op->op == SET && f->slots[op->dst].heap_borrowed) r_unsupported(e, op->token, "changing a borrowed list");
+        if ((op->op == SET || op->op == APPEND) && op->dst > 0 && op->dst < n && f->slots[op->dst].heap_borrowed)
+            r_unsupported(e, op->token, "changing a borrowed list");
         check_operand(e, f, op, op->a);
         check_operand(e, f, op, op->b);
         check_operand(e, f, op, op->c);
     }
     if (any) f->calls = true;
+    prove_loans(e, f);
 }
 
 static void copy_bytes(Risc *e) {

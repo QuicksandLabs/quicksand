@@ -563,12 +563,45 @@ while k < 2000 {
 print(total(big), saved[0], big[0], 4998 in big, big.count(6), small, flags, churn, same(saved).len())
 """, "24994999 0 -1 true 1 [1, -2, -128] [true, false] 100000 5000\n")
 
+    def test_slices_of_joined_text_borrowed_text_and_lists(self):
+        self.output("""noinline join(str a, str b) { return a + b }
+noinline middle(str s) {
+    m = s[1:4]
+    return copy(m.strip())
+}
+noinline total(list(int) xs) {
+    t = 0
+    for x in xs { t = t + x }
+    return t
+}
+noinline count(int n) {
+    t = 0
+    i = 0
+    while i < n {
+        s = join("ab", "cd")
+        v = s[1:3]
+        t = t + v.len()
+        i = i + 1
+    }
+    return t
+}
+text = join("abc", "bcd")
+first = text[1:4]
+second = first[1:]
+print(first, second, middle(" xy "), count(1000))
+text += "!"
+list(int) xs = [1, 2, 3, 4, 5]
+xs.append(6)
+w = xs[2:5]
+print(text, total(xs[1:3]), w, total(w))
+""", "bcb cb xy 2000\nabcbcd! 5 [3, 4, 5] 12\n")
+
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
-            "noinline f(str a) {\n    s = a + \"x\"\n    return s[0:1].len()\n}\nprint(f(\"a\"))":
-                b"built or borrowed text in this operation",
             "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":
                 b"a heap limit with built text",
+            "noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))":
+                b"a view of built text that may outlive or see a change to it",
             "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":
                 b"this list",
         }

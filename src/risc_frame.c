@@ -396,10 +396,18 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             if (op->target) e->recover = f->calls = f->handlers = true;
             return;
         }
+        if (r_heap_list_type(type) && source.list_type == type && f->slots[op->dst].heap_borrowed) {
+            f->slots[op->dst].list_type = type;
+            pair = true;
+            note(f, op->b + 1);
+            break;
+        }
         if (!string(type)) r_unsupported(e, op->token, "this sequence view");
-        if (!source.static_text) r_unsupported(e, op->token, "this nonstatic text view");
+        if (!source.static_text && !source.heap_borrowed && !source.heap_owned)
+            r_unsupported(e, op->token, "this nonstatic text view");
         if (!wide_string(type) && unqualified(type) != UTF8) f->views = true;
-        pair = static_text = true;
+        pair = true;
+        static_text = source.static_text;
         note(f, op->b + 1);
         break;
     }
@@ -520,7 +528,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             break;
         }
         pair = string(op->imm);
-        if (pair && !f->slots[op->a].static_text && !f->slots[op->dst].heap_owned)
+        if (pair && !f->slots[op->a].static_text && !f->slots[op->dst].heap_owned && !f->slots[op->dst].heap_borrowed)
             r_unsupported(e, op->token, "copying nonstatic text in this native subset");
         static_text = pair && f->slots[op->a].static_text;
         break;
@@ -569,9 +577,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             r_unsupported(e, op->token, "this string method");
         if (method >= STRIP && method <= RSTRIP && op->b) f->calls = true;
         pair = method != STARTS && method != ENDS;
-        if (pair && !f->slots[op->a].static_text)
+        if (pair && !f->slots[op->a].static_text && !f->slots[op->a].heap_borrowed && !f->slots[op->a].heap_owned)
             r_unsupported(e, op->token, "this nonstatic text method");
-        static_text = pair;
+        static_text = pair && f->slots[op->a].static_text;
         break;
     }
     case REDUCE: {

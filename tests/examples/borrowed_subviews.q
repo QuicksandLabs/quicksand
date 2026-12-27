@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: <rt_view_borrowed
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: main: alloc
+// CHECK x86-64: <rt_view_borrowed
 noinline inspect(list(int) values) { print(values,values.sum()) }
 noinline relay(list(int) values, int start) {
     window = values[1:]
