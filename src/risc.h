@@ -20,6 +20,8 @@ typedef enum {
     RN_COUNT_BITS, RN_SUM_LOWER, RN_FIRST_BYTE
 } RNeon;
 
+enum { R_HEAP_WORDS = 29 };
+
 enum { R_LSR = CONTAINS + 1, R_SMULH, R_UMULH, R_SDIV, R_UDIV, R_SREM, R_UREM };
 
 typedef enum {
@@ -41,12 +43,13 @@ typedef struct Risc {
     Label writer, wide_writer, exit, decimal, real, failed, product, report_decimal, report_real;
     OutcomeRow outcomes;
     Label search[2];
+    Label heap_alloc, heap_release, heap_join, heap_extend, heap_dup;
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
-    size_t startup_end, helper_start, globals_at, depth_at, depth_end;
+    size_t startup_end, helper_start, globals_at, depth_at, depth_end, heap_at;
     bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
-    bool searches[2], prints_wide, reports, reports_real, text_outcomes;
+    bool searches[2], prints_wide, reports, reports_real, text_outcomes, heap;
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {

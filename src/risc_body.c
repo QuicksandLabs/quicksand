@@ -713,11 +713,19 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
             r_write(e, f, op->dst, 0, dst);
         }
         break;
-    case TEXT: case TEXT16: literal(e, f, op); break;
+    case TEXT: case TEXT16:
+        if (f->slots[op->dst].owned_text) r_heap_release_slot(e, f, op->dst);
+        literal(e, f, op);
+        break;
+    case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: r_heap_instruction(e, f, op); break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
     case REVERSE: fixed_array_reverse(e,f,op); break;
     case CLONE: case COPY:
         if (op->dst == op->a) return;
+        if (f->slots[op->dst].owned_text) {
+            r_heap_instruction(e, f, op);
+            break;
+        }
         if (f->slots[op->dst].array_count) {
             fixed_array_copy(e, f, op->dst, op->a);
             break;
@@ -784,7 +792,9 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         r_success(e);
         break;
     case PROPAGATE: r_jump(e, e->landing); break;
-    case DROP: break;
+    case DROP:
+        if (op->dst > 0 && f->slots[op->dst].owned_text) r_heap_instruction(e, f, op);
+        break;
     case ATOMIC_OP: global_atomic(e, f, op); break;
     case BORROW_VIEW:
         r_write(e, f, op->dst, 0, RR_ZERO);
