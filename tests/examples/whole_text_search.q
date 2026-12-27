@@ -1,7 +1,8 @@
-// TARGETS: x86-64
-// CHECK: rt_find_whole
-// CHECK: rt_count_whole
-// CHECK: rt_contains_whole
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: main: no alloc
+// CHECK x86-64: rt_find_whole
+// CHECK x86-64: rt_count_whole
+// CHECK x86-64: rt_contains_whole
 scan(int mode) heap(0) {
     text = "ababa"
     if mode < 0 { text = "xyz" }
