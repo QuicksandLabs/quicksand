@@ -94,7 +94,7 @@ static bool changed_list(Instruction *first, int slot) {
 static bool snapshot_copy(RFunction *f, Instruction *op, int n) {
     return op->op == COPY && op->dst > 0 && op->dst < n && op->a > 0 && op->a < n && !f->slots[op->dst].heap_owned &&
            f->slots[op->a].heap_borrowed && f->slots[op->a].list_type && !f->slots[op->a].row_words &&
-           heap_type(op->imm) && changed_list(f->first, op->dst);
+           heap_type(op->imm) && (f->slots[op->dst].snapshot || changed_list(f->first, op->dst));
 }
 
 static bool row_clone(Instruction *op) {
@@ -209,11 +209,24 @@ static bool loan_iteration(RFunction *f, HeapLoan loan, int root, const int *rew
     return owners == 1;
 }
 
-static void prove_loans(Risc *e, RFunction *f) {
+static bool snapshot_loan(RFunction *f, int root, int n) {
+    bool marked = false;
+    if (!f->slots[root].list_type) return false;
+    for (Instruction *op = f->first; op; op = op->next) {
+        if (omitted_check(op) || op->op != COPY || op->dst <= f->instance->arguments || op->dst >= n || op->a <= 0 ||
+            op->a >= n || f->slots[op->dst].snapshot || !f->slots[op->a].heap_borrowed ||
+            f->slots[op->a].loan_root != (uint32_t)root || !op->next || op->next->op != DROP || op->next->dst != op->a)
+            continue;
+        f->slots[op->dst].snapshot = marked = true;
+    }
+    return marked;
+}
+
+static bool prove_loans(Risc *e, RFunction *f) {
     int n = native_body(f->instance)->slots;
     bool any = false;
     for (int j = 1; j < n; ++j) any |= f->slots[j].loan_root != 0;
-    if (!any) return;
+    if (!any) return true;
     HeapLoan *loans = allocate((size_t)n * sizeof(*loans));
     int operations = 1;
     for (Instruction *op = f->first; op; op = op->next) {
@@ -271,8 +284,10 @@ static void prove_loans(Risc *e, RFunction *f) {
         }
         if (loan.blocked ||
             (!text_loan_interval(loan.first, loan.last, loan.write, loan.end, rewind[loan.write], rewind[loan.last]) &&
-             !loan_iteration(f, loan, j, rewind, n)))
+             !loan_iteration(f, loan, j, rewind, n))) {
+            if (snapshot_loan(f, j, n)) return false;
             r_unsupported(e, f->instance->function->name, "a view of built text that may outlive or see a change to it");
+        }
         if (deferred) {
             if (!f->heap_skip) {
                 f->heap_skip = allocate(((size_t)operations + 2) * sizeof(*f->heap_skip));
@@ -283,6 +298,7 @@ static void prove_loans(Risc *e, RFunction *f) {
             f->heap_release[loan.last] = j;
         }
     }
+    return true;
 }
 
 void r_heap_deferred(Risc *e, RFunction *f, Instruction *op, int position) {
@@ -302,8 +318,26 @@ void r_heap_parameters(RFunction *f) {
         }
 }
 
+static void heap_slots(Risc *e, RFunction *f);
+
 void r_heap_slots(Risc *e, RFunction *f) {
     if (!e->heap) return;
+    int n = native_body(f->instance)->slots, arguments = f->instance->arguments;
+    for (;;) {
+        heap_slots(e, f);
+        if (prove_loans(e, f)) return;
+        f->heap_skip = NULL;
+        f->heap_release = NULL;
+        for (int j = arguments + 1; j < n; ++j) {
+            RSlot *slot = f->slots + j;
+            slot->heap_owned = slot->heap_borrowed = slot->wide = false;
+            slot->loan_root = slot->row_words = 0;
+            slot->list_type = 0;
+        }
+    }
+}
+
+static void heap_slots(Risc *e, RFunction *f) {
     Instance *body = native_body(f->instance);
     int n = body->slots, arguments = f->instance->arguments;
     for (Instruction *op = f->first; op; op = op->next) {
@@ -375,6 +409,17 @@ void r_heap_slots(Risc *e, RFunction *f) {
         if (!omitted_check(op) && op->dst > 0 && op->dst < n && heap_text(f, op->dst) &&
             (op->op == COPY || op->op == CLONE || op->op == VIEW) && string(instruction_type(op->imm)))
             f->slots[op->dst].wide = wide_string(instruction_type(op->imm));
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (Instruction *op = f->first; op; op = op->next) {
+            if (omitted_check(op) || (op->op != COPY && op->op != CLONE) || op->dst <= 0 || op->dst >= n || op->a <= 0 ||
+                op->a >= n || !heap_text(f, op->dst) || f->slots[op->dst].list_type || !f->slots[op->a].list_type)
+                continue;
+            f->slots[op->dst].list_type = f->slots[op->a].list_type;
+            f->slots[op->dst].row_words = f->slots[op->a].row_words;
+            changed = true;
+        }
+    }
     for (Instruction *op = f->first; op; op = op->next) {
         if (omitted_check(op) || op->dst <= 0 || op->dst >= n || op->a <= 0 || op->a >= n) continue;
         RSlot source = f->slots[op->a], *target = f->slots + op->dst;
@@ -425,7 +470,6 @@ void r_heap_slots(Risc *e, RFunction *f) {
         check_operand(e, f, op, op->c);
     }
     if (any) f->calls = true;
-    prove_loans(e, f);
 }
 
 static void copy_bytes(Risc *e) {

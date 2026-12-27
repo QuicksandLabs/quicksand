@@ -672,6 +672,23 @@ part = copy(g[2:7])
 print(w, w.len(), str(w).len(), g.len(), str(g).len(), part, str(part), w + part, w == widen("東京x"))
 """, "東京x 3 7 903 1807 xé𐐨é xé𐐨é 東京xxé𐐨é true\n")
 
+    def test_slices_kept_after_their_owner_changes(self):
+        self.output("""noinline window(int n) {
+    values = [i * 2 for i in 1..n]
+    sample = values[1:4]
+    head = sample[:2]
+    values[1] = 99
+    values.append(7)
+    print(values, sample, head, head.sum())
+}
+noinline checked(list(int8) xs) { return xs.sum() }
+window(5)
+match checked([100, 100]) {
+    ok(v) => print(v)
+    panic(IntegerOverflow _) => print("overflow")
+}
+""", "[2, 99, 6, 8, 10, 7] [4, 6, 8] [4, 6] 10\noverflow\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }

@@ -1,6 +1,7 @@
-// TARGETS: x86-64
-// CHECK: rt_snapshot_unique_span
-// CHECK: rt_print_packed_i32
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: sample_window: alloc
+// CHECK x86-64: rt_snapshot_unique_span
+// CHECK x86-64: rt_print_packed_i32
 
 sample_window(int n) {
     values = [i * 2 for i in 1..n]

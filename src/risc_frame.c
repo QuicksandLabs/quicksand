@@ -475,9 +475,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         return;
     }
     case APPEND:
-        if (!f->slots[op->dst].list_type || f->slots[op->dst].list_type != instruction_type(op->imm) || op->b || op->c ||
-            op->target)
+        if (!f->slots[op->dst].list_type || f->slots[op->dst].list_type != instruction_type(op->imm) || op->b || op->c)
             r_unsupported(e, op->token, "this list append");
+        if (op->target) e->recover = f->calls = f->handlers = true;
         pair = true;
         break;
     case CONCAT: case TEXT_EXTEND: {

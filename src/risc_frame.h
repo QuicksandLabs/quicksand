@@ -15,7 +15,7 @@ typedef struct {
     // a frame or a mutable allocation. This is a compiler fact only.
     bool constant, written, pair, addressed, array_indirect, array_packet, static_text;
     bool text_literal, text_ready;
-    bool heap_owned, heap_borrowed, wide;
+    bool heap_owned, heap_borrowed, wide, snapshot;
     size_t text_at, text_count;
 } RSlot;
 

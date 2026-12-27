@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: checked_sum: no alloc
 
 checked_sum(list(int8) samples) {
