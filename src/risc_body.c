@@ -717,7 +717,10 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         if (f->slots[op->dst].heap_owned) r_heap_release_slot(e, f, op->dst);
         literal(e, f, op);
         break;
+    case ROW_GET: case ROW_SET: r_heap_row(e, f, op); break;
+    case ROW_CLONE: break;
     case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case TEXT_FORMAT: case FORMAT: case NEW_LIST: case APPEND:
+    case ROW_NEW: case ROW_APPEND:
         r_heap_instruction(e, f, op);
         break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
@@ -753,7 +756,8 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case PARSE_INT: parse_integer(e, f, op); break;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: cursor(e, f, op); break;
     case GET: case CHECK_INDEX:
-        if (r_scalar_sequence(f->slots[op->a])) fixed_array_index(e, f, op);
+        if (op->op == CHECK_INDEX && f->slots[op->a].row_words) r_heap_row(e, f, op);
+        else if (r_scalar_sequence(f->slots[op->a])) fixed_array_index(e, f, op);
         else index_text(e, f, op);
         break;
     case SET: case POINTER_VIEW: fixed_array_index(e, f, op); break;

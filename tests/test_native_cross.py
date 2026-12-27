@@ -608,6 +608,31 @@ a[0] = 10.0
 print(a, total(a), a[1], a.len(), a[1:])
 """, "[10.0, 2.25, -0.125] 12.125 2.25 3 [2.25, -0.125]\n")
 
+    def test_record_lists(self):
+        self.output("""struct P { int x; bool on }
+struct Q { P a; uint16 b }
+noinline total(list(P) ps) {
+    t = 0
+    for p in ps { if p.on { t = t + p.x } }
+    return t
+}
+noinline make(int n) {
+    list(P) out = []
+    for i in 0..n { out.append(P(i * 3, i % 2 == 0)) }
+    return out
+}
+ps = make(10)
+ps[3] = P(100, true)
+list(Q) qs = []
+for i in 0..40 { qs.append(Q(P(i, true), (uint16)(i * i))) }
+qs[2].b = 77
+s = 0
+for q in qs { s = s + q.a.x + q.b }
+c = copy(ps)
+c[0] = P(9, true)
+print(total(ps), ps.len(), s, qs[2].a.x, qs[39].b, total(c), P(6, true) in ps, ps[:2])
+""", "190 11 23033 2 1521 199 true [P(x=0, on=true), P(x=3, on=false)]\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }

@@ -75,7 +75,8 @@ bool r_function_view(Type type) {
 }
 
 bool r_pair_type(Type type) {
-    return string(type) || r_function_view(type) || r_heap_list_type(unit_storage(type));
+    return string(type) || r_function_view(type) || r_heap_list_type(unit_storage(type)) ||
+           r_heap_row_words(unit_storage(type));
 }
 
 static bool plain_receivers(Dispatch *d) {
@@ -131,11 +132,12 @@ static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
     bool pair = string(type) || r_function_view(type) || (by_value && payload_words == 2);
     // There is no external text entry into the RISC executable subset.
     // Each internal call and each string return below checks this fact.
-    bool list = !array && r_heap_list_type(type);
+    unsigned rows = array ? 0 : r_heap_row_words(type);
+    bool list = !array && (r_heap_list_type(type) || rows);
     pair |= list;
     f->slots[index + 1] = (RSlot){.written = true, .pair = pair, .static_text = string(type),
                                  .real = floating(type) ? unqualified(type) : 0,
-                                 .list_type = list ? type : 0, .heap_borrowed = list};
+                                 .list_type = list ? type : 0, .heap_borrowed = list, .row_words = rows};
     if (array) {
         RSlot *slot = f->slots + index + 1;
         slot->array_count = count;
@@ -162,7 +164,8 @@ static void signature(Risc *e, Instance *i) {
     if (i->receiver_result ||
         (result ? i->results != value_slots(i->result) :
                   i->results != 1 || (!basic(i->result) && i->result != VOID && i->result != NEVER &&
-                                      !(e->heap && r_heap_list_type(unit_storage(i->result))))))
+                                      !(e->heap && (r_heap_list_type(unit_storage(i->result)) ||
+                                                    r_heap_row_words(unit_storage(i->result)))))))
         r_unsupported(e, fn->name, "this function signature");
     if (i->pointers && i->pointers->links) r_unsupported(e, fn->name, "linked nodes");
     if (i->needs_cleanup || i->thread_entry || i->entry_dispatch)
@@ -196,7 +199,8 @@ static void signature(Risc *e, Instance *i) {
             for (unsigned k = 0; k < width; ++k)
                 signature_leaf(e, f, &packet, index++, unit_storage(r->flat[k]), 0, false, 0);
         } else {
-            if ((!basic(type) && !array && !(e->heap && r_heap_list_type(type))) || value_slots(i->args[j]) != 1)
+            if ((!basic(type) && !array && !(e->heap && (r_heap_list_type(type) || r_heap_row_words(type)))) ||
+                value_slots(i->args[j]) != 1)
                 r_unsupported(e, fn->params[j].name, "this argument type");
             signature_leaf(e, f, &packet, index++, type, count, array, payload_words);
         }
@@ -389,6 +393,49 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (!f->slots[op->dst].list_type || op->a || op->b || op->c) r_unsupported(e, op->token, "this list");
         pair = true;
         break;
+    case ROW_NEW:
+        if (!f->slots[op->dst].row_words || op->a || op->b || op->c) r_unsupported(e, op->token, "this record list");
+        pair = true;
+        break;
+    case ROW_CLONE:
+        if (!f->slots[op->dst].row_words || !f->slots[op->dst].heap_owned || op->a != op->dst)
+            r_unsupported(e, op->token, "this record list copy");
+        note(f, op->dst);
+        return;
+    case ROW_APPEND: case ROW_SET: case ROW_GET: {
+        int list = op->op == ROW_GET ? op->a : op->dst;
+        RSlot home = f->slots[list];
+        Record *row = op->contract;
+        int column = (int)(op->imm / ROW_COLUMN) - 1;
+        if (!home.row_words || !row || (Type)(row->type | LIST) != home.list_type || (op->imm & (ROW_COLUMN - 1)) ||
+            (op->op == ROW_APPEND && column >= 0) || column >= row->count || op->c)
+            r_unsupported(e, op->token, "this record list operation");
+        int offset = column < 0 ? 0 : row->fields[column].offset;
+        int count = column < 0 ? row->slots : value_slots(row->fields[column].type);
+        int values = op->op == ROW_GET ? op->dst : op->a;
+        if (offset < 0 || count <= 0 || offset + count > row->slots || values <= 0 ||
+            count > native_body(f->instance)->slots - values)
+            r_unsupported(e, op->token, "this record list operation");
+        f->calls |= op->op == ROW_APPEND;
+        if (op->op == ROW_GET) {
+            note(f, op->a);
+            note(f, op->b);
+            for (int k = 0; k < count; ++k) {
+                RSlot *slot = f->slots + op->dst + k;
+                if (slot->pair || slot->array_count || slot->span_type || slot->addressed)
+                    r_unsupported(e, op->token, "this record list operation");
+                slot->written = true;
+                slot->constant = slot->static_text = false;
+                slot->real = 0;
+                ++slot->uses;
+            }
+            return;
+        }
+        note(f, op->dst);
+        note(f, op->b);
+        for (int k = 0; k < count; ++k) note(f, op->a + k);
+        return;
+    }
     case APPEND:
         if (!f->slots[op->dst].list_type || f->slots[op->dst].list_type != instruction_type(op->imm) || op->b || op->c ||
             op->target)
@@ -417,7 +464,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             if (op->target) e->recover = f->calls = f->handlers = true;
             return;
         }
-        if (r_heap_list_type(type) && source.list_type == type && f->slots[op->dst].heap_borrowed) {
+        if (type == LIST && source.row_words && f->slots[op->dst].heap_borrowed) type = source.list_type;
+        if ((r_heap_list_type(type) || r_heap_row_words(type)) && source.list_type == type &&
+            f->slots[op->dst].heap_borrowed) {
             f->slots[op->dst].list_type = type;
             pair = true;
             note(f, op->b + 1);
@@ -612,8 +661,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             r_unsupported(e, op->token, "this fixed array reduction");
         break;
     }
+    case CHECK_INDEX:
+        if (f->slots[op->a].row_words) {
+            note(f, op->a);
+            note(f, op->b);
+            return;
+        }
+        break;
     case CONSTANT: case CONVERT: case MATH: case COMPARE: case INTRINSIC:
-    case LENGTH: case GET: case CHECK_INDEX: case ITER_BEGIN: case ITER_END:
+    case LENGTH: case GET: case ITER_BEGIN: case ITER_END:
     case ITER_LOAD: case ITER_NEXT: break;
     case PARSE_INT: break;
     case POWER_MOD:
@@ -625,7 +681,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         e->scales = f->calls = e->powers = true;
         break;
     case PRINT:
-        if (f->slots[op->a].list_type && f->slots[op->a].list_type == instruction_type(op->imm)) {
+        if (f->slots[op->a].list_type && !f->slots[op->a].row_words && f->slots[op->a].list_type == instruction_type(op->imm)) {
             r_heap_note_list_print(e, f->slots[op->a]);
             e->writes = f->calls = f->decimal = true;
             break;
