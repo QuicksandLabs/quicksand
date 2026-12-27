@@ -44,13 +44,14 @@ typedef struct Risc {
     OutcomeRow outcomes;
     Label search[2];
     Label heap_alloc, heap_release, heap_join, heap_extend, heap_dup, heap_reserve, heap_decimal, heap_widen, heap_narrow, list_print[4][4], list_sort[2][4];
-    Label table_find, table_rebuild, table_put, table_remove, table_copy, table_equal, table_print[3][6];
+    Label table_find[6], table_rebuild[6], table_put[6], table_remove[6], table_copy[6], table_equal[6];
+    Label table_release[6], table_print[4][7];
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
     size_t startup_end, helper_start, globals_at, depth_at, depth_end, heap_at;
     bool arm, aligned, writes, prints, prints_real, formats_real, guard, recover, powers, scales;
-    bool searches[2], prints_wide, reports, reports_real, text_outcomes, heap, widens, narrows, tables, list_prints[4][4], list_sorts[2][4], table_prints[3][6];
+    bool searches[2], prints_wide, reports, reports_real, text_outcomes, heap, widens, narrows, tables[6], list_prints[4][4], list_sorts[2][4], table_prints[4][7];
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {
