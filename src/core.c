@@ -99,12 +99,6 @@ void release_all(void) {
     reserved = 0;
 }
 
-void reset_compiler(void) {
-    release_all();
-    reset_records();
-    reset_pauses();
-}
-
 char *slice(const char *s, size_t n) {
     char *p = allocate(n + 1);
     if (n) memcpy(p, s, n);

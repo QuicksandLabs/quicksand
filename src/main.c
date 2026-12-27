@@ -578,6 +578,12 @@ static int compile(Program *program, int argc, char **argv) {
     return 0;
 }
 
+void reset_compiler(void) {
+    release_all();
+    reset_records();
+    reset_pauses();
+}
+
 int compile_command(int argc, char **argv) {
     Program *program = allocate(sizeof(Program));
     program->start_ns = nanos();
