@@ -1267,6 +1267,11 @@ static inline Instance *target_at(Instruction *op, size_t j) {
 void *allocate(size_t size);
 void *resize_array(void *data, size_t used, size_t size, size_t next);
 void release_all(void);
+void reset_compiler(void);
+void reset_records(void);
+void reset_pauses(void);
+int compile_command(int argc, char **argv);
+void report_error(Token *where, const char *message);
 size_t memory_reserved(void);
 char *slice(const char *s, size_t n);
 char *format(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

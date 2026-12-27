@@ -920,16 +920,23 @@ static bool saved_type(Type type);
 static unsigned frame_mark(Check *s);
 static void frame_release(Check *s, unsigned mark);
 
+static const void *inlined_step;
+static unsigned inlined;
+static unsigned paused_values, resumes;
+
+void reset_pauses(void) {
+    inlined_step = NULL;
+    inlined = paused_values = resumes = 0;
+}
+
 static bool paused_recursion(Check *s, Token *site, Function *f) {
-    static const void *step;
-    static unsigned inlined;
     unsigned depth = f == s->instance->function->resumable;
     for (Check *at = s; at; at = at->paused_caller) depth += at->paused_function == f;
     if (!depth) return true;
     if (!f->recursion || !s->resumable || !s->instance->function->resumable->started)
         unsupported(site, "a function that pauses and calls itself without a recursion(n) limit");
-    if (step != s->resumable) {
-        step = s->resumable;
+    if (inlined_step != s->resumable) {
+        inlined_step = s->resumable;
         inlined = 0;
     }
     if (depth < f->depth_limit) {
@@ -2661,8 +2668,6 @@ Ref continuation_start(Check *s, Node *n) {
     return result;
 }
 
-static unsigned paused_values;
-
 static Ref paused_value(Check *s, Token *site, Ref v) {
     Ref kept = reference(slots(s, site, value_slots(v.type)), v.type);
     copy_cells(s, site, kept.slot, v);
@@ -2726,8 +2731,6 @@ Ref continuation_pause(Check *s, Node *n, Function *arm, Type expected) {
     } else given = stored_word(s, site, word, I32);
     return paused_value(s, site, given);
 }
-
-static unsigned resumes;
 
 Ref hold_across_pause(Check *s, Node *n, Ref v) {
     Program *p = s->program;

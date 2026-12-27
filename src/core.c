@@ -138,6 +138,12 @@ static void __attribute__((format(printf, 2, 0))) failure(Token *t, const char *
     vsnprintf(handler->message + offset, sizeof(handler->message) - offset, fmt, ap);
 }
 
+void report_error(Token *where, const char *message) {
+    if (where) fprintf(stderr, "%s:%u:%u: ", where->source->path, where->line, where->column);
+    else fputs("qs: ", stderr);
+    fprintf(stderr, "error: %s\n", message);
+}
+
 _Noreturn void fatal(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

@@ -185,6 +185,60 @@ def exec_compiler(folder):
     return result.returncode, result.stderr
 
 
+def unsafe(status, diagnostics):
+    return status not in (0, 1) or b"Sanitizer" in diagnostics or b"runtime error:" in diagnostics
+
+
+class InProcessCompiler(ForkCompiler):
+    # One persistent compiler per worker thread. A case that crashes it, times
+    # out or looks unsafe is rerun in a fresh process, which decides the
+    # outcome; every audit-th case is also rerun to catch state kept between
+    # cases. A disagreement with the fresh process is a failure of its own.
+    def __init__(self, driver, audit=64):
+        super().__init__(driver)
+        self.audit = audit
+        self.count = itertools.count()
+
+    def discard(self):
+        client = getattr(self.local, "client", None)
+        if client is None:
+            return
+        self.local.client = None
+        with self.lock:
+            self.clients.remove(client)
+        try:
+            os.killpg(client.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        client.wait()
+        client.stdin.close()
+        client.stdout.close()
+
+    def fresh(self, folder):
+        (Path(folder) / "main").unlink(missing_ok=True)
+        return exec_compiler(folder)
+
+    def __call__(self, folder):
+        try:
+            status, diagnostics = super().__call__(folder)
+        except (RuntimeError, TimeoutError, BrokenPipeError) as lost:
+            status, diagnostics = None, str(lost).encode()
+        if status is None or unsafe(status, diagnostics):
+            self.discard()
+            again, expected = self.fresh(folder)
+            if not unsafe(again, expected):
+                raise AssertionError(("in-process compiler failed where a fresh process did not", folder.name,
+                                      status, again, diagnostics[:800]))
+            return again, expected
+        if self.audit and next(self.count) % self.audit == 0:
+            published = (Path(folder) / "main").exists()
+            again, expected = self.fresh(folder)
+            if (again, expected, (Path(folder) / "main").exists()) != (status, diagnostics, published):
+                raise AssertionError(("compiler state kept between in-process cases", folder.name,
+                                      status, again, diagnostics[:800], expected[:800]))
+        return status, diagnostics
+
+
 def check(case, compiler=exec_compiler):
     index, code = case
     with tempfile.TemporaryDirectory() as scratch:
@@ -192,7 +246,7 @@ def check(case, compiler=exec_compiler):
         folder.mkdir()
         (folder / "main.q").write_bytes(code)
         status, diagnostics = compiler(folder)
-        if status not in (0, 1) or b"Sanitizer" in diagnostics or b"runtime error:" in diagnostics:
+        if unsafe(status, diagnostics):
             raise AssertionError((index, code[:300], status, diagnostics[:1500]))
         if (Path(folder) / "main").exists() != (status == 0):
             raise AssertionError((index, "wrong output publication"))
@@ -350,6 +404,8 @@ if __name__ == "__main__":
     parser.add_argument("--mutations-only", action="store_true", help="run a deterministic mutation window without repeating depth fixtures")
     parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
+    parser.add_argument("--inproc-driver", type=Path, help="test driver that compiles every case in one long-lived process; failures are confirmed in a fresh process")
+    parser.add_argument("--audit", type=int, default=64, help="with --inproc-driver, also rerun every audit-th case in a fresh process and require the same result (0 turns this off)")
     parser.add_argument("--results", type=Path, help="write per-case exit statuses in deterministic order")
     parser.add_argument("--cache-dir", type=Path, help="optionally reuse exact same-artifact self-contained fuzz evidence; external-looking and depth cases rerun")
     args = parser.parse_args()
@@ -366,7 +422,14 @@ if __name__ == "__main__":
                                                fuzz_cache_identity(args.fork_driver))
         print(f"fuzz evidence {key}: {reused} exact cached, {len(results)-reused} fresh cases")
         return results
-    if args.fork_driver:
+    if args.fork_driver and args.inproc_driver:
+        parser.error("choose one of --fork-driver and --inproc-driver")
+    if args.inproc_driver and args.cache_dir is not None:
+        parser.error("in-process results are not fresh-process evidence; do not cache them")
+    if args.inproc_driver:
+        with InProcessCompiler(args.inproc_driver, args.audit) as compiler:
+            results = execute(compiler)
+    elif args.fork_driver:
         with ForkCompiler(args.fork_driver) as compiler:
             results = execute(compiler)
     else:
