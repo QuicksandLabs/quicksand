@@ -123,7 +123,21 @@ void r_heap_slots(Risc *e, RFunction *f) {
 }
 
 static void copy_bytes(Risc *e) {
-    Label *loop = r_label(), *done = r_label();
+    Label *words = r_label(), *loop = r_label(), *done = r_label();
+    r_bind(e, words);
+    r_load(e, RR_T3, 8);
+    r_branch(e, RC_BELOW, RR_T2, RR_T3, loop);
+    if (!e->arm) {
+        r_binary(e, BIT_OR, RR_T5, RR_T0, RR_T1);
+        r_shift(e, LEFT, RR_T5, RR_T5, 61);
+        r_branch(e, RC_NE, RR_T5, RR_ZERO, loop);
+    }
+    r_memory(e, true, 8, RR_T3, RR_T1, 0);
+    r_memory(e, false, 8, RR_T3, RR_T0, 0);
+    r_step(e, RR_T0, RR_T0, 8);
+    r_step(e, RR_T1, RR_T1, 8);
+    r_step(e, RR_T2, RR_T2, -8);
+    r_jump(e, words);
     r_bind(e, loop);
     r_branch(e, RC_EQ, RR_T2, RR_ZERO, done);
     r_memory(e, true, 1, RR_T3, RR_T1, 0);
