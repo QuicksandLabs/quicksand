@@ -21,6 +21,15 @@ class FuzzWindows(unittest.TestCase):
         self.assertNotEqual([splice(i) for i in range(5)], [mutate(i) for i in range(5)])
         self.assertEqual(top_level_items(b"a = 1\nf() {\n  x\n}\nprint(a)"), [b"a = 1", b"f() {\n  x\n}", b"print(a)"])
 
+    def test_test_programs_are_found_and_widen_only_the_splice_corpus(self):
+        found = fuzz.test_programs()
+        self.assertGreater(len(found), 1000)
+        self.assertTrue(all(b"print(" in program for program in found))
+        before = [mutate(i) for i in range(5)]
+        fuzz.SPLICE_SEEDS = fuzz.SEEDS + found
+        self.addCleanup(setattr, fuzz, "SPLICE_SEEDS", fuzz.SEEDS)
+        self.assertEqual([mutate(i) for i in range(5)], before)
+
     def test_windows_keep_the_same_depth_fixtures(self):
         baseline = list(cases(0))
         resumed = list(cases(0, 1000))

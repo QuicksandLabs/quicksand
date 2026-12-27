@@ -139,12 +139,28 @@ def top_level_items(code):
     return items
 
 
+def test_programs():
+    # Program texts written into the Python tests: multi-line string
+    # constants that print something. They widen the splice corpus.
+    import ast
+    found = []
+    for path in sorted((ROOT / "tests").glob("test_*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str) and "\n" in node.value
+                    and len(node.value) > 60 and "print(" in node.value):
+                found.append(node.value.encode())
+    return found
+
+
+SPLICE_SEEDS = SEEDS
+
+
 def splice(index):
     # Recombine whole declarations and statements of two seeds, which reaches
     # the checker and code generator far more often than byte mutations do.
     rng = random.Random(f"splice {index}")
-    items = top_level_items(rng.choice(SEEDS))
-    donor = top_level_items(rng.choice(SEEDS))
+    items = top_level_items(rng.choice(SPLICE_SEEDS))
+    donor = top_level_items(rng.choice(SPLICE_SEEDS))
     for _ in range(rng.randint(1, 4)):
         action = rng.randrange(5)
         if action == 0 and len(items) > 1:
@@ -506,6 +522,7 @@ if __name__ == "__main__":
     parser.add_argument("--mutations-only", action="store_true", help="run a deterministic mutation window without repeating depth fixtures")
     parser.add_argument("--run", action="store_true", help="also run each program that compiles, and fail if it dies by a signal")
     parser.add_argument("--cross", default="", help="with --run, also build each program for these comma-separated targets with the ordinary compiler (QS_CROSS, default ./qs), run it under qemu and require the same output and status")
+    parser.add_argument("--test-seeds", action="store_true", help="with --splice, also draw from the program texts in tests/test_*.py")
     parser.add_argument("--splice", action="store_true", help="recombine whole declarations and statements of two seeds instead of mutating bytes")
     parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
@@ -520,6 +537,8 @@ if __name__ == "__main__":
         print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
         raise SystemExit(0)
     RUN_PROGRAMS = args.run
+    if args.test_seeds:
+        SPLICE_SEEDS = SEEDS + test_programs()
     CROSS_TARGETS = tuple(target for target in args.cross.split(",") if target)
     CROSS_COMPILER = str(Path(os.environ.get("QS_CROSS", ROOT / "qs")).resolve())
     if CROSS_TARGETS and not args.run:

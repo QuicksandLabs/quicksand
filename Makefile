@@ -276,7 +276,7 @@ FUZZ_START ?= 0
 FUZZ_AUDIT ?= 64
 
 fuzz-inproc: build/qs-sanitize build/qs-fuzz-inproc
-	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --start $(FUZZ_START) --jobs $(FUZZ_JOBS) --inproc-driver build/qs-fuzz-inproc --audit $(FUZZ_AUDIT) $(if $(FUZZ_SPLICE),--splice) $(if $(FUZZ_RUN),--run) $(if $(FUZZ_CROSS),--cross $(FUZZ_CROSS)) $(if $(FUZZ_RESULTS),--results "$(FUZZ_RESULTS)")
+	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --start $(FUZZ_START) --jobs $(FUZZ_JOBS) --inproc-driver build/qs-fuzz-inproc --audit $(FUZZ_AUDIT) $(if $(FUZZ_SPLICE),--splice) $(if $(FUZZ_TEST_SEEDS),--test-seeds) $(if $(FUZZ_RUN),--run) $(if $(FUZZ_CROSS),--cross $(FUZZ_CROSS)) $(if $(FUZZ_RESULTS),--results "$(FUZZ_RESULTS)")
 
 examples: qs
 	python3 -B tests/example_runner.py $(EXAMPLE_ARGS)
