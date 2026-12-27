@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: <rt_move_unique_packed>
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: main: alloc
+// CHECK x86-64: <rt_move_unique_packed>
 noinline make(int n) { return [n,n+1,n+2] }
 noinline relay(int n) { return make(n) }
 run(int n) {

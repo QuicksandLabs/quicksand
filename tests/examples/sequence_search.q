@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: find_value: no alloc
 
 find_value(list(int8) values, int8 needle) {

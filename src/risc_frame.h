@@ -9,13 +9,13 @@ typedef struct {
     uint64_t bits;
     unsigned offset, uses;
     uint32_t array_count, array_root, span_root, word_alias;
-    Type array_type, span_type;
+    Type array_type, span_type, list_type;
     uint8_t reg, fp, real, definitions, packet_reads;
     // A static text span points to immutable executable storage, never
     // a frame or a mutable allocation. This is a compiler fact only.
     bool constant, written, pair, addressed, array_indirect, array_packet, static_text;
     bool text_literal, text_ready;
-    bool owned_text, borrowed_text;
+    bool heap_owned, heap_borrowed;
     size_t text_at, text_count;
 } RSlot;
 
@@ -61,6 +61,18 @@ static inline bool r_fixed_array_type(Type type) {
            element_bytes(item) <= 8;
 }
 
+static inline bool r_heap_list_type(Type type) {
+    return r_fixed_array_type(type) && !floating(element(type));
+}
+
+static inline Type r_sequence_type(RSlot slot) {
+    return slot.array_count ? slot.array_type : slot.span_type ? slot.span_type : slot.list_type;
+}
+
+static inline bool r_scalar_sequence(RSlot slot) {
+    return slot.array_count || slot.span_type || slot.list_type;
+}
+
 static inline RRegister r_reg(RSlot slot, unsigned part) {
     return (RRegister)(slot.reg - 1 + part);
 }
@@ -85,6 +97,9 @@ void r_heap_instruction(Risc *e, RFunction *f, Instruction *op);
 bool r_heap_scan(Program *p);
 void r_heap_slots(Risc *e, RFunction *f);
 void r_heap_parameters(RFunction *f);
+void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);
+void r_heap_print_list(Risc *e, RFunction *f, Instruction *op);
+void r_heap_note_list_print(Risc *e, RSlot list);
 Instance *r_view_target(Program *p, Record *receiver, Record *contract);
 bool r_function_view(Type type);
 bool r_pair_type(Type type);

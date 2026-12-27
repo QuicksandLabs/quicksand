@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: best_cell: no alloc
 
 best_cell(list(int) rows, list(int) cols) {
