@@ -126,6 +126,58 @@ def mutate(index):
     return code
 
 
+def top_level_items(code):
+    items, lines, depth = [], [], 0
+    for line in code.split(b"\n"):
+        lines.append(line)
+        depth += line.count(b"{") - line.count(b"}")
+        if depth <= 0:
+            items.append(b"\n".join(lines))
+            lines, depth = [], 0
+    if lines:
+        items.append(b"\n".join(lines))
+    return items
+
+
+def splice(index):
+    # Recombine whole declarations and statements of two seeds, which reaches
+    # the checker and code generator far more often than byte mutations do.
+    rng = random.Random(f"splice {index}")
+    items = top_level_items(rng.choice(SEEDS))
+    donor = top_level_items(rng.choice(SEEDS))
+    for _ in range(rng.randint(1, 4)):
+        action = rng.randrange(5)
+        if action == 0 and len(items) > 1:
+            del items[rng.randrange(len(items))]
+        elif action == 1:
+            items.insert(rng.randrange(len(items) + 1), rng.choice(donor))
+        elif action == 2 and items:
+            items.insert(rng.randrange(len(items) + 1), rng.choice(items))
+        elif action == 3 and items:
+            at = rng.randrange(len(items))
+            lines = items[at].split(b"\n")
+            if len(lines) > 2:
+                inner = lines[1:-1]
+                j = rng.randrange(len(inner))
+                choice = rng.randrange(3)
+                if choice == 0:
+                    del inner[j]
+                elif choice == 1:
+                    inner.insert(j, rng.choice(inner))
+                else:
+                    k = rng.randrange(len(inner))
+                    inner[j], inner[k] = inner[k], inner[j]
+                items[at] = b"\n".join(lines[:1] + inner + lines[-1:])
+        elif items:
+            at = rng.randrange(len(items))
+            lines = rng.choice(donor).split(b"\n")
+            if len(lines) > 2 and items[at].count(b"\n") > 1:
+                mine = items[at].split(b"\n")
+                mine.insert(rng.randrange(1, len(mine)), rng.choice(lines[1:-1]))
+                items[at] = b"\n".join(mine)
+    return b"\n".join(items)
+
+
 class ForkCompiler:
     def __init__(self, driver):
         self.driver = Path(driver).resolve()
@@ -253,9 +305,9 @@ def check(case, compiler=exec_compiler):
         return status
 
 
-def cases(count, start=0, include_depth=True):
+def cases(count, start=0, include_depth=True, spliced=False):
     for i in range(start, start + count):
-        yield i, mutate(i)
+        yield i, splice(i) if spliced else mutate(i)
     if not include_depth:
         return
     for prefix, suffix in [
@@ -402,6 +454,7 @@ if __name__ == "__main__":
     parser.add_argument("--start", type=int, default=0, help="first deterministic mutation index")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--mutations-only", action="store_true", help="run a deterministic mutation window without repeating depth fixtures")
+    parser.add_argument("--splice", action="store_true", help="recombine whole declarations and statements of two seeds instead of mutating bytes")
     parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
     parser.add_argument("--inproc-driver", type=Path, help="test driver that compiles every case in one long-lived process; failures are confirmed in a fresh process")
@@ -414,7 +467,7 @@ if __name__ == "__main__":
     if args.plan:
         print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
         raise SystemExit(0)
-    inputs = cases(args.cases, args.start, not args.mutations_only)
+    inputs = cases(args.cases, args.start, not args.mutations_only, args.splice)
     def execute(compiler):
         if args.cache_dir is None:
             return run_cases(inputs, args.jobs, compiler)

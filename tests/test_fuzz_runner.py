@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 
 import fuzz
-from fuzz import ForkCompiler, InProcessCompiler, cached_run_cases, cases, check, mutate, run_cases
+from fuzz import ForkCompiler, InProcessCompiler, cached_run_cases, cases, check, mutate, run_cases, splice, top_level_items
 
 
 class FuzzWindows(unittest.TestCase):
@@ -15,6 +15,11 @@ class FuzzWindows(unittest.TestCase):
         self.assertEqual(resumed[:13], [(i, mutate(i)) for i in range(7, 20)])
         self.assertEqual(list(cases(7, include_depth=False)) + list(cases(13,7,False)), whole[:20])
         self.assertEqual(list(cases(0, include_depth=False)), [])
+
+    def test_splice_windows_are_reproducible_and_keep_whole_items(self):
+        self.assertEqual(list(cases(5, 40, False, True)), [(i, splice(i)) for i in range(40, 45)])
+        self.assertNotEqual([splice(i) for i in range(5)], [mutate(i) for i in range(5)])
+        self.assertEqual(top_level_items(b"a = 1\nf() {\n  x\n}\nprint(a)"), [b"a = 1", b"f() {\n  x\n}", b"print(a)"])
 
     def test_windows_keep_the_same_depth_fixtures(self):
         baseline = list(cases(0))
