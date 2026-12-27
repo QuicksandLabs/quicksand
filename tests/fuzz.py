@@ -339,8 +339,12 @@ def run_program(folder):
 
 CROSS_TARGETS = ()
 CROSS_COMPILER = None
+# Words that suggest output which may rightly differ between runs or between
+# targets: clocks, threads, addresses, and stack and heap limits, which are
+# measured against each target's own frames and allocator.
 NONDETERMINISTIC = (b"rand", b"time", b"thread", b"parallel", b"clock", b"now", b"sleep", b"spawn", b"atomic",
-                    b"env", b"args", b"pid", b"address", b"cpu", b"dispatch", b"target")
+                    b"env", b"args", b"pid", b"address", b"cpu", b"dispatch", b"target", b"stack(", b"heap(",
+                    b"sizeof", b"memory")
 
 
 def cross_outcome(folder, target):
