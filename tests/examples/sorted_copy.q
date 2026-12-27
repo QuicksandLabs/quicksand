@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: copy_sorted: alloc
 
 copy_sorted(list(int8) values) { return values.sorted() }

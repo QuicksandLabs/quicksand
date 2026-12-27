@@ -33,7 +33,7 @@ typedef struct RFunction {
     RArgument *args;
     size_t header_base, header_result;
     uint8_t *header_origins;
-    unsigned incoming, outgoing, saved, frame, result_words, limit_slot, depth_at;
+    unsigned incoming, outgoing, saved, frame, result_words, limit_slot, budget_slot, depth_at;
     unsigned outcome_bytes, outcome_at, outcome_return_bytes, outcome_return_at;
     bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
     bool outcome_catches, outcome_forward;
@@ -132,6 +132,7 @@ void r_heap_note_table_print(Risc *e, Type type);
 void r_heap_note_collect(Risc *e, Type list);
 void r_heap_join_items(Risc *e, RFunction *f, Instruction *op);
 void r_heap_split(Risc *e, RFunction *f, Instruction *op);
+void r_heap_repeat(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_text_method(Risc *e, Instruction *op);
 void r_unicode_case(Risc *e, bool wide);
 void r_heap_text_method(Risc *e, RFunction *f, Instruction *op);

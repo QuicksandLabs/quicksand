@@ -770,6 +770,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         else if (op->op == COUNT && !op->b) count_byte(e, f, op);
         else r_search(e, f, op);
         break;
+    case TEXT_REPEAT: r_heap_repeat(e, f, op); break;
     case STRING_OP:
         if ((op->imm & 255) == JOIN) r_heap_join_items(e, f, op);
         else if ((op->imm & 255) == SPLIT) r_heap_split(e, f, op);

@@ -314,7 +314,7 @@ static bool same_list(Type a, Type b) {
 }
 
 static bool items_slot(RFunction *f, int slot) {
-    return slot > 0 && r_text_list_type(f->slots[slot].list_type) && !f->slots[slot].row_words &&
+    return slot > 0 && slot < native_body(f->instance)->slots && r_text_list_type(f->slots[slot].list_type) && !f->slots[slot].row_words &&
            !f->slots[slot].table_type;
 }
 
@@ -338,6 +338,8 @@ static bool items_operation(Instruction *op) {
     default: return false;
     }
 }
+
+static bool heap_budget(Risc *e, Function *fn);
 
 static void observe(Risc *e, RFunction *f, Instruction *op) {
     if (omitted_check(op) || op->op == DROP) return;
@@ -471,6 +473,19 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         f->slots[op->a].written = true;
         f->calls |= items_slot(f, op->a);
         pair = op->dst && items_slot(f, op->a);
+        break;
+    }
+    case TEXT_REPEAT: {
+        RSlot source = f->slots[op->a], count = f->slots[op->b];
+        bool wide = (op->imm & WIDE_TEXT) != 0;
+        if (!source.pair || source.array_count || source.span_type || source.list_type || source.table_type ||
+            !(source.static_text || source.heap_owned || source.heap_borrowed) || !f->slots[op->dst].heap_owned ||
+            ((source.heap_owned || source.heap_borrowed) && source.wide != wide) || count.pair || count.fp || op->c ||
+            ((op->imm & GROW_TEXT) && op->dst != op->a) || !integer((Type)(op->imm & 255)))
+            r_unsupported(e, op->token, "this text repetition");
+        e->repeats = f->calls = true;
+        note(f, op->b);
+        pair = true;
         break;
     }
     case TRANSCODE: {
@@ -1239,6 +1254,11 @@ static void assign(Risc *e, RFunction *f) {
         if (words > (unsigned)(INT32_MAX / 8 - 4)) r_unsupported(e, fn->name, "this native frame size");
         f->limit_slot = 8 * words++;
     }
+    if (heap_budget(e, fn)) {
+        if (words > (unsigned)(INT32_MAX / 8 - 4)) r_unsupported(e, fn->name, "this native frame size");
+        f->budget_slot = 8 * words;
+        words += 2;
+    }
     if (fn->recursion) {
         if (e->depth_at + 8 > e->depth_end) fatal("unplanned recursion limit");
         f->depth_at = (unsigned)e->depth_at;
@@ -1450,8 +1470,7 @@ void r_prepare(Risc *e) {
         if (i->retained) signature(e, i);
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->retained || !e->heap) continue;
-        if (i->function->heap || i->function->heap_limit || i->function->heap_static)
-            r_unsupported(e, i->function->name, "a heap limit with built text");
+        (void)0;
         r_heap_parameters(r_callee(e, i));
     }
     RiscTailGroups groups = risc_tail_groups(e);
@@ -1530,8 +1549,27 @@ static void limit_checks(Risc *e, RFunction *f) {
     }
 }
 
+static bool heap_budget(Risc *e, Function *fn) {
+    return e->heap && fn->heap && !fn->heap_static;
+}
+
 static void enter_limits(Risc *e, RFunction *f) {
     Function *fn = f->instance->function;
+    if (heap_budget(e, fn)) {
+        Label *keep = r_label();
+        r_global(e, RR_T0, e->heap_at);
+        r_memory(e, true, 8, RR_T1, RR_T0, R_HEAP_ROOM);
+        r_memory(e, false, 8, RR_T1, RR_SP, f->budget_slot);
+        r_load(e, RR_T3, UINT64_MAX);
+        r_binary(e, BIT_XOR, RR_T2, RR_T1, RR_T3);
+        r_load(e, RR_T1, fn->heap_limit);
+        r_branch(e, RC_BELOW, RR_T2, RR_T1, keep);
+        r_move(e, RR_T2, RR_T1);
+        r_bind(e, keep);
+        r_binary(e, BIT_XOR, RR_T2, RR_T2, RR_T3);
+        r_memory(e, false, 8, RR_T2, RR_T0, R_HEAP_ROOM);
+        r_memory(e, false, 8, RR_T2, RR_SP, f->budget_slot + 8);
+    }
     if (local_stack_limit(fn)) {
         Label *keep = r_label();
         r_memory(e, false, 8, RR_LIMIT, RR_SP, f->limit_slot);
@@ -1550,6 +1588,15 @@ static void enter_limits(Risc *e, RFunction *f) {
 
 static void leave_limits(Risc *e, RFunction *f) {
     Function *fn = f->instance->function;
+    if (heap_budget(e, fn)) {
+        r_global(e, RR_T0, e->heap_at);
+        r_memory(e, true, 8, RR_T1, RR_T0, R_HEAP_ROOM);
+        r_memory(e, true, 8, RR_T2, RR_SP, f->budget_slot);
+        r_memory(e, true, 8, RR_T3, RR_SP, f->budget_slot + 8);
+        r_binary(e, ADD, RR_T1, RR_T1, RR_T2);
+        r_binary(e, SUB, RR_T1, RR_T1, RR_T3);
+        r_memory(e, false, 8, RR_T1, RR_T0, R_HEAP_ROOM);
+    }
     if (local_stack_limit(fn)) r_memory(e, true, 8, RR_LIMIT, RR_SP, f->limit_slot);
     if (fn->recursion) {
         r_global(e, RR_T1, f->depth_at);

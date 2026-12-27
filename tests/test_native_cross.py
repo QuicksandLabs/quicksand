@@ -823,6 +823,41 @@ let w = utf16(t)
 print(wup(w), wdown(w), wdown(w[1:]))
 """, "SSTRASSE ΣΑΣ ὈΔΥΣΣΕΎΣ Ϊ́ FFI 𐐀𐐀 X'Σ. Σ ßtraße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ sstrasse σας ὀδυσσεύς ΐ ffi 𐐨𐐨 x'ς. σ\nSSTRASSE ΣΑΣ ὈΔΥΣΣΕΎΣ Ϊ́ FFI 𐐀𐐀 X'Σ. Σ ßtraße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ traße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ\n")
 
+    def test_text_repetition_and_heap_limits(self):
+        self.source("""noinline triple(str text) { return text*3 }
+noinline unit_copy(str text) heap(0) { return text*1 }
+noinline empty_copy(str text) heap(0) { return text*0 }
+noinline wide_repeat(utf16 text) { return text*2 }
+noinline grow(str text, int n) {
+    mut result = text + "!"
+    result *= n
+    return result
+}
+noinline repeated_result(str text, int n) {
+    let source=text+"!"
+    let repeated=source*n
+    return repeated*n
+}
+noinline denied(str text) heap(0) { return text * 2 }
+let utf16 text = "é𐐨"
+print(triple("ab"),unit_copy("ab"),empty_copy("ab"),sep="|")
+print(grow("ab", 3), grow("ab", 1), grow("ab", 0), grow("ab", -1), grow("", 5))
+print(wide_repeat(text), wide_repeat(text[1:]).len())
+print(repeated_result("x",2),repeated_result("x",1),repeated_result("x",0),sep="|")
+match denied("q") {
+    ok(v) => print(v)
+    err(OutOfMemory _) => print("no memory")
+}
+let big = "xy" * 3
+print(big, big * 1000000000)
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target)
+                result = self.run_target(target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b'ababab|ab|\nab!ab!ab! ab!   !!!!!\n\xc3\xa9\xf0\x90\x90\xa8\xc3\xa9\xf0\x90\x90\xa8 4\nx!x!x!x!|x!|\nno memory\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}
@@ -858,8 +893,6 @@ print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 
 
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
-            "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":
-                b"a heap limit with built text",
             "noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))":
                 b"a view of built text that may outlive or see a change to it",
             "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":
