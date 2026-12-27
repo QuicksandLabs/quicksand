@@ -729,6 +729,44 @@ f({1: 1, 2: 2, 3: 3})
 f(3)
 """, "yes\n")
 
+    def test_text_lists(self):
+        self.output("""noinline words(int n) {
+    mut list(str) out = []
+    for i in 0..n { out.append("w" + str(i * 7)) }
+    return out
+}
+noinline total(list(str) xs) {
+    mut t = 0
+    for x in xs { t += x.len() }
+    return t
+}
+noinline shout(list(str) xs, str sep) {
+    return xs.join(sep)
+}
+mut ws = words(6)
+print(ws, total(ws), shout(ws, "+"))
+ws.insert(2, "mid" + str(ws.len()))
+ws.insert(0, "first")
+let p = ws.pop()
+let r = ws.remove(1)
+print(ws, p, r)
+ws.reverse()
+ws[1] = "set" + str(total(ws))
+ws.extend(words(2))
+let c = copy(ws)
+ws[0] = "changed"
+print(ws, c, ws.len(), c.len())
+let s = ws[2:5]
+print(s, s.len(), shout(s, ""))
+mut dict(str, int) d = {}
+for w in c { d[w + "!"] = w.len() }
+let ks = d.keys()
+print(ks, d.values(), ks.len())
+mut set(str) seen = set(str)()
+for w in ks { seen.add(copy(w[0:2])) }
+print(seen)
+""", '[w0, w7, w14, w21, w28, w35, w42] 19 w0+w7+w14+w21+w28+w35+w42\n[first, w7, mid7, w14, w21, w28, w35] w42 w0\n[changed, set23, w21, w14, mid7, w7, first, w0, w7, w14] [w35, set23, w21, w14, mid7, w7, first, w0, w7, w14] 10 10\n[w21, w14, mid7] 3 w21w14mid7\n[w35!, set23!, w21!, w14!, mid7!, w7!, first!, w0!] [3, 5, 3, 3, 4, 2, 5, 2] 8\n{w3, se, w2, w1, mi, w7, fi, w0}\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}

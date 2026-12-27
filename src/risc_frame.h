@@ -64,8 +64,13 @@ static inline bool r_fixed_array_type(Type type) {
            element_bytes(item) <= 8;
 }
 
+static inline bool r_text_list_type(Type type) {
+    return (type & LIST) && list_depth(type) == 1 && type < TYPE_VARIABLE && byte_string(element(type));
+}
+
 static inline bool r_heap_list_type(Type type) {
-    return r_fixed_array_type(type) && (!floating(element(type)) || element_bytes(element(type)) == 8);
+    return (r_fixed_array_type(type) && (!floating(element(type)) || element_bytes(element(type)) == 8)) ||
+           r_text_list_type(type);
 }
 
 static inline Type r_sequence_type(RSlot slot) {
@@ -114,6 +119,8 @@ void r_heap_table(Risc *e, RFunction *f, Instruction *op);
 void r_heap_print_table(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_table(Risc *e, Type type);
 void r_heap_note_table_print(Risc *e, Type type);
+void r_heap_note_collect(Risc *e, Type list);
+void r_heap_join_items(Risc *e, RFunction *f, Instruction *op);
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_list_print(Risc *e, RSlot list);

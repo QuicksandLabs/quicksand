@@ -366,10 +366,19 @@ static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
     int source = store ? op->dst : op->a;
     RSlot array = f->slots[source];
     Type item = element(r_sequence_type(array));
-    unsigned width = element_bytes(item);
+    bool items = r_text_list_type(r_sequence_type(array));
+    unsigned width = items ? 16 : element_bytes(item);
     bool relative = (op->imm & (address ? UINT64_C(0x80000000) : RELATIVE)) != 0;
+    if (items && (store || address)) fatal("invalid native text item store");
     fixed_array_position(e, f, op, source, width, relative);
     if (op->op == CHECK_INDEX) return;
+    if (items) {
+        r_memory(e, true, 8, RR_T2, RR_T3, 0);
+        r_memory(e, true, 8, RR_T4, RR_T3, 8);
+        r_write(e, f, op->dst, 0, RR_T2);
+        r_write(e, f, op->dst, 1, RR_T4);
+        return;
+    }
     if (address) {
         r_write(e, f, op->dst, 0, RR_T3);
         return;
@@ -720,7 +729,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case ROW_GET: case ROW_SET: r_heap_row(e, f, op); break;
     case ROW_CLONE: break;
     case TABLE_CLEAR: case TABLE_NEW: case TABLE_PUT: case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP:
-    case TABLE_READ: case TABLE_EQUAL:
+    case TABLE_READ: case TABLE_EQUAL: case TABLE_COLLECT:
         r_heap_table(e, f, op);
         break;
     case INSERT: case REMOVE: case POP: case SORT: case EXTEND: r_heap_list_change(e, f, op); break;
@@ -760,7 +769,10 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         else if (op->op == COUNT && !op->b) count_byte(e, f, op);
         else r_search(e, f, op);
         break;
-    case STRING_OP: r_text_method(e, f, op); break;
+    case STRING_OP:
+        if ((op->imm & 255) == JOIN) r_heap_join_items(e, f, op);
+        else r_text_method(e, f, op);
+        break;
     case PARSE_INT: parse_integer(e, f, op); break;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: cursor(e, f, op); break;
     case GET: case CHECK_INDEX:
@@ -768,7 +780,11 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         else if (r_scalar_sequence(f->slots[op->a])) fixed_array_index(e, f, op);
         else index_text(e, f, op);
         break;
-    case SET: case POINTER_VIEW: fixed_array_index(e, f, op); break;
+    case SET:
+        if (r_text_list_type(f->slots[op->dst].list_type)) r_heap_list_change(e, f, op);
+        else fixed_array_index(e, f, op);
+        break;
+    case POINTER_VIEW: fixed_array_index(e, f, op); break;
     case POINTER_GET: case POINTER_SET: case POINTER_EQUAL: fixed_cell(e, f, op); break;
     case REDUCE: fixed_array_reduce(e, f, op); break;
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE:
