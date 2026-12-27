@@ -764,6 +764,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case VIEW: r_view(e, f, op); break;
     case COUNT: case FIND: case SUBSTRING:
+        if (op->op != SUBSTRING && r_heap_items_search(e, f, op)) break;
         if (op->op != SUBSTRING && op->b && r_scalar_sequence(f->slots[op->a]))
             fixed_array_search(e, f, op);
         else if (op->op == COUNT && !op->b) count_byte(e, f, op);
@@ -771,6 +772,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case STRING_OP:
         if ((op->imm & 255) == JOIN) r_heap_join_items(e, f, op);
+        else if ((op->imm & 255) == SPLIT) r_heap_split(e, f, op);
         else r_text_method(e, f, op);
         break;
     case PARSE_INT: parse_integer(e, f, op); break;

@@ -767,6 +767,40 @@ for w in ks { seen.add(copy(w[0:2])) }
 print(seen)
 """, '[w0, w7, w14, w21, w28, w35, w42] 19 w0+w7+w14+w21+w28+w35+w42\n[first, w7, mid7, w14, w21, w28, w35] w42 w0\n[changed, set23, w21, w14, mid7, w7, first, w0, w7, w14] [w35, set23, w21, w14, mid7, w7, first, w0, w7, w14] 10 10\n[w21, w14, mid7] 3 w21w14mid7\n[w35!, set23!, w21!, w14!, mid7!, w7!, first!, w0!] [3, 5, 3, 3, 4, 2, 5, 2] 8\n{w3, se, w2, w1, mi, w7, fi, w0}\n')
 
+    def test_text_split_and_search(self):
+        self.source("""noinline count(xs) { return xs.len() }
+noinline parts(str s, str sep) {
+    let xs = s.split(sep)
+    mut total = 0
+    for x in xs { total += x.len() }
+    print(xs, count(xs), total, xs.join("|"))
+    mut kept = copy(xs)
+    kept.append("end")
+    kept[0] = "start"
+    print(kept, s.split(sep, 1), s.split(sep, 0))
+}
+parts("a::b::::cc::" + "x", "::")
+parts("none", ",")
+parts("" + "", ",")
+parts("aaa" + "a", "aa")
+noinline g(int n) {
+    mut xs = ["pear", "apple", "fig" + str(n), "apple", ""]
+    print("apple" in xs, "kiwi" in xs, xs.count("apple"), xs.index("fig3"))
+    let ys = copy(xs)
+    print(xs == ys, xs != ys)
+    xs.sort()
+    print(xs, xs == ys)
+}
+g(3)
+parts("x", "")
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target)
+                result = self.run_target(target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b'[a, b, , cc, x] 5 5 a|b||cc|x\n[start, b, , cc, x, end] [a, b::::cc::x] [a::b::::cc::x]\n[none] 1 4 none\n[start, end] [none] [none]\n[] 1 0 \n[start, end] [] []\n[, , ] 3 0 ||\n[start, , , end] [, aa] [aaaa]\ntrue false 2 2\ntrue false\n[, apple, apple, fig3, pear] false\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}

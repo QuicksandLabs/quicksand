@@ -235,6 +235,7 @@ static void sequence_contains(Risc *e, RFunction *f, Instruction *op) {
 
 void r_comparison(Risc *e, RFunction *f, Instruction *op) {
     Type type = op->imm & 255;
+    if (r_heap_items_compare(e, f, op)) return;
     if ((Operator)((op->imm >> 8) & 255) == CONTAINS && op->b > 0 && r_scalar_sequence(f->slots[op->b])) {
         sequence_contains(e, f, op);
         return;

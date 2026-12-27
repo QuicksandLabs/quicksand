@@ -309,6 +309,10 @@ static void packet_reads(RFunction *f, Instruction *op) {
     if (op->op == SET || op->op == POINTER_SET || op->op == REVERSE) packet_read(f, op->dst);
 }
 
+static bool same_list(Type a, Type b) {
+    return a == b || (r_text_list_type(a) && r_text_list_type(b));
+}
+
 static bool items_slot(RFunction *f, int slot) {
     return slot > 0 && r_text_list_type(f->slots[slot].list_type) && !f->slots[slot].row_words &&
            !f->slots[slot].table_type;
@@ -323,9 +327,14 @@ static bool items_operation(Instruction *op) {
     switch (op->op) {
     case NEW_LIST: case APPEND: case GET: case CHECK_INDEX: case SET: case LENGTH: case PRINT: case COPY: case CLONE:
     case INVOKE: case FINISH: case VIEW: case INSERT: case REMOVE: case POP: case REVERSE: case EXTEND:
-    case TABLE_COLLECT:
+    case TABLE_COLLECT: case SORT:
         return true;
-    case STRING_OP: return (op->imm & 255) == JOIN;
+    case COUNT: case FIND: return op->b > 0;
+    case COMPARE: case IF_COMPARE: {
+        Operator kind = (Operator)((op->imm >> 8) & 255);
+        return kind == CONTAINS || kind == EQ || kind == NE;
+    }
+    case STRING_OP: return (op->imm & 255) == JOIN || (op->imm & 255) == SPLIT;
     default: return false;
     }
 }
@@ -335,6 +344,13 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     if ((items_slot(f, op->a) || items_slot(f, op->b) || (op->op != INVOKE && items_slot(f, op->dst))) &&
         !items_operation(op))
         r_unsupported(e, op->token, "this text list operation");
+    if ((op->op == COMPARE || op->op == IF_COMPARE) && (items_slot(f, op->a) || items_slot(f, op->b))) {
+        Operator kind = (Operator)((op->imm >> 8) & 255);
+        bool member = kind == CONTAINS && items_slot(f, op->b) && item_text(f->slots[op->a]);
+        bool equal = kind != CONTAINS && items_slot(f, op->a) && items_slot(f, op->b);
+        if (!member && !equal) r_unsupported(e, op->token, "this text list comparison");
+        e->items_orders = f->calls = true;
+    }
     bool view_call = op->dispatch && op->op == INVOKE && op->dispatch->base && op->callee && op->callee->function->count &&
                      callable_view_rule(op->callee->args[0]);
     if (view_call && !plain_receivers(op->dispatch)) indirect_call(e, op->token, op->callee->args[0]);
@@ -433,21 +449,22 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case INSERT: case SORT: case EXTEND: heap_change: {
         RSlot list = f->slots[op->dst];
         Type item = element(list.list_type);
-        if (!list.list_type || list.row_words || !list.heap_owned || list.list_type != instruction_type(op->imm) ||
+        if (!list.list_type || list.row_words || !list.heap_owned || !same_list(list.list_type, instruction_type(op->imm)) ||
             op->c || op->target || (op->op != INSERT && op->b) ||
-            (op->op == SORT && (floating(item) || op->a || items_slot(f, op->dst))) ||
+            (op->op == SORT && (floating(item) || op->a)) ||
             (op->op == INSERT && items_slot(f, op->dst) && !item_text(f->slots[op->b])) ||
             (op->op == REVERSE && op->a) ||
-            (op->op == EXTEND && (f->slots[op->a].list_type != list.list_type || f->slots[op->a].row_words)))
+            (op->op == EXTEND && (!same_list(f->slots[op->a].list_type, list.list_type) || f->slots[op->a].row_words)))
             r_unsupported(e, op->token, "this list change");
         f->calls |= op->op != REVERSE;
-        if (op->op == SORT) r_heap_note_sort(e, list);
+        if (op->op == SORT && items_slot(f, op->dst)) e->items_orders = true;
+        else if (op->op == SORT) r_heap_note_sort(e, list);
         pair = true;
         break;
     }
     case REMOVE: case POP: {
         RSlot list = f->slots[op->a];
-        if (!list.list_type || list.row_words || !list.heap_owned || list.list_type != instruction_type(op->imm) ||
+        if (!list.list_type || list.row_words || !list.heap_owned || !same_list(list.list_type, instruction_type(op->imm)) ||
             op->c || op->target || (op->op == POP && op->b) ||
             (op->dst && f->slots[op->dst].pair && !items_slot(f, op->a)))
             r_unsupported(e, op->token, "this list change");
@@ -560,7 +577,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         return;
     }
     case APPEND:
-        if (!f->slots[op->dst].list_type || f->slots[op->dst].list_type != instruction_type(op->imm) || op->b || op->c ||
+        if (!f->slots[op->dst].list_type || !same_list(f->slots[op->dst].list_type, instruction_type(op->imm)) || op->b || op->c ||
             (items_slot(f, op->dst) && !item_text(f->slots[op->a])))
             r_unsupported(e, op->token, "this list append");
         if (items_slot(f, op->dst)) f->calls = true;
@@ -677,7 +694,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         note(f,op->dst);
         return;
     case SET:
-        if (f->slots[op->dst].list_type && f->slots[op->dst].list_type == instruction_type(op->imm) &&
+        if (f->slots[op->dst].list_type && same_list(f->slots[op->dst].list_type, instruction_type(op->imm)) &&
             !path_indices(op)) {
             if (items_slot(f, op->dst)) {
                 if (!item_text(f->slots[op->a]) || !f->slots[op->dst].heap_owned)
@@ -721,7 +738,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             note(f, op->a);
             return;
         }
-        if (f->slots[op->dst].list_type && f->slots[op->a].list_type == f->slots[op->dst].list_type) {
+        if (f->slots[op->dst].list_type && same_list(f->slots[op->a].list_type, f->slots[op->dst].list_type)) {
             pair = true;
             break;
         }
@@ -752,7 +769,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         // Reject all nonstatic origins; a future mutable text path must
         // materialize independent storage before allowing modification.
         if (f->slots[op->dst].heap_owned && f->slots[op->dst].list_type &&
-            f->slots[op->a].list_type == f->slots[op->dst].list_type) {
+            same_list(f->slots[op->a].list_type, f->slots[op->dst].list_type)) {
             pair = true;
             break;
         }
@@ -772,6 +789,11 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         Type type = instruction_type(op->imm);
         RSlot source = f->slots[op->a];
         Type fixed = r_sequence_type(source);
+        if (op->op != SUBSTRING && op->b && items_slot(f, op->a)) {
+            if (!item_text(f->slots[op->b])) r_unsupported(e, op->token, "this text list search");
+            e->items_orders = f->calls = true;
+            break;
+        }
         if (op->op != SUBSTRING && fixed && op->b) {
             Type item = element(fixed);
             if (!integer(item) && unqualified(item) != BOOL) r_unsupported(e, op->token, "this sequence search");
@@ -787,6 +809,16 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     }
     case STRING_OP: {
         unsigned method = op->imm & 255;
+        if (method == SPLIT && items_slot(f, op->dst)) {
+            RSlot limit = op->c ? f->slots[op->c] : (RSlot){0};
+            if (!item_text(f->slots[op->a]) || !item_text(f->slots[op->b]) || !f->slots[op->dst].heap_owned ||
+                f->slots[op->a].wide || limit.pair || limit.fp)
+                r_unsupported(e, op->token, "this text split");
+            e->items = e->items_splits = f->calls = true;
+            note(f, op->c);
+            pair = true;
+            break;
+        }
         if (method == JOIN && items_slot(f, op->a)) {
             if (!item_text(f->slots[op->b]) || !f->slots[op->dst].heap_owned || op->c)
                 r_unsupported(e, op->token, "this text join");
@@ -856,7 +888,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             if (value != UNKNOWN && floating(unqualified(value & ~(Type)TAINT))) e->prints_real = f->shows_real = true;
             break;
         }
-        if (f->slots[op->a].list_type && !f->slots[op->a].row_words && f->slots[op->a].list_type == instruction_type(op->imm)) {
+        if (f->slots[op->a].list_type && !f->slots[op->a].row_words &&
+            (f->slots[op->a].list_type == instruction_type(op->imm) ||
+             (items_slot(f, op->a) && r_text_list_type(instruction_type(op->imm))))) {
             r_heap_note_list_print(e, f->slots[op->a]);
             e->writes = f->calls = f->decimal = true;
             break;
@@ -879,7 +913,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             if (op->tail && formal.array_count) r_unsupported(e, op->token, "a fixed array in a tail call");
             if (formal.static_text && !actual.static_text)
                 r_unsupported(e, op->token, "this nonstatic text argument");
-            if (formal.list_type && (actual.list_type != formal.list_type || !heap_slot(actual)))
+            if (formal.list_type && ((actual.list_type != formal.list_type &&
+                                      !(r_text_list_type(actual.list_type) && r_text_list_type(formal.list_type))) ||
+                                     !heap_slot(actual)))
                 r_unsupported(e, op->token, "this list argument");
             if (formal.array_count && (actual.array_type != formal.array_type ||
                                          actual.array_count != formal.array_count))
