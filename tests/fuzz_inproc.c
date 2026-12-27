@@ -13,21 +13,25 @@ int compile_command(int argc, char **argv);
 void release_all(void);
 void reset_compiler(void);
 
+static char *target;
+
 static int compile_case(int home, const char *folder) {
     if (fchdir(home) || chdir(folder) || !freopen("/dev/null", "r", stdin) ||
         !freopen("/dev/null", "w", stdout) || !freopen("../.fuzz-diagnostics", "w", stderr))
         return 125;
     alarm(8);
     char name[] = "qs", command[] = "build", option[] = "--no-cache";
-    char *args[] = {name, command, option, NULL};
-    int result = compile_command(3, args);
+    char *args[] = {name, command, option, target, NULL};
+    int result = compile_command(target ? 4 : 3, args);
     alarm(0);
     if (fflush(stdout) || fflush(stderr)) result = 125;
     reset_compiler();
     return result;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 2 || (argc == 2 && strncmp(argv[1], "--target=", 9))) return 125;
+    target = argc == 2 ? argv[1] : NULL;
     if (atexit(release_all)) return 125;
     int home = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     int source = dup(STDIN_FILENO), channel = dup(STDOUT_FILENO);
