@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: display: frame <= 272
 
 noinline display(bool second) {

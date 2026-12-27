@@ -99,7 +99,7 @@ static void utf8_byte(Risc *e, unsigned shift, unsigned prefix) {
     r_step(e, RR_T1, RR_T1, 1);
 }
 
-static void output_scalar(Risc *e, Label *invalid) {
+void r_wide_scalar(Risc *e, Label *invalid) {
     Label *single = r_label(), *two = r_label(), *three = r_label(), *pair = r_label();
     Label *last_two = r_label(), *last = r_label(), *done = r_label();
     r_memory(e, true, 2, RR_T0, RR_S2, 0);
@@ -163,7 +163,7 @@ void r_wide_output(Risc *e) {
     r_move(e, RR_T1, RR_A1);
     r_step(e, RR_T2, RR_A1, 253);
     r_bind(e, loop);
-    output_scalar(e, invalid);
+    r_wide_scalar(e, invalid);
     r_branch(e, RC_EQ, RR_S3, RR_ZERO, write);
     r_branch(e, RC_BELOW, RR_T1, RR_T2, loop);
     r_bind(e, write);

@@ -15,7 +15,7 @@ typedef struct {
     // a frame or a mutable allocation. This is a compiler fact only.
     bool constant, written, pair, addressed, array_indirect, array_packet, static_text;
     bool text_literal, text_ready;
-    bool heap_owned, heap_borrowed;
+    bool heap_owned, heap_borrowed, wide;
     size_t text_at, text_count;
 } RSlot;
 
@@ -101,6 +101,7 @@ void r_heap_slots(Risc *e, RFunction *f);
 void r_heap_deferred(Risc *e, RFunction *f, Instruction *op, int position);
 void r_heap_parameters(RFunction *f);
 void r_heap_row(Risc *e, RFunction *f, Instruction *op);
+void r_wide_scalar(Risc *e, Label *invalid);
 void r_heap_list_change(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_sort(Risc *e, RSlot list);
 unsigned r_heap_row_words(Type type);

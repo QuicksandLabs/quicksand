@@ -655,6 +655,23 @@ wide.sort()
 print(tidy([4, 9, 1, 8]), small, wide[0], wide[150], wide.pop(), wide.len())
 """, "9 -3 [1, 1, 7, 7, 8, 8, 50, 50]\n8 [-128, -5, 0, 3, 127] 0 1036 65535 303\n")
 
+    def test_wide_text(self):
+        self.output("""noinline widen(str s) { return utf16(s) }
+noinline grow(utf16 w, int n) {
+    mut growable(utf16) acc = copy(w)
+    mut i = 0
+    while i < n {
+        acc += utf16("é𐐨")
+        i = i + 1
+    }
+    return acc
+}
+w = widen("東京" + "x")
+g = grow(w, 300)
+part = copy(g[2:7])
+print(w, w.len(), str(w).len(), g.len(), str(g).len(), part, str(part), w + part, w == widen("東京x"))
+""", "東京x 3 7 903 1807 xé𐐨é xé𐐨é 東京xxé𐐨é true\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }

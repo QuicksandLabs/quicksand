@@ -721,7 +721,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case ROW_CLONE: break;
     case INSERT: case REMOVE: case POP: case SORT: case EXTEND: r_heap_list_change(e, f, op); break;
     case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case TEXT_FORMAT: case FORMAT: case NEW_LIST: case APPEND:
-    case ROW_NEW: case ROW_APPEND:
+    case ROW_NEW: case ROW_APPEND: case TRANSCODE:
         r_heap_instruction(e, f, op);
         break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
