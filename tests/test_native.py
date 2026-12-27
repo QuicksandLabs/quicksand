@@ -4719,6 +4719,22 @@ consume(2)
         self.command("build", "--no-cache", "-j4")
         self.assertEqual((self.work / "main").read_bytes(), first)
 
+    def test_reassigned_packed_list_keeps_its_length_through_a_loop(self):
+        self.source("""
+noinline one() {
+    list(int) acc = [1]
+    return acc
+}
+noinline gather(list(int) xs) {
+    list(int) acc = [5]
+    acc = one()
+    for v in xs { acc.append(v) }
+    return acc
+}
+print(gather([7, 8]), gather([]).len())
+""")
+        self.assertEqual(self.command("run").stdout, b"[1, 7, 8] 1\n")
+
     def test_owned_packed_list_result_absence_and_heap_failure(self):
         self.source("""
 noinline make(int n) {
