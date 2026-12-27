@@ -1,4 +1,5 @@
 // TARGETS: x86-64 aarch64 riscv64
+// EXPECT: main: no alloc
 // CHECK x86-64: rt_find_whole
 // CHECK x86-64: rt_count_whole
 // CHECK x86-64: rt_contains_whole
