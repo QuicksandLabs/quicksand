@@ -596,6 +596,18 @@ w = xs[2:5]
 print(text, total(xs[1:3]), w, total(w))
 """, "bcb cb xy 2000\nabcbcd! 5 [3, 4, 5] 12\n")
 
+    def test_double_lists(self):
+        self.output("""noinline total(list(double) xs) {
+    t = 0.0
+    for x in xs { t = t + x }
+    return t
+}
+list(double) a = [1.5, 2.25]
+a.append(-0.125)
+a[0] = 10.0
+print(a, total(a), a[1], a.len(), a[1:])
+""", "[10.0, 2.25, -0.125] 12.125 2.25 3 [2.25, -0.125]\n")
+
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
             "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":

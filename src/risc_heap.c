@@ -527,6 +527,9 @@ static void list_printer(Risc *e, unsigned kind, unsigned shift) {
         r_bind(e, shown);
         r_load(e, RR_A0, 1);
         r_call(e, &e->writer);
+    } else if (kind == 3) {
+        r_move(e, RR_A1, RR_ZERO);
+        r_call(e, &e->real);
     } else {
         if (!kind && width < 8) r_extend(e, RR_A0, RR_A0, width * 8, false);
         if (kind) r_move(e, RR_A1, RR_ZERO);
@@ -555,7 +558,7 @@ static void list_printer(Risc *e, unsigned kind, unsigned shift) {
 void r_heap_helpers(Risc *e) {
     if (!e->heap) return;
     size_t start = e->code.size;
-    for (unsigned kind = 0; kind < 3; ++kind)
+    for (unsigned kind = 0; kind < 4; ++kind)
         for (unsigned shift = 0; shift < 4; ++shift)
             if (e->list_prints[kind][shift]) list_printer(e, kind, shift);
     allocator(e);
@@ -613,20 +616,23 @@ void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot) {
     if (shift) r_shift(e, R_LSR, RR_A1, RR_A1, shift);
 }
 
+static unsigned print_kind(Type item) {
+    return floating(item) ? 3 : unqualified(item) == BOOL ? 2 : unsigned_type(item) ? 1 : 0;
+}
+
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op) {
     RSlot list = f->slots[op->a];
-    Type item = element(list.list_type);
-    unsigned kind = unqualified(item) == BOOL ? 2 : unsigned_type(item) ? 1 : 0;
+    unsigned kind = print_kind(element(list.list_type));
     argument(e, f, op->a, 0, RR_A0);
     argument(e, f, op->a, 1, RR_A1);
     r_call(e, &e->list_print[kind][list_shift(list)]);
 }
 
 void r_heap_note_list_print(Risc *e, RSlot list) {
-    Type item = element(list.list_type);
-    unsigned kind = unqualified(item) == BOOL ? 2 : unsigned_type(item) ? 1 : 0;
+    unsigned kind = print_kind(element(list.list_type));
     e->list_prints[kind][list_shift(list)] = true;
-    if (kind != 2) e->prints = true;
+    if (kind < 2) e->prints = true;
+    if (kind == 3) e->prints_real = true;
 }
 
 static void push(Risc *e, RFunction *f, Instruction *op) {

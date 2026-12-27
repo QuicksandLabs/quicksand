@@ -64,7 +64,7 @@ static inline bool r_fixed_array_type(Type type) {
 }
 
 static inline bool r_heap_list_type(Type type) {
-    return r_fixed_array_type(type) && !floating(element(type));
+    return r_fixed_array_type(type) && (!floating(element(type)) || element_bytes(element(type)) == 8);
 }
 
 static inline Type r_sequence_type(RSlot slot) {
