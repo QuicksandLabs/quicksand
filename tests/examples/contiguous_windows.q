@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: show: frame <= 512
 
 show(list(int) samples, int start, int stop) {

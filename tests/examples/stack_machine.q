@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: run: alloc
 // EXPECT: count_pushes: no alloc
 
