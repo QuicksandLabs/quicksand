@@ -1,0 +1,403 @@
+#include "risc_frame.h"
+#include "listing.h"
+#include "native_ops.h"
+
+enum {
+    HEAP_BASE = 0, HEAP_END = 8, HEAP_NEXT = 16, HEAP_FREE = 24,
+    LINUX_MMAP_CALL = 222, MAP_FLAGS = 0x4022
+};
+
+static const uint64_t HEAP_BYTES = UINT64_C(1) << 30, HEAP_LARGEST = UINT64_C(1) << 29;
+
+bool r_heap_scan(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained) continue;
+        for (Instruction *op = native_order(native_body(i)); op; op = op->next)
+            if (!omitted_check(op) && (op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN)) return true;
+    }
+    return false;
+}
+
+static bool text_result(Instruction *op) {
+    return op->op == INVOKE && op->dst && !op->discarded && op->callee && string(op->callee->result) &&
+           !typed_outcome_payload(op);
+}
+
+static bool heap_text(RFunction *f, int slot) {
+    return slot > 0 && (f->slots[slot].owned_text || f->slots[slot].borrowed_text);
+}
+
+static bool reads_heap_text(Instruction *op, int slot) {
+    switch (op->op) {
+    case COPY: case CLONE: return string(op->imm) && slot == op->a;
+    case CONCAT: case TEXT_EXTEND: return slot == op->a || slot == op->b;
+    case TEXT_JOIN: return slot == op->a || slot == op->b;
+    case PRINT: case LENGTH: case PARSE_INT: return slot == op->a;
+    case COMPARE: case IF_COMPARE: case COUNT: case FIND: case SUBSTRING: return slot == op->a || slot == op->b;
+    case GET: case CHECK_INDEX: return slot == op->a;
+    case STRING_OP: {
+        unsigned method = op->imm & 255;
+        return (method == STARTS || method == ENDS) && (slot == op->a || slot == op->b);
+    }
+    default: return false;
+    }
+}
+
+static bool writes_owned_text(Instruction *op) {
+    switch (op->op) {
+    case CONCAT: case TEXT: case TEXT16: case DROP: return true;
+    case TEXT_EXTEND: return op->dst == op->a;
+    case TEXT_JOIN: return op->imm & GROW_TEXT ? op->b == op->dst : !op->b;
+    case COPY: case CLONE: return string(op->imm);
+    case INVOKE: return text_result(op);
+    default: return false;
+    }
+}
+
+static void check_operand(Risc *e, RFunction *f, Instruction *op, int slot) {
+    if (heap_text(f, slot) && !reads_heap_text(op, slot))
+        r_unsupported(e, op->token, "built or borrowed text in this operation");
+}
+
+void r_heap_parameters(RFunction *f) {
+    int n = native_body(f->instance)->slots;
+    for (int j = 1; j < n; ++j)
+        if (f->slots[j].written && f->slots[j].static_text) {
+            f->slots[j].static_text = false;
+            f->slots[j].borrowed_text = true;
+        }
+}
+
+void r_heap_slots(Risc *e, RFunction *f) {
+    if (!e->heap) return;
+    Instance *body = native_body(f->instance);
+    int n = body->slots, arguments = f->instance->arguments;
+    for (Instruction *op = f->first; op; op = op->next) {
+        if (omitted_check(op) || op->dst <= 0 || op->dst >= n) continue;
+        if (op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || text_result(op))
+            f->slots[op->dst].owned_text = true;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (Instruction *op = f->first; op; op = op->next) {
+            if (omitted_check(op) || (op->op != COPY && op->op != CLONE) || !string(op->imm) || op->dst <= 0 || op->dst >= n ||
+                f->slots[op->dst].owned_text || !heap_text(f, op->a)) continue;
+            f->slots[op->dst].owned_text = changed = true;
+        }
+    }
+    bool any = false;
+    for (int j = 1; j < n; ++j) {
+        if (!f->slots[j].owned_text) continue;
+        any = true;
+        if (j <= arguments || f->slots[j].borrowed_text)
+            r_unsupported(e, f->instance->function->name, "reassigning a text parameter with built text");
+    }
+    for (Instruction *op = f->first; op; op = op->next) {
+        if (omitted_check(op)) continue;
+        if (op->dst > 0 && op->dst < n && f->slots[op->dst].owned_text && !writes_owned_text(op))
+            r_unsupported(e, op->token, "this built text destination");
+        switch (op->op) {
+        case LABEL: case JUMP: case IF_REASON: case IF_TAG: case CATCH: case DROP: continue;
+        case INVOKE:
+            for (int j = 0; j < op->callee->arguments; ++j) {
+                if (op->tail && f->slots[op->a + j].owned_text)
+                    r_unsupported(e, op->token, "built text in a tail call");
+            }
+            continue;
+        case FINISH:
+            if (heap_text(f, op->a)) {
+                if (f->result_words || typed_outcome_payload(op) || !string(f->instance->result))
+                    r_unsupported(e, op->token, "returning built text in this native subset");
+                any = true;
+            }
+            continue;
+        default:
+            break;
+        }
+        if ((op->op == COPY || op->op == CLONE) && heap_text(f, op->a)) any = true;
+        check_operand(e, f, op, op->a);
+        check_operand(e, f, op, op->b);
+        check_operand(e, f, op, op->c);
+    }
+    if (any) f->calls = true;
+}
+
+static void copy_bytes(Risc *e) {
+    Label *words = r_label(), *loop = r_label(), *done = r_label();
+    r_bind(e, words);
+    r_load(e, RR_T3, 8);
+    r_branch(e, RC_BELOW, RR_T2, RR_T3, loop);
+    if (!e->arm) {
+        r_binary(e, BIT_OR, RR_T5, RR_T0, RR_T1);
+        r_shift(e, LEFT, RR_T5, RR_T5, 61);
+        r_branch(e, RC_NE, RR_T5, RR_ZERO, loop);
+    }
+    r_memory(e, true, 8, RR_T3, RR_T1, 0);
+    r_memory(e, false, 8, RR_T3, RR_T0, 0);
+    r_step(e, RR_T0, RR_T0, 8);
+    r_step(e, RR_T1, RR_T1, 8);
+    r_step(e, RR_T2, RR_T2, -8);
+    r_jump(e, words);
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_T2, RR_ZERO, done);
+    r_memory(e, true, 1, RR_T3, RR_T1, 0);
+    r_memory(e, false, 1, RR_T3, RR_T0, 0);
+    r_step(e, RR_T0, RR_T0, 1);
+    r_step(e, RR_T1, RR_T1, 1);
+    r_step(e, RR_T2, RR_T2, -1);
+    r_jump(e, loop);
+    r_bind(e, done);
+}
+
+static void in_heap(Risc *e, RRegister pointer, Label *outside) {
+    r_global(e, RR_T0, e->heap_at);
+    r_memory(e, true, 8, RR_T1, RR_T0, HEAP_BASE);
+    r_branch(e, RC_BELOW, pointer, RR_T1, outside);
+    r_memory(e, true, 8, RR_T1, RR_T0, HEAP_END);
+    r_branch(e, RC_AT_LEAST, pointer, RR_T1, outside);
+}
+
+static void allocator(Risc *e) {
+    Label *loop = r_label(), *sized = r_label(), *bump = r_label(), *ready = r_label(), *none = r_label();
+    r_bind(e, &e->heap_alloc);
+    r_step(e, RR_T0, RR_A0, 8);
+    r_load(e, RR_T1, HEAP_LARGEST);
+    r_branch(e, RC_BELOW, RR_T1, RR_T0, none);
+    r_load(e, RR_T1, 16);
+    r_load(e, RR_T2, 0);
+    r_bind(e, loop);
+    r_branch(e, RC_AT_LEAST, RR_T1, RR_T0, sized);
+    r_shift(e, LEFT, RR_T1, RR_T1, 1);
+    r_step(e, RR_T2, RR_T2, 1);
+    r_jump(e, loop);
+    r_bind(e, sized);
+    r_global(e, RR_T3, e->heap_at);
+    r_shift(e, LEFT, RR_T4, RR_T2, 3);
+    r_binary(e, ADD, RR_T4, RR_T3, RR_T4);
+    r_memory(e, true, 8, RR_T5, RR_T4, HEAP_FREE);
+    r_branch(e, RC_EQ, RR_T5, RR_ZERO, bump);
+    r_memory(e, true, 8, RR_T0, RR_T5, 0);
+    r_memory(e, false, 8, RR_T0, RR_T4, HEAP_FREE);
+    r_move(e, RR_A0, RR_T5);
+    r_return(e);
+    r_bind(e, bump);
+    r_memory(e, true, 8, RR_T5, RR_T3, HEAP_NEXT);
+    r_branch(e, RC_NE, RR_T5, RR_ZERO, ready);
+    r_load(e, RR_A0, 0);
+    r_load(e, RR_A1, HEAP_BYTES);
+    r_load(e, RR_A2, 3);
+    r_load(e, RR_A3, MAP_FLAGS);
+    r_load(e, RR_A4, UINT64_MAX);
+    r_load(e, RR_A5, 0);
+    r_syscall(e, LINUX_MMAP_CALL);
+    r_load(e, RR_T0, (uint64_t)-4096);
+    r_branch(e, RC_AT_LEAST, RR_A0, RR_T0, none);
+    r_memory(e, false, 8, RR_A0, RR_T3, HEAP_BASE);
+    r_load(e, RR_T0, HEAP_BYTES);
+    r_binary(e, ADD, RR_T0, RR_A0, RR_T0);
+    r_memory(e, false, 8, RR_T0, RR_T3, HEAP_END);
+    r_move(e, RR_T5, RR_A0);
+    r_bind(e, ready);
+    r_memory(e, true, 8, RR_T0, RR_T3, HEAP_END);
+    r_binary(e, SUB, RR_T4, RR_T0, RR_T5);
+    r_branch(e, RC_BELOW, RR_T4, RR_T1, none);
+    r_binary(e, ADD, RR_T4, RR_T5, RR_T1);
+    r_memory(e, false, 8, RR_T4, RR_T3, HEAP_NEXT);
+    r_memory(e, false, 8, RR_T2, RR_T5, 0);
+    r_step(e, RR_A0, RR_T5, 8);
+    r_return(e);
+    r_bind(e, none);
+    r_load(e, RR_A0, 0);
+    r_return(e);
+}
+
+static void release(Risc *e) {
+    Label *done = r_label();
+    r_bind(e, &e->heap_release);
+    in_heap(e, RR_A0, done);
+    r_step(e, RR_T2, RR_A0, -8);
+    r_memory(e, true, 8, RR_T1, RR_T2, 0);
+    r_shift(e, LEFT, RR_T1, RR_T1, 3);
+    r_binary(e, ADD, RR_T1, RR_T0, RR_T1);
+    r_memory(e, true, 8, RR_T3, RR_T1, HEAP_FREE);
+    r_memory(e, false, 8, RR_T3, RR_A0, 0);
+    r_memory(e, false, 8, RR_A0, RR_T1, HEAP_FREE);
+    r_bind(e, done);
+    r_return(e);
+}
+
+static void build(Risc *e, bool replace) {
+    Label *failed = r_label();
+    r_step(e, RR_SP, RR_SP, -48);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    for (unsigned k = 0; k < 4; ++k) r_memory(e, false, 8, (RRegister)(RR_A0 + k), RR_SP, 8 + 8 * k);
+    r_binary(e, ADD, RR_A0, RR_A1, RR_A3);
+    r_call(e, &e->heap_alloc);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, failed);
+    r_move(e, RR_T0, RR_A0);
+    for (unsigned k = 0; k < 2; ++k) {
+        r_memory(e, true, 8, RR_T1, RR_SP, 8 + 16 * k);
+        r_memory(e, true, 8, RR_T2, RR_SP, 16 + 16 * k);
+        copy_bytes(e);
+    }
+    r_memory(e, true, 8, RR_A1, RR_SP, 16);
+    r_memory(e, true, 8, RR_T2, RR_SP, 32);
+    r_binary(e, ADD, RR_A1, RR_A1, RR_T2);
+    r_binary(e, SUB, RR_A0, RR_T0, RR_A1);
+    if (replace) {
+        r_memory(e, false, 8, RR_A0, RR_SP, 24);
+        r_memory(e, false, 8, RR_A1, RR_SP, 32);
+        r_memory(e, true, 8, RR_A0, RR_SP, 8);
+        r_call(e, &e->heap_release);
+        r_memory(e, true, 8, RR_A0, RR_SP, 24);
+        r_memory(e, true, 8, RR_A1, RR_SP, 32);
+    }
+    r_bind(e, failed);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_step(e, RR_SP, RR_SP, 48);
+    r_return(e);
+}
+
+static void extend(Risc *e) {
+    Label *grow = r_label();
+    r_bind(e, &e->heap_extend);
+    in_heap(e, RR_A0, grow);
+    r_step(e, RR_T2, RR_A0, -8);
+    r_memory(e, true, 8, RR_T1, RR_T2, 0);
+    r_load(e, RR_T3, 16);
+    r_binary(e, LEFT, RR_T3, RR_T3, RR_T1);
+    r_step(e, RR_T3, RR_T3, -8);
+    r_binary(e, ADD, RR_T4, RR_A1, RR_A3);
+    r_branch(e, RC_BELOW, RR_T3, RR_T4, grow);
+    r_binary(e, ADD, RR_T0, RR_A0, RR_A1);
+    r_move(e, RR_T1, RR_A2);
+    r_move(e, RR_T2, RR_A3);
+    copy_bytes(e);
+    r_move(e, RR_A1, RR_T4);
+    r_return(e);
+    r_bind(e, grow);
+    build(e, true);
+}
+
+void r_heap_helpers(Risc *e) {
+    if (!e->heap) return;
+    size_t start = e->code.size;
+    allocator(e);
+    release(e);
+    r_bind(e, &e->heap_join);
+    build(e, false);
+    extend(e);
+    Label *keep = r_label();
+    r_bind(e, &e->heap_dup);
+    in_heap(e, RR_A0, keep);
+    r_move(e, RR_A2, RR_ZERO);
+    r_move(e, RR_A3, RR_ZERO);
+    r_jump(e, &e->heap_join);
+    r_bind(e, keep);
+    r_return(e);
+    list_region(e->program, start, e->code.size, "rt_heap");
+}
+
+static void argument(Risc *e, RFunction *f, int slot, unsigned part, RRegister target) {
+    RRegister value = r_read(e, f, slot, part, target);
+    if (value != target) r_move(e, target, value);
+}
+
+void r_heap_release_slot(Risc *e, RFunction *f, int slot) {
+    Label *skip = r_label();
+    RRegister value = r_read(e, f, slot, 0, RR_A0);
+    r_branch(e, RC_EQ, value, RR_ZERO, skip);
+    if (value != RR_A0) r_move(e, RR_A0, value);
+    r_call(e, &e->heap_release);
+    r_bind(e, skip);
+}
+
+void r_heap_store(Risc *e, RFunction *f, int slot) {
+    r_heap_release_slot(e, f, slot);
+    r_write(e, f, slot, 0, RR_A3);
+    r_write(e, f, slot, 1, RR_A1);
+}
+
+static void call(Risc *e, RFunction *f, Instruction *op, Label *helper) {
+    r_call(e, helper);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+    r_move(e, RR_A3, RR_A0);
+    if (f->handlers) r_success(e);
+}
+
+static bool moved_by_next(RFunction *f, Instruction *op) {
+    Instruction *next = op->next;
+    return f->slots[op->a].owned_text && next && next->op == DROP && next->dst == op->a && !omitted_check(next);
+}
+
+static void extend_slot(Risc *e, RFunction *f, Instruction *op, int slot) {
+    argument(e, f, op->dst, 0, RR_A0);
+    argument(e, f, op->dst, 1, RR_A1);
+    argument(e, f, slot, 0, RR_A2);
+    argument(e, f, slot, 1, RR_A3);
+    call(e, f, op, &e->heap_extend);
+    r_write(e, f, op->dst, 0, RR_A3);
+    r_write(e, f, op->dst, 1, RR_A1);
+}
+
+static void join_parts(Risc *e, RFunction *f, Instruction *op) {
+    int count = (int)(op->imm & TEXT_PARTS), first = 0;
+    if (!(op->imm & GROW_TEXT)) {
+        argument(e, f, op->a, 0, RR_A0);
+        argument(e, f, op->a, 1, RR_A1);
+        if (count > 1) {
+            argument(e, f, op->a + 1, 0, RR_A2);
+            argument(e, f, op->a + 1, 1, RR_A3);
+        } else {
+            r_move(e, RR_A2, RR_ZERO);
+            r_move(e, RR_A3, RR_ZERO);
+        }
+        call(e, f, op, &e->heap_join);
+        r_heap_store(e, f, op->dst);
+        first = 2;
+    }
+    for (int j = first; j < count; ++j) extend_slot(e, f, op, op->a + j);
+}
+
+void r_heap_instruction(Risc *e, RFunction *f, Instruction *op) {
+    switch (op->op) {
+    case TEXT_JOIN: join_parts(e, f, op); break;
+    case CONCAT: case TEXT_EXTEND:
+        argument(e, f, op->a, 0, RR_A0);
+        argument(e, f, op->a, 1, RR_A1);
+        argument(e, f, op->b, 0, RR_A2);
+        argument(e, f, op->b, 1, RR_A3);
+        call(e, f, op, op->op == CONCAT ? &e->heap_join : &e->heap_extend);
+        if (op->op == CONCAT) r_heap_store(e, f, op->dst);
+        else {
+            r_write(e, f, op->dst, 0, RR_A3);
+            r_write(e, f, op->dst, 1, RR_A1);
+        }
+        break;
+    case COPY: case CLONE:
+        if (op->a == op->dst) break;
+        if (op->op == COPY && moved_by_next(f, op)) {
+            argument(e, f, op->a, 0, RR_A3);
+            argument(e, f, op->a, 1, RR_A1);
+            r_heap_store(e, f, op->dst);
+            r_write(e, f, op->a, 0, RR_ZERO);
+            break;
+        }
+        if (f->slots[op->a].static_text) {
+            argument(e, f, op->a, 0, RR_A3);
+            argument(e, f, op->a, 1, RR_A1);
+        } else {
+            argument(e, f, op->a, 0, RR_A0);
+            argument(e, f, op->a, 1, RR_A1);
+            call(e, f, op, &e->heap_dup);
+        }
+        r_heap_store(e, f, op->dst);
+        break;
+    case DROP:
+        r_heap_release_slot(e, f, op->dst);
+        r_write(e, f, op->dst, 0, RR_ZERO);
+        break;
+    default:
+        fatal("invalid native text operation");
+    }
+}
