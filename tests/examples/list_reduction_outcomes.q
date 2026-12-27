@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: total: no alloc
 
 lowest(list(int8) samples) { return samples.min() }

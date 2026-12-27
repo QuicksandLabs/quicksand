@@ -137,7 +137,8 @@ static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
     pair |= list;
     f->slots[index + 1] = (RSlot){.written = true, .pair = pair, .static_text = string(type),
                                  .real = floating(type) ? unqualified(type) : 0,
-                                 .list_type = list ? type : 0, .heap_borrowed = list, .row_words = rows};
+                                 .list_type = list ? type : 0, .heap_borrowed = list, .row_words = rows,
+                                 .wide = wide_string(type)};
     if (array) {
         RSlot *slot = f->slots + index + 1;
         slot->array_count = count;
@@ -376,14 +377,16 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     }
     case TEXT_JOIN: {
         int count = (int)(op->imm & TEXT_PARTS), n = native_body(f->instance)->slots;
-        bool grow = op->imm & GROW_TEXT;
-        if ((op->imm & ~(uint64_t)(TEXT_PARTS | GROW_TEXT)) || op->c || !count || op->a <= 0 || count > n - op->a ||
+        bool grow = op->imm & GROW_TEXT, wide = (op->imm & WIDE_TEXT) != 0;
+        if ((op->imm & ~(uint64_t)(TEXT_PARTS | GROW_TEXT | WIDE_TEXT)) || op->c || !count || op->a <= 0 || count > n - op->a ||
             (grow ? op->b != op->dst : op->b != 0) || (op->dst >= op->a && op->dst < op->a + count) ||
             !f->slots[op->dst].heap_owned)
             r_unsupported(e, op->token, "this text join");
         for (int j = 0; j < count; ++j) {
             RSlot part = f->slots[op->a + j];
-            if (!part.pair || part.array_count || part.span_type) r_unsupported(e, op->token, "this text join");
+            if (!part.pair || part.array_count || part.span_type || part.list_type ||
+                ((part.heap_owned || part.heap_borrowed) && part.wide != wide))
+                r_unsupported(e, op->token, "this text join");
             if (j) note(f, op->a + j);
         }
         pair = true;
@@ -416,6 +419,20 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             op->c || op->target || (op->op == POP && op->b) || (op->dst && f->slots[op->dst].pair))
             r_unsupported(e, op->token, "this list change");
         f->slots[op->a].written = true;
+        break;
+    }
+    case TRANSCODE: {
+        RSlot source = f->slots[op->a];
+        Type target = unqualified(op->imm & 255);
+        bool widen = target == UTF16;
+        if ((target != UTF16 && target != STR) || op->imm > 255 || op->b || op->c || op->target ||
+            !f->slots[op->dst].heap_owned || !source.pair || source.wide == widen || source.array_count ||
+            source.span_type || source.list_type || !(source.static_text || source.heap_owned || source.heap_borrowed))
+            r_unsupported(e, op->token, "this text conversion");
+        if (widen) e->widens = true;
+        else e->narrows = true;
+        f->calls = true;
+        pair = true;
         break;
     }
     case ROW_CLONE:
@@ -458,14 +475,16 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         return;
     }
     case APPEND:
-        if (!f->slots[op->dst].list_type || f->slots[op->dst].list_type != instruction_type(op->imm) || op->b || op->c ||
-            op->target)
+        if (!f->slots[op->dst].list_type || f->slots[op->dst].list_type != instruction_type(op->imm) || op->b || op->c)
             r_unsupported(e, op->token, "this list append");
+        if (op->target) e->recover = f->calls = f->handlers = true;
         pair = true;
         break;
     case CONCAT: case TEXT_EXTEND: {
         RSlot x = f->slots[op->a], y = f->slots[op->b];
-        if ((op->imm & WIDE_TEXT) || !x.pair || !y.pair || x.array_count || y.array_count ||
+        bool wide = (op->imm & WIDE_TEXT) != 0;
+        if ((op->imm & ~(uint64_t)WIDE_TEXT) || (x.heap_owned || x.heap_borrowed ? x.wide != wide : false) ||
+            (y.heap_owned || y.heap_borrowed ? y.wide != wide : false) || !x.pair || !y.pair || x.array_count || y.array_count ||
             x.span_type || y.span_type || !f->slots[op->dst].heap_owned)
             r_unsupported(e, op->token, "this text join");
         pair = true;

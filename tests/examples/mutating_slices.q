@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: rt_snapshot_unique_span
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: window: alloc
+// CHECK x86-64: rt_snapshot_unique_span
 
 window(int n) {
     values = [i for i in 1..n]

@@ -1,5 +1,5 @@
-// TARGETS: x86-64
-// CHECK: <unit_at>
+// TARGETS: x86-64 aarch64 riscv64
+// CHECK x86-64: <unit_at>
 // EXPECT: unit_at: no alloc
 noinline byte_at(str text, int index) { return text[index] }
 noinline unit_at(utf16 text, int index) { return text[index] }

@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: <rt_sum_packed
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: run: alloc
+// CHECK x86-64: <rt_sum_packed
 noinline measure(list(int) values) { return values.sum() }
 noinline relay(list(int) values) {
     saved = values

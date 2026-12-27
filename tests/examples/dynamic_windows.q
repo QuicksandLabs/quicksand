@@ -1,6 +1,7 @@
-// TARGETS: x86-64
-// CHECK: rt_snapshot_unique_span
-// CHECK: rt_clone_unique_packed
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: scan: alloc
+// CHECK x86-64: rt_snapshot_unique_span
+// CHECK x86-64: rt_clone_unique_packed
 scan(int n, int start) {
     values = [i for i in 1..n]
     selected = values[start:]

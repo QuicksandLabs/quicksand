@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: <rt_unique_clone_native_text16>
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: cut: alloc
+// CHECK x86-64: <rt_unique_clone_native_text16>
 noinline cut(str prefix, str suffix) {
     text = utf16(prefix + suffix)
     return copy(text[1:4])
