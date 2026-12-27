@@ -819,6 +819,17 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             pair = true;
             break;
         }
+        if (r_heap_owned_method(op)) {
+            RSlot source = f->slots[op->a];
+            if (!source.pair || source.array_count || source.span_type || source.list_type || source.table_type ||
+                !(source.static_text || source.heap_owned || source.heap_borrowed) || !f->slots[op->dst].heap_owned ||
+                ((source.heap_owned || source.heap_borrowed) && source.wide != wide_string((Type)(op->imm >> 8))))
+                r_unsupported(e, op->token, "this text method");
+            r_heap_note_text_method(e, op);
+            f->calls = true;
+            pair = true;
+            break;
+        }
         if (method == JOIN && items_slot(f, op->a)) {
             if (!item_text(f->slots[op->b]) || !f->slots[op->dst].heap_owned || op->c)
                 r_unsupported(e, op->token, "this text join");

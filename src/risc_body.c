@@ -773,6 +773,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case STRING_OP:
         if ((op->imm & 255) == JOIN) r_heap_join_items(e, f, op);
         else if ((op->imm & 255) == SPLIT) r_heap_split(e, f, op);
+        else if (r_heap_owned_method(op)) r_heap_text_method(e, f, op);
         else r_text_method(e, f, op);
         break;
     case PARSE_INT: parse_integer(e, f, op); break;

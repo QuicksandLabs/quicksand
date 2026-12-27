@@ -47,14 +47,14 @@ typedef struct Risc {
     Label table_find[6], table_rebuild[6], table_put[6], table_remove[6], table_copy[6], table_equal[6];
     Label table_release[6], table_print[4][7];
     Label items_dup, items_release, items_print, items_join, items_split, items_order, items_search, items_equal;
-    Label items_sort, table_collect[5];
+    Label items_sort, table_collect[5], text_reverse[3], text_case;
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
     size_t startup_end, helper_start, globals_at, depth_at, depth_end, heap_at;
     bool arm, aligned, writes, prints, prints_real, formats_real, guard, recover, powers, scales;
     bool searches[2], prints_wide, reports, reports_real, text_outcomes, heap, widens, narrows, tables[6], list_prints[4][4], list_sorts[2][4], table_prints[4][7];
-    bool items, items_prints, items_joins, items_splits, items_orders, collects[5];
+    bool items, items_prints, items_joins, items_splits, items_orders, collects[5], reverses[3], cases;
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {

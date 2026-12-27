@@ -75,6 +75,15 @@ static inline bool r_heap_list_type(Type type) {
            r_text_list_type(type);
 }
 
+static inline bool r_heap_owned_method(Instruction *op) {
+    unsigned method = op->imm & 255;
+    Type type = (Type)(op->imm >> 8);
+    if (op->b || op->c || !string(type)) return false;
+    if (method == TEXT_REVERSED) return true;
+    Type plain = unqualified(type & ~(Type)TAINT);
+    return (method == UPPER || method == LOWER) && (plain == STR || plain == ASCII);
+}
+
 static inline Type r_sequence_type(RSlot slot) {
     return slot.array_count ? slot.array_type : slot.span_type ? slot.span_type : slot.list_type;
 }
@@ -124,6 +133,8 @@ void r_heap_note_table_print(Risc *e, Type type);
 void r_heap_note_collect(Risc *e, Type list);
 void r_heap_join_items(Risc *e, RFunction *f, Instruction *op);
 void r_heap_split(Risc *e, RFunction *f, Instruction *op);
+void r_heap_note_text_method(Risc *e, Instruction *op);
+void r_heap_text_method(Risc *e, RFunction *f, Instruction *op);
 bool r_heap_items_compare(Risc *e, RFunction *f, Instruction *op);
 bool r_heap_items_search(Risc *e, RFunction *f, Instruction *op);
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);

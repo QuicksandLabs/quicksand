@@ -801,6 +801,17 @@ parts("x", "")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b'[a, b, , cc, x] 5 5 a|b||cc|x\n[start, b, , cc, x, end] [a, b::::cc::x] [a::b::::cc::x]\n[none] 1 4 none\n[start, end] [none] [none]\n[] 1 0 \n[start, end] [] []\n[, , ] 3 0 ||\n[start, , , end] [, aa] [aaaa]\ntrue false 2 2\ntrue false\n[, apple, apple, fig3, pear] false\n')
 
+    def test_text_reversal_and_ascii_case(self):
+        self.output("""noinline loud(str s) { return s.upper() }
+noinline quiet(ascii s) { return s.lower() }
+let t = "Hello, World [az@AZ`{]" + "!"
+print(loud(t), quiet(ascii(t)), t.lower().upper().reversed(), "".upper().len())
+noinline bytes(str text) { return text.reversed() }
+noinline wide(utf16 text) { return text.reversed() }
+noinline eight(utf8 text) { return text.reversed() }
+print(bytes("abcd" + "e"), wide("é😀中"), eight(utf8("xé😀" + "中")))
+""", 'HELLO, WORLD [AZ@AZ`{]! hello, world [az@az`{]! !]{`ZA@ZA[ DLROW ,OLLEH 0\nedcba 中😀é 中😀éx\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}
