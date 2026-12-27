@@ -139,12 +139,28 @@ def top_level_items(code):
     return items
 
 
+def test_programs():
+    # Program texts written into the Python tests: multi-line string
+    # constants that print something. They widen the splice corpus.
+    import ast
+    found = []
+    for path in sorted((ROOT / "tests").glob("test_*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str) and "\n" in node.value
+                    and len(node.value) > 60 and "print(" in node.value):
+                found.append(node.value.encode())
+    return found
+
+
+SPLICE_SEEDS = SEEDS
+
+
 def splice(index):
     # Recombine whole declarations and statements of two seeds, which reaches
     # the checker and code generator far more often than byte mutations do.
     rng = random.Random(f"splice {index}")
-    items = top_level_items(rng.choice(SEEDS))
-    donor = top_level_items(rng.choice(SEEDS))
+    items = top_level_items(rng.choice(SPLICE_SEEDS))
+    donor = top_level_items(rng.choice(SPLICE_SEEDS))
     for _ in range(rng.randint(1, 4)):
         action = rng.randrange(5)
         if action == 0 and len(items) > 1:
@@ -246,18 +262,20 @@ class InProcessCompiler(ForkCompiler):
     # out or looks unsafe is rerun in a fresh process, which decides the
     # outcome; every audit-th case is also rerun to catch state kept between
     # cases. A disagreement with the fresh process is a failure of its own.
-    def __init__(self, driver, audit=64):
+    def __init__(self, driver, audit=64, repeat=False):
         super().__init__(driver)
         self.audit = audit
+        self.repeat = repeat
         self.count = itertools.count()
 
     def discard(self):
         client = getattr(self.local, "client", None)
         if client is None:
-            return
+            return None
         self.local.client = None
         with self.lock:
             self.clients.remove(client)
+        ended = client.poll()
         try:
             os.killpg(client.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -265,6 +283,7 @@ class InProcessCompiler(ForkCompiler):
         client.wait()
         client.stdin.close()
         client.stdout.close()
+        return ended
 
     def fresh(self, folder):
         (Path(folder) / "main").unlink(missing_ok=True)
@@ -276,12 +295,25 @@ class InProcessCompiler(ForkCompiler):
         except (RuntimeError, TimeoutError, BrokenPipeError) as lost:
             status, diagnostics = None, str(lost).encode()
         if status is None or unsafe(status, diagnostics):
-            self.discard()
+            ended = self.discard()
+            source = (Path(folder) / "main.q").read_bytes()
             again, expected = self.fresh(folder)
             if not unsafe(again, expected):
-                raise AssertionError(("in-process compiler failed where a fresh process did not", folder.name,
-                                      status, again, diagnostics[:800]))
+                raise AssertionError(("in-process compiler failed where a fresh process did not", source[:300],
+                                      hashlib.sha256(source).hexdigest(), status, ended, again, diagnostics[:800]))
             return again, expected
+        if self.repeat:
+            published = (Path(folder) / "main").exists()
+            (Path(folder) / "main").unlink(missing_ok=True)
+            try:
+                again = super().__call__(folder)
+            except (RuntimeError, TimeoutError, BrokenPipeError) as lost:
+                again = (None, str(lost).encode())
+            if again != (status, diagnostics) or (Path(folder) / "main").exists() != published:
+                ended = self.discard()
+                source = (Path(folder) / "main.q").read_bytes()
+                raise AssertionError(("compiling the same program twice in one process differed", source[:300],
+                                      status, again[0], ended, diagnostics[:400], again[1][:800]))
         if self.audit and next(self.count) % self.audit == 0:
             published = (Path(folder) / "main").exists()
             again, expected = self.fresh(folder)
@@ -307,8 +339,12 @@ def run_program(folder):
 
 CROSS_TARGETS = ()
 CROSS_COMPILER = None
+# Words that suggest output which may rightly differ between runs or between
+# targets: clocks, threads, addresses, and stack and heap limits, which are
+# measured against each target's own frames and allocator.
 NONDETERMINISTIC = (b"rand", b"time", b"thread", b"parallel", b"clock", b"now", b"sleep", b"spawn", b"atomic",
-                    b"env", b"args", b"pid", b"address", b"cpu", b"dispatch", b"target")
+                    b"env", b"args", b"pid", b"address", b"cpu", b"dispatch", b"target", b"stack(", b"heap(",
+                    b"sizeof", b"memory")
 
 
 def cross_outcome(folder, target):
@@ -506,6 +542,9 @@ if __name__ == "__main__":
     parser.add_argument("--mutations-only", action="store_true", help="run a deterministic mutation window without repeating depth fixtures")
     parser.add_argument("--run", action="store_true", help="also run each program that compiles, and fail if it dies by a signal")
     parser.add_argument("--cross", default="", help="with --run, also build each program for these comma-separated targets with the ordinary compiler (QS_CROSS, default ./qs), run it under qemu and require the same output and status")
+    parser.add_argument("--test-seeds", action="store_true", help="with --splice, also draw from the program texts in tests/test_*.py")
+    parser.add_argument("--repeat", action="store_true", help="with --inproc-driver, compile every case twice in a row in the same process and require the same result")
+    parser.add_argument("--seeds", action="store_true", help="check the seeds themselves (with --test-seeds, the test programs too) instead of mutations")
     parser.add_argument("--splice", action="store_true", help="recombine whole declarations and statements of two seeds instead of mutating bytes")
     parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
@@ -520,11 +559,15 @@ if __name__ == "__main__":
         print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
         raise SystemExit(0)
     RUN_PROGRAMS = args.run
+    if args.test_seeds:
+        SPLICE_SEEDS = SEEDS + test_programs()
     CROSS_TARGETS = tuple(target for target in args.cross.split(",") if target)
     CROSS_COMPILER = str(Path(os.environ.get("QS_CROSS", ROOT / "qs")).resolve())
     if CROSS_TARGETS and not args.run:
         parser.error("--cross compares program runs; add --run")
     inputs = cases(args.cases, args.start, not args.mutations_only, args.splice)
+    if args.seeds:
+        inputs = list(enumerate(SPLICE_SEEDS))
     def execute(compiler):
         if args.cache_dir is None:
             return run_cases(inputs, args.jobs, compiler)
@@ -537,7 +580,7 @@ if __name__ == "__main__":
     if args.inproc_driver and args.cache_dir is not None:
         parser.error("in-process results are not fresh-process evidence; do not cache them")
     if args.inproc_driver:
-        with InProcessCompiler(args.inproc_driver, args.audit) as compiler:
+        with InProcessCompiler(args.inproc_driver, args.audit, args.repeat) as compiler:
             results = execute(compiler)
     elif args.fork_driver:
         with ForkCompiler(args.fork_driver) as compiler:

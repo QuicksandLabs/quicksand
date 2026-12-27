@@ -364,6 +364,34 @@ match check(f"moved {read_int(stdin)}",1) {
         self.assertNotIn(b"\nrt_move_whole_text:", listing)
         self.identical_builds()
 
+    def test_a_lone_taken_text_parameter_moves_its_owner(self):
+        self.source("""struct Bad { str name; int code }
+noinline int err(Bad | OutOfMemory) check(str s) {
+    if s.len() > 3 { return err(Bad(s, 1)) }
+    return s.len()
+}
+name = f"dynamic {read_int(stdin)}"
+match check(copy(name)) {
+    ok(v)=>print(v)
+    err(Bad b)=>print(b.name,b.code,name)
+    err(e)=>print(e)
+}
+match check(copy("ab")) {
+    ok(v)=>print(v)
+    err(e)=>print(e)
+}
+match check(name.upper()) {
+    ok(v)=>print(v)
+    err(Bad b)=>print(b.name)
+    err(e)=>print(e)
+}
+""")
+        for target in ("v1", "v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run", "--target=" + target, stdin=b'7\n').stdout,
+                                 b'dynamic 7 1 dynamic 7\n2\nDYNAMIC 7\n')
+        self.identical_builds()
+
     def test_taken_parameter_keeps_owner_until_frame_entry_succeeds(self):
         self.source("""struct Bad { str name; int n }
 noinline int err(Bad | OutOfMemory) panic check(str s,int n) stack(64) {

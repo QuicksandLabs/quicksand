@@ -582,6 +582,7 @@ void reset_compiler(void) {
     release_all();
     reset_records();
     reset_pauses();
+    reset_vectors();
 }
 
 int compile_command(int argc, char **argv) {

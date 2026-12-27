@@ -8156,6 +8156,7 @@ bool typed_argument_direct(Instance *i, Instruction *op) {
     Storage *first = i->storage + op->a;
     for (int j = 0; j < op->callee->arguments; ++j) {
         Storage slot = first[j];
+        if (typed_text_take_argument(op->callee, j)) return false;
         if (!word_packet_slot(slot, first->offset + typed_argument_packet_offset(typed_pair_arguments(op->callee), (size_t)j)) ||
             (typed_text_argument(op->callee, j) && (!slot.text_home || slot.text_home == TEXT_HOME_LITERAL ||
              (slot.text_home == TEXT_HOME_SPAN) != typed_text_span_argument(op->callee, j) ||

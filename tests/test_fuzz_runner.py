@@ -21,6 +21,15 @@ class FuzzWindows(unittest.TestCase):
         self.assertNotEqual([splice(i) for i in range(5)], [mutate(i) for i in range(5)])
         self.assertEqual(top_level_items(b"a = 1\nf() {\n  x\n}\nprint(a)"), [b"a = 1", b"f() {\n  x\n}", b"print(a)"])
 
+    def test_test_programs_are_found_and_widen_only_the_splice_corpus(self):
+        found = fuzz.test_programs()
+        self.assertGreater(len(found), 1000)
+        self.assertTrue(all(b"print(" in program for program in found))
+        before = [mutate(i) for i in range(5)]
+        fuzz.SPLICE_SEEDS = fuzz.SEEDS + found
+        self.addCleanup(setattr, fuzz, "SPLICE_SEEDS", fuzz.SEEDS)
+        self.assertEqual([mutate(i) for i in range(5)], before)
+
     def test_windows_keep_the_same_depth_fixtures(self):
         baseline = list(cases(0))
         resumed = list(cases(0, 1000))
@@ -113,6 +122,10 @@ for line in sys.stdin:
         poisoned = True
     if code == b'crash':
         sys.exit(3)
+    if code == b'flip':
+        poisoned = not poisoned
+        print(1 if poisoned else 2, flush=True)
+        continue
     if code == b'accept' and not poisoned:
         (folder / 'main').write_bytes(b'image')
         print(0, flush=True)
@@ -163,6 +176,12 @@ class InProcessDriver(unittest.TestCase):
             self.assertEqual(self.fresh, [b"crash"])
             self.assertEqual(run_cases([(1, b"accept"), (2, b"reject")], 1, compiler), [0, 1])
             self.assertEqual(len(compiler.clients), 1)
+
+    def test_repeated_compiles_must_agree(self):
+        with InProcessCompiler(self.driver, audit=0, repeat=True) as compiler:
+            self.assertEqual(run_cases([(0, b"accept"), (1, b"reject")], 1, compiler), [0, 1])
+            with self.assertRaisesRegex(AssertionError, "twice in one process"):
+                check((2, b"flip"), compiler)
 
     def test_an_in_process_failure_that_a_fresh_process_lacks_is_reported(self):
         with InProcessCompiler(self.driver, audit=0) as compiler:
