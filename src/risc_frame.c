@@ -579,15 +579,29 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             note(f, op->b);
             for (int k = 0; k < count; ++k) {
                 RSlot *slot = f->slots + op->dst + k;
-                if (slot->pair || slot->array_count || slot->span_type || slot->addressed)
+                bool text = string(unit_storage(row->flat[offset + k]));
+                if ((slot->pair && !text) || slot->array_count || slot->span_type || slot->addressed ||
+                    (text && !slot->heap_borrowed))
                     r_unsupported(e, op->token, "this record list operation");
                 slot->written = true;
+                slot->pair |= text;
                 slot->constant = slot->static_text = false;
                 slot->real = 0;
                 ++slot->uses;
             }
+            for (int k = 0; k < count; ++k)
+                if (string(unit_storage(row->flat[offset + k]))) f->calls = true;
             return;
         }
+        for (int k = 0; k < count; ++k)
+            if (string(unit_storage(row->flat[offset + k]))) {
+                RSlot item = f->slots[op->a + k];
+                if (!item.pair || item.array_count || item.span_type || item.list_type || item.table_type ||
+                    !(item.static_text || item.heap_owned || item.heap_borrowed) ||
+                    ((item.heap_owned || item.heap_borrowed) && item.wide != wide_string(unit_storage(row->flat[offset + k]))))
+                    r_unsupported(e, op->token, "this record list operation");
+                f->calls = true;
+            }
         note(f, op->dst);
         note(f, op->b);
         for (int k = 0; k < count; ++k) note(f, op->a + k);

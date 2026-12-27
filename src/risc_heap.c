@@ -73,11 +73,39 @@ static unsigned record_words(Record *r) {
     if (!r || !r->flat || r->slots <= 0 || r->slots > 16 || r->base || r->has_subclass || r->dynamic || r->view_of ||
         r->view || r->borrows || r->links || r->destroyers || r->callable || r->inline_sizes || r->pool ||
         r->capability || r->worker || r->task) return 0;
+    unsigned words = 0;
     for (int k = 0; k < r->slots; ++k) {
         Type leaf = unqualified(unit_storage(r->flat[k]));
+        if (string(leaf) && !text_view_type(leaf)) {
+            words += 2;
+            continue;
+        }
         if (!integer(leaf) && leaf != BOOL) return 0;
+        ++words;
     }
-    return (unsigned)r->slots;
+    return words;
+}
+
+static bool row_text(Record *r, int slot) {
+    Type leaf = unqualified(unit_storage(r->flat[slot]));
+    return string(leaf);
+}
+
+static unsigned row_word(Record *r, int slot) {
+    unsigned word = 0;
+    for (int k = 0; k < slot; ++k) word += row_text(r, k) ? 2 : 1;
+    return word;
+}
+
+static uint64_t row_texts(Record *r) {
+    uint64_t mask = 0;
+    for (int k = 0; k < r->slots; ++k)
+        if (row_text(r, k)) mask |= UINT64_C(1) << row_word(r, k);
+    return mask;
+}
+
+static Record *row_record(RSlot slot) {
+    return slot.row_words ? record(element(slot.list_type)) : NULL;
 }
 
 unsigned r_heap_row_words(Type type) {
@@ -90,6 +118,7 @@ static bool items(RSlot slot) {
 }
 
 static void empty_text(Risc *e, RRegister dst);
+static void row_part(Instruction *op, unsigned *offset, unsigned *count);
 
 static bool row_list(Instruction *op) {
     return op->contract && record_words(op->contract) && !(op->contract->type & LIST);
@@ -153,7 +182,7 @@ static bool reads_heap_text(Instruction *op, int slot) {
     case TABLE_EQUAL: return slot == op->a || slot == op->b;
     case COMPARE: case IF_COMPARE: case COUNT: case FIND: case SUBSTRING: return slot == op->a || slot == op->b;
     case GET: case CHECK_INDEX: return slot == op->a;
-    case APPEND: case SET: return slot == op->a;
+    case APPEND: case SET: case ROW_APPEND: case ROW_SET: return slot == op->a;
     case INSERT: return slot == op->b;
     case TABLE_COLLECT: case TEXT_REPEAT: return slot == op->a;
     case STRING_OP: {
@@ -373,6 +402,12 @@ static bool prove_loans(Risc *e, RFunction *f) {
         int extra = op->op == INVOKE ? op->callee->arguments :
                     op->op == TEXT_JOIN || op->op == TEXT_FORMAT ? (int)(op->imm & TEXT_PARTS) : result_fields(f, op);
         for (int j = 1; j < extra; ++j) loan_use(f, loans, op->a + j, operations, n);
+        if ((op->op == ROW_GET || op->op == ROW_APPEND || op->op == ROW_SET) && op->contract) {
+            unsigned offset, count;
+            row_part(op, &offset, &count);
+            for (unsigned k = 1; k < count; ++k)
+                loan_use(f, loans, (op->op == ROW_GET ? op->dst : op->a) + (int)k, operations, n);
+        }
     }
     int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
     Instruction **code = allocate(((size_t)operations + 1) * sizeof(*code));
@@ -565,6 +600,22 @@ static void heap_slots(Risc *e, RFunction *f) {
         for (bool changed = true; changed;) {
             changed = false;
             for (Instruction *op = f->first; op; op = op->next) {
+                if (omitted_check(op) || op->op != ROW_GET || op->a <= 0 || op->a >= n || !op->contract) continue;
+                RSlot source = f->slots[op->a];
+                Record *rows = row_record(source);
+                if (!rows || !(source.heap_owned || source.heap_borrowed)) continue;
+                unsigned offset, count;
+                row_part(op, &offset, &count);
+                for (unsigned k = 0; k < count && op->dst + (int)k < n; ++k) {
+                    RSlot *view = f->slots + op->dst + k;
+                    if (!row_text(rows, (int)(offset + k)) || view->heap_borrowed || view->heap_owned) continue;
+                    view->heap_borrowed = true;
+                    view->wide = wide_string(unit_storage(rows->flat[offset + k]));
+                    view->loan_root = source.heap_owned ? (uint32_t)op->a : source.loan_root;
+                    changed = true;
+                }
+            }
+            for (Instruction *op = f->first; op; op = op->next) {
                 if (omitted_check(op) || op->dst <= arguments || op->dst >= n || op->a <= 0 || op->a >= n ||
                     f->slots[op->dst].heap_borrowed || f->slots[op->dst].heap_owned) continue;
                 RSlot source = f->slots[op->a];
@@ -663,8 +714,11 @@ static void heap_slots(Risc *e, RFunction *f) {
         check_operand(e, f, op, op->b);
         check_operand(e, f, op, op->c);
     }
-    for (int j = 1; j < n; ++j)
+    for (int j = 1; j < n; ++j) {
         if (items(f->slots[j])) e->items = any = true;
+        Record *rows = row_record(f->slots[j]);
+        if (rows && row_texts(rows)) e->text_rows = any = true;
+    }
     if (any) f->calls = true;
 }
 
@@ -1270,6 +1324,58 @@ static void reverser(Risc *e, unsigned kind) {
     r_bind(e, none);
     r_memory(e, true, 8, RR_LR, RR_SP, 0);
     r_step(e, RR_SP, RR_SP, 32);
+    r_return(e);
+}
+
+static void rows_walk(Risc *e, bool release) {
+    Label *row = r_label(), *word = r_label(), *next = r_label(), *rows_done = r_label(), *failed = r_label();
+    Label *skip = r_label();
+    r_bind(e, release ? &e->rows_release : &e->rows_dup);
+    r_step(e, RR_SP, RR_SP, -64);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    for (unsigned k = 0; k < 5; ++k) r_memory(e, false, 8, (RRegister)(RR_S0 + k), RR_SP, 8 + 8 * k);
+    r_memory(e, false, 8, RR_A0, RR_SP, 48);
+    r_memory(e, false, 8, RR_A1, RR_SP, 56);
+    r_move(e, RR_S0, RR_A0);
+    r_move(e, RR_S1, RR_A1);
+    r_move(e, RR_S2, RR_A2);
+    r_move(e, RR_S3, RR_A3);
+    r_bind(e, row);
+    r_branch(e, RC_EQ, RR_S1, RR_ZERO, rows_done);
+    r_move(e, RR_S4, RR_ZERO);
+    r_bind(e, word);
+    r_shift(e, LEFT, RR_T0, RR_S4, 3);
+    r_branch(e, RC_AT_LEAST, RR_T0, RR_S2, next);
+    r_load(e, RR_T1, 1);
+    r_binary(e, LEFT, RR_T1, RR_T1, RR_S4);
+    r_binary(e, BIT_AND, RR_T1, RR_T1, RR_S3);
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, skip);
+    r_binary(e, ADD, RR_T0, RR_S0, RR_T0);
+    r_memory(e, true, 8, RR_A0, RR_T0, 0);
+    if (release) r_call(e, &e->heap_release);
+    else {
+        r_memory(e, true, 8, RR_A1, RR_T0, 8);
+        r_call(e, &e->heap_dup);
+        r_branch(e, RC_EQ, RR_A0, RR_ZERO, failed);
+        r_shift(e, LEFT, RR_T0, RR_S4, 3);
+        r_binary(e, ADD, RR_T0, RR_S0, RR_T0);
+        r_memory(e, false, 8, RR_A0, RR_T0, 0);
+    }
+    r_bind(e, skip);
+    r_step(e, RR_S4, RR_S4, 1);
+    r_jump(e, word);
+    r_bind(e, next);
+    r_binary(e, ADD, RR_S0, RR_S0, RR_S2);
+    r_step(e, RR_S1, RR_S1, -1);
+    r_jump(e, row);
+    r_bind(e, rows_done);
+    r_memory(e, true, 8, RR_A0, RR_SP, 48);
+    if (release) r_call(e, &e->heap_release);
+    else r_memory(e, true, 8, RR_A1, RR_SP, 56);
+    r_bind(e, failed);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    for (unsigned k = 0; k < 5; ++k) r_memory(e, true, 8, (RRegister)(RR_S0 + k), RR_SP, 8 + 8 * k);
+    r_step(e, RR_SP, RR_SP, 64);
     r_return(e);
 }
 
@@ -2286,6 +2392,10 @@ void r_heap_helpers(Risc *e) {
         if (e->reverses[kind]) reverser(e, kind);
     if (e->cases) ascii_case(e);
     if (e->repeats) repeater(e);
+    if (e->text_rows) {
+        rows_walk(e, false);
+        rows_walk(e, true);
+    }
     for (unsigned wide = 0; wide < 2; ++wide)
         if (e->unicode_cases[wide]) r_unicode_case(e, wide);
     if (e->widens) widener(e);
@@ -2321,9 +2431,15 @@ void r_heap_release_slot(Risc *e, RFunction *f, int slot) {
     RRegister value = r_read(e, f, slot, 0, RR_A0);
     r_branch(e, RC_EQ, value, RR_ZERO, skip);
     if (value != RR_A0) r_move(e, RR_A0, value);
+    Record *rows = row_record(f->slots[slot]);
     if (items(f->slots[slot])) {
         argument(e, f, slot, 1, RR_A1);
         r_call(e, &e->items_release);
+    } else if (rows && row_texts(rows)) {
+        argument(e, f, slot, 1, RR_A1);
+        r_load(e, RR_A2, 8 * f->slots[slot].row_words);
+        r_load(e, RR_A3, row_texts(rows));
+        r_call(e, &e->rows_release);
     } else r_call(e, &e->heap_release);
     r_bind(e, skip);
 }
@@ -2365,9 +2481,43 @@ static void row_part(Instruction *op, unsigned *offset, unsigned *count) {
     *count = column < 0 ? (unsigned)r->slots : (unsigned)value_slots(r->fields[column].type);
 }
 
-static void row_store(Risc *e, RFunction *f, int first, unsigned count) {
+static void row_store(Risc *e, RFunction *f, Record *r, unsigned offset, int first, unsigned count) {
+    unsigned base = row_word(r, (int)offset);
+    for (unsigned k = 0; k < count; ++k) {
+        unsigned word = row_word(r, (int)(offset + k)) - base;
+        r_memory(e, false, 8, r_read(e, f, first + (int)k, 0, RR_T2), RR_T3, 8 * word);
+        if (row_text(r, (int)(offset + k)))
+            r_memory(e, false, 8, r_read(e, f, first + (int)k, 1, RR_T2), RR_T3, 8 * word + 8);
+    }
+}
+
+static void row_own(Risc *e, Instruction *op, Record *r, unsigned offset, unsigned count, bool release) {
+    unsigned base = row_word(r, (int)offset);
+    r_move(e, RR_A7, RR_T3);
+    for (unsigned k = 0; k < count; ++k) {
+        if (!row_text(r, (int)(offset + k))) continue;
+        unsigned word = row_word(r, (int)(offset + k)) - base;
+        Label *kept = r_label();
+        if (release) {
+            r_memory(e, true, 8, RR_A0, RR_A7, 8 * word);
+            r_call(e, &e->heap_release);
+            continue;
+        }
+        r_memory(e, true, 8, RR_A0, RR_A7, 8 * word);
+        r_memory(e, true, 8, RR_A1, RR_A7, 8 * word + 8);
+        r_branch(e, RC_EQ, RR_A0, RR_ZERO, kept);
+        r_call(e, &e->heap_dup);
+        r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+        r_memory(e, false, 8, RR_A0, RR_A7, 8 * word);
+        r_bind(e, kept);
+    }
+    r_move(e, RR_T3, RR_A7);
+}
+
+static bool row_has_text(Record *r, unsigned offset, unsigned count) {
     for (unsigned k = 0; k < count; ++k)
-        r_memory(e, false, 8, r_read(e, f, first + (int)k, 0, RR_T2), RR_T3, 8 * k);
+        if (row_text(r, (int)(offset + k))) return true;
+    return false;
 }
 
 void r_heap_row(Risc *e, RFunction *f, Instruction *op) {
@@ -2377,17 +2527,34 @@ void r_heap_row(Risc *e, RFunction *f, Instruction *op) {
         return;
     }
     row_part(op, &offset, &count);
+    Record *r = row_record(f->slots[op->op == ROW_GET ? op->a : op->dst]);
     if (op->op == ROW_GET) {
-        row_address(e, f, op, op->a, op->b, offset);
+        row_address(e, f, op, op->a, op->b, row_word(r, (int)offset));
+        unsigned base = row_word(r, (int)offset);
         for (unsigned k = 0; k < count; ++k) {
+            unsigned word = row_word(r, (int)(offset + k)) - base;
+            if (row_text(r, (int)(offset + k))) {
+                r_memory(e, true, 8, RR_T2, RR_T3, 8 * word);
+                r_memory(e, true, 8, RR_T4, RR_T3, 8 * word + 8);
+                r_write(e, f, op->dst + (int)k, 0, RR_T2);
+                r_write(e, f, op->dst + (int)k, 1, RR_T4);
+                continue;
+            }
             RRegister dst = r_destination(f, op->dst + (int)k, RR_T2);
-            r_memory(e, true, 8, dst, RR_T3, 8 * k);
+            r_memory(e, true, 8, dst, RR_T3, 8 * word);
             r_write(e, f, op->dst + (int)k, 0, dst);
         }
         return;
     }
-    row_address(e, f, op, op->dst, op->b, offset);
-    row_store(e, f, op->a, count);
+    row_address(e, f, op, op->dst, op->b, row_word(r, (int)offset));
+    bool text = row_has_text(r, offset, count);
+    if (text) {
+        row_own(e, op, r, offset, count, true);
+        row_address(e, f, op, op->dst, op->b, row_word(r, (int)offset));
+    }
+    row_store(e, f, r, offset, op->a, count);
+    if (text) row_own(e, op, r, offset, count, false);
+    if (text && f->handlers) r_success(e);
 }
 
 static void push_row(Risc *e, RFunction *f, Instruction *op) {
@@ -2404,7 +2571,12 @@ static void push_row(Risc *e, RFunction *f, Instruction *op) {
     r_step(e, RR_T0, RR_T0, 1);
     r_write(e, f, op->dst, 1, RR_T0);
     r_write(e, f, op->dst, 0, RR_A0);
-    row_store(e, f, op->a, f->slots[op->dst].row_words);
+    Record *r = row_record(f->slots[op->dst]);
+    row_store(e, f, r, 0, op->a, (unsigned)r->slots);
+    if (row_has_text(r, 0, (unsigned)r->slots)) {
+        row_own(e, op, r, 0, (unsigned)r->slots, false);
+        if (f->handlers) r_success(e);
+    }
 }
 
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot) {
@@ -2423,6 +2595,12 @@ void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot) {
         r_binary(e, R_UDIV, RR_A1, RR_A1, RR_A4);
     } else if (shift) r_shift(e, R_LSR, RR_A1, RR_A1, shift);
     if (items(f->slots[slot])) call(e, f, op, &e->items_dup);
+    Record *rows = row_record(f->slots[slot]);
+    if (rows && row_texts(rows)) {
+        r_load(e, RR_A2, 8 * f->slots[slot].row_words);
+        r_load(e, RR_A3, row_texts(rows));
+        call(e, f, op, &e->rows_dup);
+    }
 }
 
 void r_heap_print_table(Risc *e, RFunction *f, Instruction *op) {

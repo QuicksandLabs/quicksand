@@ -883,6 +883,30 @@ let w = turn("hello" + "!")
 print(w, split2("ab" + "c"))
 """, 'Player(name=p0, number=0) (x0!, 0, lit) (ab0ab0, b0)\nPlayer(name=p1, number=1) (x1!, 1, lit) (ab1ab1, b1)\nPlayer(name=p2, number=2) (x2!, 2, lit) (ab2ab2, b2)\nPlayer(name=p3, number=3) (x3!, 3, lit) (ab3ab3, b3)\nPlayer(name=p4, number=4) (x4!, 4, lit) (ab4ab4, b4)\nPlayer(name=p5, number=5) (x5!, 5, lit) (ab5ab5, b5)\n12 (a!, 1, b)\n(ello!h, h) (a, bc)\n')
 
+    def test_record_lists_with_text(self):
+        self.output("""dataclass Player { str name; int number }
+noinline roster(int n) {
+    mut list(Player) team = []
+    for i in 0..n { team.append(Player("p" + str(i), i * 2)) }
+    team.append(Player("lit", 9))
+    return team
+}
+noinline show(list(Player) team) {
+    mut total = 0
+    for p in team { total += p.name.len() + p.number }
+    print(team, total, team[1].name, team.len())
+}
+mut t = roster(3)
+show(t)
+t[0].name = "zed" + str(t.len())
+t[1] = Player("one", 1)
+let c = copy(t)
+t[2].number = 77
+show(t)
+show(c)
+print(Player("lit", 9) in t, t[1:3])
+""", '[Player(name=p0, number=0), Player(name=p1, number=2), Player(name=p2, number=4), Player(name=p3, number=6), Player(name=lit, number=9)] 32 p1 5\n[Player(name=zed5, number=0), Player(name=one, number=1), Player(name=p2, number=77), Player(name=p3, number=6), Player(name=lit, number=9)] 107 one 5\n[Player(name=zed5, number=0), Player(name=one, number=1), Player(name=p2, number=4), Player(name=p3, number=6), Player(name=lit, number=9)] 34 one 5\ntrue [Player(name=one, number=1), Player(name=p2, number=77)]\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}
