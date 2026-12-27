@@ -729,6 +729,27 @@ f({1: 1, 2: 2, 3: 3})
 f(3)
 """, "yes\n")
 
+    def test_text_tables(self):
+        self.output("""noinline index(str letters) {
+    dict(str, int) where = {}
+    for i in 0..letters.len() - 1 { where[letters[i:i + 1] + "!"] = i }
+    return where
+}
+noinline names(int n) {
+    dict(int, str) d = {}
+    for i in 0..n { d[i % 5] = "n" + str(i) }
+    return d
+}
+w = index("abac")
+d = names(12)
+c = copy(d)
+gone = d.pop(3)
+print(w, w["a!"], "b!" in w, w.get("zz") ?? -1, d, gone, c == d, c[3], c.len())
+set(str) s = set(str)()
+for k, v in c.items() { s.add(v + str(k)) }
+print(s, "n103" in s)
+""", "{a!: 2, b!: 1, c!: 3} 2 true -1 {0: n10, 1: n11, 2: n12, 4: n9} n8 false n8 5\n{n100, n111, n122, n83, n94} false\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }

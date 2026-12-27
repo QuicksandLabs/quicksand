@@ -457,7 +457,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ: {
         RSlot table = f->slots[op->a];
         unsigned mode = (unsigned)(op->imm & 255);
-        if (!table.table_type || op->c || op->b <= 0 || (op->dst && f->slots[op->dst].pair) ||
+        bool text = r_heap_table_text_result(f, op);
+        if (!table.table_type || op->c || op->b <= 0 || (op->dst && f->slots[op->dst].pair && !text) ||
             (op->op == TABLE_GET && (mode > LOOKUP_ABSENT || (mode == LOOKUP_VALUE && table_item(table.table_type) == UNKNOWN))) ||
             (op->op == TABLE_REMOVE && (!table.heap_owned || mode > 1 ||
                                         (!mode && table_item(table.table_type) == UNKNOWN))) ||
@@ -477,6 +478,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             ++cursor->uses;
         }
         if (op->op == TABLE_REMOVE) f->slots[op->a].written = true;
+        pair = text;
         break;
     }
     case TABLE_EQUAL: {

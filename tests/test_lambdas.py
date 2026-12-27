@@ -1171,7 +1171,7 @@ print(h(1))
                 if qemu:
                     result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
                     self.assertEqual(result.stdout, b"1\n")
-                self.source("d = {\"a\": 1}\nf = () { return d.len() }\nprint(f())\n")
+                self.source("d = {1: [2]}\nf = () { return d.len() }\nprint(f())\n")
                 result = self.command("build", "--target=" + target, status=1)
                 self.assertIn("this argument type is unavailable", result.stderr.decode())
                 self.source("name = \"ab\"\nf = () { return name.len() }\nprint(f())\n")
