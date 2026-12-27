@@ -1270,6 +1270,7 @@ void release_all(void);
 void reset_compiler(void);
 void reset_records(void);
 void reset_pauses(void);
+void reset_vectors(void);
 int compile_command(int argc, char **argv);
 void report_error(Token *where, const char *message);
 size_t memory_reserved(void);

@@ -57,6 +57,11 @@ static void vector_records(void) {
     }
 }
 
+void reset_vectors(void) {
+    pthread_once(&initialized, vector_records);
+    vector_records();
+}
+
 Record *vector_record(Type type) {
     pthread_once(&initialized, vector_records);
     Type t = unqualified(type);
