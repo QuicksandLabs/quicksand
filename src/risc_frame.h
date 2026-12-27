@@ -80,8 +80,7 @@ static inline bool r_heap_owned_method(Instruction *op) {
     Type type = (Type)(op->imm >> 8);
     if (op->b || op->c || !string(type)) return false;
     if (method == TEXT_REVERSED) return true;
-    Type plain = unqualified(type & ~(Type)TAINT);
-    return (method == UPPER || method == LOWER) && (plain == STR || plain == ASCII);
+    return method == UPPER || method == LOWER;
 }
 
 static inline Type r_sequence_type(RSlot slot) {
@@ -134,6 +133,7 @@ void r_heap_note_collect(Risc *e, Type list);
 void r_heap_join_items(Risc *e, RFunction *f, Instruction *op);
 void r_heap_split(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_text_method(Risc *e, Instruction *op);
+void r_unicode_case(Risc *e, bool wide);
 void r_heap_text_method(Risc *e, RFunction *f, Instruction *op);
 bool r_heap_items_compare(Risc *e, RFunction *f, Instruction *op);
 bool r_heap_items_search(Risc *e, RFunction *f, Instruction *op);

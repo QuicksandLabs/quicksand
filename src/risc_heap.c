@@ -2198,6 +2198,8 @@ void r_heap_helpers(Risc *e) {
     for (unsigned kind = 0; kind < 3; ++kind)
         if (e->reverses[kind]) reverser(e, kind);
     if (e->cases) ascii_case(e);
+    for (unsigned wide = 0; wide < 2; ++wide)
+        if (e->unicode_cases[wide]) r_unicode_case(e, wide);
     if (e->widens) widener(e);
     if (e->narrows) narrower(e);
     allocator(e);
@@ -2499,7 +2501,9 @@ static unsigned text_kind(Type type) {
 
 void r_heap_note_text_method(Risc *e, Instruction *op) {
     unsigned method = op->imm & 255;
-    if (method == TEXT_REVERSED) e->reverses[text_kind((Type)(op->imm >> 8))] = true;
+    unsigned kind = text_kind((Type)(op->imm >> 8));
+    if (method == TEXT_REVERSED) e->reverses[kind] = true;
+    else if (kind) e->unicode_cases[kind == 2] = true;
     else e->cases = true;
 }
 
@@ -2508,7 +2512,10 @@ void r_heap_text_method(Risc *e, RFunction *f, Instruction *op) {
     argument(e, f, op->a, 0, RR_A0);
     argument(e, f, op->a, 1, RR_A1);
     if (method == TEXT_REVERSED) call(e, f, op, &e->text_reverse[text_kind((Type)(op->imm >> 8))]);
-    else {
+    else if (text_kind((Type)(op->imm >> 8))) {
+        r_load(e, RR_A2, method == UPPER);
+        call(e, f, op, &e->unicode_case[text_kind((Type)(op->imm >> 8)) == 2]);
+    } else {
         r_load(e, RR_A2, method == UPPER ? 'a' : 'A');
         call(e, f, op, &e->text_case);
     }

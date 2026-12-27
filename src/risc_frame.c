@@ -477,7 +477,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         RSlot source = f->slots[op->a];
         Type target = unqualified(op->imm & 255);
         bool widen = target == UTF16;
-        if ((target != UTF16 && target != STR) || op->imm > 255 || op->b || op->c || op->target ||
+        if ((target != UTF16 && target != STR && target != UTF8) || op->imm > 255 || op->b || op->c || op->target ||
             !f->slots[op->dst].heap_owned || !source.pair || source.wide == widen || source.array_count ||
             source.span_type || source.list_type || !(source.static_text || source.heap_owned || source.heap_borrowed))
             r_unsupported(e, op->token, "this text conversion");

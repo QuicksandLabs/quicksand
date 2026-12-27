@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: <rt_validate_span
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: present: alloc
+// CHECK x86-64: <rt_validate_span
 noinline present(str input) {
     checked = utf8(input)
     print(checked.upper(), checked.len(), sep="|")

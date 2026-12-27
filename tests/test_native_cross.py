@@ -812,6 +812,17 @@ noinline eight(utf8 text) { return text.reversed() }
 print(bytes("abcd" + "e"), wide("é😀中"), eight(utf8("xé😀" + "中")))
 """, 'HELLO, WORLD [AZ@AZ`{]! hello, world [az@az`{]! !]{`ZA@ZA[ DLROW ,OLLEH 0\nedcba 中😀é 中😀éx\n')
 
+    def test_unicode_case(self):
+        self.output("""noinline up(utf8 s) { return s.upper() }
+noinline down(utf8 s) { return s.lower() }
+noinline wup(utf16 s) { return s.upper() }
+noinline wdown(utf16 s) { return s.lower() }
+let t = utf8("ßtraße ΣΑΣ ὈΔΥΣΣΕΎΣ ΐ ﬃ " + "𐐨𐐀 x'Σ. Σ")
+print(up(t), down(t), down(up(t)))
+let w = utf16(t)
+print(wup(w), wdown(w), wdown(w[1:]))
+""", "SSTRASSE ΣΑΣ ὈΔΥΣΣΕΎΣ Ϊ́ FFI 𐐀𐐀 X'Σ. Σ ßtraße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ sstrasse σας ὀδυσσεύς ΐ ffi 𐐨𐐨 x'ς. σ\nSSTRASSE ΣΑΣ ὈΔΥΣΣΕΎΣ Ϊ́ FFI 𐐀𐐀 X'Σ. Σ ßtraße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ traße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ\n")
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}

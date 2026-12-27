@@ -1,5 +1,6 @@
-// TARGETS: x86-64
-// CHECK: <rt_unique_case_native16>
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: convert: alloc
+// CHECK x86-64: <rt_unique_case_native16>
 noinline convert(str prefix, str suffix) {
     text = prefix + suffix
     wide = utf16(text)
