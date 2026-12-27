@@ -9,6 +9,7 @@ typedef struct {
     uint64_t bits;
     unsigned offset, uses;
     uint32_t array_count, array_root, span_root, word_alias, loan_root, row_words;
+    Type table_type;
     Type array_type, span_type, list_type;
     uint8_t reg, fp, real, definitions, packet_reads;
     // A static text span points to immutable executable storage, never
@@ -105,6 +106,11 @@ void r_wide_scalar(Risc *e, Label *invalid);
 void r_heap_list_change(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_sort(Risc *e, RSlot list);
 unsigned r_heap_row_words(Type type);
+unsigned r_table_bytes(Type type);
+void r_heap_table(Risc *e, RFunction *f, Instruction *op);
+void r_heap_print_table(Risc *e, RFunction *f, Instruction *op);
+void r_heap_note_table(Risc *e, Type type);
+void r_heap_note_table_print(Risc *e, Type type);
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_list_print(Risc *e, RSlot list);
@@ -132,7 +138,7 @@ void r_copy_real(Risc *e, RFunction *f, int slot, unsigned dst, bool single);
 void r_power(Risc *e, RFunction *f, Instruction *op);
 void r_scale(Risc *e, RFunction *f, Instruction *op);
 void r_product(Risc *e);
-void r_real_output(Risc *e, bool diagnostic);
+void r_real_output(Risc *e);
 void r_wide_output(Risc *e);
 void r_view(Risc *e, RFunction *f, Instruction *op);
 void r_search(Risc *e, RFunction *f, Instruction *op);

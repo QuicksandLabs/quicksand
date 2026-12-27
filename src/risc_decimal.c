@@ -363,23 +363,59 @@ static void saved(Risc *e, bool restore) {
     r_memory(e, restore, 8, RR_LR, RR_SP, SAVED_LINK);
 }
 
-void r_real_output(Risc *e, bool diagnostic) {
-    Label *entry = diagnostic ? &e->report_real : &e->real;
-    bool both = e->prints_real && e->reports_real;
-    Label *shared = both ? r_label() : NULL;
-    if (both) {
-        r_bind(e, &e->report_real);
-        r_load(e, RR_A7, 2);
-        r_jump(e, shared);
-        list_region(e->program, e->report_real.position, e->code.size, "rt_report_real");
+static void real_text(Risc *e) {
+    r_bind(e, &e->real_text);
+    r_step(e, RR_SP, RR_SP, -32);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    r_memory(e, false, 8, RR_A2, RR_SP, 8);
+    r_memory(e, false, 8, RR_A3, RR_SP, 16);
+    r_load(e, RR_A7, 0);
+    r_call(e, &e->real_core);
+    Label *done = r_label();
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, done);
+    r_memory(e, false, 8, RR_A0, RR_SP, 24);
+    r_move(e, RR_A2, RR_A0);
+    r_move(e, RR_A3, RR_A1);
+    r_memory(e, true, 8, RR_A0, RR_SP, 8);
+    r_memory(e, true, 8, RR_A1, RR_SP, 16);
+    r_call(e, &e->heap_extend);
+    r_memory(e, false, 8, RR_A0, RR_SP, 8);
+    r_memory(e, true, 8, RR_A0, RR_SP, 24);
+    r_call(e, &e->heap_release);
+    r_memory(e, true, 8, RR_A0, RR_SP, 8);
+    r_bind(e, done);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_step(e, RR_SP, RR_SP, 32);
+    r_return(e);
+    list_region(e->program, e->real_text.position, e->code.size, "rt_real_text");
+}
+
+void r_real_output(Risc *e) {
+    unsigned entries = e->prints_real + e->reports_real + e->formats_real;
+    size_t start = 0;
+    bool shared = entries > 1;
+    Label *core = &e->real_core;
+    if (e->formats_real) real_text(e);
+    if (shared) {
+        if (e->reports_real) {
+            r_bind(e, &e->report_real);
+            r_load(e, RR_A7, 2);
+            r_jump(e, core);
+            list_region(e->program, e->report_real.position, e->code.size, "rt_report_real");
+        }
+        if (e->prints_real) {
+            start = e->code.size;
+            r_bind(e, &e->real);
+            r_load(e, RR_A7, 1);
+            r_jump(e, core);
+        }
     }
     Label *write = r_label(), *wide = r_label(), *convert = r_label();
-    Label *expand = r_label(), *sci = r_label();
+    Label *expand = r_label(), *sci = r_label(), *finish = r_label();
+    Label *entry = shared || e->formats_real ? core : e->prints_real ? &e->real : &e->report_real;
+    bool diagnostic = !shared && !e->prints_real && !e->formats_real;
+    if (!start) start = e->code.size;
     r_bind(e, entry);
-    if (both) {
-        r_load(e, RR_A7, 1);
-        r_bind(e, shared);
-    }
     r_step(e, RR_SP, RR_SP, -R_REAL_FRAME);
     saved(e, false);
     r_step(e, RR_S9, RR_SP, END_DIGITS);
@@ -401,15 +437,27 @@ void r_real_output(Risc *e, bool diagnostic) {
     r_bind(e, sci);
     scientific(e);
     r_bind(e, write);
-    if (both) r_move(e, RR_A0, RR_A7);
-    else r_load(e, RR_A0, diagnostic ? 2 : 1);
     r_step(e, RR_A1, RR_SP, END_DIGITS);
     r_binary(e, SUB, RR_A2, RR_S9, RR_A1);
+    if (e->formats_real) {
+        Label *output = r_label();
+        r_branch(e, RC_NE, RR_A7, RR_ZERO, output);
+        r_move(e, RR_A0, RR_A1);
+        r_move(e, RR_A1, RR_A2);
+        r_move(e, RR_A2, RR_ZERO);
+        r_move(e, RR_A3, RR_ZERO);
+        r_call(e, &e->heap_join);
+        r_jump(e, finish);
+        r_bind(e, output);
+    }
+    if (shared) r_move(e, RR_A0, RR_A7);
+    else r_load(e, RR_A0, diagnostic ? 2 : 1);
     r_call(e, &e->writer);
+    r_bind(e, finish);
     saved(e, true);
     r_step(e, RR_SP, RR_SP, R_REAL_FRAME);
     r_return(e);
-    list_region(e->program, entry->position, e->code.size, diagnostic ? "rt_report_real" : "rt_real");
+    list_region(e->program, start, e->code.size, diagnostic ? "rt_report_real" : "rt_real");
     r_bind(e, expand);
     split_limbs(e);
     scale_limbs(e);
