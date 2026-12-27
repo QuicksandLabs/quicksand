@@ -711,6 +711,24 @@ flags[-2] = true
 print(flags, s == s)
 """, "37 486 486 -1 true false 19 36\n{1: true, -2: true} true\n")
 
+    def test_table_loops_inside_generators(self):
+        self.output("""noinline f(dict(int, int) d) {
+    let g = (k * 10 + v for k, v in d.items() if v > 1)
+    print(g.next() ?? -1)
+    for x in g { print(x) }
+}
+f({1: 1, 2: 2, 3: 3})
+""", "22\n33\n")
+
+    def test_tables_without_printed_numbers(self):
+        self.output("""noinline f(int n) {
+    dict(int, int) d = {}
+    d[n] = 1
+    if n in d { print("yes") }
+}
+f(3)
+""", "yes\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }
