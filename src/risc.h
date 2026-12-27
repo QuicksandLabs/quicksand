@@ -20,7 +20,7 @@ typedef enum {
     RN_COUNT_BITS, RN_SUM_LOWER, RN_FIRST_BYTE
 } RNeon;
 
-enum { R_HEAP_WORDS = 29 };
+enum { R_HEAP_WORDS = 30, R_HEAP_ROOM = 8 * 29 };
 
 enum { R_LSR = CONTAINS + 1, R_SMULH, R_UMULH, R_SDIV, R_UDIV, R_SREM, R_UREM };
 
@@ -46,12 +46,15 @@ typedef struct Risc {
     Label heap_alloc, heap_release, heap_join, heap_extend, heap_dup, heap_reserve, heap_decimal, heap_widen, heap_narrow, list_print[4][4], list_sort[2][4];
     Label table_find[6], table_rebuild[6], table_put[6], table_remove[6], table_copy[6], table_equal[6];
     Label table_release[6], table_print[4][7];
+    Label items_dup, items_release, items_print, items_join, items_split, items_order, items_search, items_equal;
+    Label items_sort, table_collect[5], text_reverse[3], text_case, unicode_case[2], text_repeat;
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
     size_t startup_end, helper_start, globals_at, depth_at, depth_end, heap_at;
     bool arm, aligned, writes, prints, prints_real, formats_real, guard, recover, powers, scales;
     bool searches[2], prints_wide, reports, reports_real, text_outcomes, heap, widens, narrows, tables[6], list_prints[4][4], list_sorts[2][4], table_prints[4][7];
+    bool items, items_prints, items_joins, items_splits, items_orders, collects[5], reverses[3], cases, unicode_cases[2], repeats;
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {

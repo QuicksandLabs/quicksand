@@ -85,6 +85,12 @@ unsigned r_heap_row_words(Type type) {
     return record_words(record(element(type)));
 }
 
+static bool items(RSlot slot) {
+    return r_text_list_type(slot.list_type) && !slot.row_words && !slot.table_type;
+}
+
+static void empty_text(Risc *e, RRegister dst);
+
 static bool row_list(Instruction *op) {
     return op->contract && record_words(op->contract) && !(op->contract->type & LIST);
 }
@@ -100,7 +106,9 @@ bool r_heap_scan(Program *p) {
         for (Instruction *op = native_order(native_body(i)); op; op = op->next)
             if (!omitted_check(op) && (op->op == CONCAT || op->op == TRANSCODE ||
                                        ((op->op == TABLE_CLEAR || op->op == TABLE_NEW) && r_table_bytes((Type)op->imm)) || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || op->op == TEXT_FORMAT ||
-                                       scalar_format(op) || (op->op == ROW_NEW && row_list(op)) || (op->op == NEW_LIST && r_heap_list_type(instruction_type(op->imm)))))
+                                       scalar_format(op) || (op->op == ROW_NEW && row_list(op)) ||
+                                       (op->op == STRING_OP && ((op->imm & 255) == SPLIT || r_heap_owned_method(op))) ||
+                                       op->op == TEXT_REPEAT || (op->op == NEW_LIST && r_heap_list_type(instruction_type(op->imm)))))
                 return true;
     }
     return false;
@@ -134,9 +142,14 @@ static bool reads_heap_text(Instruction *op, int slot) {
     case TABLE_EQUAL: return slot == op->a || slot == op->b;
     case COMPARE: case IF_COMPARE: case COUNT: case FIND: case SUBSTRING: return slot == op->a || slot == op->b;
     case GET: case CHECK_INDEX: return slot == op->a;
+    case APPEND: case SET: return slot == op->a;
+    case INSERT: return slot == op->b;
+    case TABLE_COLLECT: case TEXT_REPEAT: return slot == op->a;
     case STRING_OP: {
         unsigned method = op->imm & 255;
-        return (method == STARTS || method == ENDS) && (slot == op->a || slot == op->b);
+        if (method >= STRIP && method <= RSTRIP) return slot == op->b;
+        return (method == STARTS || method == ENDS || method == JOIN || method == SPLIT) ? slot == op->a || slot == op->b :
+               r_heap_owned_method(op) && slot == op->a;
     }
     default: return false;
     }
@@ -191,10 +204,17 @@ static bool writes_owned_text(Instruction *op) {
     case COPY: case CLONE: return heap_type(op->imm);
     case NEW_LIST: case APPEND: case SET: case ROW_NEW: case ROW_APPEND: case ROW_SET: case ROW_CLONE: return true;
     case INSERT: case REVERSE: case SORT: case EXTEND: case TRANSCODE: return true;
-    case TABLE_CLEAR: case TABLE_NEW: case TABLE_PUT: case TABLE_REMOVE: return true;
+    case TABLE_CLEAR: case TABLE_NEW: case TABLE_PUT: case TABLE_REMOVE: case TABLE_COLLECT: return true;
+    case REMOVE: case POP: return r_text_list_type(instruction_type(op->imm));
+    case TEXT_REPEAT: return true;
+    case STRING_OP: return (op->imm & 255) == JOIN || (op->imm & 255) == SPLIT || r_heap_owned_method(op);
     case INVOKE: return text_result(op);
     default: return false;
     }
+}
+
+static bool item_view(RFunction *f, Instruction *op) {
+    return op->op == GET && op->a > 0 && r_text_list_type(f->slots[op->a].list_type) && !f->slots[op->a].row_words;
 }
 
 static bool text_view(Instruction *op) {
@@ -473,6 +493,26 @@ static void heap_slots(Risc *e, RFunction *f) {
             f->slots[op->dst].heap_owned = true;
             f->slots[op->dst].list_type = instruction_type(op->imm);
         }
+        if (op->op == TABLE_COLLECT && r_heap_list_type(instruction_type(op->imm))) {
+            f->slots[op->dst].heap_owned = true;
+            f->slots[op->dst].list_type = instruction_type(op->imm);
+        }
+        if ((op->op == REMOVE || op->op == POP) && r_text_list_type(instruction_type(op->imm)))
+            f->slots[op->dst].heap_owned = true;
+        if (op->op == STRING_OP && (op->imm & 255) == JOIN && r_text_list_type(instruction_type(op->imm >> 8)))
+            f->slots[op->dst].heap_owned = true;
+        if (op->op == TEXT_REPEAT) {
+            f->slots[op->dst].heap_owned = true;
+            f->slots[op->dst].wide = (op->imm & WIDE_TEXT) != 0;
+        }
+        if (op->op == STRING_OP && r_heap_owned_method(op)) {
+            f->slots[op->dst].heap_owned = true;
+            f->slots[op->dst].wide = wide_string((Type)(op->imm >> 8));
+        }
+        if (op->op == STRING_OP && (op->imm & 255) == SPLIT && byte_string(instruction_type(op->imm >> 8))) {
+            f->slots[op->dst].heap_owned = true;
+            f->slots[op->dst].list_type = LIST | STR_VIEW;
+        }
     }
     for (bool snapshots = true; snapshots;) {
         snapshots = false;
@@ -502,12 +542,13 @@ static void heap_slots(Risc *e, RFunction *f) {
                 if (omitted_check(op) || op->dst <= arguments || op->dst >= n || op->a <= 0 || op->a >= n ||
                     f->slots[op->dst].heap_borrowed || f->slots[op->dst].heap_owned) continue;
                 RSlot source = f->slots[op->a];
-                bool view = (text_view(op) || table_view(f, op)) && (source.heap_borrowed || source.heap_owned);
+                bool view = (text_view(op) || table_view(f, op) || item_view(f, op)) &&
+                            (source.heap_borrowed || source.heap_owned);
                 if (!view && !(op->op == COPY && heap_type(op->imm) && source.heap_borrowed)) continue;
                 f->slots[op->dst].heap_borrowed = changed = true;
                 f->slots[op->dst].wide = source.wide;
-                f->slots[op->dst].table_type = table_view(f, op) ? 0 : source.table_type;
-                f->slots[op->dst].list_type = table_view(f, op) ? 0 : source.list_type;
+                f->slots[op->dst].table_type = table_view(f, op) || item_view(f, op) ? 0 : source.table_type;
+                f->slots[op->dst].list_type = table_view(f, op) || item_view(f, op) ? 0 : source.list_type;
                 f->slots[op->dst].row_words = source.row_words;
                 f->slots[op->dst].loan_root = source.heap_owned ? (uint32_t)op->a : source.loan_root;
             }
@@ -588,6 +629,8 @@ static void heap_slots(Risc *e, RFunction *f) {
         check_operand(e, f, op, op->b);
         check_operand(e, f, op, op->c);
     }
+    for (int j = 1; j < n; ++j)
+        if (items(f->slots[j])) e->items = any = true;
     if (any) f->calls = true;
 }
 
@@ -641,6 +684,12 @@ static void allocator(Risc *e) {
     r_jump(e, loop);
     r_bind(e, sized);
     r_global(e, RR_T3, e->heap_at);
+    r_memory(e, true, 8, RR_T4, RR_T3, R_HEAP_ROOM);
+    r_load(e, RR_T0, UINT64_MAX);
+    r_binary(e, BIT_XOR, RR_T0, RR_T4, RR_T0);
+    r_branch(e, RC_BELOW, RR_T0, RR_T1, none);
+    r_binary(e, ADD, RR_T4, RR_T4, RR_T1);
+    r_memory(e, false, 8, RR_T4, RR_T3, R_HEAP_ROOM);
     r_shift(e, LEFT, RR_T4, RR_T2, 3);
     r_binary(e, ADD, RR_T4, RR_T3, RR_T4);
     r_memory(e, true, 8, RR_T5, RR_T4, HEAP_FREE);
@@ -686,6 +735,12 @@ static void release(Risc *e) {
     in_heap(e, RR_A0, done);
     r_step(e, RR_T2, RR_A0, -8);
     r_memory(e, true, 8, RR_T1, RR_T2, 0);
+    r_load(e, RR_T3, 16);
+    r_binary(e, LEFT, RR_T3, RR_T3, RR_T1);
+    r_memory(e, true, 8, RR_T2, RR_T0, R_HEAP_ROOM);
+    r_binary(e, SUB, RR_T2, RR_T2, RR_T3);
+    r_memory(e, false, 8, RR_T2, RR_T0, R_HEAP_ROOM);
+    r_step(e, RR_T2, RR_A0, -8);
     r_shift(e, LEFT, RR_T1, RR_T1, 3);
     r_binary(e, ADD, RR_T1, RR_T0, RR_T1);
     r_memory(e, true, 8, RR_T3, RR_T1, HEAP_FREE);
@@ -844,6 +899,533 @@ static void list_printer(Risc *e, unsigned kind, unsigned shift) {
     r_memory(e, true, 8, RR_S1, RR_SP, 16);
     r_step(e, RR_SP, RR_SP, 32);
     r_return(e);
+}
+
+static void items_walk(Risc *e, bool release, Label *failed) {
+    Label *loop = r_label(), *done = r_label();
+    r_memory(e, false, 8, RR_A0, RR_SP, 8);
+    r_memory(e, false, 8, RR_A1, RR_SP, 16);
+    r_memory(e, false, 8, RR_S0, RR_SP, 24);
+    r_memory(e, false, 8, RR_S1, RR_SP, 32);
+    r_move(e, RR_S0, RR_A0);
+    r_move(e, RR_S1, RR_A1);
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_S1, RR_ZERO, done);
+    r_memory(e, true, 8, RR_A0, RR_S0, 0);
+    if (release) r_call(e, &e->heap_release);
+    else {
+        r_memory(e, true, 8, RR_A1, RR_S0, 8);
+        r_call(e, &e->heap_dup);
+        r_branch(e, RC_EQ, RR_A0, RR_ZERO, failed);
+        r_memory(e, false, 8, RR_A0, RR_S0, 0);
+    }
+    r_step(e, RR_S0, RR_S0, 16);
+    r_step(e, RR_S1, RR_S1, -1);
+    r_jump(e, loop);
+    r_bind(e, done);
+    r_memory(e, true, 8, RR_A0, RR_SP, 8);
+    r_memory(e, true, 8, RR_A1, RR_SP, 16);
+}
+
+static void items_frame(Risc *e, bool enter) {
+    if (enter) {
+        r_step(e, RR_SP, RR_SP, -48);
+        r_memory(e, false, 8, RR_LR, RR_SP, 0);
+        return;
+    }
+    r_memory(e, true, 8, RR_S0, RR_SP, 24);
+    r_memory(e, true, 8, RR_S1, RR_SP, 32);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_step(e, RR_SP, RR_SP, 48);
+    r_return(e);
+}
+
+static void split_scan(Risc *e, bool store) {
+    Label *outer = r_label(), *search = r_label(), *compare = r_label(), *next = r_label(), *found = r_label();
+    Label *tail = r_label(), *unlimited = r_label();
+    r_move(e, RR_T0, RR_ZERO);
+    r_move(e, RR_T1, RR_S4);
+    r_move(e, RR_T2, RR_ZERO);
+    r_bind(e, outer);
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, tail);
+    r_branch(e, RC_AT_LEAST, RR_T0, RR_S1, tail);
+    r_branch(e, RC_BELOW, RR_S1, RR_S3, tail);
+    r_move(e, RR_T3, RR_T0);
+    r_bind(e, search);
+    r_binary(e, SUB, RR_T4, RR_S1, RR_S3);
+    r_branch(e, RC_BELOW, RR_T4, RR_T3, tail);
+    r_move(e, RR_A6, RR_ZERO);
+    r_bind(e, compare);
+    r_branch(e, RC_EQ, RR_A6, RR_S3, found);
+    r_binary(e, ADD, RR_T4, RR_S0, RR_T3);
+    r_binary(e, ADD, RR_T4, RR_T4, RR_A6);
+    r_memory(e, true, 1, RR_T4, RR_T4, 0);
+    r_binary(e, ADD, RR_T5, RR_S2, RR_A6);
+    r_memory(e, true, 1, RR_T5, RR_T5, 0);
+    r_branch(e, RC_NE, RR_T4, RR_T5, next);
+    r_step(e, RR_A6, RR_A6, 1);
+    r_jump(e, compare);
+    r_bind(e, next);
+    r_step(e, RR_T3, RR_T3, 1);
+    r_jump(e, search);
+    r_bind(e, found);
+    if (store) {
+        r_binary(e, ADD, RR_T4, RR_S0, RR_T0);
+        r_memory(e, false, 8, RR_T4, RR_A5, 0);
+        r_binary(e, SUB, RR_T4, RR_T3, RR_T0);
+        r_memory(e, false, 8, RR_T4, RR_A5, 8);
+        r_step(e, RR_A5, RR_A5, 16);
+    }
+    r_step(e, RR_T2, RR_T2, 1);
+    r_branch(e, RC_LT, RR_T1, RR_ZERO, unlimited);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_bind(e, unlimited);
+    r_binary(e, ADD, RR_T0, RR_T3, RR_S3);
+    r_jump(e, outer);
+    r_bind(e, tail);
+    if (store) {
+        r_binary(e, ADD, RR_T4, RR_S0, RR_T0);
+        r_memory(e, false, 8, RR_T4, RR_A5, 0);
+        r_binary(e, SUB, RR_T4, RR_S1, RR_T0);
+        r_memory(e, false, 8, RR_T4, RR_A5, 8);
+    }
+    r_step(e, RR_T2, RR_T2, 1);
+}
+
+static void splitter(Risc *e) {
+    Label *none = r_label();
+    r_bind(e, &e->items_split);
+    r_step(e, RR_SP, RR_SP, -64);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    for (unsigned k = 0; k < 5; ++k) r_memory(e, false, 8, (RRegister)(RR_S0 + k), RR_SP, 8 + 8 * k);
+    r_move(e, RR_S0, RR_A0);
+    r_move(e, RR_S1, RR_A1);
+    r_move(e, RR_S2, RR_A2);
+    r_move(e, RR_S3, RR_A3);
+    r_move(e, RR_S4, RR_A4);
+    split_scan(e, false);
+    r_memory(e, false, 8, RR_T2, RR_SP, 48);
+    r_shift(e, LEFT, RR_A0, RR_T2, 4);
+    r_call(e, &e->heap_alloc);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, none);
+    r_memory(e, false, 8, RR_A0, RR_SP, 56);
+    r_move(e, RR_A5, RR_A0);
+    split_scan(e, true);
+    r_memory(e, true, 8, RR_A0, RR_SP, 56);
+    r_memory(e, true, 8, RR_A1, RR_SP, 48);
+    r_call(e, &e->items_dup);
+    r_memory(e, true, 8, RR_A1, RR_SP, 48);
+    r_bind(e, none);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    for (unsigned k = 0; k < 5; ++k) r_memory(e, true, 8, (RRegister)(RR_S0 + k), RR_SP, 8 + 8 * k);
+    r_step(e, RR_SP, RR_SP, 64);
+    r_return(e);
+}
+
+static void items_frame_saved(Risc *e, bool enter, unsigned saved) {
+    if (enter) {
+        r_step(e, RR_SP, RR_SP, -96);
+        r_memory(e, false, 8, RR_LR, RR_SP, 0);
+        for (unsigned k = 0; k < saved; ++k) r_memory(e, false, 8, (RRegister)(RR_S0 + k), RR_SP, 8 + 8 * (int)k);
+        return;
+    }
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    for (unsigned k = 0; k < saved; ++k) r_memory(e, true, 8, (RRegister)(RR_S0 + k), RR_SP, 8 + 8 * (int)k);
+    r_step(e, RR_SP, RR_SP, 96);
+    r_return(e);
+}
+
+static void item_load(Risc *e, RRegister pointer, RRegister length, RRegister base, RRegister index) {
+    r_shift(e, LEFT, RR_T5, index, 4);
+    r_binary(e, ADD, RR_T5, base, RR_T5);
+    r_memory(e, true, 8, pointer, RR_T5, 0);
+    r_memory(e, true, 8, length, RR_T5, 8);
+}
+
+static void items_ordering(Risc *e) {
+    Label *loop = r_label(), *first = r_label(), *after = r_label(), *before = r_label(), *same = r_label();
+    r_bind(e, &e->items_order);
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_A1, RR_ZERO, first);
+    r_branch(e, RC_EQ, RR_A3, RR_ZERO, after);
+    r_memory(e, true, 1, RR_T0, RR_A0, 0);
+    r_memory(e, true, 1, RR_T1, RR_A2, 0);
+    r_branch(e, RC_BELOW, RR_T0, RR_T1, before);
+    r_branch(e, RC_BELOW, RR_T1, RR_T0, after);
+    r_step(e, RR_A0, RR_A0, 1);
+    r_step(e, RR_A2, RR_A2, 1);
+    r_step(e, RR_A1, RR_A1, -1);
+    r_step(e, RR_A3, RR_A3, -1);
+    r_jump(e, loop);
+    r_bind(e, first);
+    r_branch(e, RC_EQ, RR_A3, RR_ZERO, same);
+    r_bind(e, before);
+    r_load(e, RR_A0, (uint64_t)-1);
+    r_return(e);
+    r_bind(e, after);
+    r_load(e, RR_A0, 1);
+    r_return(e);
+    r_bind(e, same);
+    r_move(e, RR_A0, RR_ZERO);
+    r_return(e);
+}
+
+static void items_searcher(Risc *e) {
+    Label *loop = r_label(), *miss = r_label(), *done = r_label(), *found = r_label();
+    r_bind(e, &e->items_search);
+    items_frame_saved(e, true, 7);
+    r_move(e, RR_S0, RR_A0);
+    r_move(e, RR_S1, RR_A1);
+    r_move(e, RR_S2, RR_A2);
+    r_move(e, RR_S3, RR_A3);
+    r_move(e, RR_S4, RR_A4);
+    r_move(e, RR_S5, RR_ZERO);
+    r_move(e, RR_S6, RR_ZERO);
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_S5, RR_S1, done);
+    item_load(e, RR_A0, RR_A1, RR_S0, RR_S5);
+    r_move(e, RR_A2, RR_S2);
+    r_move(e, RR_A3, RR_S3);
+    r_call(e, &e->items_order);
+    r_branch(e, RC_NE, RR_A0, RR_ZERO, miss);
+    r_branch(e, RC_EQ, RR_S4, RR_ZERO, found);
+    r_step(e, RR_S6, RR_S6, 1);
+    r_bind(e, miss);
+    r_step(e, RR_S5, RR_S5, 1);
+    r_jump(e, loop);
+    r_bind(e, found);
+    r_move(e, RR_A0, RR_S5);
+    items_frame_saved(e, false, 7);
+    r_bind(e, done);
+    r_move(e, RR_A0, RR_S6);
+    Label *counted = r_label();
+    r_branch(e, RC_NE, RR_S4, RR_ZERO, counted);
+    r_load(e, RR_A0, (uint64_t)-1);
+    r_bind(e, counted);
+    items_frame_saved(e, false, 7);
+    r_bind(e, &e->items_equal);
+    Label *differ = r_label(), *each = r_label(), *equal = r_label();
+    r_branch(e, RC_NE, RR_A1, RR_A3, differ);
+    items_frame_saved(e, true, 4);
+    r_move(e, RR_S0, RR_A0);
+    r_move(e, RR_S1, RR_A1);
+    r_move(e, RR_S2, RR_A2);
+    r_move(e, RR_S3, RR_ZERO);
+    r_bind(e, each);
+    r_branch(e, RC_EQ, RR_S3, RR_S1, equal);
+    item_load(e, RR_A0, RR_A1, RR_S0, RR_S3);
+    item_load(e, RR_A2, RR_A3, RR_S2, RR_S3);
+    r_call(e, &e->items_order);
+    r_step(e, RR_S3, RR_S3, 1);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, each);
+    r_move(e, RR_A0, RR_ZERO);
+    items_frame_saved(e, false, 4);
+    r_bind(e, equal);
+    r_load(e, RR_A0, 1);
+    items_frame_saved(e, false, 4);
+    r_bind(e, differ);
+    r_move(e, RR_A0, RR_ZERO);
+    r_return(e);
+}
+
+static void items_sorter(Risc *e) {
+    Label *outer = r_label(), *inner = r_label(), *place = r_label(), *done = r_label();
+    r_bind(e, &e->items_sort);
+    items_frame_saved(e, true, 6);
+    r_move(e, RR_S0, RR_A0);
+    r_move(e, RR_S1, RR_A1);
+    r_load(e, RR_S2, 1);
+    r_bind(e, outer);
+    r_branch(e, RC_AT_LEAST, RR_S2, RR_S1, done);
+    item_load(e, RR_S4, RR_S5, RR_S0, RR_S2);
+    r_move(e, RR_S3, RR_S2);
+    r_bind(e, inner);
+    r_branch(e, RC_EQ, RR_S3, RR_ZERO, place);
+    r_step(e, RR_T0, RR_S3, -1);
+    item_load(e, RR_A0, RR_A1, RR_S0, RR_T0);
+    r_move(e, RR_A2, RR_S4);
+    r_move(e, RR_A3, RR_S5);
+    r_call(e, &e->items_order);
+    r_branch(e, RC_GE, RR_ZERO, RR_A0, place);
+    r_shift(e, LEFT, RR_T5, RR_S3, 4);
+    r_binary(e, ADD, RR_T5, RR_S0, RR_T5);
+    r_step(e, RR_T4, RR_T5, -16);
+    for (int k = 0; k < 2; ++k) {
+        r_memory(e, true, 8, RR_T0, RR_T4, 8 * k);
+        r_memory(e, false, 8, RR_T0, RR_T5, 8 * k);
+    }
+    r_step(e, RR_S3, RR_S3, -1);
+    r_jump(e, inner);
+    r_bind(e, place);
+    r_shift(e, LEFT, RR_T5, RR_S3, 4);
+    r_binary(e, ADD, RR_T5, RR_S0, RR_T5);
+    r_memory(e, false, 8, RR_S4, RR_T5, 0);
+    r_memory(e, false, 8, RR_S5, RR_T5, 8);
+    r_step(e, RR_S2, RR_S2, 1);
+    r_jump(e, outer);
+    r_bind(e, done);
+    items_frame_saved(e, false, 6);
+}
+
+static void reverser(Risc *e, unsigned kind) {
+    unsigned shift = kind == 2;
+    Label *none = r_label(), *loop = r_label(), *done = r_label(), *sized = r_label(), *copy = r_label();
+    r_bind(e, &e->text_reverse[kind]);
+    r_step(e, RR_SP, RR_SP, -32);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    r_memory(e, false, 8, RR_A0, RR_SP, 8);
+    r_memory(e, false, 8, RR_A1, RR_SP, 16);
+    r_shift(e, LEFT, RR_A0, RR_A1, shift);
+    r_call(e, &e->heap_alloc);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, none);
+    r_memory(e, true, 8, RR_T0, RR_SP, 8);
+    r_memory(e, true, 8, RR_T1, RR_SP, 16);
+    r_move(e, RR_T2, RR_ZERO);
+    r_shift(e, LEFT, RR_T3, RR_T1, shift);
+    r_binary(e, ADD, RR_T3, RR_A0, RR_T3);
+    r_bind(e, loop);
+    r_branch(e, RC_AT_LEAST, RR_T2, RR_T1, done);
+    r_load(e, RR_T4, 1);
+    if (kind == 1) {
+        r_binary(e, ADD, RR_T5, RR_T0, RR_T2);
+        r_memory(e, true, 1, RR_T5, RR_T5, 0);
+        static const unsigned limits[] = {0x80, 0xE0, 0xF0};
+        for (unsigned k = 0; k < 3; ++k) {
+            Label *small = r_label();
+            r_load(e, RR_A2, limits[k]);
+            r_branch(e, RC_BELOW, RR_T5, RR_A2, small);
+            r_step(e, RR_T4, RR_T4, 1);
+            r_bind(e, small);
+        }
+        r_binary(e, SUB, RR_A2, RR_T1, RR_T2);
+        r_branch(e, RC_AT_LEAST, RR_A2, RR_T4, sized);
+        r_move(e, RR_T4, RR_A2);
+    } else if (kind == 2) {
+        r_shift(e, LEFT, RR_T5, RR_T2, 1);
+        r_binary(e, ADD, RR_T5, RR_T0, RR_T5);
+        r_memory(e, true, 2, RR_A2, RR_T5, 0);
+        r_load(e, RR_A3, 0xFC00);
+        r_binary(e, BIT_AND, RR_A2, RR_A2, RR_A3);
+        r_load(e, RR_A4, 0xD800);
+        r_branch(e, RC_NE, RR_A2, RR_A4, sized);
+        r_step(e, RR_A2, RR_T2, 1);
+        r_branch(e, RC_AT_LEAST, RR_A2, RR_T1, sized);
+        r_memory(e, true, 2, RR_A2, RR_T5, 2);
+        r_binary(e, BIT_AND, RR_A2, RR_A2, RR_A3);
+        r_load(e, RR_A4, 0xDC00);
+        r_branch(e, RC_NE, RR_A2, RR_A4, sized);
+        r_load(e, RR_T4, 2);
+    }
+    r_bind(e, sized);
+    r_shift(e, LEFT, RR_A2, RR_T4, shift);
+    r_binary(e, SUB, RR_T3, RR_T3, RR_A2);
+    r_shift(e, LEFT, RR_A3, RR_T2, shift);
+    r_binary(e, ADD, RR_A3, RR_T0, RR_A3);
+    r_move(e, RR_A4, RR_T3);
+    r_bind(e, copy);
+    r_memory(e, true, 1, RR_A5, RR_A3, 0);
+    r_memory(e, false, 1, RR_A5, RR_A4, 0);
+    r_step(e, RR_A3, RR_A3, 1);
+    r_step(e, RR_A4, RR_A4, 1);
+    r_step(e, RR_A2, RR_A2, -1);
+    r_branch(e, RC_NE, RR_A2, RR_ZERO, copy);
+    r_binary(e, ADD, RR_T2, RR_T2, RR_T4);
+    r_jump(e, loop);
+    r_bind(e, done);
+    r_memory(e, true, 8, RR_A1, RR_SP, 16);
+    r_bind(e, none);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_step(e, RR_SP, RR_SP, 32);
+    r_return(e);
+}
+
+static void repeater(Risc *e) {
+    Label *none = r_label(), *loop = r_label(), *done = r_label();
+    r_bind(e, &e->text_repeat);
+    r_step(e, RR_SP, RR_SP, -48);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    r_memory(e, false, 8, RR_A0, RR_SP, 8);
+    r_memory(e, false, 8, RR_A1, RR_SP, 16);
+    r_memory(e, false, 8, RR_A2, RR_SP, 24);
+    r_binary(e, MUL, RR_A0, RR_A1, RR_A2);
+    r_memory(e, false, 8, RR_A0, RR_SP, 32);
+    r_call(e, &e->heap_alloc);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, none);
+    r_memory(e, false, 8, RR_A0, RR_SP, 40);
+    r_move(e, RR_T0, RR_A0);
+    r_bind(e, loop);
+    r_memory(e, true, 8, RR_T4, RR_SP, 24);
+    r_branch(e, RC_EQ, RR_T4, RR_ZERO, done);
+    r_step(e, RR_T4, RR_T4, -1);
+    r_memory(e, false, 8, RR_T4, RR_SP, 24);
+    r_memory(e, true, 8, RR_T1, RR_SP, 8);
+    r_memory(e, true, 8, RR_T2, RR_SP, 16);
+    copy_bytes(e);
+    r_jump(e, loop);
+    r_bind(e, done);
+    r_memory(e, true, 8, RR_A0, RR_SP, 40);
+    r_memory(e, true, 8, RR_A1, RR_SP, 32);
+    r_bind(e, none);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_step(e, RR_SP, RR_SP, 48);
+    r_return(e);
+}
+
+static void ascii_case(Risc *e) {
+    Label *none = r_label(), *loop = r_label(), *done = r_label(), *keep = r_label();
+    r_bind(e, &e->text_case);
+    r_step(e, RR_SP, RR_SP, -32);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    r_memory(e, false, 8, RR_A0, RR_SP, 8);
+    r_memory(e, false, 8, RR_A1, RR_SP, 16);
+    r_memory(e, false, 8, RR_A2, RR_SP, 24);
+    r_move(e, RR_A0, RR_A1);
+    r_call(e, &e->heap_alloc);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, none);
+    r_memory(e, true, 8, RR_T0, RR_SP, 8);
+    r_memory(e, true, 8, RR_T1, RR_SP, 16);
+    r_memory(e, true, 8, RR_T2, RR_SP, 24);
+    r_move(e, RR_T3, RR_A0);
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
+    r_memory(e, true, 1, RR_T4, RR_T0, 0);
+    r_binary(e, SUB, RR_T5, RR_T4, RR_T2);
+    r_load(e, RR_A3, 26);
+    r_branch(e, RC_AT_LEAST, RR_T5, RR_A3, keep);
+    r_load(e, RR_A3, 32);
+    r_binary(e, BIT_XOR, RR_T4, RR_T4, RR_A3);
+    r_bind(e, keep);
+    r_memory(e, false, 1, RR_T4, RR_T3, 0);
+    r_step(e, RR_T0, RR_T0, 1);
+    r_step(e, RR_T3, RR_T3, 1);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_jump(e, loop);
+    r_bind(e, done);
+    r_memory(e, true, 8, RR_A1, RR_SP, 16);
+    r_bind(e, none);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_step(e, RR_SP, RR_SP, 32);
+    r_return(e);
+}
+
+static void items_helpers(Risc *e) {
+    if (e->items_orders) {
+        items_ordering(e);
+        items_searcher(e);
+        items_sorter(e);
+    }
+    if (e->items_splits) splitter(e);
+    Label *failed = r_label(), *broken = r_label(), *keep = r_label();
+    r_bind(e, &e->items_dup);
+    items_frame(e, true);
+    items_walk(e, false, failed);
+    items_frame(e, false);
+    r_bind(e, failed);
+    r_memory(e, true, 8, RR_A1, RR_SP, 16);
+    r_move(e, RR_A0, RR_ZERO);
+    items_frame(e, false);
+    r_bind(e, &e->items_release);
+    items_frame(e, true);
+    items_walk(e, true, broken);
+    r_bind(e, broken);
+    r_call(e, &e->heap_release);
+    items_frame(e, false);
+    if (e->items_joins) {
+        Label *sized = r_label(), *loop = r_label(), *done = r_label(), *none = r_label();
+        r_bind(e, &e->items_join);
+        r_step(e, RR_SP, RR_SP, -64);
+        r_memory(e, false, 8, RR_LR, RR_SP, 0);
+        r_memory(e, false, 8, RR_S0, RR_SP, 8);
+        r_memory(e, false, 8, RR_S1, RR_SP, 16);
+        r_memory(e, false, 8, RR_S2, RR_SP, 24);
+        r_memory(e, false, 8, RR_A2, RR_SP, 32);
+        r_memory(e, false, 8, RR_A3, RR_SP, 40);
+        r_move(e, RR_S0, RR_A0);
+        r_move(e, RR_S1, RR_A1);
+        r_move(e, RR_T0, RR_ZERO);
+        r_branch(e, RC_EQ, RR_A1, RR_ZERO, sized);
+        r_step(e, RR_T1, RR_A1, -1);
+        r_binary(e, MUL, RR_T0, RR_T1, RR_A3);
+        r_move(e, RR_T1, RR_A0);
+        r_move(e, RR_T2, RR_A1);
+        r_bind(e, loop);
+        r_branch(e, RC_EQ, RR_T2, RR_ZERO, sized);
+        r_memory(e, true, 8, RR_T3, RR_T1, 8);
+        r_binary(e, ADD, RR_T0, RR_T0, RR_T3);
+        r_step(e, RR_T1, RR_T1, 16);
+        r_step(e, RR_T2, RR_T2, -1);
+        r_jump(e, loop);
+        r_bind(e, sized);
+        r_memory(e, false, 8, RR_T0, RR_SP, 48);
+        r_move(e, RR_A0, RR_T0);
+        r_call(e, &e->heap_alloc);
+        r_branch(e, RC_EQ, RR_A0, RR_ZERO, none);
+        r_memory(e, false, 8, RR_A0, RR_SP, 56);
+        r_move(e, RR_S2, RR_A0);
+        Label *each = r_label(), *last = r_label();
+        r_bind(e, each);
+        r_branch(e, RC_EQ, RR_S1, RR_ZERO, done);
+        r_move(e, RR_T0, RR_S2);
+        r_memory(e, true, 8, RR_T1, RR_S0, 0);
+        r_memory(e, true, 8, RR_T2, RR_S0, 8);
+        r_binary(e, ADD, RR_S2, RR_S2, RR_T2);
+        copy_bytes(e);
+        r_step(e, RR_S0, RR_S0, 16);
+        r_step(e, RR_S1, RR_S1, -1);
+        r_branch(e, RC_EQ, RR_S1, RR_ZERO, last);
+        r_move(e, RR_T0, RR_S2);
+        r_memory(e, true, 8, RR_T1, RR_SP, 32);
+        r_memory(e, true, 8, RR_T2, RR_SP, 40);
+        r_binary(e, ADD, RR_S2, RR_S2, RR_T2);
+        copy_bytes(e);
+        r_jump(e, each);
+        r_bind(e, last);
+        r_bind(e, done);
+        r_memory(e, true, 8, RR_A0, RR_SP, 56);
+        r_memory(e, true, 8, RR_A1, RR_SP, 48);
+        r_bind(e, none);
+        r_memory(e, true, 8, RR_LR, RR_SP, 0);
+        r_memory(e, true, 8, RR_S0, RR_SP, 8);
+        r_memory(e, true, 8, RR_S1, RR_SP, 16);
+        r_memory(e, true, 8, RR_S2, RR_SP, 24);
+        r_step(e, RR_SP, RR_SP, 64);
+        r_return(e);
+    }
+    if (e->items_prints) {
+        Label *loop = r_label(), *close = r_label(), *bad = r_label(), *done = r_label();
+        r_bind(e, &e->items_print);
+        r_step(e, RR_SP, RR_SP, -32);
+        r_memory(e, false, 8, RR_LR, RR_SP, 0);
+        r_memory(e, false, 8, RR_S0, RR_SP, 8);
+        r_memory(e, false, 8, RR_S1, RR_SP, 16);
+        r_move(e, RR_S0, RR_A0);
+        r_move(e, RR_S1, RR_A1);
+        write_text(e, "[", bad);
+        r_branch(e, RC_EQ, RR_S1, RR_ZERO, close);
+        r_bind(e, loop);
+        r_load(e, RR_A0, 1);
+        r_memory(e, true, 8, RR_A1, RR_S0, 0);
+        r_memory(e, true, 8, RR_A2, RR_S0, 8);
+        r_call(e, &e->writer);
+        r_branch(e, RC_NE, RR_A0, RR_ZERO, bad);
+        r_step(e, RR_S0, RR_S0, 16);
+        r_step(e, RR_S1, RR_S1, -1);
+        r_branch(e, RC_EQ, RR_S1, RR_ZERO, close);
+        write_text(e, ", ", bad);
+        r_jump(e, loop);
+        r_bind(e, close);
+        write_text(e, "]", bad);
+        r_jump(e, done);
+        r_bind(e, bad);
+        r_load(e, RR_A0, 1);
+        r_bind(e, done);
+        r_memory(e, true, 8, RR_LR, RR_SP, 0);
+        r_memory(e, true, 8, RR_S0, RR_SP, 8);
+        r_memory(e, true, 8, RR_S1, RR_SP, 16);
+        r_step(e, RR_SP, RR_SP, 32);
+        r_return(e);
+    }
+    (void)keep;
 }
 
 static void decimal_text(Risc *e) {
@@ -1469,7 +2051,63 @@ static void table_printer(Risc *e, unsigned key, unsigned value) {
     r_return(e);
 }
 
+static void table_collector(Risc *e, unsigned shift) {
+    Label *loop = r_label(), *next = r_label(), *done = r_label(), *none = r_label();
+    unsigned width = 1u << shift;
+    r_bind(e, &e->table_collect[shift]);
+    r_step(e, RR_SP, RR_SP, -80);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    r_memory(e, false, 8, RR_S0, RR_SP, 8);
+    r_memory(e, false, 8, RR_S1, RR_SP, 16);
+    r_memory(e, false, 8, RR_S2, RR_SP, 24);
+    r_memory(e, false, 8, RR_A1, RR_SP, 32);
+    r_memory(e, false, 8, RR_A2, RR_SP, 40);
+    r_memory(e, false, 8, RR_A3, RR_SP, 48);
+    r_move(e, RR_S1, RR_A1);
+    table_entries(e, RR_S0, RR_A0, RR_T1);
+    r_shift(e, LEFT, RR_A0, RR_A1, shift);
+    r_call(e, &e->heap_alloc);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, none);
+    r_memory(e, false, 8, RR_A0, RR_SP, 56);
+    r_move(e, RR_S2, RR_A0);
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_S1, RR_ZERO, done);
+    r_memory(e, true, 8, RR_T0, RR_S0, 0);
+    r_branch(e, RC_EQ, RR_T0, RR_ZERO, next);
+    r_memory(e, true, 8, RR_T1, RR_SP, 48);
+    r_binary(e, ADD, RR_T1, RR_S0, RR_T1);
+    if (width == 16) {
+        r_memory(e, true, 8, RR_A0, RR_T1, 0);
+        r_memory(e, true, 8, RR_A1, RR_T1, 8);
+        r_memory(e, false, 8, RR_A1, RR_S2, 8);
+        r_call(e, &e->heap_dup);
+        r_branch(e, RC_EQ, RR_A0, RR_ZERO, none);
+        r_memory(e, false, 8, RR_A0, RR_S2, 0);
+    } else {
+        r_memory(e, true, 8, RR_T2, RR_T1, 0);
+        r_memory(e, false, width, RR_T2, RR_S2, 0);
+    }
+    r_step(e, RR_S2, RR_S2, (int)width);
+    r_step(e, RR_S1, RR_S1, -1);
+    r_bind(e, next);
+    r_memory(e, true, 8, RR_T0, RR_SP, 40);
+    r_binary(e, ADD, RR_S0, RR_S0, RR_T0);
+    r_jump(e, loop);
+    r_bind(e, done);
+    r_memory(e, true, 8, RR_A0, RR_SP, 56);
+    r_memory(e, true, 8, RR_A1, RR_SP, 32);
+    r_bind(e, none);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_memory(e, true, 8, RR_S0, RR_SP, 8);
+    r_memory(e, true, 8, RR_S1, RR_SP, 16);
+    r_memory(e, true, 8, RR_S2, RR_SP, 24);
+    r_step(e, RR_SP, RR_SP, 80);
+    r_return(e);
+}
+
 static void table_helpers(Risc *e) {
+    for (unsigned shift = 0; shift < 5; ++shift)
+        if (e->collects[shift]) table_collector(e, shift);
     for (unsigned key = 1; key <= 2; ++key)
         for (unsigned value = 0; value <= 2; ++value) {
             TableShape s = {key, value};
@@ -1609,6 +2247,13 @@ void r_heap_helpers(Risc *e) {
         for (unsigned shift = 0; shift < 4; ++shift)
             if (e->list_sorts[kind][shift]) sorter(e, kind, shift);
     table_helpers(e);
+    if (e->items) items_helpers(e);
+    for (unsigned kind = 0; kind < 3; ++kind)
+        if (e->reverses[kind]) reverser(e, kind);
+    if (e->cases) ascii_case(e);
+    if (e->repeats) repeater(e);
+    for (unsigned wide = 0; wide < 2; ++wide)
+        if (e->unicode_cases[wide]) r_unicode_case(e, wide);
     if (e->widens) widener(e);
     if (e->narrows) narrower(e);
     allocator(e);
@@ -1642,7 +2287,10 @@ void r_heap_release_slot(Risc *e, RFunction *f, int slot) {
     RRegister value = r_read(e, f, slot, 0, RR_A0);
     r_branch(e, RC_EQ, value, RR_ZERO, skip);
     if (value != RR_A0) r_move(e, RR_A0, value);
-    r_call(e, &e->heap_release);
+    if (items(f->slots[slot])) {
+        argument(e, f, slot, 1, RR_A1);
+        r_call(e, &e->items_release);
+    } else r_call(e, &e->heap_release);
     r_bind(e, skip);
 }
 
@@ -1660,6 +2308,7 @@ static void call(Risc *e, RFunction *f, Instruction *op, Label *helper) {
 }
 
 static unsigned list_shift(RSlot slot) {
+    if (items(slot)) return 4;
     return slot.list_type && !slot.row_words ? (unsigned)__builtin_ctz(element_bytes(element(slot.list_type))) : 0;
 }
 
@@ -1739,6 +2388,7 @@ void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot) {
         r_load(e, RR_A4, row);
         r_binary(e, R_UDIV, RR_A1, RR_A1, RR_A4);
     } else if (shift) r_shift(e, R_LSR, RR_A1, RR_A1, shift);
+    if (items(f->slots[slot])) call(e, f, op, &e->items_dup);
 }
 
 void r_heap_print_table(Risc *e, RFunction *f, Instruction *op) {
@@ -1825,8 +2475,150 @@ void r_heap_release_table(Risc *e, RFunction *f, int slot) {
     r_call(e, s.key == 2 || s.value == 2 ? &e->table_release[shape_index(s)] : &e->heap_release);
 }
 
+void r_heap_note_collect(Risc *e, Type list) {
+    e->collects[r_text_list_type(list) ? 4 : __builtin_ctz(element_bytes(element(list)))] = true;
+}
+
+static void collect(Risc *e, RFunction *f, Instruction *op) {
+    TableShape s = shape_of(f->slots[op->a].table_type);
+    Type list = instruction_type(op->imm);
+    unsigned shift = r_text_list_type(list) ? 4 : (unsigned)__builtin_ctz(element_bytes(element(list)));
+    argument(e, f, op->a, 0, RR_A0);
+    argument(e, f, op->a, 1, RR_A1);
+    r_load(e, RR_A2, shape_bytes(s));
+    r_load(e, RR_A3, op->imm & TABLE_VALUES ? (uint64_t)value_offset(s) : 8);
+    call(e, f, op, &e->table_collect[shift]);
+    r_heap_store(e, f, op->dst);
+}
+
+void r_heap_split(Risc *e, RFunction *f, Instruction *op) {
+    argument(e, f, op->b, 1, RR_A3);
+    r_branch(e, RC_EQ, RR_A3, RR_ZERO, r_failure(e, op->token, E_SEPARATOR));
+    argument(e, f, op->a, 0, RR_A0);
+    argument(e, f, op->a, 1, RR_A1);
+    argument(e, f, op->b, 0, RR_A2);
+    argument(e, f, op->b, 1, RR_A3);
+    if (op->c) argument(e, f, op->c, 0, RR_A4);
+    else r_load(e, RR_A4, UINT64_MAX);
+    call(e, f, op, &e->items_split);
+    r_heap_store(e, f, op->dst);
+}
+
+bool r_heap_items_compare(Risc *e, RFunction *f, Instruction *op) {
+    Operator kind = (Operator)((op->imm >> 8) & 255);
+    RRegister result = RR_A0;
+    if (kind == CONTAINS && op->b > 0 && items(f->slots[op->b])) {
+        argument(e, f, op->b, 0, RR_A0);
+        argument(e, f, op->b, 1, RR_A1);
+        argument(e, f, op->a, 0, RR_A2);
+        argument(e, f, op->a, 1, RR_A3);
+        r_move(e, RR_A4, RR_ZERO);
+        r_call(e, &e->items_search);
+        r_shift(e, R_LSR, RR_A0, RR_A0, 63);
+        if (!((op->imm >> 16) & 1)) {
+            r_load(e, RR_T0, 1);
+            r_binary(e, BIT_XOR, RR_A0, RR_A0, RR_T0);
+        }
+    } else if ((kind == EQ || kind == NE) && op->a > 0 && items(f->slots[op->a])) {
+        argument(e, f, op->a, 0, RR_A0);
+        argument(e, f, op->a, 1, RR_A1);
+        argument(e, f, op->b, 0, RR_A2);
+        argument(e, f, op->b, 1, RR_A3);
+        r_call(e, &e->items_equal);
+        if (kind == NE) {
+            r_load(e, RR_T0, 1);
+            r_binary(e, BIT_XOR, RR_A0, RR_A0, RR_T0);
+        }
+    } else return false;
+    if (op->op == IF_COMPARE) r_branch(e, RC_NE, result, RR_ZERO, op->target);
+    else r_write(e, f, op->dst, 0, result);
+    return true;
+}
+
+bool r_heap_items_search(Risc *e, RFunction *f, Instruction *op) {
+    if (!op->b || op->a <= 0 || !items(f->slots[op->a])) return false;
+    argument(e, f, op->a, 0, RR_A0);
+    argument(e, f, op->a, 1, RR_A1);
+    argument(e, f, op->b, 0, RR_A2);
+    argument(e, f, op->b, 1, RR_A3);
+    r_load(e, RR_A4, op->op == COUNT);
+    r_call(e, &e->items_search);
+    if (op->op == FIND && (op->reasons & ABSENT_MASK))
+        r_branch(e, RC_LT, RR_A0, RR_ZERO, r_failure(e, op->token, R_ABSENT));
+    r_write(e, f, op->dst, 0, RR_A0);
+    return true;
+}
+
+static unsigned text_kind(Type type) {
+    return wide_string(type) ? 2 : unqualified(type & ~(Type)TAINT) == UTF8 ? 1 : 0;
+}
+
+void r_heap_note_text_method(Risc *e, Instruction *op) {
+    unsigned method = op->imm & 255;
+    unsigned kind = text_kind((Type)(op->imm >> 8));
+    if (method == TEXT_REVERSED) e->reverses[kind] = true;
+    else if (kind) e->unicode_cases[kind == 2] = true;
+    else e->cases = true;
+}
+
+void r_heap_text_method(Risc *e, RFunction *f, Instruction *op) {
+    unsigned method = op->imm & 255;
+    argument(e, f, op->a, 0, RR_A0);
+    argument(e, f, op->a, 1, RR_A1);
+    if (method == TEXT_REVERSED) call(e, f, op, &e->text_reverse[text_kind((Type)(op->imm >> 8))]);
+    else if (text_kind((Type)(op->imm >> 8))) {
+        r_load(e, RR_A2, method == UPPER);
+        call(e, f, op, &e->unicode_case[text_kind((Type)(op->imm >> 8)) == 2]);
+    } else {
+        r_load(e, RR_A2, method == UPPER ? 'a' : 'A');
+        call(e, f, op, &e->text_case);
+    }
+    r_heap_store(e, f, op->dst);
+}
+
+void r_heap_repeat(Risc *e, RFunction *f, Instruction *op) {
+    bool grow = (op->imm & GROW_TEXT) != 0, wide = (op->imm & WIDE_TEXT) != 0;
+    Type count = (Type)(op->imm & 255);
+    Label *empty = r_label(), *done = r_label();
+    r_move(e, RR_A2, r_read(e, f, op->b, 0, RR_A2));
+    if (unsigned_type(count)) r_branch(e, RC_EQ, RR_A2, RR_ZERO, empty);
+    else r_branch(e, RC_GE, RR_ZERO, RR_A2, empty);
+    argument(e, f, op->a, 1, RR_A1);
+    r_branch(e, RC_EQ, RR_A1, RR_ZERO, empty);
+    if (grow) {
+        r_load(e, RR_T0, 1);
+        r_branch(e, RC_EQ, RR_A2, RR_T0, done);
+    }
+    r_load(e, RR_T0, INT32_MAX);
+    Label *memory = r_failure(e, op->token, E_MEMORY);
+    r_branch(e, RC_BELOW, RR_T0, RR_A2, memory);
+    r_binary(e, MUL, RR_T1, RR_A1, RR_A2);
+    r_branch(e, RC_BELOW, RR_T0, RR_T1, memory);
+    if (wide) r_shift(e, LEFT, RR_A1, RR_A1, 1);
+    argument(e, f, op->a, 0, RR_A0);
+    call(e, f, op, &e->text_repeat);
+    if (wide) r_shift(e, R_LSR, RR_A1, RR_A1, 1);
+    r_heap_store(e, f, op->dst);
+    r_jump(e, done);
+    r_bind(e, empty);
+    empty_text(e, RR_A3);
+    r_move(e, RR_A1, RR_ZERO);
+    r_heap_store(e, f, op->dst);
+    r_bind(e, done);
+}
+
+void r_heap_join_items(Risc *e, RFunction *f, Instruction *op) {
+    argument(e, f, op->a, 0, RR_A0);
+    argument(e, f, op->a, 1, RR_A1);
+    argument(e, f, op->b, 0, RR_A2);
+    argument(e, f, op->b, 1, RR_A3);
+    call(e, f, op, &e->items_join);
+    r_heap_store(e, f, op->dst);
+}
+
 void r_heap_table(Risc *e, RFunction *f, Instruction *op) {
     switch (op->op) {
+    case TABLE_COLLECT: collect(e, f, op); break;
     case TABLE_CLEAR: empty_table(e, f, op->dst); break;
     case TABLE_NEW: empty_table(e, f, op->dst); table_put(e, f, op); break;
     case TABLE_PUT: table_put(e, f, op); break;
@@ -1911,6 +2703,12 @@ static unsigned print_kind(Type item) {
 
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op) {
     RSlot list = f->slots[op->a];
+    if (items(list)) {
+        argument(e, f, op->a, 0, RR_A0);
+        argument(e, f, op->a, 1, RR_A1);
+        r_call(e, &e->items_print);
+        return;
+    }
     unsigned kind = print_kind(element(list.list_type));
     argument(e, f, op->a, 0, RR_A0);
     argument(e, f, op->a, 1, RR_A1);
@@ -1918,6 +2716,10 @@ void r_heap_print_list(Risc *e, RFunction *f, Instruction *op) {
 }
 
 void r_heap_note_list_print(Risc *e, RSlot list) {
+    if (items(list)) {
+        e->items = e->items_prints = true;
+        return;
+    }
     unsigned kind = print_kind(element(list.list_type));
     e->list_prints[kind][list_shift(list)] = true;
     if (kind < 2) e->prints = true;
@@ -2104,7 +2906,28 @@ static void extend_list(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 1, RR_A1);
 }
 
+static void insert_item(Risc *e, RFunction *f, Instruction *op);
+static void take_item(Risc *e, RFunction *f, Instruction *op);
+static void reverse_items(Risc *e, RFunction *f, Instruction *op);
+static void extend_items(Risc *e, RFunction *f, Instruction *op);
+static void set_item(Risc *e, RFunction *f, Instruction *op);
+
 void r_heap_list_change(Risc *e, RFunction *f, Instruction *op) {
+    if (items(f->slots[op->op == REMOVE || op->op == POP ? op->a : op->dst])) {
+        switch (op->op) {
+        case INSERT: insert_item(e, f, op); return;
+        case REMOVE: case POP: take_item(e, f, op); return;
+        case REVERSE: reverse_items(e, f, op); return;
+        case EXTEND: extend_items(e, f, op); return;
+        case SET: set_item(e, f, op); return;
+        case SORT:
+            argument(e, f, op->dst, 0, RR_A0);
+            argument(e, f, op->dst, 1, RR_A1);
+            r_call(e, &e->items_sort);
+            return;
+        default: fatal("invalid native text list change");
+        }
+    }
     switch (op->op) {
     case INSERT: insert(e, f, op); break;
     case REMOVE: case POP: take(e, f, op); break;
@@ -2115,7 +2938,173 @@ void r_heap_list_change(Risc *e, RFunction *f, Instruction *op) {
     }
 }
 
+static void item_copy(Risc *e, RFunction *f, Instruction *op, int slot, bool moved) {
+    argument(e, f, slot, 0, RR_A0);
+    if (moved) {
+        r_move(e, RR_A6, RR_A0);
+        r_write(e, f, slot, 0, RR_ZERO);
+        return;
+    }
+    Label *kept = r_label();
+    argument(e, f, slot, 1, RR_A1);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, kept);
+    r_call(e, &e->heap_dup);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+    r_bind(e, kept);
+    r_move(e, RR_A6, RR_A0);
+}
+
+static bool item_moved(RFunction *f, Instruction *op, int slot) {
+    Instruction *next = op->next;
+    return f->slots[slot].heap_owned && next && next->op == DROP && next->dst == slot && !omitted_check(next);
+}
+
+static void item_store(Risc *e, RFunction *f, RRegister at, int slot) {
+    r_memory(e, false, 8, RR_A6, at, 0);
+    r_memory(e, false, 8, r_read(e, f, slot, 1, RR_T4), at, 8);
+}
+
+static void push_item(Risc *e, RFunction *f, Instruction *op) {
+    item_copy(e, f, op, op->a, item_moved(f, op, op->a));
+    argument(e, f, op->dst, 0, RR_A0);
+    argument(e, f, op->dst, 1, RR_A1);
+    r_shift(e, LEFT, RR_A1, RR_A1, 4);
+    r_load(e, RR_A2, 16);
+    r_call(e, &e->heap_reserve);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+    r_write(e, f, op->dst, 0, RR_A0);
+    r_move(e, RR_T0, r_read(e, f, op->dst, 1, RR_T0));
+    r_shift(e, LEFT, RR_T1, RR_T0, 4);
+    r_binary(e, ADD, RR_A7, RR_A0, RR_T1);
+    item_store(e, f, RR_A7, op->a);
+    r_step(e, RR_T0, RR_T0, 1);
+    r_write(e, f, op->dst, 1, RR_T0);
+    if (f->handlers) r_success(e);
+}
+
+static void set_item(Risc *e, RFunction *f, Instruction *op) {
+    list_index(e, f, op, op->dst, op->b, false);
+    item_copy(e, f, op, op->a, item_moved(f, op, op->a));
+    list_index(e, f, op, op->dst, op->b, false);
+    r_move(e, RR_T5, r_read(e, f, op->dst, 0, RR_T5));
+    element_at(e, RR_A7, RR_T5, RR_T0, 4);
+    r_memory(e, true, 8, RR_A0, RR_A7, 0);
+    r_call(e, &e->heap_release);
+    item_store(e, f, RR_A7, op->a);
+    if (f->handlers) r_success(e);
+}
+
+static void insert_item(Risc *e, RFunction *f, Instruction *op) {
+    list_index(e, f, op, op->dst, op->a, true);
+    item_copy(e, f, op, op->b, item_moved(f, op, op->b));
+    argument(e, f, op->dst, 0, RR_A0);
+    argument(e, f, op->dst, 1, RR_A1);
+    r_shift(e, LEFT, RR_A1, RR_A1, 4);
+    r_load(e, RR_A2, 16);
+    r_call(e, &e->heap_reserve);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+    r_write(e, f, op->dst, 0, RR_A0);
+    list_index(e, f, op, op->dst, op->a, true);
+    Label *loop = r_label(), *done = r_label();
+    element_at(e, RR_T2, RR_A0, RR_T1, 4);
+    element_at(e, RR_A7, RR_A0, RR_T0, 4);
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_T2, RR_A7, done);
+    r_step(e, RR_T2, RR_T2, -16);
+    for (int k = 0; k < 2; ++k) {
+        r_memory(e, true, 8, RR_T4, RR_T2, 8 * k);
+        r_memory(e, false, 8, RR_T4, RR_T2, 16 + 8 * k);
+    }
+    r_jump(e, loop);
+    r_bind(e, done);
+    item_store(e, f, RR_A7, op->b);
+    r_move(e, RR_T1, r_length(e, f, op->dst, RR_T1));
+    r_step(e, RR_T1, RR_T1, 1);
+    r_write(e, f, op->dst, 1, RR_T1);
+    if (f->handlers) r_success(e);
+}
+
+static void take_item(Risc *e, RFunction *f, Instruction *op) {
+    if (op->op == POP) {
+        r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
+        r_branch(e, RC_EQ, RR_T1, RR_ZERO, r_failure(e, op->token, P_INDEX));
+        r_step(e, RR_T0, RR_T1, -1);
+    } else list_index(e, f, op, op->a, op->b, false);
+    r_move(e, RR_A7, r_read(e, f, op->a, 0, RR_A7));
+    element_at(e, RR_T2, RR_A7, RR_T0, 4);
+    r_memory(e, true, 8, RR_A4, RR_T2, 0);
+    r_memory(e, true, 8, RR_A5, RR_T2, 8);
+    r_step(e, RR_T1, RR_T1, -1);
+    element_at(e, RR_T3, RR_A7, RR_T1, 4);
+    Label *loop = r_label(), *done = r_label();
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_T2, RR_T3, done);
+    for (int k = 0; k < 2; ++k) {
+        r_memory(e, true, 8, RR_T5, RR_T2, 16 + 8 * k);
+        r_memory(e, false, 8, RR_T5, RR_T2, 8 * k);
+    }
+    r_step(e, RR_T2, RR_T2, 16);
+    r_jump(e, loop);
+    r_bind(e, done);
+    r_write(e, f, op->a, 1, RR_T1);
+    if (op->dst) {
+        r_heap_release_slot(e, f, op->dst);
+        r_write(e, f, op->dst, 0, RR_A4);
+        r_write(e, f, op->dst, 1, RR_A5);
+    } else {
+        r_move(e, RR_A0, RR_A4);
+        r_call(e, &e->heap_release);
+    }
+}
+
+static void reverse_items(Risc *e, RFunction *f, Instruction *op) {
+    Label *loop = r_label(), *done = r_label();
+    r_move(e, RR_T0, r_read(e, f, op->dst, 0, RR_T0));
+    r_move(e, RR_T1, r_length(e, f, op->dst, RR_T1));
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
+    r_step(e, RR_T1, RR_T1, -1);
+    element_at(e, RR_T1, RR_T0, RR_T1, 4);
+    r_bind(e, loop);
+    r_branch(e, RC_AT_LEAST, RR_T0, RR_T1, done);
+    for (int k = 0; k < 2; ++k) {
+        r_memory(e, true, 8, RR_T2, RR_T0, 8 * k);
+        r_memory(e, true, 8, RR_T3, RR_T1, 8 * k);
+        r_memory(e, false, 8, RR_T3, RR_T0, 8 * k);
+        r_memory(e, false, 8, RR_T2, RR_T1, 8 * k);
+    }
+    r_step(e, RR_T0, RR_T0, 16);
+    r_step(e, RR_T1, RR_T1, -16);
+    r_jump(e, loop);
+    r_bind(e, done);
+}
+
+static void extend_items(Risc *e, RFunction *f, Instruction *op) {
+    argument(e, f, op->dst, 0, RR_A0);
+    argument(e, f, op->dst, 1, RR_A1);
+    argument(e, f, op->a, 0, RR_A2);
+    argument(e, f, op->a, 1, RR_A3);
+    r_shift(e, LEFT, RR_A1, RR_A1, 4);
+    r_shift(e, LEFT, RR_A3, RR_A3, 4);
+    r_call(e, &e->heap_extend);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+    r_move(e, RR_A6, RR_A0);
+    r_shift(e, R_LSR, RR_A7, RR_A1, 4);
+    r_move(e, RR_T0, r_read(e, f, op->dst, 1, RR_T0));
+    r_shift(e, LEFT, RR_T0, RR_T0, 4);
+    r_binary(e, ADD, RR_A0, RR_A6, RR_T0);
+    argument(e, f, op->a, 1, RR_A1);
+    r_write(e, f, op->dst, 0, RR_A6);
+    r_write(e, f, op->dst, 1, RR_A7);
+    r_call(e, &e->items_dup);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+    if (f->handlers) r_success(e);
+}
+
 static void push(Risc *e, RFunction *f, Instruction *op) {
+    if (items(f->slots[op->dst])) {
+        push_item(e, f, op);
+        return;
+    }
     unsigned shift = list_shift(f->slots[op->dst]);
     argument(e, f, op->dst, 0, RR_A0);
     argument(e, f, op->dst, 1, RR_A1);

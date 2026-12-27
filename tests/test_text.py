@@ -1,3 +1,5 @@
+import subprocess
+from example_runner import emulator
 from support import CompilerCase
 
 
@@ -559,10 +561,7 @@ f() heap(4096, static) {
 print(f())
 """, "SS\n")
         self.source('utf8 s = "é"\nprint(s.upper())')
-        result = self.command("build", "--target=rv64gc", status=1)
-        self.assertIn(b"unavailable on riscv64", result.stderr)
-        result = self.command("build", "--target=armv8.2-a", status=1)
-        self.assertIn(b"unavailable on aarch64", result.stderr)
+        self.cross_output("É\n")
 
     def test_utf16_case_conversion(self):
         for text in ["", "CAFÉ Straße", "ß ﬀ ǰ ΐ", "ΛΟΓΟΣ ΟΣ‧Α", "𐐀𐐨 𐐷", "a\0ß"]:
@@ -595,10 +594,16 @@ match convert(text) {
 print(text)
 """, "OutOfMemory\nß𐐨\n")
         self.source('utf16 s = "é"\nprint(s.upper())')
-        for target in ["rv64gc", "armv8.2-a"]:
+        self.cross_output("É\n")
+
+    def cross_output(self, expected):
+        for target, machine in [("rv64gc", "riscv64"), ("armv8.2-a", "aarch64")]:
             with self.subTest(target=target):
-                result = self.command("build", "--target=" + target, status=1)
-                self.assertIn(b"this string method is unavailable", result.stderr)
+                self.command("build", "--target=" + target)
+                qemu = emulator(machine)
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, expected.encode())
 
     def test_strip_explicit_character_sets(self):
         self.output("""

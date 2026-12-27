@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: matches: no alloc
 
 matches(utf16 text, utf16 begin, utf16 end) {

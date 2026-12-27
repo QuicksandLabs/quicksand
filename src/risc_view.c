@@ -61,8 +61,9 @@ void r_view(Risc *e, RFunction *f, Instruction *op) {
     Type type = instruction_type(flags);
     bool wide = wide_string(type), encoded = wide || unqualified(type) == UTF8;
     unsigned rows = f->slots[op->a].row_words;
-    bool scalar = r_fixed_array_type(type) || rows;
-    unsigned width = rows ? 8 * rows : scalar ? element_bytes(element(type)) : wide ? 2 : 1;
+    bool items = !rows && r_text_list_type(type) && f->slots[op->a].list_type;
+    bool scalar = r_fixed_array_type(type) || rows || items;
+    unsigned width = rows ? 8 * rows : items ? 16 : scalar ? element_bytes(element(type)) : wide ? 2 : 1;
     if (!(flags & OMIT_START)) {
         r_move(e, RR_T2, r_read(e, f, op->b, 0, RR_T2));
         if (!scalar || (op->reasons & (1u << P_INDEX)))

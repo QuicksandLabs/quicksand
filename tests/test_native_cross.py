@@ -729,6 +729,135 @@ f({1: 1, 2: 2, 3: 3})
 f(3)
 """, "yes\n")
 
+    def test_text_lists(self):
+        self.output("""noinline words(int n) {
+    mut list(str) out = []
+    for i in 0..n { out.append("w" + str(i * 7)) }
+    return out
+}
+noinline total(list(str) xs) {
+    mut t = 0
+    for x in xs { t += x.len() }
+    return t
+}
+noinline shout(list(str) xs, str sep) {
+    return xs.join(sep)
+}
+mut ws = words(6)
+print(ws, total(ws), shout(ws, "+"))
+ws.insert(2, "mid" + str(ws.len()))
+ws.insert(0, "first")
+let p = ws.pop()
+let r = ws.remove(1)
+print(ws, p, r)
+ws.reverse()
+ws[1] = "set" + str(total(ws))
+ws.extend(words(2))
+let c = copy(ws)
+ws[0] = "changed"
+print(ws, c, ws.len(), c.len())
+let s = ws[2:5]
+print(s, s.len(), shout(s, ""))
+mut dict(str, int) d = {}
+for w in c { d[w + "!"] = w.len() }
+let ks = d.keys()
+print(ks, d.values(), ks.len())
+mut set(str) seen = set(str)()
+for w in ks { seen.add(copy(w[0:2])) }
+print(seen)
+""", '[w0, w7, w14, w21, w28, w35, w42] 19 w0+w7+w14+w21+w28+w35+w42\n[first, w7, mid7, w14, w21, w28, w35] w42 w0\n[changed, set23, w21, w14, mid7, w7, first, w0, w7, w14] [w35, set23, w21, w14, mid7, w7, first, w0, w7, w14] 10 10\n[w21, w14, mid7] 3 w21w14mid7\n[w35!, set23!, w21!, w14!, mid7!, w7!, first!, w0!] [3, 5, 3, 3, 4, 2, 5, 2] 8\n{w3, se, w2, w1, mi, w7, fi, w0}\n')
+
+    def test_text_split_and_search(self):
+        self.source("""noinline count(xs) { return xs.len() }
+noinline parts(str s, str sep) {
+    let xs = s.split(sep)
+    mut total = 0
+    for x in xs { total += x.len() }
+    print(xs, count(xs), total, xs.join("|"))
+    mut kept = copy(xs)
+    kept.append("end")
+    kept[0] = "start"
+    print(kept, s.split(sep, 1), s.split(sep, 0))
+}
+parts("a::b::::cc::" + "x", "::")
+parts("none", ",")
+parts("" + "", ",")
+parts("aaa" + "a", "aa")
+noinline g(int n) {
+    mut xs = ["pear", "apple", "fig" + str(n), "apple", ""]
+    print("apple" in xs, "kiwi" in xs, xs.count("apple"), xs.index("fig3"))
+    let ys = copy(xs)
+    print(xs == ys, xs != ys)
+    xs.sort()
+    print(xs, xs == ys)
+}
+g(3)
+parts("x", "")
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target)
+                result = self.run_target(target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b'[a, b, , cc, x] 5 5 a|b||cc|x\n[start, b, , cc, x, end] [a, b::::cc::x] [a::b::::cc::x]\n[none] 1 4 none\n[start, end] [none] [none]\n[] 1 0 \n[start, end] [] []\n[, , ] 3 0 ||\n[start, , , end] [, aa] [aaaa]\ntrue false 2 2\ntrue false\n[, apple, apple, fig3, pear] false\n')
+
+    def test_text_reversal_and_ascii_case(self):
+        self.output("""noinline loud(str s) { return s.upper() }
+noinline quiet(ascii s) { return s.lower() }
+let t = "Hello, World [az@AZ`{]" + "!"
+print(loud(t), quiet(ascii(t)), t.lower().upper().reversed(), "".upper().len())
+noinline bytes(str text) { return text.reversed() }
+noinline wide(utf16 text) { return text.reversed() }
+noinline eight(utf8 text) { return text.reversed() }
+print(bytes("abcd" + "e"), wide("é😀中"), eight(utf8("xé😀" + "中")))
+""", 'HELLO, WORLD [AZ@AZ`{]! hello, world [az@az`{]! !]{`ZA@ZA[ DLROW ,OLLEH 0\nedcba 中😀é 中😀éx\n')
+
+    def test_unicode_case(self):
+        self.output("""noinline up(utf8 s) { return s.upper() }
+noinline down(utf8 s) { return s.lower() }
+noinline wup(utf16 s) { return s.upper() }
+noinline wdown(utf16 s) { return s.lower() }
+let t = utf8("ßtraße ΣΑΣ ὈΔΥΣΣΕΎΣ ΐ ﬃ " + "𐐨𐐀 x'Σ. Σ")
+print(up(t), down(t), down(up(t)))
+let w = utf16(t)
+print(wup(w), wdown(w), wdown(w[1:]))
+""", "SSTRASSE ΣΑΣ ὈΔΥΣΣΕΎΣ Ϊ́ FFI 𐐀𐐀 X'Σ. Σ ßtraße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ sstrasse σας ὀδυσσεύς ΐ ffi 𐐨𐐨 x'ς. σ\nSSTRASSE ΣΑΣ ὈΔΥΣΣΕΎΣ Ϊ́ FFI 𐐀𐐀 X'Σ. Σ ßtraße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ traße σας ὀδυσσεύς ΐ ﬃ 𐐨𐐨 x'ς. σ\n")
+
+    def test_text_repetition_and_heap_limits(self):
+        self.source("""noinline triple(str text) { return text*3 }
+noinline unit_copy(str text) heap(0) { return text*1 }
+noinline empty_copy(str text) heap(0) { return text*0 }
+noinline wide_repeat(utf16 text) { return text*2 }
+noinline grow(str text, int n) {
+    mut result = text + "!"
+    result *= n
+    return result
+}
+noinline repeated_result(str text, int n) {
+    let source=text+"!"
+    let repeated=source*n
+    return repeated*n
+}
+noinline denied(str text) heap(0) { return text * 2 }
+let utf16 text = "é𐐨"
+print(triple("ab"),unit_copy("ab"),empty_copy("ab"),sep="|")
+print(grow("ab", 3), grow("ab", 1), grow("ab", 0), grow("ab", -1), grow("", 5))
+print(wide_repeat(text), wide_repeat(text[1:]).len())
+print(repeated_result("x",2),repeated_result("x",1),repeated_result("x",0),sep="|")
+match denied("q") {
+    ok(v) => print(v)
+    err(OutOfMemory _) => print("no memory")
+}
+let big = "xy" * 3
+print(big, big * 1000000000)
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target)
+                result = self.run_target(target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b'ababab|ab|\nab!ab!ab! ab!   !!!!!\n\xc3\xa9\xf0\x90\x90\xa8\xc3\xa9\xf0\x90\x90\xa8 4\nx!x!x!x!|x!|\nno memory\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}
@@ -764,8 +893,6 @@ print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 
 
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
-            "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":
-                b"a heap limit with built text",
             "noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))":
                 b"a view of built text that may outlive or see a change to it",
             "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":

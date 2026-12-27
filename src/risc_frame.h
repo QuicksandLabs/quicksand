@@ -33,7 +33,7 @@ typedef struct RFunction {
     RArgument *args;
     size_t header_base, header_result;
     uint8_t *header_origins;
-    unsigned incoming, outgoing, saved, frame, result_words, limit_slot, depth_at;
+    unsigned incoming, outgoing, saved, frame, result_words, limit_slot, budget_slot, depth_at;
     unsigned outcome_bytes, outcome_at, outcome_return_bytes, outcome_return_at;
     bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
     bool outcome_catches, outcome_forward;
@@ -64,8 +64,23 @@ static inline bool r_fixed_array_type(Type type) {
            element_bytes(item) <= 8;
 }
 
+static inline bool r_text_list_type(Type type) {
+    Type item = unqualified(element(type) & ~(Type)TAINT);
+    return (type & LIST) && list_depth(type) == 1 && type < TYPE_VARIABLE &&
+           (byte_string(item) || item == ASCII_VIEW || item == UTF8_VIEW || item == STR_VIEW);
+}
+
 static inline bool r_heap_list_type(Type type) {
-    return r_fixed_array_type(type) && (!floating(element(type)) || element_bytes(element(type)) == 8);
+    return (r_fixed_array_type(type) && (!floating(element(type)) || element_bytes(element(type)) == 8)) ||
+           r_text_list_type(type);
+}
+
+static inline bool r_heap_owned_method(Instruction *op) {
+    unsigned method = op->imm & 255;
+    Type type = (Type)(op->imm >> 8);
+    if (op->b || op->c || !string(type)) return false;
+    if (method == TEXT_REVERSED) return true;
+    return method == UPPER || method == LOWER;
 }
 
 static inline Type r_sequence_type(RSlot slot) {
@@ -114,6 +129,15 @@ void r_heap_table(Risc *e, RFunction *f, Instruction *op);
 void r_heap_print_table(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_table(Risc *e, Type type);
 void r_heap_note_table_print(Risc *e, Type type);
+void r_heap_note_collect(Risc *e, Type list);
+void r_heap_join_items(Risc *e, RFunction *f, Instruction *op);
+void r_heap_split(Risc *e, RFunction *f, Instruction *op);
+void r_heap_repeat(Risc *e, RFunction *f, Instruction *op);
+void r_heap_note_text_method(Risc *e, Instruction *op);
+void r_unicode_case(Risc *e, bool wide);
+void r_heap_text_method(Risc *e, RFunction *f, Instruction *op);
+bool r_heap_items_compare(Risc *e, RFunction *f, Instruction *op);
+bool r_heap_items_search(Risc *e, RFunction *f, Instruction *op);
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_list_print(Risc *e, RSlot list);
