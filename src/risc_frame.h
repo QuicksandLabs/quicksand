@@ -101,6 +101,8 @@ void r_heap_slots(Risc *e, RFunction *f);
 void r_heap_deferred(Risc *e, RFunction *f, Instruction *op, int position);
 void r_heap_parameters(RFunction *f);
 void r_heap_row(Risc *e, RFunction *f, Instruction *op);
+void r_heap_list_change(Risc *e, RFunction *f, Instruction *op);
+void r_heap_note_sort(Risc *e, RSlot list);
 unsigned r_heap_row_words(Type type);
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op);

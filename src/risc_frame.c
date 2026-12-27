@@ -397,6 +397,27 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (!f->slots[op->dst].row_words || op->a || op->b || op->c) r_unsupported(e, op->token, "this record list");
         pair = true;
         break;
+    case INSERT: case SORT: case EXTEND: heap_change: {
+        RSlot list = f->slots[op->dst];
+        Type item = element(list.list_type);
+        if (!list.list_type || list.row_words || !list.heap_owned || list.list_type != instruction_type(op->imm) ||
+            op->c || op->target || (op->op != INSERT && op->b) || (op->op == SORT && (floating(item) || op->a)) ||
+            (op->op == REVERSE && op->a) ||
+            (op->op == EXTEND && (f->slots[op->a].list_type != list.list_type || f->slots[op->a].row_words)))
+            r_unsupported(e, op->token, "this list change");
+        f->calls |= op->op != REVERSE;
+        if (op->op == SORT) r_heap_note_sort(e, list);
+        pair = true;
+        break;
+    }
+    case REMOVE: case POP: {
+        RSlot list = f->slots[op->a];
+        if (!list.list_type || list.row_words || !list.heap_owned || list.list_type != instruction_type(op->imm) ||
+            op->c || op->target || (op->op == POP && op->b) || (op->dst && f->slots[op->dst].pair))
+            r_unsupported(e, op->token, "this list change");
+        f->slots[op->a].written = true;
+        break;
+    }
     case ROW_CLONE:
         if (!f->slots[op->dst].row_words || !f->slots[op->dst].heap_owned || op->a != op->dst)
             r_unsupported(e, op->token, "this record list copy");
@@ -542,6 +563,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         return;
     }
     case REVERSE:
+        if (f->slots[op->dst].list_type && !f->slots[op->dst].array_count) goto heap_change;
         if (!f->slots[op->dst].array_count || f->slots[f->slots[op->dst].array_root].array_indirect ||
             op->a || op->b || op->c || op->contract || f->slots[op->dst].array_type!=instruction_type(op->imm) ||
             (op->reasons & ~(1u<<E_MEMORY)))

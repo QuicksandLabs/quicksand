@@ -719,12 +719,16 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case ROW_GET: case ROW_SET: r_heap_row(e, f, op); break;
     case ROW_CLONE: break;
+    case INSERT: case REMOVE: case POP: case SORT: case EXTEND: r_heap_list_change(e, f, op); break;
     case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case TEXT_FORMAT: case FORMAT: case NEW_LIST: case APPEND:
     case ROW_NEW: case ROW_APPEND:
         r_heap_instruction(e, f, op);
         break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
-    case REVERSE: fixed_array_reverse(e,f,op); break;
+    case REVERSE:
+        if (f->slots[op->dst].array_count) fixed_array_reverse(e, f, op);
+        else r_heap_list_change(e, f, op);
+        break;
     case CLONE: case COPY:
         if (op->dst == op->a) return;
         if (f->slots[op->dst].heap_owned) {

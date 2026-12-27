@@ -633,6 +633,28 @@ c[0] = P(9, true)
 print(total(ps), ps.len(), s, qs[2].a.x, qs[39].b, total(c), P(6, true) in ps, ps[:2])
 """, "190 11 23033 2 1521 199 true [P(x=0, on=true), P(x=3, on=false)]\n")
 
+    def test_list_changes(self):
+        self.output("""noinline tidy(list(int) xs) {
+    ys = xs[1:]
+    ys.insert(0, 50)
+    ys.insert(-1, 7)
+    ys.insert(ys.len(), -3)
+    gone = ys.remove(1)
+    last = ys.pop()
+    ys.reverse()
+    ys.extend(ys)
+    ys.sort()
+    print(gone, last, ys)
+    return ys.len()
+}
+list(int8) small = [-5, 3, -128, 127, 0]
+small.sort()
+list(uint16) wide = [700, 3, 65535]
+for i in 0..300 { wide.insert(i % 3, (uint16)(i * 7)) }
+wide.sort()
+print(tidy([4, 9, 1, 8]), small, wide[0], wide[150], wide.pop(), wide.len())
+""", "9 -3 [1, 1, 7, 7, 8, 8, 50, 50]\n8 [-128, -5, 0, 3, 127] 0 1036 65535 303\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }
@@ -653,6 +675,10 @@ print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 
                 b"a view of built text that may outlive or see a change to it",
             "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":
                 b"this list",
+            "list(double) xs = [1.5]\nxs.append(0.5)\nxs.sort()\nprint(xs)":
+                b"this list change",
+            "noinline f(list(int) xs) { xs.reverse() }\nf([1, 2])":
+                b"changing a borrowed list",
         }
         for text, message in cases.items():
             self.source(text)

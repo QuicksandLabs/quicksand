@@ -1,8 +1,9 @@
-// TARGETS: x86-64
-// CHECK: rt_snapshot_unique_span
-// CHECK: rt_insert_unique_packed
-// CHECK: rt_remove_unique_packed
-// CHECK: rt_reverse_unique_packed
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: scan: alloc
+// CHECK x86-64: rt_snapshot_unique_span
+// CHECK x86-64: rt_insert_unique_packed
+// CHECK x86-64: rt_remove_unique_packed
+// CHECK x86-64: rt_reverse_unique_packed
 scan(int n, int start) {
     samples = [i for i in 1..n]
     selected = samples[start:]
