@@ -349,6 +349,27 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         return;
     case TEXT: case TEXT16: pair = static_text = true; break;
+    case FORMAT:
+        if (!f->slots[op->dst].heap_owned || op->b || op->c ||
+            (!integer(unqualified(op->imm)) && unqualified(op->imm) != BOOL))
+            r_unsupported(e, op->token, "formatting this value");
+        pair = true;
+        break;
+    case TEXT_FORMAT: {
+        int count = (int)(op->imm & TEXT_PARTS), n = native_body(f->instance)->slots;
+        if (op->c || op->b || !count || !op->text || op->a <= 0 || count > n - op->a ||
+            (op->dst >= op->a && op->dst < op->a + count) || !f->slots[op->dst].heap_owned)
+            r_unsupported(e, op->token, "this text format");
+        for (int j = 0; j < count; ++j) {
+            Type type = (unsigned char)op->text[j];
+            RSlot part = f->slots[op->a + j];
+            bool text = string(type) && !wide_string(type) && part.pair && !part.array_count && !part.span_type;
+            if (!text && !integer(type) && unqualified(type) != BOOL) r_unsupported(e, op->token, "formatting this value");
+            if (j) note(f, op->a + j);
+        }
+        pair = true;
+        break;
+    }
     case TEXT_JOIN: {
         int count = (int)(op->imm & TEXT_PARTS), n = native_body(f->instance)->slots;
         bool grow = op->imm & GROW_TEXT;

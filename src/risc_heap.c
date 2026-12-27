@@ -11,12 +11,17 @@ enum {
 
 static const uint64_t HEAP_BYTES = UINT64_C(1) << 30, HEAP_LARGEST = UINT64_C(1) << 29;
 
+static bool scalar_format(Instruction *op) {
+    Type type = unqualified(op->imm);
+    return op->op == FORMAT && op->dst && op->a && !op->b && !op->c && (integer(type) || type == BOOL);
+}
+
 bool r_heap_scan(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->retained) continue;
         for (Instruction *op = native_order(native_body(i)); op; op = op->next)
-            if (!omitted_check(op) && (op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN ||
-                                       (op->op == NEW_LIST && r_heap_list_type(instruction_type(op->imm)))))
+            if (!omitted_check(op) && (op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || op->op == TEXT_FORMAT ||
+                                       scalar_format(op) || (op->op == NEW_LIST && r_heap_list_type(instruction_type(op->imm)))))
                 return true;
     }
     return false;
@@ -40,7 +45,7 @@ static bool reads_heap_text(Instruction *op, int slot) {
     case COPY: case CLONE: return heap_type(op->imm) && slot == op->a;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: case REDUCE: return slot == op->a;
     case CONCAT: case TEXT_EXTEND: return slot == op->a || slot == op->b;
-    case TEXT_JOIN: return slot == op->a || slot == op->b;
+    case TEXT_JOIN: case TEXT_FORMAT: return slot == op->a || slot == op->b;
     case PRINT: case LENGTH: case PARSE_INT: return slot == op->a;
     case COMPARE: case IF_COMPARE: case COUNT: case FIND: case SUBSTRING: return slot == op->a || slot == op->b;
     case GET: case CHECK_INDEX: return slot == op->a;
@@ -57,6 +62,8 @@ static bool writes_owned_text(Instruction *op) {
     case CONCAT: case TEXT: case TEXT16: case DROP: return true;
     case TEXT_EXTEND: return op->dst == op->a;
     case TEXT_JOIN: return op->imm & GROW_TEXT ? op->b == op->dst : !op->b;
+    case TEXT_FORMAT: return !op->b;
+    case FORMAT: return scalar_format(op);
     case COPY: case CLONE: return heap_type(op->imm);
     case NEW_LIST: case APPEND: case SET: return true;
     case INVOKE: return text_result(op);
@@ -114,7 +121,8 @@ static bool loan_iteration(RFunction *f, HeapLoan loan, int root, const int *rew
         if (pc < loan.write || pc > loan.last || omitted_check(op) || op->op == DROP || op->op == LABEL ||
             op->op == JUMP || op->op == IF_TAG || op->op == IF_REASON) continue;
         if (op->op == FINISH || op->op == PROPAGATE || op->tail) return false;
-        int extra = op->op == INVOKE ? op->callee->arguments : op->op == TEXT_JOIN ? (int)(op->imm & TEXT_PARTS) : 1;
+        int extra = op->op == INVOKE ? op->callee->arguments :
+                    op->op == TEXT_JOIN || op->op == TEXT_FORMAT ? (int)(op->imm & TEXT_PARTS) : 1;
         for (int k = 0; k < extra; ++k)
             if (loan_read(f, op->a + k, root, n, defined)) return false;
         if (loan_read(f, op->b, root, n, defined) || loan_read(f, op->c, root, n, defined)) return false;
@@ -140,7 +148,8 @@ static void prove_loans(Risc *e, RFunction *f) {
         loan_use(f, loans, op->a, operations, n);
         loan_use(f, loans, op->b, operations, n);
         loan_use(f, loans, op->c, operations, n);
-        int extra = op->op == INVOKE ? op->callee->arguments : op->op == TEXT_JOIN ? (int)(op->imm & TEXT_PARTS) : 0;
+        int extra = op->op == INVOKE ? op->callee->arguments :
+                    op->op == TEXT_JOIN || op->op == TEXT_FORMAT ? (int)(op->imm & TEXT_PARTS) : 0;
         for (int j = 1; j < extra; ++j) loan_use(f, loans, op->a + j, operations, n);
     }
     int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
@@ -219,7 +228,8 @@ void r_heap_slots(Risc *e, RFunction *f) {
     int n = body->slots, arguments = f->instance->arguments;
     for (Instruction *op = f->first; op; op = op->next) {
         if (omitted_check(op) || op->dst <= 0 || op->dst >= n) continue;
-        if (op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || text_result(op))
+        if (op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || op->op == TEXT_FORMAT || scalar_format(op) ||
+            text_result(op))
             f->slots[op->dst].heap_owned = true;
         if (text_result(op) && !string(op->callee->result)) f->slots[op->dst].list_type = unit_storage(op->callee->result);
         if (op->op == NEW_LIST && r_heap_list_type(instruction_type(op->imm)) && !op->a && !op->b && !op->c) {
@@ -555,9 +565,50 @@ static void list_printer(Risc *e, unsigned kind, unsigned shift) {
     r_return(e);
 }
 
+static void decimal_text(Risc *e) {
+    Label *positive = r_label(), *next = r_label(), *done = r_label();
+    r_bind(e, &e->heap_decimal);
+    r_step(e, RR_SP, RR_SP, -64);
+    r_memory(e, false, 8, RR_LR, RR_SP, 0);
+    r_memory(e, false, 8, RR_A0, RR_SP, 8);
+    r_memory(e, false, 8, RR_A1, RR_SP, 16);
+    r_step(e, RR_T3, RR_SP, 64);
+    r_move(e, RR_T4, RR_ZERO);
+    r_branch(e, RC_EQ, RR_A3, RR_ZERO, positive);
+    r_branch(e, RC_GE, RR_A2, RR_ZERO, positive);
+    r_binary(e, SUB, RR_A2, RR_ZERO, RR_A2);
+    r_load(e, RR_T4, 1);
+    r_bind(e, positive);
+    r_load(e, RR_T2, 10);
+    r_bind(e, next);
+    r_binary(e, R_UDIV, RR_T0, RR_A2, RR_T2);
+    if (e->arm) r_msub(e, RR_T1, RR_T0, RR_T2, RR_A2);
+    else r_binary(e, R_UREM, RR_T1, RR_A2, RR_T2);
+    r_step(e, RR_T3, RR_T3, -1);
+    r_step(e, RR_T1, RR_T1, '0');
+    r_memory(e, false, 1, RR_T1, RR_T3, 0);
+    r_move(e, RR_A2, RR_T0);
+    r_branch(e, RC_NE, RR_A2, RR_ZERO, next);
+    r_branch(e, RC_EQ, RR_T4, RR_ZERO, done);
+    r_step(e, RR_T3, RR_T3, -1);
+    r_load(e, RR_T1, '-');
+    r_memory(e, false, 1, RR_T1, RR_T3, 0);
+    r_bind(e, done);
+    r_move(e, RR_A2, RR_T3);
+    r_step(e, RR_A3, RR_SP, 64);
+    r_binary(e, SUB, RR_A3, RR_A3, RR_T3);
+    r_memory(e, true, 8, RR_A0, RR_SP, 8);
+    r_memory(e, true, 8, RR_A1, RR_SP, 16);
+    r_call(e, &e->heap_extend);
+    r_memory(e, true, 8, RR_LR, RR_SP, 0);
+    r_step(e, RR_SP, RR_SP, 64);
+    r_return(e);
+}
+
 void r_heap_helpers(Risc *e) {
     if (!e->heap) return;
     size_t start = e->code.size;
+    decimal_text(e);
     for (unsigned kind = 0; kind < 4; ++kind)
         for (unsigned shift = 0; shift < 4; ++shift)
             if (e->list_prints[kind][shift]) list_printer(e, kind, shift);
@@ -686,8 +737,51 @@ static void join_parts(Risc *e, RFunction *f, Instruction *op) {
     for (int j = first; j < count; ++j) extend_slot(e, f, op, op->a + j);
 }
 
+static void empty_text(Risc *e, RRegister dst) {
+    size_t at = e->data.size;
+    append(&e->data, "", 1);
+    r_address(e, dst, at);
+}
+
+static void format_parts(Risc *e, RFunction *f, Instruction *op) {
+    bool single = op->op == FORMAT;
+    int count = single ? 1 : (int)(op->imm & TEXT_PARTS);
+    empty_text(e, RR_A3);
+    r_move(e, RR_A1, RR_ZERO);
+    r_heap_store(e, f, op->dst);
+    for (int j = 0; j < count; ++j) {
+        Type type = single ? unqualified(op->imm) : (unsigned char)op->text[j];
+        int slot = op->a + j;
+        if (string(type)) {
+            extend_slot(e, f, op, slot);
+            continue;
+        }
+        argument(e, f, op->dst, 0, RR_A0);
+        argument(e, f, op->dst, 1, RR_A1);
+        if (unqualified(type) == BOOL) {
+            Label *shown = r_label();
+            r_move(e, RR_T0, r_read(e, f, slot, 0, RR_T0));
+            r_address(e, RR_A2, e->data.size);
+            append(&e->data, "truefalse", 9);
+            r_load(e, RR_A3, 4);
+            r_branch(e, RC_NE, RR_T0, RR_ZERO, shown);
+            r_step(e, RR_A2, RR_A2, 4);
+            r_step(e, RR_A3, RR_A3, 1);
+            r_bind(e, shown);
+            call(e, f, op, &e->heap_extend);
+        } else {
+            argument(e, f, slot, 0, RR_A2);
+            r_load(e, RR_A3, !unsigned_type(type));
+            call(e, f, op, &e->heap_decimal);
+        }
+        r_write(e, f, op->dst, 0, RR_A3);
+        r_write(e, f, op->dst, 1, RR_A1);
+    }
+}
+
 void r_heap_instruction(Risc *e, RFunction *f, Instruction *op) {
     switch (op->op) {
+    case TEXT_FORMAT: case FORMAT: format_parts(e, f, op); break;
     case TEXT_JOIN: join_parts(e, f, op); break;
     case NEW_LIST: {
         size_t at = (e->data.size + 7) & ~(size_t)7;

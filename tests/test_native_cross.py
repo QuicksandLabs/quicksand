@@ -608,6 +608,18 @@ a[0] = 10.0
 print(a, total(a), a[1], a.len(), a[1:])
 """, "[10.0, 2.25, -0.125] 12.125 2.25 3 [2.25, -0.125]\n")
 
+    def test_formatted_text(self):
+        self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
+noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }
+total = 0
+i = 0
+while i < 500 {
+    total = total + show(i, "x").len()
+    i = i + 1
+}
+print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 2000000000), "v" + str(-15), total)
+""", "n=42 s=hi! -128|65535|true|-2147483648| 0|7|false|2000000000| v-15 4890\n")
+
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
             "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":

@@ -717,7 +717,9 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         if (f->slots[op->dst].heap_owned) r_heap_release_slot(e, f, op->dst);
         literal(e, f, op);
         break;
-    case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case NEW_LIST: case APPEND: r_heap_instruction(e, f, op); break;
+    case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case TEXT_FORMAT: case FORMAT: case NEW_LIST: case APPEND:
+        r_heap_instruction(e, f, op);
+        break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
     case REVERSE: fixed_array_reverse(e,f,op); break;
     case CLONE: case COPY:

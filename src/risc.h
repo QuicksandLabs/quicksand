@@ -43,7 +43,7 @@ typedef struct Risc {
     Label writer, wide_writer, exit, decimal, real, failed, product, report_decimal, report_real;
     OutcomeRow outcomes;
     Label search[2];
-    Label heap_alloc, heap_release, heap_join, heap_extend, heap_dup, heap_reserve, list_print[4][4];
+    Label heap_alloc, heap_release, heap_join, heap_extend, heap_dup, heap_reserve, heap_decimal, list_print[4][4];
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
