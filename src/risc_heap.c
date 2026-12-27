@@ -118,6 +118,11 @@ static bool items(RSlot slot) {
 }
 
 static void empty_text(Risc *e, RRegister dst);
+
+static bool text_slice(Instruction *op) {
+    return op->op == VIEW && string(instruction_type(op->imm));
+}
+static bool table_view(RFunction *f, Instruction *op);
 static void row_part(Instruction *op, unsigned *offset, unsigned *count);
 
 static bool row_list(Instruction *op) {
@@ -246,7 +251,8 @@ static bool writes_owned_text(Instruction *op) {
     case INSERT: case REVERSE: case SORT: case EXTEND: case TRANSCODE: return true;
     case TABLE_CLEAR: case TABLE_NEW: case TABLE_PUT: case TABLE_REMOVE: case TABLE_COLLECT: return true;
     case REMOVE: case POP: return r_text_list_type(instruction_type(op->imm));
-    case TEXT_REPEAT: return true;
+    case TEXT_REPEAT: case GET: case ROW_GET: case TABLE_GET: case TABLE_READ: return true;
+    case VIEW: return text_slice(op);
     case STRING_OP: return (op->imm & 255) == JOIN || (op->imm & 255) == SPLIT || r_heap_owned_method(op);
     case INVOKE: return text_result(op) || text_record_result(op);
     default: return false;
@@ -349,8 +355,31 @@ static bool loan_iteration(RFunction *f, HeapLoan loan, int root, const int *rew
     return owners == 1;
 }
 
+static bool element_snapshot(RFunction *f, int root, int n) {
+    bool marked = false;
+    for (Instruction *op = f->first; op; op = op->next) {
+        if (omitted_check(op) || (op->op != GET && op->op != ROW_GET && !table_view(f, op) && !text_slice(op)) ||
+            op->a <= 0 || op->a >= n)
+            continue;
+        int count = 1;
+        if (op->op == ROW_GET) {
+            if (!op->contract) continue;
+            unsigned offset, fields;
+            row_part(op, &offset, &fields);
+            count = (int)fields;
+        }
+        for (int k = 0; k < count && op->dst + k < n; ++k) {
+            RSlot *view = f->slots + op->dst + k;
+            if (view->snapshot || !view->heap_borrowed || view->loan_root != (uint32_t)root) continue;
+            view->snapshot = marked = true;
+        }
+    }
+    return marked;
+}
+
 static bool snapshot_loan(RFunction *f, int root, int n) {
     bool marked = false;
+    if (element_snapshot(f, root, n)) return true;
     if (!f->slots[root].list_type) return false;
     for (Instruction *op = f->first; op; op = op->next) {
         if (omitted_check(op) || op->op != COPY || op->dst <= f->instance->arguments || op->dst >= n || op->a <= 0 ||
@@ -577,6 +606,7 @@ static void heap_slots(Risc *e, RFunction *f) {
     }
     for (bool snapshots = true; snapshots;) {
         snapshots = false;
+        bool owned_views = false;
         for (bool changed = true; changed;) {
             changed = false;
             for (Instruction *op = f->first; op; op = op->next) {
@@ -609,6 +639,12 @@ static void heap_slots(Risc *e, RFunction *f) {
                 for (unsigned k = 0; k < count && op->dst + (int)k < n; ++k) {
                     RSlot *view = f->slots + op->dst + k;
                     if (!row_text(rows, (int)(offset + k)) || view->heap_borrowed || view->heap_owned) continue;
+                    if (view->snapshot) {
+                        view->heap_owned = true;
+                        view->wide = wide_string(unit_storage(rows->flat[offset + k]));
+                        changed = owned_views = true;
+                        continue;
+                    }
                     view->heap_borrowed = true;
                     view->wide = wide_string(unit_storage(rows->flat[offset + k]));
                     view->loan_root = source.heap_owned ? (uint32_t)op->a : source.loan_root;
@@ -622,6 +658,10 @@ static void heap_slots(Risc *e, RFunction *f) {
                 bool view = (text_view(op) || table_view(f, op) || item_view(f, op)) &&
                             (source.heap_borrowed || source.heap_owned);
                 if (!view && !(op->op == COPY && heap_type(op->imm) && source.heap_borrowed)) continue;
+                if ((item_view(f, op) || table_view(f, op) || text_slice(op)) && f->slots[op->dst].snapshot) {
+                    f->slots[op->dst].heap_owned = changed = owned_views = true;
+                    continue;
+                }
                 f->slots[op->dst].heap_borrowed = changed = true;
                 f->slots[op->dst].wide = source.wide;
                 f->slots[op->dst].table_type = table_view(f, op) || item_view(f, op) ? 0 : source.table_type;
@@ -630,6 +670,7 @@ static void heap_slots(Risc *e, RFunction *f) {
                 f->slots[op->dst].loan_root = source.heap_owned ? (uint32_t)op->a : source.loan_root;
             }
         }
+        snapshots = owned_views;
         for (Instruction *op = f->first; op && !snapshots; op = op->next)
             snapshots = !omitted_check(op) && snapshot_copy(f, op, n);
     }
@@ -2520,6 +2561,18 @@ static bool row_has_text(Record *r, unsigned offset, unsigned count) {
     return false;
 }
 
+void r_heap_take_copy(Risc *e, RFunction *f, Instruction *op, int slot) {
+    Label *kept = r_label();
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, kept);
+    if (f->slots[slot].wide) r_shift(e, LEFT, RR_A1, RR_A1, 1);
+    r_call(e, &e->heap_dup);
+    r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+    if (f->slots[slot].wide) r_shift(e, R_LSR, RR_A1, RR_A1, 1);
+    r_bind(e, kept);
+    r_move(e, RR_A3, RR_A0);
+    r_heap_store(e, f, slot);
+}
+
 void r_heap_row(Risc *e, RFunction *f, Instruction *op) {
     unsigned offset, count;
     if (op->op == CHECK_INDEX) {
@@ -2533,6 +2586,14 @@ void r_heap_row(Risc *e, RFunction *f, Instruction *op) {
         unsigned base = row_word(r, (int)offset);
         for (unsigned k = 0; k < count; ++k) {
             unsigned word = row_word(r, (int)(offset + k)) - base;
+            if (row_text(r, (int)(offset + k)) && f->slots[op->dst + (int)k].heap_owned) {
+                r_move(e, RR_A7, RR_T3);
+                r_memory(e, true, 8, RR_A0, RR_T3, 8 * word);
+                r_memory(e, true, 8, RR_A1, RR_T3, 8 * word + 8);
+                r_heap_take_copy(e, f, op, op->dst + (int)k);
+                r_move(e, RR_T3, RR_A7);
+                continue;
+            }
             if (row_text(r, (int)(offset + k))) {
                 r_memory(e, true, 8, RR_T2, RR_T3, 8 * word);
                 r_memory(e, true, 8, RR_T4, RR_T3, 8 * word + 8);
@@ -2855,6 +2916,10 @@ void r_heap_table(Risc *e, RFunction *f, Instruction *op) {
         else r_load(e, RR_A0, mode == LOOKUP_ABSENT);
         r_bind(e, done);
         if (f->handlers) r_success(e);
+        if (mode == LOOKUP_VALUE && s.value == 2 && f->slots[op->dst].heap_owned) {
+            r_heap_take_copy(e, f, op, op->dst);
+            break;
+        }
         r_write(e, f, op->dst, 0, RR_A0);
         if (mode == LOOKUP_VALUE && s.value == 2) r_write(e, f, op->dst, 1, RR_A1);
         break;
@@ -2888,6 +2953,12 @@ void r_heap_table(Risc *e, RFunction *f, Instruction *op) {
         bool value = (op->imm & 1) != 0, text = value ? s.value == 2 : s.key == 2;
         int offset = value ? value_offset(s) : 8;
         RRegister entry = table_cursor_entry(e, f, op);
+        if (text && f->slots[op->dst].heap_owned) {
+            r_memory(e, true, 8, RR_A1, entry, offset + 8);
+            r_memory(e, true, 8, RR_A0, entry, offset);
+            r_heap_take_copy(e, f, op, op->dst);
+            break;
+        }
         RRegister dst = r_destination(f, op->dst, RR_T2);
         if (text) {
             r_memory(e, true, 8, RR_T1, entry, offset + 8);

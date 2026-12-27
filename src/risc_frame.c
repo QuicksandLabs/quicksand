@@ -581,7 +581,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
                 RSlot *slot = f->slots + op->dst + k;
                 bool text = string(unit_storage(row->flat[offset + k]));
                 if ((slot->pair && !text) || slot->array_count || slot->span_type || slot->addressed ||
-                    (text && !slot->heap_borrowed))
+                    (text && !slot->heap_borrowed && !slot->heap_owned))
                     r_unsupported(e, op->token, "this record list operation");
                 slot->written = true;
                 slot->pair |= text;

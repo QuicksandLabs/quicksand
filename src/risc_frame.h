@@ -133,6 +133,7 @@ void r_heap_note_collect(Risc *e, Type list);
 void r_heap_join_items(Risc *e, RFunction *f, Instruction *op);
 void r_heap_split(Risc *e, RFunction *f, Instruction *op);
 void r_heap_repeat(Risc *e, RFunction *f, Instruction *op);
+void r_heap_take_copy(Risc *e, RFunction *f, Instruction *op, int slot);
 void r_heap_note_text_method(Risc *e, Instruction *op);
 void r_unicode_case(Risc *e, bool wide);
 void r_heap_text_method(Risc *e, RFunction *f, Instruction *op);

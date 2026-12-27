@@ -940,10 +940,12 @@ while i < 500 {
 print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 2000000000), "v" + str(-15), total)
 """, "n=42 s=hi! -128|65535|true|-2147483648| 0|7|false|2000000000| v-15 4890\n")
 
+    def test_unproved_text_views_are_copied(self):
+        self.output("noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))\n",
+                    "yoyoayohi\n")
+
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
-            "noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))":
-                b"a view of built text that may outlive or see a change to it",
             "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":
                 b"this list",
             "list(double) xs = [1.5]\nxs.append(0.5)\nxs.sort()\nprint(xs)":

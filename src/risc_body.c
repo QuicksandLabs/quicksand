@@ -372,6 +372,12 @@ static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
     if (items && (store || address)) fatal("invalid native text item store");
     fixed_array_position(e, f, op, source, width, relative);
     if (op->op == CHECK_INDEX) return;
+    if (items && f->slots[op->dst].heap_owned) {
+        r_memory(e, true, 8, RR_A0, RR_T3, 0);
+        r_memory(e, true, 8, RR_A1, RR_T3, 8);
+        r_heap_take_copy(e, f, op, op->dst);
+        return;
+    }
     if (items) {
         r_memory(e, true, 8, RR_T2, RR_T3, 0);
         r_memory(e, true, 8, RR_T4, RR_T3, 8);
