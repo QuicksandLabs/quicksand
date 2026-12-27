@@ -291,6 +291,20 @@ class InProcessCompiler(ForkCompiler):
         return status, diagnostics
 
 
+RUN_PROGRAMS = False
+
+
+def run_program(folder):
+    # A compiled program may panic, which exits with status 1, or loop until
+    # the limit. Any other death by signal is a fault in the generated code.
+    try:
+        result = subprocess.run(["./main"], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=2, env={"PATH": "/usr/bin:/bin"})
+    except subprocess.TimeoutExpired:
+        return None
+    return result.returncode, result.stderr
+
+
 def check(case, compiler=exec_compiler):
     index, code = case
     with tempfile.TemporaryDirectory() as scratch:
@@ -302,6 +316,10 @@ def check(case, compiler=exec_compiler):
             raise AssertionError((index, code[:300], status, diagnostics[:1500]))
         if (Path(folder) / "main").exists() != (status == 0):
             raise AssertionError((index, "wrong output publication"))
+        if RUN_PROGRAMS and status == 0:
+            ran = run_program(folder)
+            if ran and ran[0] < 0:
+                raise AssertionError((index, code[:300], "compiled program died by signal", -ran[0], ran[1][:800]))
         return status
 
 
@@ -454,6 +472,7 @@ if __name__ == "__main__":
     parser.add_argument("--start", type=int, default=0, help="first deterministic mutation index")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--mutations-only", action="store_true", help="run a deterministic mutation window without repeating depth fixtures")
+    parser.add_argument("--run", action="store_true", help="also run each program that compiles, and fail if it dies by a signal")
     parser.add_argument("--splice", action="store_true", help="recombine whole declarations and statements of two seeds instead of mutating bytes")
     parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
@@ -467,6 +486,7 @@ if __name__ == "__main__":
     if args.plan:
         print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
         raise SystemExit(0)
+    RUN_PROGRAMS = args.run
     inputs = cases(args.cases, args.start, not args.mutations_only, args.splice)
     def execute(compiler):
         if args.cache_dir is None:
