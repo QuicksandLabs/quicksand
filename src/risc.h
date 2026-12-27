@@ -40,7 +40,7 @@ typedef struct {
 typedef struct Risc {
     Program *program;
     Buffer code, data, patches;
-    Label writer, wide_writer, exit, decimal, real, failed, product, report_decimal, report_real;
+    Label writer, wide_writer, exit, decimal, real, failed, product, report_decimal, report_real, real_text, real_core;
     OutcomeRow outcomes;
     Label search[2];
     Label heap_alloc, heap_release, heap_join, heap_extend, heap_dup, heap_reserve, heap_decimal, heap_widen, heap_narrow, list_print[4][4], list_sort[2][4];
@@ -48,7 +48,7 @@ typedef struct Risc {
     struct RFunction *functions;
     struct RFailure *failures;
     size_t startup_end, helper_start, globals_at, depth_at, depth_end, heap_at;
-    bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
+    bool arm, aligned, writes, prints, prints_real, formats_real, guard, recover, powers, scales;
     bool searches[2], prints_wide, reports, reports_real, text_outcomes, heap, widens, narrows, list_prints[4][4], list_sorts[2][4];
 } Risc;
 

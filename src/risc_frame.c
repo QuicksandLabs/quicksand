@@ -356,8 +356,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case TEXT: case TEXT16: pair = static_text = true; break;
     case FORMAT:
         if (!f->slots[op->dst].heap_owned || op->b || op->c ||
-            (!integer(unqualified(op->imm)) && unqualified(op->imm) != BOOL))
+            (!integer(unqualified(op->imm)) && unqualified(op->imm) != BOOL && !floating(unqualified(op->imm))))
             r_unsupported(e, op->token, "formatting this value");
+        if (floating(unqualified(op->imm))) e->formats_real = true;
         pair = true;
         break;
     case TEXT_FORMAT: {
@@ -369,7 +370,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             Type type = (unsigned char)op->text[j];
             RSlot part = f->slots[op->a + j];
             bool text = string(type) && !wide_string(type) && part.pair && !part.array_count && !part.span_type;
-            if (!text && !integer(type) && unqualified(type) != BOOL) r_unsupported(e, op->token, "formatting this value");
+            if (!text && !integer(type) && unqualified(type) != BOOL && !floating(type))
+                r_unsupported(e, op->token, "formatting this value");
+            if (floating(type)) e->formats_real = true;
             if (j) note(f, op->a + j);
         }
         pair = true;

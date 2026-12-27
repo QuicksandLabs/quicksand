@@ -689,6 +689,12 @@ match checked([100, 100]) {
 }
 """, "[2, 99, 6, 8, 10, 7] [4, 6, 8] [4, 6] 10\noverflow\n")
 
+    def test_formatted_reals(self):
+        self.output("""noinline show(double x, float y) { return "[" + str(x) + "|" + str(y) + "]" + f" {x * 2.0}!" }
+print(show(1.5, 0.1), show(-0.0, 3.0), show(1e300, 1e-10), show(123456789.125, -2.5))
+print(3.25)
+""", "[1.5|0.1] 3.0! [-0.0|3.0] -0.0! [1e+300|1e-10] 2e+300! [123456789.125|-2.5] 246913578.25!\n3.25\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }

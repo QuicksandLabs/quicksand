@@ -132,7 +132,7 @@ void r_copy_real(Risc *e, RFunction *f, int slot, unsigned dst, bool single);
 void r_power(Risc *e, RFunction *f, Instruction *op);
 void r_scale(Risc *e, RFunction *f, Instruction *op);
 void r_product(Risc *e);
-void r_real_output(Risc *e, bool diagnostic);
+void r_real_output(Risc *e);
 void r_wide_output(Risc *e);
 void r_view(Risc *e, RFunction *f, Instruction *op);
 void r_search(Risc *e, RFunction *f, Instruction *op);

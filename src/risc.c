@@ -253,7 +253,7 @@ void r_runtime(Risc *e) {
     e->helper_start = e->code.size;
     if (e->failures || e->recover) failures(e);
     if (e->prints || e->reports) decimal_output(e, !e->prints);
-    if (e->prints_real || e->reports_real) r_real_output(e, !e->prints_real);
+    if (e->prints_real || e->reports_real || e->formats_real) r_real_output(e);
     if (e->prints_wide) r_wide_output(e);
     for (unsigned j = 0; j < 2; ++j)
         if (e->searches[j]) r_search_helper(e, j + 1);

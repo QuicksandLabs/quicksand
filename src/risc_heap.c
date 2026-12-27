@@ -34,7 +34,7 @@ static bool row_list(Instruction *op) {
 
 static bool scalar_format(Instruction *op) {
     Type type = unqualified(op->imm);
-    return op->op == FORMAT && op->dst && op->a && !op->b && !op->c && (integer(type) || type == BOOL);
+    return op->op == FORMAT && op->dst && op->a && !op->b && !op->c && (integer(type) || type == BOOL || floating(type));
 }
 
 bool r_heap_scan(Program *p) {
@@ -1301,6 +1301,16 @@ static void format_parts(Risc *e, RFunction *f, Instruction *op) {
         int slot = op->a + j;
         if (string(type)) {
             extend_slot(e, f, op, slot);
+            continue;
+        }
+        if (floating(type)) {
+            argument(e, f, op->dst, 0, RR_A2);
+            argument(e, f, op->dst, 1, RR_A3);
+            argument(e, f, slot, 0, RR_A0);
+            r_load(e, RR_A1, unqualified(type) == F32);
+            call(e, f, op, &e->real_text);
+            r_write(e, f, op->dst, 0, RR_A3);
+            r_write(e, f, op->dst, 1, RR_A1);
             continue;
         }
         argument(e, f, op->dst, 0, RR_A0);
