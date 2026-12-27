@@ -327,7 +327,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         note(f, op->a);
         return;
     case FINISH:
-        if (op->a && string(f->instance->result) && !f->slots[op->a].static_text)
+        if (op->a && string(f->instance->result) && !f->slots[op->a].static_text &&
+            !f->slots[op->a].owned_text && !f->slots[op->a].borrowed_text)
             r_unsupported(e, op->token, "returning nonstatic text in this native subset");
         note(f, op->a);
         if (op->a && f->result_words) {
@@ -340,6 +341,29 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         return;
     case TEXT: case TEXT16: pair = static_text = true; break;
+    case TEXT_JOIN: {
+        int count = (int)(op->imm & TEXT_PARTS), n = native_body(f->instance)->slots;
+        bool grow = op->imm & GROW_TEXT;
+        if ((op->imm & ~(uint64_t)(TEXT_PARTS | GROW_TEXT)) || op->c || !count || op->a <= 0 || count > n - op->a ||
+            (grow ? op->b != op->dst : op->b != 0) || (op->dst >= op->a && op->dst < op->a + count) ||
+            !f->slots[op->dst].owned_text)
+            r_unsupported(e, op->token, "this text join");
+        for (int j = 0; j < count; ++j) {
+            RSlot part = f->slots[op->a + j];
+            if (!part.pair || part.array_count || part.span_type) r_unsupported(e, op->token, "this text join");
+            if (j) note(f, op->a + j);
+        }
+        pair = true;
+        break;
+    }
+    case CONCAT: case TEXT_EXTEND: {
+        RSlot x = f->slots[op->a], y = f->slots[op->b];
+        if ((op->imm & WIDE_TEXT) || !x.pair || !y.pair || x.array_count || y.array_count ||
+            x.span_type || y.span_type || !f->slots[op->dst].owned_text)
+            r_unsupported(e, op->token, "this text join");
+        pair = true;
+        break;
+    }
     case VIEW: {
         Type type = instruction_type(op->imm);
         RSlot source = f->slots[op->a];
@@ -466,9 +490,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             break;
         }
         pair = string(op->imm);
-        if (pair && !f->slots[op->a].static_text)
+        if (pair && !f->slots[op->a].static_text && !f->slots[op->dst].owned_text)
             r_unsupported(e, op->token, "copying nonstatic text in this native subset");
-        static_text = pair;
+        static_text = pair && f->slots[op->a].static_text;
         break;
     case BORROW_VIEW:
         if (!op->receiver || op->receiver->count || !r_view_target(e->program, op->receiver, op->contract))
@@ -481,9 +505,11 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         // span therefore has an equivalent immutable representation.
         // Reject all nonstatic origins; a future mutable text path must
         // materialize independent storage before allowing modification.
-        if (!string(op->imm) || text_view_type(op->imm) || !f->slots[op->a].static_text)
+        if (!string(op->imm) || text_view_type(op->imm) ||
+            (!f->slots[op->a].static_text && !f->slots[op->dst].owned_text))
             r_unsupported(e, op->token, "copying owned nonstatic storage");
-        pair = static_text = true;
+        pair = true;
+        static_text = f->slots[op->a].static_text;
         break;
     case COUNT: case FIND: case SUBSTRING: {
         Type type = instruction_type(op->imm);
@@ -559,7 +585,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             if (j) note(f, op->a + j);
         }
         f->calls = true;
-        static_text = string(op->callee->result);
+        static_text = string(op->callee->result) && !e->heap;
         pair = r_pair_type(op->callee->result);
         Record *returned = callee->result_words ? record(unit_storage(op->callee->result)) : NULL;
         for (int k = 1; op->dst && returned && k < returned->slots; ++k) {
@@ -623,7 +649,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         slot->constant = !slot->written && !slot->addressed && op->op == CONSTANT;
         if (slot->constant) slot->bits = op->imm;
         slot->pair |= pair;
-        slot->static_text = slot->written ? slot->static_text && static_text : static_text;
+        slot->static_text = !slot->owned_text && (slot->written ? slot->static_text && static_text : static_text);
         slot->written = true;
         ++slot->uses;
     }
@@ -780,6 +806,7 @@ static void coalesce_immutable_words(RFunction *f) {
             !owner->written || !dst->written || root == (unsigned)op->dst ||
             dst->addressed || owner->addressed || dst->array_count || owner->array_count ||
             dst->span_type || owner->span_type || dst->constant || dst->pair != owner->pair ||
+            dst->owned_text || owner->owned_text || dst->borrowed_text || owner->borrowed_text ||
             dst->real || owner->real) continue;
         dst->word_alias = root;
         owner->uses += dst->uses;
@@ -794,6 +821,7 @@ static void assign(Risc *e, RFunction *f) {
             f->slots[op->dst].definitions < 2) ++f->slots[op->dst].definitions;
         packet_reads(f, op);
     }
+    r_heap_slots(e, f);
     for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
     prove_scalar_spans(e, f);
     coalesce_immutable_words(f);
@@ -1070,6 +1098,12 @@ void r_prepare(Risc *e) {
     p->risc = allocate((size_t)p->instance_count * sizeof(*p->risc));
     for (Instance *i = p->instances; i; i = i->next)
         if (i->retained) signature(e, i);
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained || !e->heap) continue;
+        if (i->function->heap || i->function->heap_limit || i->function->heap_static)
+            r_unsupported(e, i->function->name, "a heap limit with built text");
+        r_heap_parameters(r_callee(e, i));
+    }
     RiscTailGroups groups = risc_tail_groups(e);
     if (e->text_outcomes) r_prepare_outcome_headers(e);
     for (Instance *i = p->instances; i; i = i->next)
@@ -1221,6 +1255,9 @@ void r_prologue(Risc *e, RFunction *f) {
             r_write(e, f, j + 1, k, arg);
         }
     }
+    int slots = native_body(f->instance)->slots;
+    for (int j = 1; j < slots; ++j)
+        if (f->slots[j].owned_text) r_write(e, f, j, 0, RR_ZERO);
     if (f->handlers) r_success(e);
 }
 
@@ -1347,6 +1384,10 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     if (floating(result)) {
         r_from_float(e, RR_T0, r_argument_float(e, 0), result == F32);
         r_write(e, f, op->dst, 0, RR_T0);
+    } else if (f->slots[op->dst].owned_text) {
+        r_move(e, RR_A3, RR_A0);
+        r_heap_store(e, f, op->dst);
+        return;
     } else r_write(e, f, op->dst, 0, RR_A0);
     if (r_pair_type(op->callee->result)) r_write(e, f, op->dst, 1, RR_A1);
 }
@@ -1363,6 +1404,11 @@ void r_result(Risc *e, RFunction *f, Instruction *op) {
         if (floating(type)) r_copy_real(e, f, op->a, r_argument_float(e, 0), type == F32);
         else r_move(e, RR_A0, r_read(e, f, op->a, 0, RR_T0));
         if (r_pair_type(op->imm)) r_move(e, RR_A1, r_read(e, f, op->a, 1, RR_T1));
+        if (string(type) && f->slots[op->a].borrowed_text) {
+            r_call(e, &e->heap_dup);
+            r_branch(e, RC_EQ, RR_A0, RR_ZERO, r_failure(e, op->token, E_MEMORY));
+            if (f->handlers) r_success(e);
+        }
     }
     if (op->next) r_jump(e, &f->success);
 }

@@ -502,6 +502,49 @@ print(into(100), around(100))
                 for name in ("into", "around", "hop"):
                     self.assertRegex(report, rf"{name}: frame \d+ bytes, peak unknown")
 
+    def test_joined_text_frees_and_reuses_blocks(self):
+        self.output("""noinline grow(int n) {
+    s = ""
+    i = 0
+    while i < n {
+        s = s + "abcdefghij"
+        i = i + 1
+    }
+    return s
+}
+noinline same(str word) { return word }
+noinline pick(bool loud, str word) {
+    t = "quiet"
+    if loud { t = word + "!" }
+    return t
+}
+base = grow(10000)
+total = 0
+i = 0
+while i < 20000 {
+    t = same(base + "!")
+    total = total + t.len()
+    i = i + 1
+}
+twice = base
+twice += twice
+print(total, twice.len(), pick(true, "go"), pick(false, "go"))
+""", "2000020000 200000 go! quiet\n")
+
+    def test_joined_text_refuses_unproved_lifetimes(self):
+        cases = {
+            "noinline f(str a) {\n    s = a + \"x\"\n    return s[0:1].len()\n}\nprint(f(\"a\"))":
+                b"built or borrowed text in this operation",
+            "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":
+                b"a heap limit with built text",
+        }
+        for text, message in cases.items():
+            self.source(text)
+            for arch, profile in TARGETS.items():
+                with self.subTest(arch=arch, text=text):
+                    result = self.command("build", "--target=" + profile, status=1)
+                    self.assertIn(message + b" is unavailable on " + arch.encode(), result.stderr)
+
     def test_unsupported_architecture_and_directives_are_errors(self):
         for args, env in [
             (["--target=aarch64"], {"QSARCH": "amd64"}),

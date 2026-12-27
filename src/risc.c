@@ -258,6 +258,7 @@ void r_runtime(Risc *e) {
     for (unsigned j = 0; j < 2; ++j)
         if (e->searches[j]) r_search_helper(e, j + 1);
     if (e->powers) r_product(e);
+    r_heap_helpers(e);
     if (e->writes || e->guard || e->failures || e->recover) writer(e);
 }
 
@@ -278,6 +279,12 @@ Buffer risc_executable(Program *p) {
             p->global_bytes = (unsigned)(e.depth_at + 8 * limited);
             e.depth_end = p->global_bytes;
         }
+    }
+    if (!constant && r_heap_scan(p)) {
+        if (p->global_bytes > INT32_MAX - 512u) fatal("too many native globals");
+        e.heap = true;
+        e.heap_at = (p->global_bytes + 7) & ~7u;
+        p->global_bytes = (unsigned)(e.heap_at + 8 * R_HEAP_WORDS);
     }
     unsigned char elf[sizeof(Elf64_Ehdr) + 3 * sizeof(Elf64_Phdr)] = {0};
     append(&e.code, elf, sizeof(elf) - (p->global_bytes ? 0 : sizeof(Elf64_Phdr)));
