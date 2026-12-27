@@ -1,6 +1,7 @@
-// TARGETS: x86-64
-// CHECK: rt_view_borrowed_words
-// CHECK: cmova rcx, rdx
+// TARGETS: x86-64 aarch64 riscv64
+// EXPECT: main: alloc
+// CHECK x86-64: rt_view_borrowed_words
+// CHECK x86-64: cmova rcx, rdx
 
 read_windows(int n) {
     readings = [i * 2 for i in 1..n]

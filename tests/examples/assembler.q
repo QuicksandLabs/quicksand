@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: hottest: no alloc
 
 union Op { Load(int register, int value); Add(int into, int from); Halt() }

@@ -717,9 +717,18 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         if (f->slots[op->dst].heap_owned) r_heap_release_slot(e, f, op->dst);
         literal(e, f, op);
         break;
-    case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case NEW_LIST: case APPEND: r_heap_instruction(e, f, op); break;
+    case ROW_GET: case ROW_SET: r_heap_row(e, f, op); break;
+    case ROW_CLONE: break;
+    case INSERT: case REMOVE: case POP: case SORT: case EXTEND: r_heap_list_change(e, f, op); break;
+    case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case TEXT_FORMAT: case FORMAT: case NEW_LIST: case APPEND:
+    case ROW_NEW: case ROW_APPEND:
+        r_heap_instruction(e, f, op);
+        break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
-    case REVERSE: fixed_array_reverse(e,f,op); break;
+    case REVERSE:
+        if (f->slots[op->dst].array_count) fixed_array_reverse(e, f, op);
+        else r_heap_list_change(e, f, op);
+        break;
     case CLONE: case COPY:
         if (op->dst == op->a) return;
         if (f->slots[op->dst].heap_owned) {
@@ -730,7 +739,8 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
             fixed_array_copy(e, f, op->dst, op->a);
             break;
         }
-        for (unsigned k = 0; k <= (unsigned)(string(op->imm) || r_function_view(op->imm) || f->slots[op->dst].span_type); ++k) {
+        for (unsigned k = 0; k <= (unsigned)(string(op->imm) || r_function_view(op->imm) || f->slots[op->dst].span_type ||
+                                            f->slots[op->dst].list_type); ++k) {
             RRegister value = r_read(e, f, op->a, k, RR_T0);
             r_write(e, f, op->dst, k, value);
         }
@@ -750,7 +760,8 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case PARSE_INT: parse_integer(e, f, op); break;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: cursor(e, f, op); break;
     case GET: case CHECK_INDEX:
-        if (r_scalar_sequence(f->slots[op->a])) fixed_array_index(e, f, op);
+        if (op->op == CHECK_INDEX && f->slots[op->a].row_words) r_heap_row(e, f, op);
+        else if (r_scalar_sequence(f->slots[op->a])) fixed_array_index(e, f, op);
         else index_text(e, f, op);
         break;
     case SET: case POINTER_VIEW: fixed_array_index(e, f, op); break;
@@ -829,8 +840,13 @@ void r_function(Risc *e, RFunction *f) {
     i->address = start;
     r_bind(e, &f->entry);
     r_prologue(e, f);
-    for (Instruction *op = f->first; op; op = op->next)
+    int position = 1;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++position;
+        if (f->heap_skip && f->heap_skip[position]) continue;
         if (!omitted_check(op)) instruction(e, f, op);
+        r_heap_deferred(e, f, op, position);
+    }
     r_epilogue(e, f);
     RiscSize *part = e->program->risc + i->ordinal;
     part->code = e->code.size - start;

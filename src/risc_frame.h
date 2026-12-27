@@ -8,7 +8,7 @@ enum { R_REAL_FRAME = 496, R_TEXT_FRAME = 304, R_SEARCH_FRAME = 48 };
 typedef struct {
     uint64_t bits;
     unsigned offset, uses;
-    uint32_t array_count, array_root, span_root, word_alias;
+    uint32_t array_count, array_root, span_root, word_alias, loan_root, row_words;
     Type array_type, span_type, list_type;
     uint8_t reg, fp, real, definitions, packet_reads;
     // A static text span points to immutable executable storage, never
@@ -36,6 +36,8 @@ typedef struct RFunction {
     unsigned outcome_bytes, outcome_at, outcome_return_bytes, outcome_return_at;
     bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
     bool outcome_catches, outcome_forward;
+    bool *heap_skip;
+    int *heap_release;
 } RFunction;
 
 typedef struct RFailure {
@@ -62,7 +64,7 @@ static inline bool r_fixed_array_type(Type type) {
 }
 
 static inline bool r_heap_list_type(Type type) {
-    return r_fixed_array_type(type) && !floating(element(type));
+    return r_fixed_array_type(type) && (!floating(element(type)) || element_bytes(element(type)) == 8);
 }
 
 static inline Type r_sequence_type(RSlot slot) {
@@ -70,7 +72,7 @@ static inline Type r_sequence_type(RSlot slot) {
 }
 
 static inline bool r_scalar_sequence(RSlot slot) {
-    return slot.array_count || slot.span_type || slot.list_type;
+    return slot.array_count || slot.span_type || (slot.list_type && !slot.row_words);
 }
 
 static inline RRegister r_reg(RSlot slot, unsigned part) {
@@ -96,7 +98,12 @@ void r_heap_store(Risc *e, RFunction *f, int slot);
 void r_heap_instruction(Risc *e, RFunction *f, Instruction *op);
 bool r_heap_scan(Program *p);
 void r_heap_slots(Risc *e, RFunction *f);
+void r_heap_deferred(Risc *e, RFunction *f, Instruction *op, int position);
 void r_heap_parameters(RFunction *f);
+void r_heap_row(Risc *e, RFunction *f, Instruction *op);
+void r_heap_list_change(Risc *e, RFunction *f, Instruction *op);
+void r_heap_note_sort(Risc *e, RSlot list);
+unsigned r_heap_row_words(Type type);
 void r_heap_duplicate(Risc *e, RFunction *f, Instruction *op, int slot);
 void r_heap_print_list(Risc *e, RFunction *f, Instruction *op);
 void r_heap_note_list_print(Risc *e, RSlot list);

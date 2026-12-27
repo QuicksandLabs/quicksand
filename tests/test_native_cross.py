@@ -563,14 +563,122 @@ while k < 2000 {
 print(total(big), saved[0], big[0], 4998 in big, big.count(6), small, flags, churn, same(saved).len())
 """, "24994999 0 -1 true 1 [1, -2, -128] [true, false] 100000 5000\n")
 
+    def test_slices_of_joined_text_borrowed_text_and_lists(self):
+        self.output("""noinline join(str a, str b) { return a + b }
+noinline middle(str s) {
+    m = s[1:4]
+    return copy(m.strip())
+}
+noinline total(list(int) xs) {
+    t = 0
+    for x in xs { t = t + x }
+    return t
+}
+noinline count(int n) {
+    t = 0
+    i = 0
+    while i < n {
+        s = join("ab", "cd")
+        v = s[1:3]
+        t = t + v.len()
+        i = i + 1
+    }
+    return t
+}
+text = join("abc", "bcd")
+first = text[1:4]
+second = first[1:]
+print(first, second, middle(" xy "), count(1000))
+text += "!"
+list(int) xs = [1, 2, 3, 4, 5]
+xs.append(6)
+w = xs[2:5]
+print(text, total(xs[1:3]), w, total(w))
+""", "bcb cb xy 2000\nabcbcd! 5 [3, 4, 5] 12\n")
+
+    def test_double_lists(self):
+        self.output("""noinline total(list(double) xs) {
+    t = 0.0
+    for x in xs { t = t + x }
+    return t
+}
+list(double) a = [1.5, 2.25]
+a.append(-0.125)
+a[0] = 10.0
+print(a, total(a), a[1], a.len(), a[1:])
+""", "[10.0, 2.25, -0.125] 12.125 2.25 3 [2.25, -0.125]\n")
+
+    def test_record_lists(self):
+        self.output("""struct P { int x; bool on }
+struct Q { P a; uint16 b }
+noinline total(list(P) ps) {
+    t = 0
+    for p in ps { if p.on { t = t + p.x } }
+    return t
+}
+noinline make(int n) {
+    list(P) out = []
+    for i in 0..n { out.append(P(i * 3, i % 2 == 0)) }
+    return out
+}
+ps = make(10)
+ps[3] = P(100, true)
+list(Q) qs = []
+for i in 0..40 { qs.append(Q(P(i, true), (uint16)(i * i))) }
+qs[2].b = 77
+s = 0
+for q in qs { s = s + q.a.x + q.b }
+c = copy(ps)
+c[0] = P(9, true)
+print(total(ps), ps.len(), s, qs[2].a.x, qs[39].b, total(c), P(6, true) in ps, ps[:2])
+""", "190 11 23033 2 1521 199 true [P(x=0, on=true), P(x=3, on=false)]\n")
+
+    def test_list_changes(self):
+        self.output("""noinline tidy(list(int) xs) {
+    ys = xs[1:]
+    ys.insert(0, 50)
+    ys.insert(-1, 7)
+    ys.insert(ys.len(), -3)
+    gone = ys.remove(1)
+    last = ys.pop()
+    ys.reverse()
+    ys.extend(ys)
+    ys.sort()
+    print(gone, last, ys)
+    return ys.len()
+}
+list(int8) small = [-5, 3, -128, 127, 0]
+small.sort()
+list(uint16) wide = [700, 3, 65535]
+for i in 0..300 { wide.insert(i % 3, (uint16)(i * 7)) }
+wide.sort()
+print(tidy([4, 9, 1, 8]), small, wide[0], wide[150], wide.pop(), wide.len())
+""", "9 -3 [1, 1, 7, 7, 8, 8, 50, 50]\n8 [-128, -5, 0, 3, 127] 0 1036 65535 303\n")
+
+    def test_formatted_text(self):
+        self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
+noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }
+total = 0
+i = 0
+while i < 500 {
+    total = total + show(i, "x").len()
+    i = i + 1
+}
+print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 2000000000), "v" + str(-15), total)
+""", "n=42 s=hi! -128|65535|true|-2147483648| 0|7|false|2000000000| v-15 4890\n")
+
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
-            "noinline f(str a) {\n    s = a + \"x\"\n    return s[0:1].len()\n}\nprint(f(\"a\"))":
-                b"built or borrowed text in this operation",
             "noinline f(str a) heap(64) { return (a + a).len() }\nprint(f(\"a\"))":
                 b"a heap limit with built text",
+            "noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))":
+                b"a view of built text that may outlive or see a change to it",
             "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":
                 b"this list",
+            "list(double) xs = [1.5]\nxs.append(0.5)\nxs.sort()\nprint(xs)":
+                b"this list change",
+            "noinline f(list(int) xs) { xs.reverse() }\nf([1, 2])":
+                b"changing a borrowed list",
         }
         for text, message in cases.items():
             self.source(text)
