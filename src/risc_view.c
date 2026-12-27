@@ -52,6 +52,12 @@ static void view_data(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     r_bind(e, empty);
     r_move(e, RR_T3, RR_ZERO);
     r_bind(e, done);
+    if (f->slots[op->dst].heap_owned && string(instruction_type(op->imm))) {
+        r_move(e, RR_A0, RR_T0);
+        r_move(e, RR_A1, RR_T3);
+        r_heap_take_copy(e, f, op, op->dst);
+        return;
+    }
     r_write(e, f, op->dst, 0, RR_T0);
     r_write(e, f, op->dst, 1, RR_T3);
 }

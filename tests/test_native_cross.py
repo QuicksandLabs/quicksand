@@ -858,6 +858,55 @@ print(big, big * 1000000000)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b'ababab|ab|\nab!ab!ab! ab!   !!!!!\n\xc3\xa9\xf0\x90\x90\xa8\xc3\xa9\xf0\x90\x90\xa8 4\nx!x!x!x!|x!|\nno memory\n')
 
+    def test_records_returning_built_text(self):
+        self.output("""dataclass Player { str name; int number }
+noinline make(int n) { return Player("p" + str(n), n) }
+noinline pick(str a, str b, int n) { return (a + "!", n, b) }
+noinline both(str s) {
+    let t = s + s
+    return (t, copy(t[1:3]))
+}
+mut total = 0
+for i in 0..5 {
+    let p = make(i)
+    total += p.name.len()
+    let q = pick("x" + str(i), "lit", i)
+    print(p, q, both("ab" + str(i)))
+}
+print(total, pick("a", "b", 1))
+noinline split2(str s) { return (s[0:1], s[1:]) }
+noinline turn(str s) {
+    let parts = split2(s)
+    return (parts.1 + parts.0, copy(parts.0))
+}
+let w = turn("hello" + "!")
+print(w, split2("ab" + "c"))
+""", 'Player(name=p0, number=0) (x0!, 0, lit) (ab0ab0, b0)\nPlayer(name=p1, number=1) (x1!, 1, lit) (ab1ab1, b1)\nPlayer(name=p2, number=2) (x2!, 2, lit) (ab2ab2, b2)\nPlayer(name=p3, number=3) (x3!, 3, lit) (ab3ab3, b3)\nPlayer(name=p4, number=4) (x4!, 4, lit) (ab4ab4, b4)\nPlayer(name=p5, number=5) (x5!, 5, lit) (ab5ab5, b5)\n12 (a!, 1, b)\n(ello!h, h) (a, bc)\n')
+
+    def test_record_lists_with_text(self):
+        self.output("""dataclass Player { str name; int number }
+noinline roster(int n) {
+    mut list(Player) team = []
+    for i in 0..n { team.append(Player("p" + str(i), i * 2)) }
+    team.append(Player("lit", 9))
+    return team
+}
+noinline show(list(Player) team) {
+    mut total = 0
+    for p in team { total += p.name.len() + p.number }
+    print(team, total, team[1].name, team.len())
+}
+mut t = roster(3)
+show(t)
+t[0].name = "zed" + str(t.len())
+t[1] = Player("one", 1)
+let c = copy(t)
+t[2].number = 77
+show(t)
+show(c)
+print(Player("lit", 9) in t, t[1:3])
+""", '[Player(name=p0, number=0), Player(name=p1, number=2), Player(name=p2, number=4), Player(name=p3, number=6), Player(name=lit, number=9)] 32 p1 5\n[Player(name=zed5, number=0), Player(name=one, number=1), Player(name=p2, number=77), Player(name=p3, number=6), Player(name=lit, number=9)] 107 one 5\n[Player(name=zed5, number=0), Player(name=one, number=1), Player(name=p2, number=4), Player(name=p3, number=6), Player(name=lit, number=9)] 34 one 5\ntrue [Player(name=one, number=1), Player(name=p2, number=77)]\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}
@@ -891,10 +940,12 @@ while i < 500 {
 print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 2000000000), "v" + str(-15), total)
 """, "n=42 s=hi! -128|65535|true|-2147483648| 0|7|false|2000000000| v-15 4890\n")
 
+    def test_unproved_text_views_are_copied(self):
+        self.output("noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))\n",
+                    "yoyoayohi\n")
+
     def test_joined_text_refuses_unproved_lifetimes(self):
         cases = {
-            "noinline id(str p) { return p }\nnoinline f(str a, str b) {\n    v = id(b) + a\n    return (id(b) + v[:2]) + (\"a\" + v)\n}\nprint(f(\"hi\", \"yo\"))":
-                b"a view of built text that may outlive or see a change to it",
             "list(float) xs = [1.5]\nxs.append(2.0)\nprint(xs.len())":
                 b"this list",
             "list(double) xs = [1.5]\nxs.append(0.5)\nxs.sort()\nprint(xs)":
