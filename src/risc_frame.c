@@ -1011,6 +1011,7 @@ static void coalesce_immutable_words(RFunction *f) {
     for (Instruction *op = f->first; op; op = op->next) {
         code[++pc] = op;
         if (op->op == LABEL) op->target->position = (size_t)pc;
+        if (!omitted_check(op) && op->op == TABLE_STEP && op->b > 0 && op->b < n) writes[op->b] = 2;
         if (omitted_check(op) || !op->dst || op->op == DROP || op->op == IF_TAG ||
             op->op == IF_REASON || (op->op == COPY && op->dst == op->a)) continue;
         int count = instruction_output_slots(op);
