@@ -719,6 +719,10 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case ROW_GET: case ROW_SET: r_heap_row(e, f, op); break;
     case ROW_CLONE: break;
+    case TABLE_CLEAR: case TABLE_NEW: case TABLE_PUT: case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP:
+    case TABLE_READ: case TABLE_EQUAL:
+        r_heap_table(e, f, op);
+        break;
     case INSERT: case REMOVE: case POP: case SORT: case EXTEND: r_heap_list_change(e, f, op); break;
     case CONCAT: case TEXT_EXTEND: case TEXT_JOIN: case TEXT_FORMAT: case FORMAT: case NEW_LIST: case APPEND:
     case ROW_NEW: case ROW_APPEND: case TRANSCODE:
@@ -771,8 +775,9 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         pointer(e, f, op);
         break;
     case PRINT:
-        if (f->slots[op->a].list_type) {
-            r_heap_print_list(e, f, op);
+        if (f->slots[op->a].table_type || f->slots[op->a].list_type) {
+            if (f->slots[op->a].table_type) r_heap_print_table(e, f, op);
+            else r_heap_print_list(e, f, op);
             r_branch(e, RC_NE, RR_A0, RR_ZERO, r_failure(e, op->token, E_WRITE));
             if (f->handlers) r_success(e);
         } else output(e, f, op);

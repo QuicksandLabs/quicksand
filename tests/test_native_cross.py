@@ -695,6 +695,22 @@ print(show(1.5, 0.1), show(-0.0, 3.0), show(1e300, 1e-10), show(123456789.125, -
 print(3.25)
 """, "[1.5|0.1] 3.0! [-0.0|3.0] -0.0! [1e+300|1e-10] 2e+300! [123456789.125|-2.5] 246913578.25!\n3.25\n")
 
+    def test_number_tables(self):
+        self.output("""noinline fill(int n) {
+    dict(int, int) d = {}
+    for i in 0..n { d[i % 37] = i }
+    return d
+}
+d = fill(500)
+s = set(int)()
+for k, v in d.items() { if v % 2 == 0 { s.add(k) } }
+c = copy(d)
+print(d.len(), d[5], d.pop(5), d.get(5) ?? -1, 5 in c, c == d, s.len(), d.len())
+dict(int8, bool) flags = {1: true, -2: false}
+flags[-2] = true
+print(flags, s == s)
+""", "37 486 486 -1 true false 19 36\n{1: true, -2: true} true\n")
+
     def test_formatted_text(self):
         self.output("""noinline show(int n, str s) { return f"n={n} s={s}!" }
 noinline mix(int8 a, uint16 b, bool c, int big) { return f"{a}|{b}|{c}|{big}|" }
@@ -719,6 +735,10 @@ print(show(42, "hi"), mix(-128, 65535, true, -2147483647 - 1), mix(0, 7, false, 
                 b"this list change",
             "noinline f(list(int) xs) { xs.reverse() }\nf([1, 2])":
                 b"changing a borrowed list",
+            "noinline f(dict(int, int) d) { d[1] = 2 }\nf({3: 4})":
+                b"changing a borrowed table",
+            "dict(int, double) d = {1: 0.5}\nprint(d == d)":
+                b"comparing these tables",
         }
         for text, message in cases.items():
             self.source(text)

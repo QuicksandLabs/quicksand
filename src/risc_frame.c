@@ -76,7 +76,7 @@ bool r_function_view(Type type) {
 
 bool r_pair_type(Type type) {
     return string(type) || r_function_view(type) || r_heap_list_type(unit_storage(type)) ||
-           r_heap_row_words(unit_storage(type));
+           r_heap_row_words(unit_storage(type)) || r_table_bytes(unit_storage(type));
 }
 
 static bool plain_receivers(Dispatch *d) {
@@ -133,11 +133,13 @@ static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
     // There is no external text entry into the RISC executable subset.
     // Each internal call and each string return below checks this fact.
     unsigned rows = array ? 0 : r_heap_row_words(type);
-    bool list = !array && (r_heap_list_type(type) || rows);
+    bool table = !array && r_table_bytes(type);
+    bool list = !array && (r_heap_list_type(type) || rows || table);
     pair |= list;
     f->slots[index + 1] = (RSlot){.written = true, .pair = pair, .static_text = string(type),
                                  .real = floating(type) ? unqualified(type) : 0,
-                                 .list_type = list ? type : 0, .heap_borrowed = list, .row_words = rows,
+                                 .list_type = list && !table ? type : 0, .heap_borrowed = list, .row_words = rows,
+                                 .table_type = table ? type : 0,
                                  .wide = wide_string(type)};
     if (array) {
         RSlot *slot = f->slots + index + 1;
@@ -166,7 +168,8 @@ static void signature(Risc *e, Instance *i) {
         (result ? i->results != value_slots(i->result) :
                   i->results != 1 || (!basic(i->result) && i->result != VOID && i->result != NEVER &&
                                       !(e->heap && (r_heap_list_type(unit_storage(i->result)) ||
-                                                    r_heap_row_words(unit_storage(i->result)))))))
+                                                    r_heap_row_words(unit_storage(i->result)) ||
+                                                    r_table_bytes(unit_storage(i->result)))))))
         r_unsupported(e, fn->name, "this function signature");
     if (i->pointers && i->pointers->links) r_unsupported(e, fn->name, "linked nodes");
     if (i->needs_cleanup || i->thread_entry || i->entry_dispatch)
@@ -200,7 +203,7 @@ static void signature(Risc *e, Instance *i) {
             for (unsigned k = 0; k < width; ++k)
                 signature_leaf(e, f, &packet, index++, unit_storage(r->flat[k]), 0, false, 0);
         } else {
-            if ((!basic(type) && !array && !(e->heap && (r_heap_list_type(type) || r_heap_row_words(type)))) ||
+            if ((!basic(type) && !array && !(e->heap && (r_heap_list_type(type) || r_heap_row_words(type) || r_table_bytes(type)))) ||
                 value_slots(i->args[j]) != 1)
                 r_unsupported(e, fn->params[j].name, "this argument type");
             signature_leaf(e, f, &packet, index++, type, count, array, payload_words);
@@ -438,6 +441,54 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         pair = true;
         break;
     }
+    case TABLE_CLEAR: case TABLE_NEW: case TABLE_PUT: {
+        RSlot table = f->slots[op->dst];
+        Type type = (Type)op->imm;
+        if (!table.table_type || table.table_type != type || !table.heap_owned || op->c ||
+            (op->op == TABLE_CLEAR && (op->a || op->b)) ||
+            (op->op != TABLE_CLEAR && (op->a <= 0 || (table_item(type) == UNKNOWN ? op->b != 0 : op->b <= 0))))
+            r_unsupported(e, op->token, "this table");
+        if (op->target) e->recover = f->handlers = true;
+        r_heap_note_table(e, type);
+        f->calls = true;
+        pair = true;
+        break;
+    }
+    case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ: {
+        RSlot table = f->slots[op->a];
+        unsigned mode = (unsigned)(op->imm & 255);
+        if (!table.table_type || op->c || op->b <= 0 || (op->dst && f->slots[op->dst].pair) ||
+            (op->op == TABLE_GET && (mode > LOOKUP_ABSENT || (mode == LOOKUP_VALUE && table_item(table.table_type) == UNKNOWN))) ||
+            (op->op == TABLE_REMOVE && (!table.heap_owned || mode > 1 ||
+                                        (!mode && table_item(table.table_type) == UNKNOWN))) ||
+            (op->op == TABLE_READ && ((op->imm & 1) && table_item(table.table_type) == UNKNOWN)) ||
+            (op->op == TABLE_STEP && op->imm))
+            r_unsupported(e, op->token, "this table operation");
+        if (op->target) e->recover = f->handlers = true;
+        r_heap_note_table(e, table.table_type);
+        f->calls = true;
+        if (op->op == TABLE_STEP) {
+            RSlot *cursor = f->slots + op->b;
+            if (cursor->pair || cursor->array_count || cursor->span_type || cursor->addressed)
+                r_unsupported(e, op->token, "this table operation");
+            cursor->written = true;
+            cursor->constant = cursor->static_text = false;
+            cursor->real = 0;
+            ++cursor->uses;
+        }
+        if (op->op == TABLE_REMOVE) f->slots[op->a].written = true;
+        break;
+    }
+    case TABLE_EQUAL: {
+        RSlot x = f->slots[op->a], y = f->slots[op->b];
+        Type value = table_item(x.table_type);
+        if (!x.table_type || x.table_type != y.table_type || op->imm || op->c ||
+            (value != UNKNOWN && floating(unqualified(value & ~(Type)TAINT))))
+            r_unsupported(e, op->token, "comparing these tables");
+        r_heap_note_table(e, x.table_type);
+        f->calls = true;
+        break;
+    }
     case ROW_CLONE:
         if (!f->slots[op->dst].row_words || !f->slots[op->dst].heap_owned || op->a != op->dst)
             r_unsupported(e, op->token, "this record list copy");
@@ -636,6 +687,11 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             pair = true;
             break;
         }
+        if (f->slots[op->dst].table_type && f->slots[op->a].table_type == f->slots[op->dst].table_type) {
+            r_heap_note_table(e, f->slots[op->dst].table_type);
+            pair = true;
+            break;
+        }
         if (!basic(op->imm)) r_unsupported(e, op->token, "copying this value");
         if (r_function_view(op->imm)) {
             pair = true;
@@ -659,6 +715,12 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         // materialize independent storage before allowing modification.
         if (f->slots[op->dst].heap_owned && f->slots[op->dst].list_type &&
             f->slots[op->a].list_type == f->slots[op->dst].list_type) {
+            pair = true;
+            break;
+        }
+        if (f->slots[op->dst].heap_owned && f->slots[op->dst].table_type &&
+            f->slots[op->a].table_type == f->slots[op->dst].table_type) {
+            r_heap_note_table(e, f->slots[op->dst].table_type);
             pair = true;
             break;
         }
@@ -725,6 +787,13 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         e->scales = f->calls = e->powers = true;
         break;
     case PRINT:
+        if (f->slots[op->a].table_type && f->slots[op->a].table_type == (Type)op->imm) {
+            Type value = table_item(f->slots[op->a].table_type);
+            r_heap_note_table(e, f->slots[op->a].table_type);
+            e->writes = f->calls = f->decimal = e->prints = true;
+            if (value != UNKNOWN && floating(unqualified(value & ~(Type)TAINT))) e->prints_real = f->shows_real = true;
+            break;
+        }
         if (f->slots[op->a].list_type && !f->slots[op->a].row_words && f->slots[op->a].list_type == instruction_type(op->imm)) {
             r_heap_note_list_print(e, f->slots[op->a]);
             e->writes = f->calls = f->decimal = true;
