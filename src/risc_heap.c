@@ -460,7 +460,7 @@ static void heap_slots(Risc *e, RFunction *f) {
         if (op->op == TABLE_REMOVE && !(op->imm & 255) && op->a > 0 && op->a < n &&
             table_text(instruction_type(op->imm >> 32)))
             f->slots[op->dst].heap_owned = true;
-        if (text_result(op) && !string(op->callee->result)) {
+        if (text_result(op) && !string(op->callee->result) && !r_table_bytes(unit_storage(op->callee->result))) {
             f->slots[op->dst].list_type = unit_storage(op->callee->result);
             f->slots[op->dst].row_words = r_heap_row_words(unit_storage(op->callee->result));
         }
@@ -507,7 +507,7 @@ static void heap_slots(Risc *e, RFunction *f) {
                 f->slots[op->dst].heap_borrowed = changed = true;
                 f->slots[op->dst].wide = source.wide;
                 f->slots[op->dst].table_type = table_view(f, op) ? 0 : source.table_type;
-                f->slots[op->dst].list_type = source.list_type;
+                f->slots[op->dst].list_type = table_view(f, op) ? 0 : source.list_type;
                 f->slots[op->dst].row_words = source.row_words;
                 f->slots[op->dst].loan_root = source.heap_owned ? (uint32_t)op->a : source.loan_root;
             }

@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: read_fixed: no alloc, no bounds check
 noinline read_fixed(int xs[4]) { return xs[1]+xs[3] }
 noinline left(int n, int xs[4]) { return n+xs[0] }
