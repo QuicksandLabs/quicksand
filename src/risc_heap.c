@@ -114,6 +114,17 @@ bool r_heap_scan(Program *p) {
     return false;
 }
 
+static Record *text_record_result(Instruction *op) {
+    if (op->op != INVOKE || !op->dst || op->discarded || !op->callee || typed_outcome_payload(op)) return NULL;
+    Type result = unit_storage(op->callee->result);
+    if (string(result) || (result & LIST) || r_table_bytes(result)) return NULL;
+    Record *r = record(result);
+    if (!r || !r->flat) return NULL;
+    for (int k = 0; k < r->slots; ++k)
+        if (string(unit_storage(r->flat[k]))) return r;
+    return NULL;
+}
+
 static bool text_result(Instruction *op) {
     return op->op == INVOKE && op->dst && !op->discarded && op->callee &&
            (string(op->callee->result) || (r_heap_list_type(unit_storage(op->callee->result)) || r_heap_row_words(unit_storage(op->callee->result))) ||
@@ -208,7 +219,7 @@ static bool writes_owned_text(Instruction *op) {
     case REMOVE: case POP: return r_text_list_type(instruction_type(op->imm));
     case TEXT_REPEAT: return true;
     case STRING_OP: return (op->imm & 255) == JOIN || (op->imm & 255) == SPLIT || r_heap_owned_method(op);
-    case INVOKE: return text_result(op);
+    case INVOKE: return text_result(op) || text_record_result(op);
     default: return false;
     }
 }
@@ -322,14 +333,23 @@ static bool snapshot_loan(RFunction *f, int root, int n) {
     return marked;
 }
 
+static int result_fields(RFunction *f, Instruction *op) {
+    if (op->op != FINISH || !op->a) return 0;
+    return f->result_words ? record(unit_storage(f->instance->result))->slots : 1;
+}
+
 static bool leaving_drop(RFunction *f, Instruction *op, int n) {
     int owner = op->dst;
     if (owner <= 0 || owner >= n) return false;
     for (Instruction *next = op->next; next; next = next->next) {
         if (omitted_check(next) || next->op == DROP) continue;
         if (next->op == PROPAGATE) return true;
-        return next->op == FINISH && (next->a <= 0 || next->a >= n || f->slots[next->a].loan_root != (uint32_t)owner) &&
-               next->a != owner;
+        if (next->op != FINISH) return false;
+        for (int k = 0; k < result_fields(f, next); ++k) {
+            int slot = next->a + k;
+            if (slot == owner || (slot > 0 && slot < n && f->slots[slot].loan_root == (uint32_t)owner)) return false;
+        }
+        return true;
     }
     return false;
 }
@@ -351,7 +371,7 @@ static bool prove_loans(Risc *e, RFunction *f) {
         loan_use(f, loans, op->b, operations, n);
         loan_use(f, loans, op->c, operations, n);
         int extra = op->op == INVOKE ? op->callee->arguments :
-                    op->op == TEXT_JOIN || op->op == TEXT_FORMAT ? (int)(op->imm & TEXT_PARTS) : 0;
+                    op->op == TEXT_JOIN || op->op == TEXT_FORMAT ? (int)(op->imm & TEXT_PARTS) : result_fields(f, op);
         for (int j = 1; j < extra; ++j) loan_use(f, loans, op->a + j, operations, n);
     }
     int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
@@ -471,6 +491,12 @@ static void heap_slots(Risc *e, RFunction *f) {
             f->slots[op->dst].wide = wide_string(op->imm & 255);
         }
         if (text_result(op)) f->slots[op->dst].wide = wide_string(op->callee->result);
+        Record *fields = text_record_result(op);
+        for (int k = 0; fields && k < fields->slots && op->dst + k < n; ++k)
+            if (string(unit_storage(fields->flat[k]))) {
+                f->slots[op->dst + k].heap_owned = true;
+                f->slots[op->dst + k].wide = wide_string(unit_storage(fields->flat[k]));
+            }
         if (text_result(op) && r_table_bytes(unit_storage(op->callee->result)))
             f->slots[op->dst].table_type = unit_storage(op->callee->result);
         if ((op->op == TABLE_CLEAR || op->op == TABLE_NEW) && r_table_bytes((Type)op->imm)) {
@@ -606,8 +632,16 @@ static void heap_slots(Risc *e, RFunction *f) {
             }
             continue;
         case FINISH:
-            if (heap_text(f, op->a)) {
-                if (f->result_words || typed_outcome_payload(op) || !heap_type(unit_storage(f->instance->result)))
+            if (op->a && f->result_words) {
+                Record *r = record(unit_storage(f->instance->result));
+                for (int k = 0; k < r->slots; ++k) {
+                    if (!heap_text(f, op->a + k)) continue;
+                    if (typed_outcome_payload(op) || !string(unit_storage(r->flat[k])))
+                        r_unsupported(e, op->token, "returning built text in this native subset");
+                    any = true;
+                }
+            } else if (heap_text(f, op->a)) {
+                if (typed_outcome_payload(op) || !heap_type(unit_storage(f->instance->result)))
                     r_unsupported(e, op->token, "returning built text in this native subset");
                 any = true;
             }

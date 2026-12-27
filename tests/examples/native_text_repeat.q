@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: unit_copy: no alloc
 noinline triple(str text) { return text*3 }
 noinline repeat_owned(str text, int n) {

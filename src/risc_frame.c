@@ -392,7 +392,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (op->a && f->result_words) {
             Record *returned = record(unit_storage(f->instance->result));
             for (int k = 0; k < returned->slots; ++k) {
-                if (string(unit_storage(returned->flat[k])) && !f->slots[op->a + k].static_text)
+                RSlot field = f->slots[op->a + k];
+                if (string(unit_storage(returned->flat[k])) && !field.static_text &&
+                    !(e->heap && (field.heap_owned || field.heap_borrowed)))
                     r_unsupported(e, op->token, "returning nonstatic text in this native product");
                 if (k) note(f, op->a + k);
             }
@@ -956,13 +958,16 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             RSlot *part = f->slots + op->dst + k;
             bool text = string(unit_storage(returned->flat[k]));
             part->pair |= r_function_view(unit_storage(returned->flat[k]));
-            part->static_text = part->written ? part->static_text && text : text;
+            part->static_text = part->written ? part->static_text && text && !e->heap : text && !e->heap;
             part->written = true;
             part->constant = false;
             part->pair |= string(unit_storage(returned->flat[k]));
             ++part->uses;
         }
-        if (returned) pair = static_text = string(unit_storage(returned->flat[0]));
+        if (returned) {
+            pair = string(unit_storage(returned->flat[0]));
+            static_text = pair && !e->heap;
+        }
         break;
     }
     case ATOMIC_ADDRESS:
@@ -1770,11 +1775,19 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     if (callee->result_words) {
         Record *r = record(unit_storage(op->callee->result));
         unsigned word = 0;
-        for (int k = 0; k < r->slots; ++k)
+        for (int k = 0; k < r->slots; ++k) {
+            if (f->slots[op->dst + k].heap_owned) {
+                r_memory(e, true, 8, RR_A3, RR_SP, 8 * word);
+                r_memory(e, true, 8, RR_A1, RR_SP, 8 * word + 8);
+                r_heap_store(e, f, op->dst + k);
+                word += 2;
+                continue;
+            }
             for (unsigned part = 0; part <= (unsigned)r_pair_type(unit_storage(r->flat[k])); ++part, ++word) {
                 r_memory(e, true, 8, RR_T0, RR_SP, 8 * word);
                 r_write(e, f, op->dst + k, part, RR_T0);
             }
+        }
         return;
     }
     Type result = unqualified(unit_storage(op->callee->result));
@@ -1793,9 +1806,19 @@ void r_result(Risc *e, RFunction *f, Instruction *op) {
     if (op->a && f->result_words) {
         Record *r = record(unit_storage(f->instance->result));
         unsigned word = 0;
-        for (int k = 0; k < r->slots; ++k)
+        for (int k = 0; k < r->slots; ++k) {
+            if (f->slots[op->a + k].heap_borrowed && string(unit_storage(r->flat[k]))) {
+                r_move(e, RR_A0, r_read(e, f, op->a + k, 0, RR_A0));
+                r_move(e, RR_A1, r_read(e, f, op->a + k, 1, RR_A1));
+                r_heap_duplicate(e, f, op, op->a + k);
+                r_memory(e, false, 8, RR_A0, RR_SP, f->frame + 8 * word);
+                r_memory(e, false, 8, RR_A1, RR_SP, f->frame + 8 * word + 8);
+                word += 2;
+                continue;
+            }
             for (unsigned part = 0; part <= (unsigned)r_pair_type(unit_storage(r->flat[k])); ++part, ++word)
                 r_memory(e, false, 8, r_read(e, f, op->a + k, part, RR_T0), RR_SP, f->frame + 8 * word);
+        }
     } else if (op->a) {
         Type type = unqualified(unit_storage(f->instance->result));
         if (floating(type)) r_copy_real(e, f, op->a, r_argument_float(e, 0), type == F32);

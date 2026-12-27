@@ -858,6 +858,31 @@ print(big, big * 1000000000)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b'ababab|ab|\nab!ab!ab! ab!   !!!!!\n\xc3\xa9\xf0\x90\x90\xa8\xc3\xa9\xf0\x90\x90\xa8 4\nx!x!x!x!|x!|\nno memory\n')
 
+    def test_records_returning_built_text(self):
+        self.output("""dataclass Player { str name; int number }
+noinline make(int n) { return Player("p" + str(n), n) }
+noinline pick(str a, str b, int n) { return (a + "!", n, b) }
+noinline both(str s) {
+    let t = s + s
+    return (t, copy(t[1:3]))
+}
+mut total = 0
+for i in 0..5 {
+    let p = make(i)
+    total += p.name.len()
+    let q = pick("x" + str(i), "lit", i)
+    print(p, q, both("ab" + str(i)))
+}
+print(total, pick("a", "b", 1))
+noinline split2(str s) { return (s[0:1], s[1:]) }
+noinline turn(str s) {
+    let parts = split2(s)
+    return (parts.1 + parts.0, copy(parts.0))
+}
+let w = turn("hello" + "!")
+print(w, split2("ab" + "c"))
+""", 'Player(name=p0, number=0) (x0!, 0, lit) (ab0ab0, b0)\nPlayer(name=p1, number=1) (x1!, 1, lit) (ab1ab1, b1)\nPlayer(name=p2, number=2) (x2!, 2, lit) (ab2ab2, b2)\nPlayer(name=p3, number=3) (x3!, 3, lit) (ab3ab3, b3)\nPlayer(name=p4, number=4) (x4!, 4, lit) (ab4ab4, b4)\nPlayer(name=p5, number=5) (x5!, 5, lit) (ab5ab5, b5)\n12 (a!, 1, b)\n(ello!h, h) (a, bc)\n')
+
     def test_text_tables(self):
         self.output("""noinline index(str letters) {
     dict(str, int) where = {}
