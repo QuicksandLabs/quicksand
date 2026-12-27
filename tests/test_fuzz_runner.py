@@ -169,3 +169,40 @@ class InProcessDriver(unittest.TestCase):
             fuzz.exec_compiler = lambda folder: (1, b"")
             with self.assertRaisesRegex(AssertionError, "fresh process did not"):
                 check((0, b"crash"), compiler)
+
+
+class RunPrograms(unittest.TestCase):
+    def test_a_compiled_program_that_dies_by_a_signal_fails_and_panics_pass(self):
+        def compile_case(folder):
+            code = (Path(folder) / "main.q").read_bytes()
+            program = Path(folder) / "main"
+            program.write_text("#!/bin/sh\n" + code.decode() + "\n")
+            program.chmod(0o700)
+            return 0, b""
+        fuzz.RUN_PROGRAMS = True
+        self.addCleanup(setattr, fuzz, "RUN_PROGRAMS", False)
+        self.assertEqual(check((0, b"exit 1"), compile_case), 0)
+        self.assertEqual(check((1, b"sleep 5"), compile_case), 0)
+        with self.assertRaisesRegex(AssertionError, "died by signal"):
+            check((2, b"kill -SEGV $$"), compile_case)
+
+    def test_another_target_that_prints_differently_fails(self):
+        def compile_case(folder):
+            program = Path(folder) / "main"
+            program.write_text("#!/bin/sh\necho same\n")
+            program.chmod(0o700)
+            return 0, b""
+        fuzz.RUN_PROGRAMS = True
+        fuzz.CROSS_TARGETS = ("aarch64",)
+        original = fuzz.cross_outcome
+        self.addCleanup(setattr, fuzz, "RUN_PROGRAMS", False)
+        self.addCleanup(setattr, fuzz, "CROSS_TARGETS", ())
+        self.addCleanup(setattr, fuzz, "cross_outcome", original)
+        fuzz.cross_outcome = lambda folder, target: (0, b"same\n")
+        self.assertEqual(check((0, b"print(1)"), compile_case), 0)
+        fuzz.cross_outcome = lambda folder, target: None
+        self.assertEqual(check((1, b"print(1)"), compile_case), 0)
+        fuzz.cross_outcome = lambda folder, target: (0, b"other\n")
+        with self.assertRaisesRegex(AssertionError, "aarch64 differs"):
+            check((2, b"print(1)"), compile_case)
+        self.assertEqual(check((3, b"print(rand())"), compile_case), 0)

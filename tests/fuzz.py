@@ -291,6 +291,44 @@ class InProcessCompiler(ForkCompiler):
         return status, diagnostics
 
 
+RUN_PROGRAMS = False
+
+
+def run_program(folder):
+    # A compiled program may panic, which exits with status 1, or loop until
+    # the limit. Any other death by signal is a fault in the generated code.
+    try:
+        result = subprocess.run(["./main"], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=2, env={"PATH": "/usr/bin:/bin"})
+    except subprocess.TimeoutExpired:
+        return None
+    return result.returncode, result.stderr
+
+
+CROSS_TARGETS = ()
+CROSS_COMPILER = None
+NONDETERMINISTIC = (b"rand", b"time", b"thread", b"parallel", b"clock", b"now", b"sleep", b"spawn", b"atomic",
+                    b"env", b"args", b"pid", b"address", b"cpu", b"dispatch", b"target")
+
+
+def cross_outcome(folder, target):
+    # Build the same program for another target with the ordinary compiler
+    # and run it under user-mode emulation. A refusal there is not a fault.
+    image = Path(folder) / f"main-{target}"
+    build = subprocess.run([CROSS_COMPILER, "build", "--no-cache", f"--target={target}", "-o", str(image), "main.q"],
+                           cwd=folder, capture_output=True, timeout=20)
+    if build.returncode != 0:
+        if unsafe(build.returncode, build.stderr):
+            return ("compiler failed", build.returncode, build.stderr[:800])
+        return None
+    try:
+        result = subprocess.run([f"qemu-{target}", str(image)], cwd=folder, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
+    except subprocess.TimeoutExpired:
+        return None
+    return result.returncode, result.stdout
+
+
 def check(case, compiler=exec_compiler):
     index, code = case
     with tempfile.TemporaryDirectory() as scratch:
@@ -302,6 +340,18 @@ def check(case, compiler=exec_compiler):
             raise AssertionError((index, code[:300], status, diagnostics[:1500]))
         if (Path(folder) / "main").exists() != (status == 0):
             raise AssertionError((index, "wrong output publication"))
+        if RUN_PROGRAMS and status == 0:
+            ran = run_program(folder)
+            if ran and ran[0] < 0:
+                raise AssertionError((index, code[:300], "compiled program died by signal", -ran[0], ran[1][:800]))
+            if ran and CROSS_TARGETS and not any(word in code for word in NONDETERMINISTIC):
+                native = subprocess.run(["./main"], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True,
+                                        timeout=4, env={"PATH": "/usr/bin:/bin"})
+                for target in CROSS_TARGETS:
+                    other = cross_outcome(folder, target)
+                    if other is not None and other != (native.returncode, native.stdout):
+                        raise AssertionError((index, code[:300], f"{target} differs from x86-64",
+                                              (native.returncode, native.stdout[:400]), str(other)[:600]))
         return status
 
 
@@ -454,6 +504,8 @@ if __name__ == "__main__":
     parser.add_argument("--start", type=int, default=0, help="first deterministic mutation index")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--mutations-only", action="store_true", help="run a deterministic mutation window without repeating depth fixtures")
+    parser.add_argument("--run", action="store_true", help="also run each program that compiles, and fail if it dies by a signal")
+    parser.add_argument("--cross", default="", help="with --run, also build each program for these comma-separated targets with the ordinary compiler (QS_CROSS, default ./qs), run it under qemu and require the same output and status")
     parser.add_argument("--splice", action="store_true", help="recombine whole declarations and statements of two seeds instead of mutating bytes")
     parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
@@ -467,6 +519,11 @@ if __name__ == "__main__":
     if args.plan:
         print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
         raise SystemExit(0)
+    RUN_PROGRAMS = args.run
+    CROSS_TARGETS = tuple(target for target in args.cross.split(",") if target)
+    CROSS_COMPILER = str(Path(os.environ.get("QS_CROSS", ROOT / "qs")).resolve())
+    if CROSS_TARGETS and not args.run:
+        parser.error("--cross compares program runs; add --run")
     inputs = cases(args.cases, args.start, not args.mutations_only, args.splice)
     def execute(compiler):
         if args.cache_dir is None:
